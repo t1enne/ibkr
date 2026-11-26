@@ -1,0 +1,46 @@
+{
+  "name": "momo-breadth-div",
+  "warmup": "120d",
+  "trading_start": "2018-11-26",
+  "trading_end": "2026-11-24",
+  "commission": 0.05,
+  "initial_capital": 100000,
+  "strategy_type": "momo_breadth_div",
+  "bars": ["1h", "1d"],
+  "benchmark_symbols": ["QQQ"],
+  "strategy_params": {
+    "entry_d": 1.75,
+    "bench": "QQQ",
+    "book_leg": 0.2,
+    "book_cap": 20,
+    "size_cap": 1.18,
+    "books": [
+      ["XLE", "XLB", "d"],
+      ["CPER", "UNG", "zc"],
+      ["USO", "TLT", "zc"],
+      ["SLV", "XLU", "d"],
+      ["XBI", "MTUM", "d"],
+      ["XLV", "XLY", "d"],
+      ["UUP", "DBA", "zc"]
+    ]
+  },
+  "symbols": [
+    "SPMO",
+    "RSP",
+    "XLE",
+    "XLB",
+    "XBI",
+    "MTUM",
+    "SLV",
+    "XLU",
+    "USO",
+    "TLT",
+    "CPER",
+    "UNG",
+    "XLV",
+    "XLY",
+    "UUP",
+    "DBA",
+    "QQQ"
+  ]
+}
