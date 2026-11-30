@@ -104,6 +104,13 @@ class Trade:
     qty: float
     stop_loss: float
     take_profit: float
+    #: The bar the ENTRY fill landed on (the open of the bar after the signal),
+    #: i.e. the bar ``entry_price`` came from. ``entry_time`` remains the signal
+    #: bar by the engine's convention, so a report that prints ``entry_time``
+    #: beside a fill price is naming two different bars in one row; this field
+    #: is what such a report should print instead. None on trades built without
+    #: a fill (e.g. direct construction in tests).
+    entry_fill_time: Optional[pd.Timestamp] = None
     pnl: float = 0.0
     commission: float = 0.0
     slippage: float = 0.0

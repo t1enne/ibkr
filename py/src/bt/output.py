@@ -58,6 +58,10 @@ def trade_json(trade: Any) -> dict[str, Any]:
         "position": getattr(trade.position, "value", trade.position),
         "qty": float(trade.qty),
         "entry_time": _ts_str(trade.entry_time),
+        # The FILL bar: the bar ``entry_price`` came from. ``entry_time`` is the
+        # signal bar, so a consumer pairing it with the price would name two
+        # different bars; the text table renders this field for that reason.
+        "entry_fill_time": _ts_str(getattr(trade, "entry_fill_time", None)),
         "entry_price": float(trade.entry_price),
         "exit_time": _ts_str(trade.exit_time),
         "exit_price": float(trade.exit_price) if trade.exit_price is not None else None,

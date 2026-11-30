@@ -463,9 +463,13 @@ def _open_position(
         tag=signal.tag,
     )
 
-    # Create trade record
+    # Create trade record. ``entry_time`` stays the SIGNAL bar (the engine's
+    # documented convention: ``entry_price`` is the NEXT bar's fill), and the
+    # fill's own stamp is recorded alongside it so a report can name the bar
+    # the price actually came from without redefining the existing field.
     trade = Trade(
         entry_time=signal.timestamp,
+        entry_fill_time=fill.timestamp,
         entry_price=fill.executed_price,
         exit_time=None,
         exit_price=None,
@@ -722,6 +726,7 @@ def _rebalance_position(
                 qty=new_qty,
                 stop_loss=trade.stop_loss,
                 take_profit=trade.take_profit,
+                entry_fill_time=trade.entry_fill_time,
                 pnl=trade.pnl + (realized if delta < 0 else 0.0),
                 commission=trade.commission + fill.commission,
                 slippage=trade.slippage + fill.slippage,
@@ -803,6 +808,7 @@ def _close_trade(trade: Trade, fill: FillEvent, pnl: float) -> Trade:
         qty=trade.qty,
         stop_loss=trade.stop_loss,
         take_profit=trade.take_profit,
+        entry_fill_time=trade.entry_fill_time,
         # Net: the accumulated realized P&L (raw fill-price moves only) minus
         # every commission the round trip paid — entry, any partial reduces,
         # and this close. Sharing the basis this way, ``trade.pnl`` is the

@@ -693,7 +693,10 @@ def _trade_row(t: Trade) -> tuple[str, ...]:
     return (
         t.symbol,
         f"{t.entry_price * t.qty:.2f}",
-        _safe_date_str(t.entry_time),
+        # Entry$/Exit$ are FILL prices, so the dates beside them must be the
+        # fill bars: ``Trade.entry_time`` is the SIGNAL bar by the engine's
+        # convention, one bar earlier than the price it sits next to.
+        _safe_date_str(t.entry_fill_time or t.entry_time),
         _safe_date_str(t.exit_time),
         f"{t.entry_price:.2f}",
         exit_price,
