@@ -377,6 +377,12 @@ def build_benchmark_curves(
             bm_close = bm_close[
                 (bm_close.index >= test_start) & (bm_close.index <= test_end)
             ]
+            # bm_df's index is the UNION of every benchmark symbol's bars, so a
+            # symbol missing a bar is NaN here. Drop those before the length
+            # check and before iloc[0], otherwise the normalisation anchors on
+            # a fake bar and one missing tail bar makes every return metric NaN.
+            # No fill/interpolation: the curve must use real bars only.
+            bm_close = bm_close.dropna()
             if len(bm_close) < 2:
                 continue
             # Normalize to same initial capital as strategy

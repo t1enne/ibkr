@@ -668,6 +668,12 @@ class StrategyContext:
         the adverse worse-of ``(guard, next_open)`` (see ``execute_signal``)
         instead of naively at next open.
 
+        Every emit also carries ``position_side`` — the LOT side, which is the
+        ONE fact that resolves both friction direction for a close (a long
+        closes by selling, a short by buying to cover) and the guard's gap
+        direction. Without it ``is_buy_fill`` falls back to "sell", so a short
+        cover paid SELL-side friction (favorable).
+
         The multiple emits share a symbol bucket; each carries its own
         ``position_id`` and fills at next bar's open, so the engine's per-symbol
         drain closes each lot independently (no dangling ``close`` with
@@ -687,10 +693,8 @@ class StrategyContext:
                     price=price,
                     reason=reason,
                     position_id=pos.position_id,
+                    position_side=pos.type,
                     fill_guard_price=guard_price,
-                    fill_guard_is_long=(
-                        None if guard_price is None else pos.type == ActionType.long
-                    ),
                 )
             )
 

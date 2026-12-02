@@ -97,12 +97,9 @@ def _side_action(side: OrderSide) -> ActionType:
 
 def _signal_is_buy(signal: TradeSignal) -> bool:
     """The buy/sell direction the signal's friction leans on."""
-    side = signal.position_side
-    if side is None and signal.fill_guard_is_long is not None:
-        side = ActionType.long if signal.fill_guard_is_long else ActionType.short
     if signal.action == ActionType.rebalance:
         return signal.qty > 0  # a rebalance adds when its delta is positive
-    return is_buy_fill(signal.action, side)
+    return is_buy_fill(signal.action, signal.position_side)
 
 
 def _fill_event(
@@ -150,14 +147,16 @@ def _signal_base_price(signal: TradeSignal, tick: Candle) -> float:
     next open, mirroring :func:`execute_risk_event` gap-through math: a long
     close (sell) fills at ``min(guard, open)`` (the stop level, or lower if the
     bar gapped down through it), a short close (buy) at ``max(guard, open)``.
+    The lot side comes from ``position_side``, the signal's only side fact —
+    an unstated side leaves the guard inactive rather than guessing a direction.
     """
     if (
         signal.action == ActionType.close
         and signal.fill_at_next_open
         and signal.fill_guard_price is not None
-        and signal.fill_guard_is_long is not None
+        and signal.position_side is not None
     ):
-        if signal.fill_guard_is_long:
+        if signal.position_side is ActionType.long:
             return min(signal.fill_guard_price, tick.open)
         return max(signal.fill_guard_price, tick.open)
     return tick.open if signal.fill_at_next_open else signal.price

@@ -40,7 +40,7 @@ def test_long_entry_pays_spread():
 # mirroring ``execute_risk_event`` gap-through math.
 
 
-def _close_signal(guard: float | None = None, is_long: bool | None = None):
+def _close_signal(guard: float | None = None, side: ActionType | None = None):
     return TradeSignal(
         action=ActionType.close,
         symbol="GLD",
@@ -48,7 +48,7 @@ def _close_signal(guard: float | None = None, is_long: bool | None = None):
         price=180.0,
         fill_at_next_open=True,
         fill_guard_price=guard,
-        fill_guard_is_long=is_long,
+        position_side=side,
     )
 
 
@@ -70,14 +70,14 @@ def test_guarded_long_stop_close_fills_worse_of_stop_and_open():
     # 185.0, so the fill must be the stop level, NOT the higher next open — the
     # delay must not improve the exit.
     fill = execute_signal(
-        _close_signal(guard=185.0, is_long=True), _candle(186.0), params
+        _close_signal(guard=185.0, side=ActionType.long), _candle(186.0), params
     )
     assert fill.executed_price == 185.0
 
     # Long stop 185.0; next open 181.0 (gap DOWN through the stop). The gap loss
     # must be realized at the open, not softened back to the stop.
     fill = execute_signal(
-        _close_signal(guard=185.0, is_long=True), _candle(181.0), params
+        _close_signal(guard=185.0, side=ActionType.long), _candle(181.0), params
     )
     assert fill.executed_price == 181.0
 
@@ -87,14 +87,14 @@ def test_guarded_short_stop_close_fills_worse_of_stop_and_open():
     # Short stop 120.0; next open 119.0 (lower). Short covers by buying; filling
     # at 119.0 would improve on the 120.0 stop touch — must fill at the stop.
     fill = execute_signal(
-        _close_signal(guard=120.0, is_long=False), _candle(119.0), params
+        _close_signal(guard=120.0, side=ActionType.short), _candle(119.0), params
     )
     assert fill.executed_price == 120.0
 
     # Short stop 120.0; next open 123.0 (gap UP through the stop). Buy-back must
     # realize the gap loss at 123.0.
     fill = execute_signal(
-        _close_signal(guard=120.0, is_long=False), _candle(123.0), params
+        _close_signal(guard=120.0, side=ActionType.short), _candle(123.0), params
     )
     assert fill.executed_price == 123.0
 
@@ -115,7 +115,7 @@ def test_guarded_same_bar_close_ignores_guard():
         price=187.0,
         fill_at_next_open=False,
         fill_guard_price=189.0,
-        fill_guard_is_long=True,
+        position_side=ActionType.long,
     )
     fill = execute_signal(sig, _candle(999.0), params)
     assert fill.executed_price == 187.0

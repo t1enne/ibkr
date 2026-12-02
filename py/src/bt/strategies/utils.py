@@ -17,6 +17,12 @@ def close(
     reason: Any,
     z: Optional[float] = None,
 ) -> List[TradeSignal]:
+    """Close signal for one lot, carrying the LOT side.
+
+    ``position_side`` is what resolves friction direction for a close (a long
+    closes by selling, a short by buying to cover); without it ``is_buy_fill``
+    defaults to "sell" and a short cover pays favorable, wrong-way friction.
+    """
     return [
         TradeSignal(
             action=ActionType.close,
@@ -26,6 +32,7 @@ def close(
             z_score=z,
             qty=abs(position.qty),
             position_id=position.position_id,
+            position_side=position.type,
             reason=reason,
         )
     ]
