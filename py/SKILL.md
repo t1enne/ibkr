@@ -613,6 +613,15 @@ fills: each symbol's latest emitted posture as an action + score. Actions are
 `long`/`short` (open or reorient), `close` (explicit exit) and `flat` (no
 signal — text only). Ranked by score desc.
 
+Before the intent report, `bt screen` always prints/reports the **held lots**:
+the positions still open when the window ended, which the engine's `_finalize`
+force-closed at the final bar. They are engine fills, not strategy intent
+(`close_reason == end`), and are reported by default — no flag.
+
+An explicit `close` on the final bar is `fill_at_next_open=True`, so it stays
+pending and `_finalize` drops it: that lot is force-closed and reported under
+`held` while `signals` also shows the `close` — expected, not a contradiction.
+
 The intent table is an order ticket, not a metric sheet: signal-time price,
 qty, stop-loss, take-profit, and the bar it fired on. Output is an intent rank
 only — a high score means "the condition fired", never "expected profit".
@@ -626,6 +635,8 @@ uv run ibkr bt screen strats/pass/<config>.json --trades   # + executed-trade ta
 `-F json` emits only actionable (`long`/`short`/`close`) rows under `signals`
 (with `position_id`/`tag`), so a live layer can act without replaying the
 engine; a no-signal `flat` row is never emitted as an instruction to flatten.
+The payload carries a `held` list (the `_finalize`-flattened lots, same
+record shape as `trades`), immediately before `signals`.
 
 `--trades` (default **off**) additionally surfaces the run's executed trades,
 from the engine's real fills (open → close). Text mode prints a second table
@@ -635,8 +646,9 @@ dict per trade (`trade_json`): the full fill record incl. `stop_loss`,
 `take_profit`, `commission`, `slippage`, `status`, `close_reason`, `reason`.
 The run flattens its book at the final bar, so the last fills are `_finalize`,
 **not** strategy intent — read them as the engine's realized book, not as
-signals to act on. Off by default so payloads and byte-for-byte output are
-unchanged for existing intent consumers.
+signals to act on. Off by default, so text output is unchanged unless
+`--trades` asks for the table; the JSON payload always carries `held`
+regardless (that key is not gated by the flag).
 
 ### Live consumption (`ibkr live run`)
 

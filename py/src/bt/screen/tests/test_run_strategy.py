@@ -10,18 +10,23 @@ from typing import cast
 
 import pandas as pd
 
+from src.bt.output import trade_json
 from src.bt.screen.run_strategy import (
     Posture,
     ScreenRow,
     ScreenRun,
     SignalCollector,
     _filter_recent,
+    _held_trades,
     _project,
     _resolve_posture,
+    render_screen_json,
 )
 from src.bt.state import (
     ActionType,
     BacktestState,
+    Trade,
+    TradeExitReason,
     TradeSignal,
 )
 from src.bt.types import StrategyConfig
@@ -136,3 +141,56 @@ def _run(rows: tuple[ScreenRow, ...]) -> ScreenRun:
     # render_screen_json never touches state; cast a stand-in to keep the test
     # off the DB/engine path (the driver's engine wiring is tested elsewhere).
     return ScreenRun(rows=rows, state=cast(BacktestState, None), config=_config())
+
+
+def _trade(
+    close_reason: TradeExitReason | None,
+    sym: str = "AAPL",
+) -> Trade:
+    """A closed Trade fixture; only ``close_reason`` distinguishes held lots."""
+    return Trade(
+        entry_time=TS,
+        entry_price=100.0,
+        exit_time=TS,
+        exit_price=101.0,
+        last_price=101.0,
+        symbol=sym,
+        position=ActionType.long,
+        qty=1.0,
+        stop_loss=0.0,
+        take_profit=0.0,
+        close_reason=close_reason,
+    )
+
+
+def test_held_selection_is_end_flatten_only():
+    # Regression: a screen's held lots are the ``_finalize`` flatten fills only
+    # (``TradeExitReason.end`` has exactly one producer). An sl/signal close is a
+    # strategy exit and must NOT be reported as held.
+    end = _trade(TradeExitReason.end)
+    run = ScreenRun(
+        rows=(),
+        state=cast(BacktestState, None),
+        config=_config(),
+        held=_held_trades(
+            (end, _trade(TradeExitReason.sl), _trade(TradeExitReason.signal))
+        ),
+    )
+    assert run.held == (end,)
+
+
+def test_render_screen_json_held_before_signals_end_only():
+    # Regression: ``held`` must lead ``signals`` in key order and carry the same
+    # per-trade record shape as the ``--trades`` payload, holding only the
+    # end-flattened lots.
+    end = _trade(TradeExitReason.end)
+    run = ScreenRun(
+        rows=(),
+        state=cast(BacktestState, None),
+        config=_config(),
+        held=_held_trades((end, _trade(TradeExitReason.sl, "MSFT"))),
+    )
+    payload = render_screen_json(run, strategy="cfg.json")
+    keys = list(payload)
+    assert keys.index("held") == keys.index("signals") - 1
+    assert payload["held"] == [trade_json(end)]

@@ -6,6 +6,10 @@ strategy's own ``on_candle`` runs over the configured feed, the engine's signal
 observer captures every fresh emission before ``_finalize`` discards it, and the
 driver projects per-symbol posture into a ranked table (``text``) or a stable
 machine-readable intent document (``json``) for live-trading consumption.
+
+Held lots are reported FIRST, by default: the lots the engine's ``_finalize``
+flattened at the window's final bar (engine fills, not strategy intent). They
+share the ``--trades`` record shape but are never gated by that flag.
 """
 
 from __future__ import annotations
@@ -19,7 +23,7 @@ from src.bt.cmds._shared import _json_default
 from src.bt.table import render_from_dicts
 
 if TYPE_CHECKING:
-    from src.bt.screen.run_strategy import ScreenRow
+    from src.bt.screen.run_strategy import ScreenRow, ScreenRun
 
 #: Column order for the printed table: the executable fields of the posture-
 #: setting signal, so the row is an order ticket, not a metric sheet. ``date``
@@ -38,9 +42,9 @@ TABLE_COLS = [
     "signals",
 ]
 
-#: Column order for the ``--trades`` table (the run's executed fills): entry and
-#: exit stamps make an unclosed lot visible (blank exit fields), the engine's
-#: final-bar flatten included.
+#: Column order for the ``--trades`` table AND the always-on held table (the
+#: lots ``_finalize`` flattened at window end). Entry and exit stamps make a lot
+#: visible; the engine's final-bar flatten is why every held exit is present.
 TRADE_COLS = [
     "symbol",
     "position",
@@ -115,7 +119,9 @@ def screen(
 
     ``-F json`` emits only actionable (``long``/``short``/``close``) rows with
     the same executable fields plus ``position_id``/``tag``, so a live layer
-    can act without replaying the engine.
+    can act without replaying the engine. The payload always carries ``held``
+    — the lots ``_finalize`` flattened at window end (engine fills, not
+    strategy intent) — immediately before ``signals``.
 
     ``--trades`` (default off) additionally surfaces the run's executed trades:
     a second text table after the intent table, or a ``trades`` key in the json
@@ -126,7 +132,6 @@ def screen(
     from src.bt.screen.run_strategy import (
         render_screen_json,
         run_screen_from_strategy,
-        trade_table_row,
     )
 
     run = run_screen_from_strategy(
@@ -145,23 +150,49 @@ def screen(
         click.echo(json.dumps(payload, indent=2, default=_json_default))
         return
 
+    for line in _render_text(run, trades=trades):
+        click.echo(line)
+
+
+def _render_text(run: "ScreenRun", *, trades: bool) -> list[str]:
+    """ScreenRun -> the text output's lines (pure; no ``click.echo`` inside).
+
+    Fixed order: the held table (only when the window ended holding), the
+    intent table (or the empty-run notice), then the optional executed-trade
+    table. Split out of :func:`screen` so the held branch is unit-testable
+    without a DB or a live run.
+    """
+    # Imported here (not module top) to avoid a circular import: src.bt imports
+    # the cli, which imports this command, before ``Backtest`` is exported.
+    from src.bt.screen.run_strategy import trade_table_row
+
+    lines: list[str] = []
+    # Held lots first: the engine's flattened book, named as such so it is not
+    # read as strategy intent. Nothing extra when the window ended flat.
+    if run.held:
+        lines.append("Held at end of window (engine flattened):")
+        lines.extend(_table_lines(TRADE_COLS, [trade_table_row(t) for t in run.held]))
+        lines.append("")
     table_rows = [_ticket_row(r) for r in run.rows]
     if not table_rows:
-        click.echo("No recent signals.")
+        lines.append("No recent signals.")
     else:
-        for line in render_from_dicts(TABLE_COLS, table_rows, align="<"):
-            click.echo(line)
+        lines.extend(_table_lines(TABLE_COLS, table_rows))
     if trades:
-        _echo_trades([trade_table_row(t) for t in run.trades])
+        lines.extend(_trade_block([trade_table_row(t) for t in run.trades]))
+    return lines
 
 
-def _echo_trades(rows: list[dict[str, str]]) -> None:
-    """Print the executed-trade table under the intent table (nothing if empty)."""
+def _trade_block(rows: list[dict[str, str]]) -> list[str]:
+    """The executed-trade table block (blank-line separated; empty if no rows)."""
     if not rows:
-        return
-    click.echo()
-    for line in render_from_dicts(TRADE_COLS, rows, align="<"):
-        click.echo(line)
+        return []
+    return ["", *_table_lines(TRADE_COLS, rows)]
+
+
+def _table_lines(columns: list[str], rows: list[dict[str, str]]) -> list[str]:
+    """The ONE aligned-table formatting path (held and executed tables share it)."""
+    return render_from_dicts(columns, rows, align="<")
 
 
 def _ticket_row(r: "ScreenRow") -> dict[str, str]:

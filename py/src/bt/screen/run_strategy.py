@@ -12,6 +12,11 @@ posture/intent, never real fills.
 The engine-side DSL wiring (cursor-safe ``TaContext`` for decorated strategies
 plus a fresh per-run state holder for stateful ones) lives in ``Backtest.run``;
 this driver only hands it an observer so intent survives ``_finalize``.
+
+Held lots: ``_finalize`` force-closes every open position at the final bar, and
+those flatten fills are the ONLY producer of ``TradeExitReason.end``. The driver
+always carries them on ``ScreenRun.held`` (independent of ``include_trades``) so
+a screen can report what the strategy still held when its window ended.
 """
 
 from __future__ import annotations
@@ -27,7 +32,8 @@ import pandas as pd
 
 from src.bt import Backtest, init_strat, load_strategy, run
 from src.bt.data_feed import load_candles
-from src.bt.state import ActionType, BacktestState, TradeSignal
+from src.bt.output import trade_json
+from src.bt.state import ActionType, BacktestState, TradeExitReason, TradeSignal
 from src.bt.types import StrategyConfig
 
 #: ``long``/``short`` open or reorient a side, ``close`` is an explicit exit
@@ -103,6 +109,14 @@ class ScreenRun:
     # ``_finalize`` uses to flatten the book at the final bar, which are not
     # strategy intent. Empty by default so row-only callers/tests stay inert.
     trades: tuple[Trade, ...] = ()
+    # The lots still open when the window ended: the fills ``_finalize`` used to
+    # flatten the book, marked ``close_reason is TradeExitReason.end``. ALWAYS
+    # populated (independent of ``include_trades``): these are engine fills, not
+    # strategy intent, so a live consumer can see what the screen really held.
+    # Derived from the trade log, so a SEEDED run (``initial_state`` carrying a
+    # book lot with no matching open ``Trade``, as ``src/live/signals.py`` does)
+    # loses such a lot: ``_finalize`` force-closes it without an ``end`` record.
+    held: tuple[Trade, ...] = ()
 
 
 def run_screen_from_strategy(
@@ -131,7 +145,9 @@ def run_screen_from_strategy(
 
     ``include_trades`` (default off) carries the run's executed fills on
     ``ScreenRun.trades``. The final-bar ``_finalize`` flatten is among them, so
-    they are the engine's realized book, not strategy intent.
+    they are the engine's realized book, not strategy intent. Independently,
+    ``ScreenRun.held`` is ALWAYS populated with the lots ``_finalize`` flattened
+    (the engine fills still open when the window ended), never intent.
 
     Returns a ``ScreenRun``: ranked rows carry the per-symbol posture plus the
     executable fields of its setting signal, ``state`` is the engine's
@@ -187,13 +203,25 @@ def run_screen_from_strategy(
     rows = _filter_recent(rows, max_age_days)
     # The observer feed is pure intent; the engine's own book is the trade log.
     # Flat after ``_finalize`` (see module docstring) — carried as executed fills
-    # only when the caller asked for them.
+    # only when the caller asked for them. ``held`` is always derived: the
+    # ``_finalize`` flatten is the only producer of ``TradeExitReason.end``.
+    all_trades = tuple(results.pf.trades)
     return ScreenRun(
         rows=rows,
         state=final,
         config=config,
-        trades=tuple(results.pf.trades) if include_trades else (),
+        trades=all_trades if include_trades else (),
+        held=_held_trades(all_trades),
     )
+
+
+def _held_trades(trades: tuple[Trade, ...]) -> tuple[Trade, ...]:
+    """Lots the final-bar flatten closed: ``close_reason is TradeExitReason.end``.
+
+    ``TradeExitReason.end`` has exactly one producer (``_finalize``), so this is
+    a precise marker for "the strategy still held this lot at window end".
+    """
+    return tuple(t for t in trades if t.close_reason is TradeExitReason.end)
 
 
 def _filter_recent(
@@ -454,6 +482,9 @@ class ScreenJson(TypedDict):
     strategy_type: str
     bars: str
     generated_at: str
+    #: Lots flattened by ``_finalize`` at window end (engine fills, not intent).
+    #: Same per-trade record shape as the ``--trades`` payload (``trade_json``).
+    held: list[dict[str, object]]
     signals: list[ScreenSignalJson]
 
 
@@ -480,6 +511,8 @@ def render_screen_json(
         "generated_at": str(
             generated_at if generated_at is not None else pd.Timestamp.now()
         ),
+        # Held BEFORE signals: the engine's flattened book leads the intent.
+        "held": [trade_json(t) for t in run.held],
         "signals": signals,
     }
 
