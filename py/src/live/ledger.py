@@ -38,10 +38,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Iterator, Mapping
+import math
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import TypeVar, cast
+from typing import TYPE_CHECKING, TypeVar, cast
 
 import pandas as pd
 import peewee
@@ -73,11 +74,17 @@ from src.live.pure_plan import (
 from src.live.types import ExecutionRecord, StrategyAudit
 
 __all__ = [
+    "AdoptConflictError",
     "ExecutionRecord",
     "SqliteLedger",
     "StrategyAudit",
     "execution_cash_delta",
 ]
+
+if TYPE_CHECKING:
+    # Type-only: ``adopt`` imports the IBKR mapping, which the ledger has no other
+    # reason to reach for; the write below only reads the row's attributes.
+    from src.live.adopt import AdoptRow
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +94,21 @@ logger = logging.getLogger(__name__)
 _MODELS = LIVE_MODELS
 
 _T = TypeVar("_T")
+
+#: Relative/absolute slack when comparing two adoptions of the same conid: an
+#: identical re-plan must be a no-op, a re-sized one must be refused.
+_ADOPT_TOLERANCE = 1e-9
+
+
+class AdoptConflictError(RuntimeError):
+    """A stored adoption row disagrees with the fill that adoption would write.
+
+    Keyed ``(scope, execution_id)``, so the same conid can only ever book one
+    adopted fill. A row already holding a DIFFERENT (qty, price) means the broker
+    position moved (or was edited) since the plan was made: overwriting would
+    silently rewrite history and ignoring would leave the fold wrong, so the whole
+    batch is refused and the operator re-reads the plan.
+    """
 
 
 def _read(db: SqliteDatabase, query: Callable[[], _T], default: _T) -> _T:
@@ -337,6 +359,50 @@ class BookStore(_SqliteOps):
             if position.position_id
         )
 
+    def adopt_executions(
+        self, scope: str, rows: Sequence[AdoptRow]
+    ) -> tuple[AdoptRow, ...]:
+        """Book adopted broker positions into the scope's fill fold (book repair).
+
+        Returns the rows actually WRITTEN, in plan order. ONE transaction for the
+        whole batch, so a scope never holds half an adoption.
+
+        Every row is keyed ``(scope, execution_id)`` like a cycle's own fills: an
+        identical row already stored is a no-op (an idempotent re-run), and a row
+        with the same id but a different (side, qty, price) RAISES
+        :class:`AdoptConflictError` — a stale adoption of another size is neither
+        silently overwritten nor silently dropped.
+
+        ``ts`` is the adoption instant: the original fill time is not recoverable
+        from the broker's short trades window, and no commission is reconstructed
+        (``cash_delta`` carries the whole signed flow).
+        """
+        written: list[AdoptRow] = []
+        now = _ms(pd.Timestamp.now())
+        with self._write():
+            for row in rows:
+                stored = LiveExecution.get_or_none(
+                    (LiveExecution.scope == scope)
+                    & (LiveExecution.execution_id == row.execution_id)
+                )
+                if stored is not None:
+                    if _same_adoption(row, stored):
+                        continue
+                    raise AdoptConflictError(_adopt_conflict(scope, row, stored))
+                LiveExecution.insert(
+                    scope=scope,
+                    execution_id=row.execution_id,
+                    position_id=str(row.conid),
+                    symbol=row.symbol,
+                    side=row.side,
+                    qty=row.qty,
+                    price=row.price,
+                    cash_delta=row.cash_delta,
+                    ts=now,
+                ).on_conflict("IGNORE").execute()
+                written.append(row)
+        return tuple(written)
+
     def record_results(
         self,
         scope: str,
@@ -450,6 +516,48 @@ def _signed(side: object, qty: object) -> float:
     """Signed fill size: a BUY adds, a SELL subtracts; qty is stored absolute."""
     size = float(cast("float", qty))
     return size if str(side).upper() == "BUY" else -size
+
+
+def _same_adoption(row: AdoptRow, stored: LiveExecution) -> bool:
+    """Whether *stored* books exactly the fill *row* plans (a no-op re-run).
+
+    Compared with a tight tolerance: a re-planned adoption of the same position
+    must read as identical, while any real size or price change is refused.
+    SIDE is part of that identity: the same id booked at the same size and price
+    on the OPPOSITE side is a different fill (adopt BUY 3, then SELL 3), so
+    ignoring the side would let a flopped plan look like a no-op.
+    """
+    return (
+        row.side == str(stored.side).upper()
+        and math.isclose(
+            row.qty,
+            _float(stored.qty),
+            rel_tol=_ADOPT_TOLERANCE,
+            abs_tol=_ADOPT_TOLERANCE,
+        )
+        and math.isclose(
+            row.price,
+            _float(stored.price),
+            rel_tol=_ADOPT_TOLERANCE,
+            abs_tol=_ADOPT_TOLERANCE,
+        )
+    )
+
+
+def _adopt_conflict(scope: str, row: AdoptRow, stored: LiveExecution) -> str:
+    """The refusal message for a stored adoption of a different side, size or price."""
+    return (
+        f"{scope}: {row.execution_id} is already booked as "
+        f"{str(stored.side).upper()} qty={_float(stored.qty)} "
+        f"price={_float(stored.price)}, this plan wants "
+        f"{row.side} qty={row.qty} price={row.price}; the position moved — re-read "
+        "the plan before writing"
+    )
+
+
+def _float(value: object) -> float:
+    """A peewee column value as ``float`` (the columns are ``FloatField``)."""
+    return float(cast("float", value))
 
 
 def _insert_execution(record: ExecutionRecord) -> None:

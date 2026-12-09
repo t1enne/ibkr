@@ -10,12 +10,13 @@ from __future__ import annotations
 import asyncio
 import sys
 import time
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from typing import TextIO
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
+from typing import TextIO, cast
 
 import click
 import pandas as pd
+import peewee
 
 from src.config import read_live_config
 from src.shared.style import COLOR, PLAIN, Styler
@@ -24,7 +25,27 @@ from src.data.ibkr.gateway import IbkrGateway
 from src.live.pipeline import PortfolioFetchError
 from src.live.freshness import StaleDataError
 from src.live.lease import CycleInProgressError
-from src.live.ledger import LedgerReadError, SqliteLedger
+from src.bt.table import Col, Table, render
+from src.live.adopt import AdoptPlan, AdoptRow, ConidOwner, plan_adoption
+from src.live.ledger import (
+    AdoptConflictError,
+    LedgerReadError,
+    SqliteLedger,
+    config_hash,
+)
+from src.live.result import Err, Result
+from src.live.adapters.ibkr.mapping import (
+    series_symbols,
+)
+from src.live.adapters.ibkr.stable_positions import (
+    ExpectedLot,
+    InvalidateFn,
+    ReadFn,
+    StableSnapshot,
+    UnstableSnapshot,
+    WaitFn,
+    read_stable_positions,
+)
 from src.db.path import resolve_live_db_path
 from src.bot.registry import BotRegistry
 from src.live.options import (
@@ -38,6 +59,7 @@ from src.live.pf import (
     BrokerSide,
     PfReport,
     StoreSide,
+    expected_lots,
     read_ibkr_broker,
     read_sim_broker,
     read_store,
@@ -49,6 +71,7 @@ from src.live.scope import (
     ScopeParts,
     config_name_of,
     config_hash as config_scope_hash,
+    parse_scope,
     scope_of,
 )
 
@@ -407,6 +430,7 @@ def _pf_broker(
         _read_ibkr_pf(
             tuple(store.scope for store in stores),
             owned,
+            expected_lots(stores),
         )
     )
 
@@ -433,16 +457,20 @@ async def _open_ibkr_session() -> tuple[IbkrGateway, str]:
 async def _read_ibkr_pf(
     scopes: tuple[str, ...],
     owned: frozenset[str],
+    expected: tuple[ExpectedLot, ...],
 ) -> BrokerSide:
     """Resolve the account on the EXISTING session, then read the IBKR book once.
 
     The client is ALWAYS closed in the ``finally``; nothing is placed and no lease
     is taken. A gateway that is down or logged out surfaces as ``SessionNotReady``
-    (exit 1), never a traceback — ``pf`` reports, it does not start a session.
+    (exit 1), never a traceback — ``pf`` reports, it does not start a session. An
+    UNSTABLE position snapshot is NOT a failure here: the read renders it (see
+    ``read_ibkr_broker``), because a report that raises tells the operator less
+    than one that says what it could not verify.
     """
     gateway, account = await _open_ibkr_session()
     try:
-        return await read_ibkr_broker(gateway.client, account, scopes, owned)
+        return await read_ibkr_broker(gateway.client, account, scopes, owned, expected)
     except IbkrError as exc:
         raise SessionNotReady(FeedError(kind=exc.kind, message=str(exc))) from exc
     finally:
@@ -584,6 +612,7 @@ def _ibkr_watch_session(
     initial_capital: float,
     style: Styler = PLAIN,
     show_closed: bool = False,
+    wait: WaitFn | None = None,
 ) -> _WatchSession:
     """Hold ONE ibkr session open on a persistent loop, then read only the book.
 
@@ -591,7 +620,9 @@ def _ibkr_watch_session(
     loop that first runs it, so a fresh ``asyncio.run`` per tick would rebind the
     pool. ``close`` releases the client and the loop on every exit path.
     *scopes_fn* is re-evaluated per tick, so a scope written mid-watch joins the
-    read — the same coverage the one-shot path gives at its own instant.
+    read — the same coverage the one-shot path gives at its own instant. *wait* is
+    the stable read's pause seam, forwarded to every tick, so a test drives an
+    unstable read without the real interval sleeping inside the loop.
     """
     loop = asyncio.new_event_loop()
     try:
@@ -608,7 +639,14 @@ def _ibkr_watch_session(
         )
         owned = frozenset(lot.id for store in stores for lot in store.lots)
         broker = loop.run_until_complete(
-            read_ibkr_broker(gateway.client, account, scopes, owned)
+            read_ibkr_broker(
+                gateway.client,
+                account,
+                scopes,
+                owned,
+                expected_lots(stores),
+                wait=wait,
+            )
         )
         return render_pf(
             PfReport(
@@ -837,3 +875,373 @@ def _rm_refusal(
 
 
 live_group.add_command(live_rm)
+
+
+@click.command("adopt")
+@click.argument("config_path", type=click.Path(exists=True, dir_okay=False))
+@click.option(
+    "--adapter",
+    "-a",
+    type=click.Choice(_ADAPTERS),
+    default=None,
+    help="Adapter whose positions are adopted. Unset: `[live] adapter`. Only "
+    "`ibkr` is adoptable: `sim` has no broker position book.",
+)
+@click.option(
+    "--yes",
+    "confirmed",
+    is_flag=True,
+    help="Actually write the adopted fills. Without it this only prints the plan.",
+)
+def live_adopt(config_path: str, adapter: str | None, confirmed: bool) -> None:
+    """Adopt the broker's CURRENT positions into CONFIG_PATH's scope (book repair).
+
+    A position placed before the fill fold had a record — or before a scope/book
+    reset — is invisible to the strategy: `live pf` reports the broker lot as
+    "not in our store" and `reconcile` refuses to close a lot we do not own, so
+    the strategy can never exit it. This books the missing half as ONE opening
+    fill per unbooked position (`adopt-<conid>`, at the position's average
+    cost), which is exactly the record the fold was missing.
+
+    BOOK REPAIR ONLY. It places, amends and cancels nothing at the broker, and it
+    changes no order path and no sizing: it HOLDS the scope's cycle lease, so no
+    cycle can mutate the book under it, and the only writes are the adopted fill
+    rows plus the scope's `live_strategy` row, seeded with the config's
+    `initial_capital` when the scope has none (the same seam a cycle uses, so a
+    re-minted scope starts from the config's capital, not from 0.00; an existing
+    row keeps its original seed). Unlike a read-only cycle run (`pipeline._lease` takes NO lease when dry),
+    this lease is taken with AND without `--yes`, so even a plan-only run blocks a
+    cycle for the duration of its broker read — fail-safe, because the cycle
+    refuses and places nothing.
+
+    Two things it cannot know, printed with the plan: the ORIGINAL fill instant
+    (the broker's trades feed is a short window), so the row is stamped at the
+    adoption instant, and the commission, which is not reconstructed (zero). A
+    PARTIAL residual — the broker holds more than we booked — reuses the WHOLE
+    position's average cost, so its price and cash delta are an estimate.
+
+    Refused (exit 1) rather than guessed: a non-`ibkr` adapter (there is no
+    broker position book to adopt from), a scope another live cycle holds —
+    whether the bot registry reports LIVE or the cycle lease is already taken (a
+    running cycle must never have its book mutated under it), a locked database,
+    and an existing adoption row of a different side, size or price. `--yes` is
+    what writes; without it nothing is written and the plan is printed. Exit
+    codes: 0 clean (including "nothing to adopt"), 1 refused, 2 usage.
+    """
+    try:
+        _adopt(config_path, adapter, confirmed)
+    except CycleInProgressError as exc:
+        raise click.ClickException(
+            f"{exc} — a live cycle is in flight on this scope; retry when it finishes"
+        ) from exc
+    except peewee.OperationalError as exc:
+        # A locked database is the same refusal as a held lease: another writer
+        # owns the book right now, so nothing can be planned or written safely.
+        raise click.ClickException(
+            f"the book is locked by another process ({exc}) — a live cycle is in "
+            "flight; retry when it finishes"
+        ) from exc
+    except (
+        ValueError,
+        SessionNotReady,
+        LedgerReadError,
+        AdoptConflictError,
+    ) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _adopt(config_path: str, adapter: str | None, confirmed: bool) -> None:
+    """Hold the scope's cycle lease, then plan its adoption and maybe write it."""
+    resolved = merge_live_options(
+        adapter, None, read_live_config(), LiveOptions()
+    ).adapter
+    if resolved != "ibkr":
+        raise click.ClickException(
+            f"adapter {resolved!r} has no broker position book to adopt from; an "
+            "adoption repairs the fold from IBKR's positions, so pass --adapter ibkr"
+        )
+    cfg = load_strat_config(config_path)
+    # The RAW config is the audit hash's input, exactly as `run_once` mints it, so
+    # the seeded row carries the same `strategy_id` the next cycle will write.
+    raw = _read_json(config_path)
+    scope = _config_scope(cfg, resolved)
+    ledger = SqliteLedger()
+    # The lease spans the probe AND the write. `_refuse_live_bot` alone is a
+    # PROBE, not a lock: a MANUAL live run (non-dry) holds this lease while its
+    # registry row still reads 'stale', so a cycle could mutate the book between
+    # the check and the write. Holding the lease makes that cycle refuse instead.
+    with ledger.cycle_lease(scope):
+        _adopt_locked(ledger, cfg, raw, scope, confirmed)
+
+
+def _adopt_locked(
+    ledger: SqliteLedger,
+    cfg: LiveConfig,
+    raw: Mapping[str, object],
+    scope: str,
+    confirmed: bool,
+) -> None:
+    """Print one scope's adoption plan, and write it only when *confirmed*.
+
+    The caller holds ``ledger.cycle_lease(scope)``: every read below and the one
+    write are inside it. The plan is built ONLY from a STABLE position snapshot —
+    a refusal exits 1 (typed, no traceback) and writes nothing, because a plan
+    drawn from a partial read would book an incomplete book.
+    """
+    _refuse_live_bot(scope)
+    symbols = series_symbols(cfg.symbols)
+    owned_net, owned_conids, expected = _ownership(ledger, ledger.scopes_of_store())
+    account, read = asyncio.run(_read_positions(expected))
+    if isinstance(read, Err):
+        raise click.ClickException(cast("UnstableSnapshot", read.error).message)
+    snapshot = read.value
+    for warning in snapshot.warnings:
+        click.echo(click.style(f"warning: {warning}", fg="yellow"), err=True)
+    # ONE translation, before planning: a series key (``ENI.MI``) and the bare
+    # symbol the gateway reports (``ENI``) must not become two symbol spaces.
+    base, base_note = _cash_base(ledger, scope, cfg)
+    plan = plan_adoption(
+        scope=scope,
+        universe=frozenset(symbols.by_key),
+        positions=tuple(
+            replace(position, symbol=symbols.key_of(position.symbol))
+            for position in snapshot.positions
+        ),
+        owned_net=owned_net,
+        owned_conids=owned_conids,
+        # The live row's seed when it exists, else the config's `initial_capital`:
+        # a re-minted scope has no row, and `cash_of`'s 0.0 default would plan a
+        # book whose PERMANENT base is zero (see `_cash_base`).
+        cash=ledger.cash_of(scope, default_initial=base),
+    )
+    click.echo(_plan_text(plan, account, snapshot, base_note))
+    if not plan.rows:
+        return
+    if not confirmed:
+        click.echo("\ndry run: nothing written — re-run with --yes to adopt.")
+        return
+    # Seed the scope the way a cycle does, BEFORE the fills land, and only here
+    # (a dry run writes nothing, not even the strategy row). A re-minted scope —
+    # any strategy-intent edit changes the hash — has no row, so without this the
+    # adopted fills are added to a 0.00 base that `ensure_strategy` then makes
+    # permanent (it seeds on the FIRST write and never resets). An EXISTING row
+    # keeps its original seed untouched: that method never re-seeds.
+    ledger.ensure_strategy(
+        config_hash(raw), scope, cfg.config_name, cfg.initial_capital
+    )
+    written = ledger.adopt_executions(scope, plan.rows)
+    store = read_store(ledger, scope)
+    click.echo(
+        f"\nadopted {len(written)} fills into {scope}: "
+        f"cash {store.cash:.2f}, {len(store.lots)} open lots"
+    )
+
+
+def _cash_base(ledger: SqliteLedger, scope: str, cfg: LiveConfig) -> tuple[float, str]:
+    """The plan's starting cash base, plus the label saying which source it is.
+
+    The scope's STORED seed wins when the row exists (the book is the authority
+    once written); the config's ``initial_capital`` is the fallback for a scope
+    that has no ``live_strategy`` row yet — after a strategy-intent edit re-mints
+    the scope, ``cash_of``'s 0.0 default would otherwise plan from zero and seed
+    a permanently zero-based book.
+    """
+    live = ledger.initial_capital_of(scope)
+    if live:
+        return live, "seed: live row"
+    return cfg.initial_capital, "seed: no strategy row yet"
+
+
+def _refuse_live_bot(scope: str) -> None:
+    """Refuse a scope the bot registry reports LIVE (a cycle owns that book now)."""
+    record = BotRegistry(resolve_live_db_path()).probe(scope)
+    if record is not None and record.state == "live":
+        raise click.ClickException(
+            f"scope {scope} belongs to a LIVE bot (pid {record.pid}) — "
+            "`ibkr bot stop` it before adopting into its book"
+        )
+
+
+def _ownership(
+    ledger: SqliteLedger, scopes: tuple[str, ...]
+) -> tuple[
+    dict[str, float], dict[int, tuple[ConidOwner, ...]], tuple[ExpectedLot, ...]
+]:
+    """Our OPEN lots across EVERY scope: signed net per symbol, WHOSE conid each is,
+    and the lots the broker must show (one scan, three answers).
+
+    The planner needs the first two to keep a symbol another scope already books
+    from being adopted twice, and to keep another scope's over-booking from being
+    booked as a phantom lot in this one. The third is the stable read's
+    completeness evidence: a lot we hold open MUST exist at the broker, so an
+    empty snapshot contradicts it and an omitted symbol is reported unverified.
+
+    All three come from the same walk so they can never disagree. Only ``ibkr``
+    scopes are folded: an adopted row is keyed by a broker conid, and a ``sim``
+    scope's lots are sim ids on a different account book. A scope string
+    ``parse_scope`` cannot read is WARNED about and dropped, never silently: a
+    dropped scope reads as unowned, which is the direction that permits
+    double-booking.
+    """
+    net: dict[str, float] = {}
+    conids: dict[int, list[ConidOwner]] = {}
+    expected: list[ExpectedLot] = []
+    for scope in scopes:
+        parts = parse_scope(scope)
+        if parts is None:
+            _warn_unreadable_scope(scope)
+            continue
+        if parts.adapter != "ibkr":
+            continue
+        for row in ledger.load_book(scope).rows:
+            if not row.is_open:
+                continue
+            symbol = row.symbol.strip().upper()
+            signed = row.qty if row.side == "long" else -row.qty
+            net[symbol] = net.get(symbol, 0.0) + signed
+            conids.setdefault(row.conid, []).append(ConidOwner(scope=scope, qty=signed))
+            expected.append(ExpectedLot(scope=scope, symbol=row.symbol.strip()))
+    return (
+        net,
+        {conid: tuple(owners) for conid, owners in conids.items()},
+        tuple(expected),
+    )
+
+
+def _warn_unreadable_scope(scope: str) -> None:
+    """Say a scope is dropped from the ownership scan: silent would read as unowned."""
+    click.echo(
+        click.style(
+            f"warning: scope {scope!r} is not <adapter>_<name>_<instance> — "
+            "its lots are NOT counted as owned",
+            fg="yellow",
+        ),
+        err=True,
+    )
+
+
+async def _read_positions(
+    expected: tuple[ExpectedLot, ...],
+    *,
+    read: ReadFn | None = None,
+    invalidate: InvalidateFn | None = None,
+    wait: WaitFn | None = None,
+) -> tuple[str, Result[StableSnapshot, UnstableSnapshot]]:
+    """Read a STABLE position snapshot on the EXISTING session (read-only).
+
+    The cache is discarded first, then the book is read until two consecutive
+    reads agree (``read_stable_positions``), which is what keeps a first-read
+    EMPTY/PARTIAL snapshot from becoming a plan. *expected* is our own open book,
+    which the read cross-checks against: an empty result that contradicts it is a
+    refusal, not an empty plan. Nothing is placed, amended or cancelled; the
+    client is closed in the ``finally``.
+
+    *read*, *invalidate* and *wait* are the helper's own seams, forwarded verbatim.
+    An INJECTED *read* IS its own session: no gateway is opened (there is nothing
+    to close) and the account — a display-only label — is empty. That is what lets
+    a test drive THIS body against a fixed sequence of books, instead of keeping a
+    second copy of it that could silently drop *expected* (the whole empty-snapshot
+    refusal) while staying green.
+    """
+    if read is not None:
+        return "", await read_stable_positions(
+            read, invalidate=invalidate, expected=expected, wait=wait
+        )
+    gateway, account = await _open_ibkr_session()
+    try:
+        return account, await read_stable_positions(
+            _positions_reader(gateway, account),
+            invalidate=(
+                invalidate
+                if invalidate is not None
+                else _positions_invalidator(gateway, account)
+            ),
+            expected=expected,
+            wait=wait,
+        )
+    except IbkrError as exc:
+        raise SessionNotReady(FeedError(kind=exc.kind, message=str(exc))) from exc
+    finally:
+        await gateway.aclose()
+
+
+def _positions_reader(gateway: IbkrGateway, account: str) -> ReadFn:
+    """The stable read's positions callable for *account* (the adopt one-shot)."""
+
+    async def read() -> Iterable[object]:
+        return list(await gateway.client.positions_all(account))
+
+    return read
+
+
+def _positions_invalidator(gateway: IbkrGateway, account: str) -> InvalidateFn:
+    """The adopt read's cache-drop callable (``positions/invalidate``)."""
+
+    async def invalidate() -> None:
+        await gateway.client.positions_invalidate(account)
+
+    return invalidate
+
+
+#: The adoption plan's columns: what each row would write into the fold.
+_PLAN_COLUMNS: tuple[Col, ...] = (
+    Col("symbol", role="strong"),
+    Col("conid", align=">"),
+    Col("side"),
+    Col("qty", align=">"),
+    Col("price", align=">"),
+    Col("cash_delta", align=">"),
+    Col("execution_id"),
+)
+
+
+def _plan_text(
+    plan: AdoptPlan, account: str, snapshot: StableSnapshot, base_note: str
+) -> str:
+    """The plan as text: the snapshot basis, the fills, the skips and the caveats."""
+    lines = [f"scope: {plan.scope}", f"account: {account}", _basis_line(snapshot)]
+    if plan.rows:
+        lines.extend(
+            render(Table(_PLAN_COLUMNS, tuple(_plan_cells(row) for row in plan.rows)))
+        )
+    else:
+        lines.append("nothing to adopt: the fold already books every position")
+    lines.extend(f"skipped {skip}" for skip in plan.skipped)
+    lines.append(f"cash: {plan.cash_before:.2f} ({base_note}) -> {plan.cash_after:.2f}")
+    lines.append(
+        "price: the position's average cost — a PARTIAL residual reuses the whole "
+        "position's average, so it is an estimate"
+    )
+    lines.append(
+        "ts: each adopted fill is stamped at the adoption instant (the original "
+        "fill time is not in the broker's window); commission is NOT reconstructed (0)"
+    )
+    return "\n".join(lines)
+
+
+def _basis_line(snapshot: StableSnapshot) -> str:
+    """What the plan was built on: row count, read count and read instant.
+
+    Printed because the whole hardening rests on it: a plan is only trustworthy
+    when it came from a snapshot two consecutive reads agreed on.
+    """
+    return (
+        f"snapshot: {len(snapshot.positions)} positions from {snapshot.attempts} "
+        f"consecutive-agreeing reads, read at {snapshot.read_at.isoformat()}"
+    )
+
+
+def _plan_cells(row: AdoptRow) -> tuple[str, ...]:
+    """One planned row as table cells (qty/price trimmed, cash at 2 decimals)."""
+    return (
+        row.symbol,
+        str(row.conid),
+        row.side,
+        f"{row.qty:g}",
+        f"{row.price:.4f}",
+        f"{row.cash_delta:.2f}",
+        row.execution_id,
+    )
+
+
+live_group.add_command(live_adopt)

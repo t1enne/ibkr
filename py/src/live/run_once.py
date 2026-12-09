@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import tempfile
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, fields, replace
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import click
+import pandas as pd
+from src.bot.liveness import BotStartInProgressError
+from src.bot.registry import BotRegistry
 from src.bt import load_strategy
 from src.bt.cmds._shared import _json_default
 from src.bt.state import PortfolioState
@@ -25,6 +29,7 @@ from src.bt.table import Col, Table, render as render_table
 from src.bt.types import StrategyConfig
 from src.data.ibkr.client import IbkrClient
 from src.data.ibkr.gateway import IbkrGateway
+from src.db.path import resolve_live_db_path
 from src.live.adapter import LiveAdapter, resolve_adapter
 from src.live.divergence import Divergence
 from src.live.console import console_log
@@ -71,6 +76,12 @@ def run_once(
     *options* is the ALREADY MERGED option set
     (:func:`src.live.options.merge_live_options`) — this function never re-reads
     a flag or ``config.toml``, so precedence is stated in exactly one place.
+
+    A non-dry run REGISTERS this scope in the bot registry
+    (:func:`_register_manual_run`) and stamps the cycle's code onto that row, so
+    ``bot ls``/``inspect`` still see the scope after the one-shot process is gone.
+    A live bot's row is never touched, and a cycle that raises stays unstamped
+    (``stale``).
     """
     cfg = load_strat_config(config_path)
     raw = _read_json(config_path)
@@ -84,8 +95,10 @@ def run_once(
     scope = scope_of(ScopeParts(resolved, config_name_of(cfg), config_scope_hash(cfg)))
     strategy = _strategy_config(config_path, raw)
     ledger = SqliteLedger()
+    manual: _ManualRun | None = None
     if not dry_run:  # a dry run writes nothing (not even the strategy row)
         ledger.ensure_strategy(strategy_id, scope, strategy.name, cfg.initial_capital)
+        manual = _register_manual_run(scope, config_path)
     backend, gateway = _build_backend(
         cfg, resolved, scope, ledger, dry_run, allow_oth=options.allow_oth
     )
@@ -105,9 +118,74 @@ def run_once(
         gateway=gateway,
         cost=cost,
     )
+    code = _exit_code(report, allow_unsafe)
+    if manual is not None:
+        manual.record_exit(code)
     click.echo(render_report(report, options.format, scope))
-    _log_info(f"cycle exit {_exit_code(report, allow_unsafe)}")
-    return _exit_code(report, allow_unsafe)
+    _log_info(f"cycle exit {code}")
+    return code
+
+
+@dataclass(frozen=True)
+class _ManualRun:
+    """The registry row one manual cycle wrote, so it stamps only its OWN life.
+
+    ``pid`` + ``started_at`` are the identity proof ``record_exit_code`` demands
+    (the same pair a bot's ``_Life`` carries): a newer life that took the row over
+    in the meantime is never overwritten by a late stamp.
+    """
+
+    registry: BotRegistry
+    scope: str
+    pid: int
+    started_at: pd.Timestamp
+
+    def record_exit(self, code: int) -> bool:
+        """Stamp *code* onto this life's row; ``False`` if another life owns it."""
+        return self.registry.record_exit_code(
+            self.scope, code, pid=self.pid, started_at=self.started_at
+        )
+
+
+def _register_manual_run(scope: str, config_path: str) -> _ManualRun | None:
+    """Register a manual ``live run``'s scope; ``None`` when it must not.
+
+    A one-shot run is tracked exactly like a bot-owned scope: the registry row is
+    what ``bot ls``/``inspect`` read, so the scope is still addressable after the
+    process exits instead of vanishing with it.
+
+    Returns ``None`` — registering nothing — when the scope already reads
+    ``live``: its row is present and that row's lifetime lock is held, i.e. a
+    resident bot owns it. Rewriting that row's pid/``started_at`` would break the
+    bot's own ``record_exit_code`` identity check, so its ``bot ls`` exit codes
+    would silently stop being stamped.
+
+    Also returns ``None`` when a ``bot start`` currently holds the spawning claim
+    for this scope: a bot is being spawned for it, which is the outcome we want
+    anyway, so there is no row to write.
+
+    Probe and write run INSIDE that same spawning claim. A bare probe-then-write
+    leaves a gap a concurrent ``bot start`` can spawn in, after which our write
+    overwrites the child's fresh row and its exit code can never be stamped; the
+    claim closes that gap because a spawn cannot start inside it.
+
+    The caller stamps the cycle's exit code on the normal return path only: a
+    cycle that RAISES leaves the row unstamped, which reads as ``stale`` — the
+    honest report of a run that never reached a verdict.
+    """
+    registry = BotRegistry(resolve_live_db_path())
+    try:
+        with registry.claim(scope):
+            record = registry.probe(scope)
+            if record is not None and record.state == "live":
+                return None
+            run = _ManualRun(registry, scope, os.getpid(), pd.Timestamp.now())
+            registry.write_pid_record(
+                scope, pid=run.pid, started_at=run.started_at, config_path=config_path
+            )
+            return run
+    except BotStartInProgressError:
+        return None
 
 
 def _exit_code(report: CycleReport, allow_unsafe: bool) -> int:

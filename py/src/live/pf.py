@@ -21,7 +21,7 @@ from __future__ import annotations
 import asyncio
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from typing import cast
 
@@ -30,20 +30,27 @@ import pandas as pd
 from src.bt.cmds._shared import _json_default
 from src.shared.style import PLAIN, Role, Styler
 from src.bt.table import Col, Table, render
-from src.data.ibkr.client import IbkrClient, IbkrError
+from src.data.ibkr.client import IbkrClient
 from src.live.identity import ref_is_ours
 from src.live.adapters.ibkr.mapping import (
     IbkrPosition,
     num,
     opt_str,
-    parse_positions,
     parse_summary,
 )
 from src.live.adapters.ibkr.orders import parse_working_order
+from src.live.adapters.ibkr.stable_positions import (
+    ExpectedLot,
+    StableSnapshot,
+    UnstableSnapshot,
+    WaitFn,
+    read_stable_positions,
+)
 from src.live.identity import WorkingOrder
 from src.live.adapters.sim.store import SimBookStore
 from src.live.divergence import book_from_executions
 from src.live.ledger import ExecutionRecord, SqliteLedger, StrategyAudit
+from src.live.result import Err, Result
 
 #: The side label a signed quantity reduces to; the broker side and the store
 #: side both use it so a long/short lot compares directly.
@@ -80,6 +87,11 @@ class BrokerSide:
     ``None`` when the adapter cannot truthfully provide them. ``working_orders``
     is every order the broker reports; ``ours_orders`` is the subset whose
     ``order_ref`` carries this scope's tag (``identity.ref_is_ours``).
+
+    ``snapshot_unstable`` is set when the positions read could not be proven
+    stable: ``positions`` is then EMPTY by construction and no divergence is
+    computable, so the report names the unverified lots instead of printing a
+    divergence list the read cannot support.
     """
 
     adapter: str
@@ -91,6 +103,7 @@ class BrokerSide:
     working_orders: tuple[WorkingOrder, ...]
     ours_orders: tuple[WorkingOrder, ...]
     warnings: tuple[str, ...]
+    snapshot_unstable: str | None = None
 
 
 @dataclass(frozen=True)
@@ -252,6 +265,8 @@ async def read_ibkr_broker(
     account: str,
     scopes: tuple[str, ...],
     owned_conids: frozenset[str],
+    expected: tuple[ExpectedLot, ...] = (),
+    wait: WaitFn | None = None,
 ) -> BrokerSide:
     """Read the IBKR account's summary, positions and working orders (read-only).
 
@@ -259,25 +274,30 @@ async def read_ibkr_broker(
     strategy). Parser warnings — a skipped position, a missing summary field, a
     row with no ``order_ref`` — are carried, never raised: one unreadable row
     must not blank the report. ``ours_orders`` is the working orders minted by
-    ANY of *scopes* (``identity.ref_is_ours``, the same predicate the cycle's
-    adoption uses); ``working_orders`` holds only the rows that carry a ref.
+    ANY of *scopes* (``identity.ref_is_ours``, the cycle's own predicate).
 
-    The gateway serves positions from a snapshot it regenerates on its own
-    cadence, which leaves ``mktPrice`` frozen however often this is called — so
-    the cache is discarded FIRST (``positions_invalidate``) and the read that
-    follows is freshly obtained. The discard never places, amends or cancels
-    anything; when it fails the read still proceeds, cached, and says so in
-    ``warnings``.
+    The positions come from :func:`read_stable_positions`: the gateway serves
+    them from a snapshot it regenerates on its own cadence, so the cache is
+    discarded FIRST and the book is trusted only once two consecutive reads
+    agree. *expected* is our own open book, which that read cross-checks against.
+
+    ``pf`` is a REPORT: an unstable read is rendered (``snapshot_unstable`` plus
+    a warning naming the unverified lots), never raised — one flaky snapshot must
+    not blank the report, and a divergence list drawn from it would be fiction.
+    *wait* is the retry pause seam, so a test drives a sequence without sleeping.
     """
-    summary_res, refresh_warnings, orders_res = await asyncio.gather(
-        client.portfolio_summary(account),
-        _discard_position_cache(client, account),
-        client.open_orders(),
+    summary_res, orders_res = await asyncio.gather(
+        client.portfolio_summary(account), client.open_orders()
     )
     summary, summary_warnings = parse_summary(summary_res, account)
-    positions, position_warnings = parse_positions(await client.positions_all(account))
     working = _working_orders(orders_res)
-
+    read = await read_stable_positions(
+        _positions_reader(client, account),
+        invalidate=_cache_dropper(client, account),
+        expected=expected,
+        wait=wait,
+    )
+    positions, position_warnings, unstable = _snapshot_side(read)
     return BrokerSide(
         adapter="ibkr",
         source=client.base_url,
@@ -286,20 +306,70 @@ async def read_ibkr_broker(
         cash=summary.total_cash,
         positions=tuple(_ibkr_lot(pos, owned_conids) for pos in positions),
         working_orders=working,
-        ours_orders=tuple(
-            o for o in working if any(ref_is_ours(s, o.order_ref) for s in scopes)
-        ),
-        warnings=summary_warnings + refresh_warnings + position_warnings,
+        ours_orders=_ours_orders(working, scopes),
+        warnings=summary_warnings + position_warnings,
+        snapshot_unstable=unstable,
     )
 
 
-async def _discard_position_cache(client: IbkrClient, account: str) -> tuple[str, ...]:
-    """Force a fresh positions snapshot; a failure is a warning, not a blank report."""
-    try:
+def _ours_orders(
+    working: tuple[WorkingOrder, ...], scopes: tuple[str, ...]
+) -> tuple[WorkingOrder, ...]:
+    """The working orders whose ref carries ANY of *scopes* (``ref_is_ours``)."""
+    return tuple(
+        order
+        for order in working
+        if any(ref_is_ours(s, order.order_ref) for s in scopes)
+    )
+
+
+def _positions_reader(
+    client: IbkrClient, account: str
+) -> Callable[[], Awaitable[list[object]]]:
+    """The stable read's page-walking positions callable for *account*."""
+
+    async def read() -> list[object]:
+        return list(await client.positions_all(account))
+
+    return read
+
+
+def _cache_dropper(client: IbkrClient, account: str) -> Callable[[], Awaitable[None]]:
+    """The stable read's cache-drop callable (``positions/invalidate``)."""
+
+    async def drop() -> None:
         await client.positions_invalidate(account)
-    except IbkrError as exc:
-        return (f"positions refresh: {exc}; marks may be cached",)
-    return ()
+
+    return drop
+
+
+def _snapshot_side(
+    read: Result[StableSnapshot, UnstableSnapshot],
+) -> tuple[tuple[IbkrPosition, ...], tuple[str, ...], str | None]:
+    """A stable read split for the report: its positions, notes, and refusal text.
+
+    A refusal is a REPORTABLE state here: no positions means no divergence is
+    computable, so the report carries the refusal message (which names the lots
+    it could not verify) instead of a divergence list it cannot support.
+    """
+    if isinstance(read, Err):
+        refusal = cast("UnstableSnapshot", read.error)
+        return (), (refusal.message,), refusal.message
+    snapshot = read.value
+    return snapshot.positions, snapshot.warnings, None
+
+
+def expected_lots(stores: tuple[StoreSide, ...]) -> tuple[ExpectedLot, ...]:
+    """The OPEN lots our store claims, in our own symbol spelling.
+
+    This is the cross-check's evidence for what the account MUST hold: an empty
+    snapshot contradicts it, and a symbol it omits is reported as unverified.
+    """
+    return tuple(
+        ExpectedLot(scope=store.scope, symbol=lot.symbol)
+        for store in stores
+        for lot in store.lots
+    )
 
 
 def _working_orders(entries: list[dict[str, object]]) -> tuple[WorkingOrder, ...]:
@@ -821,15 +891,32 @@ def _render_text(report: PfReport, style: Styler = PLAIN) -> str:
     )
     if report.broker is not None:
         blocks.append(_broker_lines(report.broker, style))
-    divergence = _divergence(report)
-    if report.broker is None:
-        blocks.append([style.role("divergence: - (broker not read)", "note")])
-    else:
-        blocks.append(
-            [style.role(f"divergence: {item}", "warn") for item in divergence]
-            or [style.role("divergence: none", "note")]
-        )
+    blocks.append(_divergence_block(report, _divergence(report), style))
     return "\n\n".join("\n".join(block) for block in blocks)
+
+
+def _divergence_block(
+    report: PfReport, divergence: tuple[str, ...], style: Styler
+) -> list[str]:
+    """The divergence block — or the reason there is no verdict to print.
+
+    An unstable position snapshot yields NO verdict (``_divergence`` is empty),
+    and "none" would then claim agreement the read never established, so the
+    block says it is unverified and points at the warning that names the lots.
+    """
+    broker = report.broker
+    if broker is None:
+        return [style.role("divergence: - (broker not read)", "note")]
+    if broker.snapshot_unstable is not None:
+        return [
+            style.role(
+                "divergence: unverified — the position snapshot was unstable "
+                "(see the broker warning for the lots it could not confirm)",
+                "warn",
+            )
+        ]
+    lines = [style.role(f"divergence: {item}", "warn") for item in divergence]
+    return lines or [style.role("divergence: none", "note")]
 
 
 def _table(
@@ -1049,6 +1136,10 @@ def _divergence(report: PfReport) -> tuple[str, ...]:
     broker = report.broker
     if broker is None or not report.stores:
         return ()
+    if broker.snapshot_unstable is not None:
+        # No trusted snapshot: every "not in our store"/"not at the broker" line
+        # would be an artefact of the broken read, so there is nothing to report.
+        return ()
     broker_ids = {lot.id for lot in broker.positions}
     store_ids = {lot.id for store in report.stores for lot in _owned_lots(store)}
     ours_unmatched = tuple(
@@ -1107,6 +1198,7 @@ __all__ = [
     "ScopeStats",
     "StoreLot",
     "StoreSide",
+    "expected_lots",
     "position_rows",
     "scope_stats",
     "read_ibkr_broker",
