@@ -64,6 +64,7 @@ import numpy as np
 from src.bt.size.pure import risk_sized_qty
 from src.indicators.macro._shared import load_daily
 from src.bt.state import ActionType
+from src.bt.strategies._fund_amp import FundKind, fund_score, pct_rank
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.types import (
     Marker,
@@ -106,6 +107,8 @@ class Params(StrategyParams):
     risk_pct: float = 0.004
     risk_amp: float = 0.0  # 0 = flat; see _amp_score (non-conserved re-lever)
     risk_topk: int = 0  # >0 = also concentrate onto the top-K by dollar vol
+    risk_fund: FundKind = "off"
+    risk_fund_str: float = 0.0
     # -- rolling universe selection (0 = OFF: trade every configured symbol) --
     select_top_n: int = 0  # >0 -> trade only the rolling top-N survivors
     select_bars: int = 126  # re-selection period in DAILY bars (~6 months)
@@ -425,10 +428,16 @@ def _amp_score(p: Params, ctx: StrategyContext, sym: str) -> float:
     2. ``risk_topk > 0``: top-K names by trailing dollar volume draw
        ``x(1+_DV_CONC)``, the rest take a compensating cut, so the cohort's
        total budget is unchanged.
+    3. ``risk_fund``: conserved-in-expectation fundamentals re-rank via
+       ``fund_score``; ``"off"`` or ``risk_fund_str == 0`` is a no-op.
 
-    Both neutral when off. A missing trend read is not a weak trend.
+    All neutral when off. A missing trend read is not a weak trend.
     """
-    if p.risk_amp == 0 and p.risk_topk == 0:
+    if (
+        p.risk_amp == 0
+        and p.risk_topk == 0
+        and (p.risk_fund == "off" or p.risk_fund_str == 0.0)
+    ):
         return 1.0
     score = 1.0
     if p.risk_amp != 0:
@@ -437,6 +446,7 @@ def _amp_score(p: Params, ctx: StrategyContext, sym: str) -> float:
             score *= 1.0 + p.risk_amp * (2.0 * pcts[sym] - 1.0)
     if p.risk_topk > 0:
         score *= _dv_topk_score(ctx, p, sym)
+    score *= fund_score(ctx, p.risk_fund, p.risk_fund_str, sym)
     return score
 
 
@@ -521,14 +531,6 @@ _SELECT_CACHE_KEY = "vwatr_div_selection"
 _SELECT_LOOK: int = 60
 
 
-def _pct_rank(vals: dict[str, float], sym: str) -> float:
-    """Fraction of the cross-section strictly below ``vals[sym]`` (0..1)."""
-    v = vals[sym]
-    below = sum(1 for u in vals.values() if u < v)
-    ties = sum(1 for u in vals.values() if u == v) - 1
-    return (below + 0.5 * ties) / max(1, len(vals) - 1)
-
-
 def _selection(ctx: StrategyContext, p: Params) -> frozenset[str]:
     """Tradable set for the current bar: the last rebalance's picks.
 
@@ -571,7 +573,7 @@ def _selection(ctx: StrategyContext, p: Params) -> frozenset[str]:
         picks = frozenset(common)
     else:
         ranked = sorted(
-            common, key=lambda s: (-(_pct_rank(dv, s) + _pct_rank(vol, s)), s)
+            common, key=lambda s: (-(pct_rank(dv, s) + pct_rank(vol, s)), s)
         )
         picks = frozenset(ranked[: p.select_top_n])
     holder["bars"] = bars
