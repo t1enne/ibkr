@@ -262,6 +262,7 @@ resident unattended bots per config (operator contract in
 uv run ibkr live run strats/pass/<cfg>.json --adapter sim --dry-run  # places/writes nothing
 uv run ibkr live run strats/pass/<cfg>.json --adapter ibkr
 uv run ibkr live abandon --scope <scope> --symbol AAPL --action long --yes
+uv run ibkr live adopt strats/pass/<cfg>.json  # dry run: repair the scope's fill fold from the broker's CURRENT positions (--yes writes; refuses a live bot)
 ```
 
 - **No gateway lifecycle in `live`.** `ibkr gw` starts/stops the stack, logs in,

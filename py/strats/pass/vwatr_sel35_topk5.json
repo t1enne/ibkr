@@ -2,7 +2,7 @@
   "name": "vwatr_sel35_topk5",
   "warmup": "300d",
   "trading_start": "2020-11-01",
-  "trading_end": "2026-09-01",
+  "trading_end": "2026-12-08",
   "commission": 0.05,
   "initial_capital": 50000,
   "strategy_type": "vwatr_div_dsl",
@@ -12,7 +12,9 @@
     "select_top_n": 35,
     "select_bars": 126,
     "risk_amp": 3,
-    "risk_topk": 5
+    "risk_topk": 5,
+    "risk_fund": "fcfmarg_roc",
+    "risk_fund_str": 1.0
   },
   "symbols": [
     "AAPL",

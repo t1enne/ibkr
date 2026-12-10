@@ -64,7 +64,7 @@ import numpy as np
 from src.bt.size.pure import risk_sized_qty
 from src.indicators.macro._shared import load_daily
 from src.bt.state import ActionType
-from src.bt.strategies._fund_amp import FundKind, fund_score, pct_rank
+from src.bt.strategies._fund_amp import FundKind, FundMetric, fund_score, pct_rank
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.types import (
     Marker,
@@ -429,7 +429,9 @@ def _amp_score(p: Params, ctx: StrategyContext, sym: str) -> float:
        ``x(1+_DV_CONC)``, the rest take a compensating cut, so the cohort's
        total budget is unchanged.
     3. ``risk_fund``: conserved-in-expectation fundamentals re-rank via
-       ``fund_score``; ``"off"`` or ``risk_fund_str == 0`` is a no-op.
+       ``_fund_amp.fund_score`` (strategy logic over the raw
+       ``ctx.fundamentals.<metric>()`` reads); ``"off"`` or
+       ``risk_fund_str == 0`` is a no-op and never touches the store.
 
     All neutral when off. A missing trend read is not a weak trend.
     """
@@ -446,7 +448,10 @@ def _amp_score(p: Params, ctx: StrategyContext, sym: str) -> float:
             score *= 1.0 + p.risk_amp * (2.0 * pcts[sym] - 1.0)
     if p.risk_topk > 0:
         score *= _dv_topk_score(ctx, p, sym)
-    score *= fund_score(ctx, p.risk_fund, p.risk_fund_str, sym)
+    if p.risk_fund != "off" and p.risk_fund_str != 0.0:
+        score *= fund_score(
+            ctx, cast(FundMetric, p.risk_fund), p.risk_fund_str, sym
+        )
     return score
 
 

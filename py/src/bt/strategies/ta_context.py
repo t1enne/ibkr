@@ -33,6 +33,8 @@ from src.bt.strategies.series import SeriesView
 
 if TYPE_CHECKING:
     from src.bt.engine.candle_store import CandleStore
+    from src.bt.strategies._fund_amp import _FundPIT
+    from src.bt.strategies.fundamentals_context import Fundamentals
 
 _FIELDS = ("open", "high", "low", "close", "volume")
 
@@ -82,6 +84,10 @@ class TaContext:
         "_store",
         "_base_interval",
         "_compute_count",
+        "_timestamps",
+        "_fundamentals",
+        "_fund_pits",
+        "_fund_segments",
     )
 
     def __init__(
@@ -89,6 +95,7 @@ class TaContext:
         complete: dict[FeedKey, dict[str, np.ndarray]],
         symbols: tuple[str, ...],
         base_interval: str,
+        timestamps: dict[FeedKey, np.ndarray] | None = None,
     ) -> None:
         self._complete = complete
         self._symbols = symbols
@@ -96,6 +103,15 @@ class TaContext:
         self._cache: dict[CacheKey, np.ndarray] = {}
         self._store: CandleStore | None = None
         self._compute_count = 0  # number of full-series indicator computes
+        # Bar timestamps per feed, aligned 1:1 with ``_complete`` arrays: the
+        # filing-visibility axis for the fundamentals accessors.
+        self._timestamps: dict[FeedKey, np.ndarray] = timestamps or {}
+        self._fundamentals: Fundamentals | None = None
+        self._fund_pits: dict[str, _FundPIT] = {}
+        self._fund_segments: dict[
+            tuple[str, str],
+            tuple[tuple[pd.Timestamp, ...], tuple[float | None, ...]],
+        ] = {}
 
     # -- construction ---------------------------------------------------------
 
@@ -120,20 +136,44 @@ class TaContext:
         syms = tuple(symbols)
 
         complete: dict[FeedKey, dict[str, np.ndarray]] = {}
+        timestamps: dict[FeedKey, np.ndarray] = {}
         for sym in syms:
-            complete[(sym, base_interval)] = _extract_symbol_arrays(data, cols, sym)
+            arrays, stamps = _extract_symbol_arrays(data, cols, sym)
+            complete[(sym, base_interval)] = arrays
+            timestamps[(sym, base_interval)] = stamps
         for freq, feed in (htf_feeds or {}).items():
             if freq == base_interval:
                 raise ValueError(
                     f"HTF feed interval {freq!r} collides with the base interval"
                 )
             for sym in syms:
-                complete[(sym, freq)] = _extract_htf_arrays(feed, sym)
-        return cls(complete, syms, base_interval)
+                arrays, stamps = _extract_htf_arrays(feed, sym)
+                complete[(sym, freq)] = arrays
+                timestamps[(sym, freq)] = stamps
+        return cls(complete, syms, base_interval, timestamps)
 
     def bind(self, store: "CandleStore") -> None:
         """Bind the engine's CandleStore to share its cursor."""
         self._store = store
+
+    def bind_fundamentals(self, store: "Fundamentals") -> None:
+        """Bind the per-run fundamentals store (idempotent; clears fund caches).
+
+        Mirrors :meth:`bind` for the candle cursor: the DSL adapter binds the
+        store it already hands to ``ctx.fundamentals``, and this context hands
+        back a bar-aligned metric reader so ``ctx.fundamentals.<metric>(sym)``
+        reads the same as-first-stated rows on the bar axis. Rebinding drops
+        every cached segment, which was derived from the previous store.
+        """
+        if self._fundamentals is store:
+            return
+        self._fundamentals = store
+        store.bind_bar_view(self._fundamental_series)
+        self._fund_pits = {}
+        self._fund_segments = {}
+        self._cache = {
+            key: arr for key, arr in self._cache.items() if key[0] != "fundamental"
+        }
 
     @property
     def compute_count(self) -> int:
@@ -454,6 +494,91 @@ class TaContext:
         """Cursor-truncated close series (shorthand for ``ctx.ta.field(...)``)."""
         return self.field(sym, "close", interval)
 
+    # -- fundamentals metrics (private backing for ctx.fundamentals) ---------
+
+    def _fundamental_series(
+        self, metric: str, sym: str, interval: str | None = None
+    ) -> SeriesView:
+        """Bar-aligned raw fundamental ``metric`` for ``sym`` (no scoring).
+
+        Backs the named ``ctx.fundamentals.<metric>(sym)`` accessors: the
+        value at a bar is the metric of the filings *filed at or before* that
+        bar's timestamp (as-first-stated, cursor-truncated exactly like
+        ``ctx.ta`` indicators). Unreadable windows are NaN, mirroring an
+        indicator's warm-up head. Raises when no store is bound, never serves
+        an empty one.
+        """
+        from src.bt.strategies._fund_amp import _FUND_READERS
+
+        if metric not in _FUND_READERS:
+            raise ValueError(
+                f"unknown fundamental metric {metric!r}; "
+                f"choose from {sorted(_FUND_READERS)}"
+            )
+        self._require_fundamentals()
+        key = self._ck("fundamental", sym, interval, metric)
+        arr = self._compute(key, lambda: self._fundamental_array(sym, metric, interval))
+        return self._view(sym, arr, interval)
+
+    def _require_fundamentals(self) -> "Fundamentals":
+        """The bound fundamentals store, or a loud error naming the fix."""
+        if self._fundamentals is None:
+            raise RuntimeError(
+                "ctx.fundamentals metric accessors require a fundamentals store; "
+                "run through `src.bt.engine.backtest.run` (it binds one per "
+                "run) so filings can be placed on bars."
+            )
+        return self._fundamentals
+
+    def _fund_pit_for(self, sym: str) -> "_FundPIT":
+        """``sym``'s PIT series off the bound store, cached per bind."""
+        from src.bt.strategies._fund_amp import fund_pit
+
+        hit = self._fund_pits.get(sym)
+        if hit is None:
+            hit = fund_pit(self._require_fundamentals(), sym)
+            self._fund_pits[sym] = hit
+        return hit
+
+    def _segments_for(
+        self, sym: str, kind: str
+    ) -> tuple[tuple[pd.Timestamp, ...], tuple[float | None, ...]]:
+        """``kind``'s filing-step segments for ``sym``, cached per bind."""
+        from src.bt.strategies._fund_amp import metric_segments
+
+        key = (sym, kind)
+        hit = self._fund_segments.get(key)
+        if hit is None:
+            hit = metric_segments(self._fund_pit_for(sym), kind)  # type: ignore[arg-type]
+            self._fund_segments[key] = hit
+        return hit
+
+    def _bar_stamps(self, sym: str, interval: str | None) -> np.ndarray:
+        """Feed timestamps for ``(sym, interval)``, aligned with its arrays."""
+        iv = interval or self._base_interval
+        stamps = self._timestamps.get((sym, iv))
+        n = len(self._series(sym, interval)["close"])
+        if stamps is None or len(stamps) != n:
+            # No datetime axis was extracted (hand-built context): no filing
+            # can be placed, so every bar reads as unreadable, never future.
+            return np.array([], dtype="datetime64[ns]")
+        return stamps
+
+    def _fundamental_array(
+        self, sym: str, metric: str, interval: str | None
+    ) -> np.ndarray:
+        """Per-bar metric: last segment filed at/before each bar, else NaN."""
+        from src.bt.strategies._fund_amp import metric_at
+
+        n = len(self._series(sym, interval)["close"])
+        out = np.full(n, np.nan, dtype=np.float64)
+        stamps = self._bar_stamps(sym, interval)
+        segments = self._segments_for(sym, metric)
+        for i in range(min(n, len(stamps))):
+            value = metric_at(segments, pd.Timestamp(stamps[i]))
+            out[i] = np.nan if value is None else value
+        return out
+
 
 # ---------------------------------------------------------------------------
 # small pandas/numpy helpers (indicator compute is once-per-series, so pandas
@@ -465,16 +590,18 @@ def _extract_symbol_arrays(
     data: pd.DataFrame,
     cols: pd.Index | None,
     sym: str,
-) -> dict[str, np.ndarray]:
+) -> tuple[dict[str, np.ndarray], np.ndarray]:
     """Per-field numpy arrays for one symbol of the base feed.
 
     Aligns the TaContext feed with the engine's CandleStore 1:1: the generator
     skips a symbol's candle whenever its close is non-finite (data gap / closed
     market), so the store only accumulates finite-close rows. Dropping the same
     rows here keeps ``cursor_count`` (store) and ``values[idx]`` (this feed) on
-    the same timestamps.
+    the same timestamps. The returned stamps are the surviving index rows,
+    filtered by the same mask so they stay aligned 1:1 with the arrays.
     """
     arrays: dict[str, np.ndarray] = {}
+    stamps = _index_stamps(data.index)
     if cols is not None and (sym, "close") in cols:
         mask = np.isfinite(data[(sym, "close")].to_numpy(dtype=np.float64))
         for f in _FIELDS:
@@ -482,19 +609,23 @@ def _extract_symbol_arrays(
                 arrays[f] = data[(sym, f)].to_numpy(dtype=np.float64)[mask]
             else:
                 arrays[f] = np.array([], dtype=np.float64)
+        stamps = stamps[mask] if len(stamps) == len(mask) else stamps[:0]
     else:
         for f in _FIELDS:
             arrays[f] = np.array([], dtype=np.float64)
-    return arrays
+        stamps = stamps[:0]
+    return arrays, stamps
 
 
-def _extract_htf_arrays(feed: pd.DataFrame, sym: str) -> dict[str, np.ndarray]:
+def _extract_htf_arrays(
+    feed: pd.DataFrame, sym: str
+) -> tuple[dict[str, np.ndarray], np.ndarray]:
     """Per-field numpy arrays for one symbol of a resampled HTF frame.
 
     The HTF frame is ``(symbol, timestamp)``-MultiIndex; row order matches the
     order ``candle_generator`` yields those candles, so the feed and the store
     share one index space. ``dropna`` was applied by ``build_htf_feeds``, so no
-    further filtering happens here.
+    further filtering happens here. Stamps are the bucket labels, same order.
     """
     arrays: dict[str, np.ndarray] = {}
     try:
@@ -506,7 +637,19 @@ def _extract_htf_arrays(feed: pd.DataFrame, sym: str) -> dict[str, np.ndarray]:
             arrays[f] = sym_df[f].to_numpy(dtype=np.float64)
         else:
             arrays[f] = np.array([], dtype=np.float64)
-    return arrays
+    stamps = (
+        _index_stamps(sym_df.index)
+        if sym_df is not None
+        else np.array([], dtype="datetime64[ns]")
+    )
+    return arrays, stamps
+
+
+def _index_stamps(index: pd.Index) -> np.ndarray:
+    """Datetime index as a ``datetime64[ns]`` array; empty for non-datetimes."""
+    if isinstance(index, pd.DatetimeIndex):
+        return index.values
+    return np.array([], dtype="datetime64[ns]")
 
 
 def _ser(arr: np.ndarray) -> pd.Series:
@@ -605,6 +748,7 @@ def init_ta(
     symbols: Iterable[str],
     base_interval: str,
     htf_feeds: Mapping[str, pd.DataFrame] | None = None,
+    fundamentals: "Fundamentals | None" = None,
 ) -> TaContext:
     """Convenience factory: build a TaContext from the base OHLCV feed.
 
@@ -612,5 +756,10 @@ def init_ta(
     generator so indicator arrays line up 1:1 with the engine's cursor.
     ``htf_feeds`` (from ``build_htf_feeds``) must be the SAME mapping instance
     handed to ``candle_generator``, so HTF feed rows equal the accumulated rows.
+    ``fundamentals``, when given, is bound for the ``ctx.fundamentals``
+    metric accessors (raw per-metric SeriesViews, no scoring).
     """
-    return TaContext.from_data(data, symbols, base_interval, htf_feeds)
+    ta = TaContext.from_data(data, symbols, base_interval, htf_feeds)
+    if fundamentals is not None:
+        ta.bind_fundamentals(fundamentals)
+    return ta

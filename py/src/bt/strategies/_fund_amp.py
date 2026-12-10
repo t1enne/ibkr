@@ -20,8 +20,7 @@ Four rules are load-bearing, each with its reason written at the code:
 2. POINT-IN-TIME DISCIPLINE: only ``SeriesPIT.values()``/``spans()``/``forms()``/
    ``last()`` are cursor-safe. ``SeriesPIT.window`` holds rows filed AFTER the
    cursor, so it is never read here. No DB I/O: every read comes off series held
-   in ``ctx.shared``, because ``load_inputs`` is infeasible at 100+ symbols x
-   1400 bars.
+   in ``ctx.shared``, because a per-call DB load is infeasible at that scale.
 3. ``None`` => NEUTRAL 1.0, never 0, never a guess. A name with no closeable
    window is absent from the cross-section, which makes its multiplier exactly
    1.0 and keeps it out of the divisor as well.
@@ -33,16 +32,16 @@ Four rules are load-bearing, each with its reason written at the code:
    Never substitute the nearest available window, never fall back to a stale
    annual: an unalignable pair is ``None``.
 
-The fiscal-span constants are COPIED from
-``src.data.fundamentals.indicators`` rather than imported: that module's
-``load_inputs``/``build_ttm_set`` cannot run inside ``on_candle``. Only the
+The fiscal-span constants are COPIED here rather than imported from a
+DB-loading module: that shape cannot run inside ``on_candle``. Only the
 RULES travel, applied to the cursor-safe accessors.
 """
 
 from __future__ import annotations
 
+import bisect
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Literal
 
@@ -50,7 +49,7 @@ import numpy as np
 import pandas as pd
 
 from src.bt.strategies.dsl import StrategyContext
-from src.bt.strategies.fundamentals_context import SeriesPIT
+from src.bt.strategies.fundamentals_context import Fundamentals, SeriesPIT
 
 
 def pct_rank(vals: dict[str, float], sym: str) -> float:
@@ -66,9 +65,8 @@ def pct_rank(vals: dict[str, float], sym: str) -> float:
     return (below + 0.5 * ties) / max(1, len(vals) - 1)
 
 
-#: The fiscal-span constants are COPIED from
-#: ``src.data.fundamentals.indicators`` rather than imported: that module's
-#: ``load_inputs``/``build_ttm_set`` cannot run inside ``on_candle`` (per-call DB
+#: The fiscal-span constants are COPIED here rather than imported from a
+#: DB-loading module: that shape cannot run inside ``on_candle`` (per-call DB
 #: I/O -- 140 symbols x 1464 bars of round trips), and ``SeriesPIT.window`` is the
 #: RAW row set, future filings included. Only the RULES travel, applied to the
 #: cursor-safe ``values()``/``spans()``.
@@ -539,6 +537,81 @@ _FUND_READERS: dict[FundMetric, Callable[[_FundPIT], float | None]] = {
 }
 
 
+def fund_pit(store: Fundamentals, sym: str) -> _FundPIT:
+    """``sym``'s PIT series read off a fundamentals store (no ctx, no cache).
+
+    The ctx-free core behind ``_fund_pit`` and the ``ctx.fundamentals``
+    metric accessors: visibility still comes from each series' bound cursor (or the
+    fixed stamp a caller binds), never from this snapshot of the series.
+    """
+    income = store.income(sym)
+    cashflow = store.cashflow(sym)
+    return _FundPIT(
+        revenue=income.revenue,
+        operating_income=income.operating_income,
+        net_income=income.net_income,
+        operating_cash_flow=cashflow.operating_cash_flow,
+        free_cash_flow=cashflow.free_cash_flow,
+        assets=store.balance(sym).assets,
+    )
+
+
+def metric_segments(
+    pit: _FundPIT, kind: FundMetric
+) -> tuple[tuple[pd.Timestamp, ...], tuple[float | None, ...]]:
+    """``kind``'s value per visible-filing step, as ``(filed stamps, values)``.
+
+    A metric can only change when a filing becomes visible, so evaluating the
+    reader once per distinct ``filed`` stamp (each bound as the cursor) gives
+    its whole step function: a bar at ``t`` reads the last segment filed at or
+    before ``t``. ``None`` segments (unreadable windows) stay ``None`` -- the
+    caller maps them to its own neutral (NaN on a series, 1.0 on the score).
+    """
+    readers = _FUND_READERS
+    assert kind in readers, f"unknown fundamental metric {kind!r}"
+    stamps = tuple(
+        sorted(
+            {
+                stamp
+                for series in (
+                    pit.revenue,
+                    pit.operating_income,
+                    pit.net_income,
+                    pit.operating_cash_flow,
+                    pit.free_cash_flow,
+                    pit.assets,
+                )
+                for stamp in series.filed
+            }
+        )
+    )
+    values: list[float | None] = []
+    for stamp in stamps:
+        bound = replace(
+            pit,
+            revenue=pit.revenue.bind(lambda s=stamp: s),
+            operating_income=pit.operating_income.bind(lambda s=stamp: s),
+            net_income=pit.net_income.bind(lambda s=stamp: s),
+            operating_cash_flow=pit.operating_cash_flow.bind(
+                lambda s=stamp: s
+            ),
+            free_cash_flow=pit.free_cash_flow.bind(lambda s=stamp: s),
+            assets=pit.assets.bind(lambda s=stamp: s),
+        )
+        values.append(readers[kind](bound))
+    return stamps, tuple(values)
+
+
+def metric_at(
+    segments: tuple[tuple[pd.Timestamp, ...], tuple[float | None, ...]],
+    stamp: pd.Timestamp,
+) -> float | None:
+    """Segment value visible at ``stamp`` (last filing at/before it), or None."""
+    stamps, values = segments
+    idx = bisect.bisect_right(stamps, stamp)
+    return values[idx - 1] if idx > 0 else None
+
+
 def _fund_pit(ctx: StrategyContext, sym: str) -> _FundPIT:
     """``sym``'s PIT series for the run, held in ``ctx.shared``.
 
@@ -551,16 +624,7 @@ def _fund_pit(ctx: StrategyContext, sym: str) -> _FundPIT:
     hit = cache.get(sym)
     if hit is not None:
         return hit
-    income = ctx.fundamentals.income(sym)
-    cashflow = ctx.fundamentals.cashflow(sym)
-    held = _FundPIT(
-        revenue=income.revenue,
-        operating_income=income.operating_income,
-        net_income=income.net_income,
-        operating_cash_flow=cashflow.operating_cash_flow,
-        free_cash_flow=cashflow.free_cash_flow,
-        assets=ctx.fundamentals.balance(sym).assets,
-    )
+    held = fund_pit(ctx.fundamentals, sym)
     cache[sym] = held
     return held
 

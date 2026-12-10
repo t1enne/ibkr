@@ -53,8 +53,8 @@ _LEG_SIZE = 0.45  # per pair leg; the two legs are the whole pair
 _CASH_CEILING = 0.95  # gross the book may commit at once
 _CONVICTION_FLOOR = 1.0  # a book never sizes below its flat book_leg
 
-_MOMO = "SPMO"
-_BREADTH = "RSP"
+_MOMO = "QDVA.DE"
+_BREADTH = "EWSP.L"
 _LEGS: tuple[str, ...] = (_MOMO, _BREADTH)
 _PAIR_LABEL = "momo-breadth divergence"
 

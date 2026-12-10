@@ -22,18 +22,19 @@ def _fact(
     end: str,
     filed: str,
     form: str = "10-Q",
+    unit: str = "USD",
 ) -> tuple[str, dict]:
     return tag, {
         "units": {
-            "USD": [
+            unit: [
                 {"start": start, "end": end, "val": value, "form": form, "filed": filed}
             ]
         }
     }
 
 
-def _payload(*facts: tuple[str, dict]) -> dict:
-    return {"facts": {"us-gaap": {tag: body for tag, body in facts}}}
+def _payload(*facts: tuple[str, dict], namespace: str = "us-gaap") -> dict:
+    return {"facts": {namespace: {tag: body for tag, body in facts}}}
 
 
 def test_maps_income_balance_and_cashflow_fields() -> None:
@@ -284,6 +285,65 @@ def test_no_fcf_when_a_component_is_missing() -> None:
     assert [
         r for r in sec_payload_to_rows("AAPL", payload) if r.field == "free_cash_flow"
     ] == []
+
+
+def test_shares_resolve_from_the_dei_namespace() -> None:
+    """A dei cover-page share count must produce a row.
+
+    ``EntityCommonStockSharesOutstanding`` lives only under ``facts["dei"]``, so
+    a lookup pinned to ``facts["us-gaap"]`` returned nothing and that fallback
+    was unreachable — eight filers had no share count at all. The assertion is on
+    the emitted row, not on the payload shape.
+    """
+    payload = _payload(
+        _fact(
+            "EntityCommonStockSharesOutstanding",
+            1234.0,
+            "2024-03-31",
+            "2024-03-31",
+            "2024-05-01",
+            unit="shares",
+        ),
+        namespace="dei",
+    )
+
+    shares = [
+        r
+        for r in sec_payload_to_rows("SPOT", payload)
+        if (r.statement, r.field) == ("balance", "shares_outstanding")
+    ]
+
+    assert [(r.value, r.period_end) for r in shares] == [(1234.0, ts("2024-03-31"))]
+
+
+def test_non_positive_share_counts_are_not_reported_at_all() -> None:
+    """A zero/negative share count is not a fact about shares outstanding.
+
+    SEC ships a literal ``val: 0`` for the undimensioned count once a filer
+    reports per class; emitting it stores a row that masks every earlier good
+    count (the newest row wins downstream). Both non-positive cases must vanish.
+    """
+    body = {
+        "units": {
+            "shares": [
+                {"start": end, "end": end, "val": value, "form": "10-Q", "filed": filed}
+                for end, value, filed in (
+                    ("2024-06-30", 0.0, "2024-08-01"),
+                    ("2024-09-30", -5.0, "2024-11-01"),
+                    ("2024-12-31", 900.0, "2025-02-01"),
+                )
+            ]
+        }
+    }
+    payload = _payload(("CommonStockSharesOutstanding", body))
+
+    shares = [
+        r
+        for r in sec_payload_to_rows("CRWD", payload)
+        if (r.statement, r.field) == ("balance", "shares_outstanding")
+    ]
+
+    assert [r.value for r in shares] == [900.0]
 
 
 def test_tag_map_targets_are_valid_statement_fields() -> None:

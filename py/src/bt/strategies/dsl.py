@@ -139,6 +139,11 @@ class StrategyContext:
         self._candle = candle
         self._ta = ta
         self._fundamentals = fundamentals
+        # ``ctx.fundamentals.<metric>()`` needs the bar feed to place filings
+        # on bars; bind the same store into TaContext so it can hand the
+        # store a bar-aligned reader. Both surfaces read one row set.
+        if fundamentals is not None and isinstance(ta, TaContext):
+            ta.bind_fundamentals(fundamentals)
         self._macro = macro
         self._params = params
         self._symbols = symbols

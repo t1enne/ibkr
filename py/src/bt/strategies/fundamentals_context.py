@@ -16,9 +16,12 @@ Two disciplines this module exists to enforce:
   from the strategy's future. Visibility is derived from the *bound cursor*
   at read time (as ``TaContext`` does), never cached.
 
-Deliberately absent: ROC / TTM / ratios. The library serves the series and
-``spans()``; a strategy computes its own metrics from them, because TTM on
-quarter-vs-annual spans depends on the strategy's intent, not on the library's.
+The derived point-in-time metrics (TTM margins, growth, ...) are the
+named raw-indicator methods on this store (``ctx.fundamentals.revyoy(sym)``),
+returning bar-aligned ``SeriesView`` objects exactly like ``ctx.ta`` indicators:
+the value at a bar is the metric of filings filed at/before that bar. They
+carry no scoring weights or strength parameters -- cross-sectional scoring
+is strategy logic and lives in the strategy (e.g. ``_fund_amp.fund_score``).
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ import bisect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import Generic, Mapping, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, Mapping, TypeVar, cast
 
 import pandas as pd
 
@@ -47,6 +50,14 @@ from src.data.fundamentals.schema import (
 )
 
 Snap = TypeVar("Snap", Income, BalanceSheet, CashFlow)
+
+if TYPE_CHECKING:
+    from src.bt.strategies.series import SeriesView
+
+#: A bar-aligned metric reader: (metric, symbol, interval) -> SeriesView.
+#: Bound by ``TaContext.bind_fundamentals`` so the store can serve metrics
+#: without importing the bar feed (and the import cycle that would imply).
+MetricReader = Callable[[str, str, str | None], "SeriesView"]
 
 #: A cursor: ``pd.Timestamp``-normalizable, or None before the engine advances.
 Cursor = pd.Timestamp | str | date | datetime | None
@@ -303,7 +314,7 @@ class Fundamentals:
     strategy.
     """
 
-    __slots__ = ("_rows", "_cursor", "_cache", "_names", "_loader")
+    __slots__ = ("_rows", "_cursor", "_cache", "_names", "_loader", "_bar_view")
 
     def __init__(
         self,
@@ -323,6 +334,7 @@ class Fundamentals:
         # never touches the DB.
         self._names: tuple[str, ...] = tuple(s.upper() for s in (names or ()))
         self._loader = loader
+        self._bar_view: MetricReader | None = None
 
     @classmethod
     def build(
@@ -371,6 +383,72 @@ class Fundamentals:
         immediately reflected in series visibility; nothing is snapshotted.
         """
         self._cursor = cursor
+
+    def bind_bar_view(self, reader: MetricReader) -> None:
+        """Bind the bar-aligned metric reader (set by ``TaContext`` per run).
+
+        The reader resolves a metric against the bar feed's timestamps and
+        cursor, so this store -- which knows filings, not bars -- can serve
+        ``SeriesView`` metrics without owning the feed. Rebinding replaces
+        the reader; the ``TaContext`` cache behind it is cleared on rebind.
+        """
+        self._bar_view = reader
+
+    def _metric(
+        self, symbol: str, metric: str, interval: str | None = None
+    ) -> "SeriesView":
+        """Bar-aligned raw ``metric`` for ``symbol`` via the bound reader."""
+        if self._bar_view is None:
+            raise RuntimeError(
+                "ctx.fundamentals metric accessors require a bar feed; run "
+                "through `src.bt.engine.backtest.run` (it binds the store to "
+                "the run's TaContext) so filings can be placed on bars."
+            )
+        return self._bar_view(metric, symbol, interval)
+
+    def revyoy(self, symbol: str, interval: str | None = None) -> "SeriesView":
+        """Revenue year-on-year growth, filings visible at each bar."""
+        return self._metric(symbol, "revyoy", interval)
+
+    def opmarg(self, symbol: str, interval: str | None = None) -> "SeriesView":
+        """TTM operating margin, filings visible at each bar."""
+        return self._metric(symbol, "opmarg", interval)
+
+    def netmargin(self, symbol: str, interval: str | None = None) -> "SeriesView":
+        """TTM net margin, filings visible at each bar."""
+        return self._metric(symbol, "netmargin", interval)
+
+    def revaccel(self, symbol: str, interval: str | None = None) -> "SeriesView":
+        """Revenue-growth acceleration, filings visible at each bar."""
+        return self._metric(symbol, "revaccel", interval)
+
+    def opmargd(self, symbol: str, interval: str | None = None) -> "SeriesView":
+        """Operating-margin change, filings visible at each bar."""
+        return self._metric(symbol, "opmargd", interval)
+
+    def roa(self, symbol: str, interval: str | None = None) -> "SeriesView":
+        """Return on assets, filings visible at each bar."""
+        return self._metric(symbol, "roa", interval)
+
+    def accruals(self, symbol: str, interval: str | None = None) -> "SeriesView":
+        """Accruals ratio, filings visible at each bar."""
+        return self._metric(symbol, "accruals", interval)
+
+    def fcfmargin(self, symbol: str, interval: str | None = None) -> "SeriesView":
+        """TTM free-cash-flow margin, filings visible at each bar."""
+        return self._metric(symbol, "fcfmargin", interval)
+
+    def netmarg_roc(self, symbol: str, interval: str | None = None) -> "SeriesView":
+        """Net-margin rate of change, filings visible at each bar."""
+        return self._metric(symbol, "netmarg_roc", interval)
+
+    def fcfmarg_roc(self, symbol: str, interval: str | None = None) -> "SeriesView":
+        """FCF-margin rate of change, filings visible at each bar."""
+        return self._metric(symbol, "fcfmarg_roc", interval)
+
+    def roa_roc(self, symbol: str, interval: str | None = None) -> "SeriesView":
+        """ROA rate of change, filings visible at each bar."""
+        return self._metric(symbol, "roa_roc", interval)
 
     def income(self, symbol: str) -> StatementSeries[Income]:
         """Income-statement series for ``symbol``."""

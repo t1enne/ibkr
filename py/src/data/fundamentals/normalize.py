@@ -104,6 +104,19 @@ TAG_MAP: dict[tuple[Statement, str], tuple[str, ...]] = {
     ),
 }
 
+#: Tags owned by the ``dei`` (cover-page) namespace rather than ``us-gaap``.
+#: ``EntityCommonStockSharesOutstanding`` lives only in ``dei``: a lookup against
+#: ``facts["us-gaap"]`` could never find it, which made that fallback dead.
+_DEI_TAGS: frozenset[str] = frozenset({"EntityCommonStockSharesOutstanding"})
+
+#: ``(statement, field)`` pairs where a non-positive value is not a reported
+#: quantity. SEC ships a literal ``val: 0`` for the undimensioned share count as
+#: soon as a filer starts reporting per class; stored, that zero is the NEWEST
+#: row and masks every earlier good count.
+_POSITIVE_ONLY: frozenset[tuple[Statement, str]] = frozenset(
+    {("balance", "shares_outstanding")}
+)
+
 #: SEC form in the payload -> our {@link Form}. Forms outside this set (S-1,
 #: 13F, ...) carry no fiscal facts we want and are dropped rather than coerced.
 _FORM_MAP: dict[str, Form] = {
@@ -138,11 +151,20 @@ def _finite(raw: object) -> float | None:
     return value if value == value and abs(value) != float("inf") else None
 
 
+def _namespace_of(tag: str) -> str:
+    """The ``payload["facts"]`` namespace that owns ``tag``."""
+    return "dei" if tag in _DEI_TAGS else "us-gaap"
+
+
 def _facts_for_tag(
     payload: dict[str, Any], tag: str
 ) -> list[tuple[float, dict[str, Any]]]:
-    """Every finite reported fact for ``tag`` across all units (USD, USD/shares)."""
-    tag_facts = payload.get("facts", {}).get("us-gaap", {}).get(tag)
+    """Every finite reported fact for ``tag`` across all units (USD, USD/shares).
+
+    The tag is resolved in its own namespace: ``dei`` cover-page facts sit
+    beside ``us-gaap`` ones under ``facts``, never inside it.
+    """
+    tag_facts = payload.get("facts", {}).get(_namespace_of(tag), {}).get(tag)
     if not tag_facts:
         return []
     out: list[tuple[float, dict[str, Any]]] = []
@@ -210,7 +232,10 @@ def _rows_for_tag(
     """
     seen: set[tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]] = set()
     rows: list[FundamentalRow] = []
+    positive_only = (statement, field) in _POSITIVE_ONLY
     for value, fact in _facts_for_tag(payload, tag):
+        if positive_only and value <= 0:
+            continue
         period = _fact_period(fact, instant_ok=statement in _INSTANT_STATEMENTS)
         if period is None:
             continue

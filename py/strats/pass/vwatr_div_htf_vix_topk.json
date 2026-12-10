@@ -2,7 +2,7 @@
   "name": "vwatr_div_htf_vix_topk",
   "warmup": "400d",
   "trading_start": "2020-09-01",
-  "trading_end": "2026-09-01",
+  "trading_end": "2026-12-08",
   "commission": 0.05,
   "initial_capital": 50000,
   "strategy_type": "vwatr_div_dsl",

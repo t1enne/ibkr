@@ -37,7 +37,9 @@ candidates — it is never resolved by picking one.
   the alerting contract pages on rows that never come back, so hiding them
   would hide exactly what to alert on; `--all` is therefore not a filter here.
   `-q` prints bare scopes for scripting (and the JSON form under `-F json`).
-  Exits non-zero when a still-live bot last reported a transient failure.
+  Exits non-zero when a still-live bot last reported a transient failure. A
+  manual `ibkr live run` registers its scope here too (it reads `exited` after
+  the cycle) and never touches a live bot's row.
 - `ibkr bot inspect <TARGET ...>` — the resolved plan: name, scope, adapter,
   config, state, cadence (`interval`/`max_age`/`retries`/`sync`), the db, the
   lock/pid/stop-flag paths and the log path with its size. **Read-only.**
