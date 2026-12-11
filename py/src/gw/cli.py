@@ -37,7 +37,7 @@ def gw_group(ctx: click.Context) -> None:
     help="Session to log in (default: $TRADING_MODE).",
 )
 def gw_start(mode: str | None) -> None:
-    """Start docker, log in, then keep the gateway fresh (tickle + 24h bounce)."""
+    """Start podman, log in, then keep the gateway fresh (tickle + 24h bounce)."""
     try:
         asyncio.run(supervise_gateway(cast("TradingMode | None", mode)))
     except GatewayStartError as exc:

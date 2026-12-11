@@ -8,7 +8,7 @@ book right now?* (``is_ready``) and *make it so, or tell me why not*
 
 ``ensure_ready`` performs the session check + keepalive: a ``GET /tickle`` keeps
 the session from idling out, and ``/iserver/auth/status`` decides readiness. It
-deliberately does NOT start the docker container or drive a browser — that is
+deliberately does NOT start the podman container or drive a browser — that is
 ``sync_market_data`` / ``login``'s job (the compose-side keepalive lives in
 ``docker-compose.yml``'s healthcheck; ``data.ibkr.sync`` drives login). A cycle
 that finds the gateway down fails fast with an ``auth``/``transport`` reason
