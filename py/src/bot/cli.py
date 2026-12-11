@@ -62,18 +62,14 @@ from src.bot.targets import BotTarget, TargetError, registry_rows, resolve_targe
 from src.bot.types import BotLiveness, BotRecord, BotSpawner
 from src.config import BotConfig, read_bot_config, read_live_config
 from src.db.path import resolve_live_db_path
+from src.live.cycle import CycleOutcome, CycleRequest, run_live_cycle
 from src.live.freshness import StaleDataError
 from src.live.lease import CycleInProgressError
 from src.live.ledger import LedgerReadError
 from src.live.options import LiveOptions, adapter_names, merge_live_options
 from src.live.pipeline import PortfolioFetchError
-from src.live.run_once import load_strat_config, run_once
-from src.live.scope import (
-    ScopeParts,
-    config_hash as config_scope_hash,
-    config_name_of,
-    scope_of,
-)
+from src.live.run_once import load_strat_config
+from src.live.scope import filename_scope
 from src.live.types import LiveConfig
 from src.shared.style import COLOR, PLAIN, Styler
 
@@ -122,6 +118,19 @@ def bot_group() -> None:
 )
 @click.option("--no-sync", is_flag=True, help="Skip the pre-cycle candle sync.")
 @click.option(
+    "--allow-oth",
+    is_flag=True,
+    help="Allow placing BUY/SELL MKT orders outside NYSE hours (flag-only).",
+)
+@click.option(
+    "--accept-intent-change",
+    is_flag=True,
+    help=(
+        "Continue the scope after a strategy-intent edit while exposed. "
+        "Flag-only; without it the bot exits 3 on the guard."
+    ),
+)
+@click.option(
     "--retries",
     type=int,
     default=None,
@@ -135,6 +144,8 @@ def bot_start(
     interval: int | None,
     max_age: int | None,
     no_sync: bool,
+    allow_oth: bool,
+    accept_intent_change: bool,
     retries: int | None,
     fmt: OutputFormat,
 ) -> None:
@@ -142,7 +153,14 @@ def bot_start(
 
     Idempotent: a scope that is already live is reported, never respawned.
     """
-    options = _bot_options_of(interval, max_age, no_sync, retries)
+    options = _bot_options_of(
+        interval,
+        max_age,
+        no_sync,
+        retries,
+        allow_oth=allow_oth,
+        accept_intent_change=accept_intent_change,
+    )
     live_options = _resolve_live_options(adapter)
     registry = _build_registry()
     spawner = _build_spawner()
@@ -178,11 +196,25 @@ def _resolve_live_options(adapter: str | None) -> LiveOptions:
 
 
 def _bot_options_of(
-    interval: int | None, max_age: int | None, no_sync: bool, retries: int | None
+    interval: int | None,
+    max_age: int | None,
+    no_sync: bool,
+    retries: int | None,
+    *,
+    allow_oth: bool = False,
+    accept_intent_change: bool = False,
 ) -> BotOptions:
-    """The CLI flags merged over ``config.toml [bot]`` and code defaults."""
-    return _merge_bot_options(
-        interval, max_age, no_sync, retries, read_bot_config(), BotOptions()
+    """The CLI flags merged over ``config.toml [bot]`` and code defaults.
+
+    ``allow_oth``/``accept_intent_change`` are flag-only (never file
+    settings, mirroring ``--allow-unsafe``), applied over the merge.
+    """
+    return replace(
+        _merge_bot_options(
+            interval, max_age, no_sync, retries, read_bot_config(), BotOptions()
+        ),
+        allow_oth=allow_oth,
+        accept_intent_change=accept_intent_change,
     )
 
 
@@ -573,6 +605,12 @@ def _stop_target(
 @click.option("--interval", "-i", type=int, default=None, help="Cadence in seconds.")
 @click.option("--max-age", "-a", type=int, default=None, help="Staleness gate in days.")
 @click.option("--no-sync", is_flag=True, help="Skip the pre-cycle candle sync.")
+@click.option("--allow-oth", is_flag=True, help="Allow off-hours orders (flag-only).")
+@click.option(
+    "--accept-intent-change",
+    is_flag=True,
+    help="Continue the scope after an intent edit while exposed (flag-only).",
+)
 @click.option("--retries", type=int, default=None, help="Transient cycles to retry.")
 @click.option("--format", "-F", "fmt", type=click.Choice(_FORMATS), default="text")
 def bot_restart(
@@ -584,6 +622,8 @@ def bot_restart(
     interval: int | None,
     max_age: int | None,
     no_sync: bool,
+    allow_oth: bool,
+    accept_intent_change: bool,
     retries: int | None,
     fmt: OutputFormat,
 ) -> None:
@@ -593,7 +633,14 @@ def bot_restart(
     stop is a request, so a restart never signals and never escalates.
     """
     live_options = _resolve_live_options(adapter)
-    options = _bot_options_of(interval, max_age, no_sync, retries)
+    options = _bot_options_of(
+        interval,
+        max_age,
+        no_sync,
+        retries,
+        allow_oth=allow_oth,
+        accept_intent_change=accept_intent_change,
+    )
     registry = _build_registry()
     spawner = _build_spawner()
     targets = _all_as_targets(registry) if all_bots else _targets(registry, tokens)
@@ -666,6 +713,8 @@ def restart_one(
 @click.option("--max-age", "-a", type=int, default=None, hidden=True)
 @click.option("--no-sync", is_flag=True, hidden=True)
 @click.option("--retries", type=int, default=None, hidden=True)
+@click.option("--allow-oth", is_flag=True, hidden=True)
+@click.option("--accept-intent-change", is_flag=True, hidden=True)
 def bot_run_child(
     config_path: str,
     adapter: str | None,
@@ -674,6 +723,8 @@ def bot_run_child(
     max_age: int | None,
     no_sync: bool,
     retries: int | None,
+    allow_oth: bool,
+    accept_intent_change: bool,
 ) -> None:
     """Hidden child entry: claim the scope lock, signal readiness, run.
 
@@ -681,10 +732,15 @@ def bot_run_child(
     parent never reports a bot live before it genuinely is.
     """
     live_options = merge_live_options(adapter, None, read_live_config(), LiveOptions())
+    if allow_oth:
+        live_options = replace(live_options, allow_oth=True)
     cfg, scope = load_scope(config_path, live_options)
     registry = _build_registry()
     options = _merge_bot_options(
         interval, max_age, no_sync, retries, read_bot_config(), BotOptions()
+    )
+    options = replace(
+        options, allow_oth=allow_oth, accept_intent_change=accept_intent_change
     )
     try:
         code = run_loop(
@@ -693,8 +749,11 @@ def bot_run_child(
             scope=scope,
             registry=registry,
             options=options,
-            run_cycle=_run_cycle_fn(live_options),
+            run_cycle=_run_cycle_fn(
+                live_options, options.max_age, accept_intent_change
+            ),
             on_ready=lambda: _signal(ready_fd, b"1"),
+            load_cfg=load_strat_config,
         )
     except BotAlreadyRunningError as exc:
         _signal(ready_fd, b"0")
@@ -703,21 +762,34 @@ def bot_run_child(
         raise click.exceptions.Exit(code)
 
 
-def _run_cycle_fn(live_options: LiveOptions) -> RunCycleFn:
-    """The production cycle seam: one live cycle through ``run_once``.
+def _run_cycle_fn(
+    live_options: LiveOptions,
+    bot_max_age: int | None,
+    accept_intent_change: bool = False,
+) -> RunCycleFn:
+    """The production cycle seam: one live cycle through ``run_live_cycle``.
 
-    ``run_once`` takes its OWN lease, so the bot takes none and the two can never
-    nest a lock. Its unsafe code (3) is returned as-is. The loop's
-    cadence-derived *max_age_days* replaces the option's, because a resident bot
-    ages against its own bar interval — a per-tick fact no ``[live]`` file
-    setting can know.
+    The cycle takes its OWN lease, so the bot takes none and the two can never
+    nest a lock. Staleness is the ONE ``effective_max_age`` rule inside the
+    cycle (bar-derived when unset) — no per-tick ``replace(max_age=...)``;
+    an explicit bot ``--max-age`` folds into the options ONCE here at child
+    start, above ``[live]``. The loop's cadence ``max_age_days`` argument is
+    accepted for seam compatibility and ignored.
     """
+    options = (
+        replace(live_options, max_age=bot_max_age)
+        if bot_max_age is not None
+        else live_options
+    )
 
-    def run(config_path: str, max_age_days: int) -> int:
+    def run(config_path: str, max_age_days: int) -> CycleOutcome:
         try:
-            return run_once(
-                config_path,
-                options=replace(live_options, max_age=max_age_days),
+            return run_live_cycle(
+                CycleRequest(
+                    config_path=config_path,
+                    options=options,
+                    accept_intent_change=accept_intent_change,
+                )
             )
         except (
             ValueError,
@@ -727,7 +799,11 @@ def _run_cycle_fn(live_options: LiveOptions) -> RunCycleFn:
             LedgerReadError,
         ) as exc:
             click.echo(f"cycle failed: {exc}", err=True)
-            return EXIT_TRANSIENT
+            return CycleOutcome(
+                exit_code=EXIT_TRANSIENT,
+                report=None,
+                scope="",
+            )
 
     return run
 
@@ -779,9 +855,11 @@ def load_scope(
         else merge_live_options(None, None, read_live_config(), LiveOptions())
     )
     cfg = load_strat_config(config_path)
-    scope = scope_of(
-        ScopeParts(adapter.adapter, config_name_of(cfg), config_scope_hash(cfg))
-    )
+    # THE scope: a pure function of (adapter, config path) — identical in
+    # parent, child and cycle, and immune to config edits. Registry-row-first
+    # targeting still wins ABOVE this (the supervisor resolves targets before
+    # load_scope); scope_conflict remains the guard when the two disagree.
+    scope = filename_scope(config_path, adapter.adapter)
     return cfg, scope
 
 
@@ -894,6 +972,8 @@ def _spawn_claimed(
                     max_age=opts.max_age,
                     no_sync=opts.no_sync,
                     retries=opts.retries,
+                    allow_oth=opts.allow_oth,
+                    accept_intent_change=opts.accept_intent_change,
                 ),
                 registry.log_path(scope),
             )

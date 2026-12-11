@@ -8,13 +8,85 @@ against what the ledger can account for before it opens, but the broker is an
 adapter and must not import the sqlite ledger. So the Protocol lives here, at the
 port layer, and the ledger stays behind it.
 
-Deliberately this ONE port only — moving the other seams here would duplicate
-definitions that already sit beside their implementations.
+Also here: ``RegistryPort``/``BotRecordView`` (the bot-registry surface the
+live cycle consumes — defined at the port layer precisely so live need not
+import ``src.bot``) and ``SyncPort``. Other seams stay beside their owners.
 """
 
 from __future__ import annotations
 
-from typing import Protocol
+from contextlib import AbstractContextManager
+from datetime import date
+from typing import Literal, Protocol
+
+import pandas as pd
+
+from src.live.types import LiveConfig
+
+#: A bot record's reportable state (``live`` = its lifetime lock is held).
+BotStateView = Literal["live", "exited", "stale"]
+
+
+class BotStartInProgressError(RuntimeError):
+    """Another ``bot start`` currently holds the spawning claim for this scope.
+
+    Defined HERE, at the port layer, so the live cycle can catch a refused
+    registry claim without importing ``src.bot``. ``src.bot.liveness``
+    re-exports it; the class identity is one and the same.
+    """
+
+
+class BotRecordView(Protocol):
+    """The slice of a bot registry row the live cycle reads (structural)."""
+
+    @property
+    def state(self) -> BotStateView:
+        """``live`` when the bot's lifetime lock is currently held."""
+        ...
+
+
+class RegistryPort(Protocol):
+    """The bot-registry surface the live cycle consumes.
+
+    ``src.bot.registry.BotRegistry`` implements it; the live core depends only
+    on this Protocol, which kills the live→bot import that forced the shared
+    cycle to carry both packages. Methods mirror the pid-row writes a manual
+    cycle performs today: probe under the spawning claim, write its own row,
+    stamp its own exit code.
+    """
+
+    def probe(self, scope: str) -> BotRecordView | None:
+        """The scope's current row; ``None`` when the registry holds none."""
+        ...
+
+    def write_pid_record(
+        self, scope: str, *, pid: int, started_at: pd.Timestamp, config_path: str
+    ) -> None:
+        """Atomically (re)write the scope's pid row."""
+        ...
+
+    def record_exit_code(
+        self, scope: str, code: int, *, pid: int, started_at: pd.Timestamp
+    ) -> bool:
+        """Stamp *code* onto this life's row; ``False`` if another life owns it."""
+        ...
+
+    def claim(self, scope: str) -> AbstractContextManager[None]:
+        """The short-lived spawning claim (raises mid-flight starts)."""
+        ...
+
+
+class SyncPort(Protocol):
+    """The pre-cycle data sync seam (``src.bot.sync.sync_cfg`` satisfies it).
+
+    A ``SyncPort`` on a ``CycleRequest`` makes sync an explicit entry-point
+    input instead of a bot-only ambient step: live run gains it via ``--sync``
+    and equivalence tests inject a fake with no network.
+    """
+
+    def __call__(self, cfg: LiveConfig, *, today: date) -> None:
+        """Download the bars the cycle will screen on; raise on failure."""
+        ...
 
 
 class BookExposure(Protocol):

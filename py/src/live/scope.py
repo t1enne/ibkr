@@ -1,15 +1,16 @@
-"""Live scope identity — parse, build and hash the ``<adapter>_<config>_<instance>`` key.
+"""Live scope identity — the filename scope, its parser, and the intent hash.
 
-A live scope has two halves that must not drift apart:
-
-- the **name** (``ScopeParts``) — adapter, config name, instance — which keys the
-  per-scope book and prefixes the cOID, and
-- the **strategy intent hash** (``config_hash``) — the capital-at-risk identity of
-  the strategy *itself*.
-
-Friction and bookkeeping fields (fees, capital, paths) are deliberately excluded
-from the hash: re-running the same strategy with a different commission
-assumption is the same strategy, and changing those must not fork its identity.
+A scope is ``<adapter>_<filename_stem>`` (:func:`filename_scope`): a pure
+function of (adapter, config path), so config edits can never re-mint it and
+no DB state is consulted to resolve it. The **strategy intent hash**
+(``config_hash`` over :func:`strategy_intent_payload`) survives as an AUDIT
+identity only: ``live_strategy.strategy_id`` records which revision wrote
+the scope, and the cycle's exposed-intent guard diffs against it. Friction
+and bookkeeping fields are excluded from the intent payload, so they never
+count as an intent change. Books written before the guard used this hash
+store a whole-document hash instead: they differ from every intent hash, so
+the first post-change cycle on an exposed book trips the guard once until
+``--accept-intent-change`` advances the stored hash (see ``run_once``).
 """
 
 from __future__ import annotations
@@ -17,7 +18,9 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from src.live.types import LiveConfig
@@ -53,26 +56,48 @@ def slug_segment(text: str) -> str:
 
 
 def parse_scope(scope: str) -> ScopeParts | None:
-    """Parse ``<adapter>_<config_name>_<instance>``, or ``None`` if the shape fails.
+    """Parse a scope string, or ``None`` if the shape fails.
 
-    The adapter must be ``ibkr`` or ``sim``, the config name a non-empty slug, and
-    the instance a non-empty tail. The instance is the LAST segment, so a config
-    name containing ``_`` stays whole and ``parse_scope`` inverts ``scope_of``
-    exactly. The 8-hex token ``identity`` mints is NOT enforced: a hand-typed scope
-    must stay parseable, so any non-empty tail is accepted.
+    Two shapes exist: the filename scope ``<adapter>_<stem>`` (current;
+    ``instance == ""``) and the legacy hash scope
+    ``<adapter>_<config_name>_<8hex>`` (pre-refactor books, still parseable
+    so ``live migrate-scope --from`` can name them). A legacy tail is
+    recognised only when it is exactly 8 hex chars — the old mint token
+    shape. The shapes are inherently ambiguous: a filename stem ending
+    ``_<8hex>`` (e.g. ``strat_20240101``) also false-parses as a legacy
+    scope. That is harmless (a stderr-only warning in ``live pf``;
+    ``migrate-scope`` refuses the resulting self-move) but it is a real
+    ambiguity, not a guarantee the stem never misparses. The adapter must
+    be ``ibkr``/``sim`` and the name segment non-empty.
     """
     adapter, sep, rest = scope.partition("_")
-    config_name, sep2, instance = rest.rpartition("_")
-    if not sep or not sep2 or adapter not in _ADAPTERS:
+    if not sep or not rest or adapter not in _ADAPTERS:
         return None
-    if not config_name or not instance:
-        return None
-    return ScopeParts(adapter=adapter, config_name=config_name, instance=instance)
+    name, sep2, tail = rest.rpartition("_")
+    if sep2 and name and re.fullmatch(r"[0-9a-f]{8}", tail):
+        return ScopeParts(adapter=adapter, config_name=name, instance=tail)
+    return ScopeParts(adapter=adapter, config_name=rest, instance="")
 
 
 def scope_of(parts: ScopeParts) -> str:
-    """The scope key string for ``parts``."""
+    """The scope key string for *parts* (2-segment when ``instance`` is empty)."""
+    if not parts.instance:
+        return f"{parts.adapter}_{parts.config_name}"
     return f"{parts.adapter}_{parts.config_name}_{parts.instance}"
+
+
+def filename_scope(config_path: str, adapter: AdapterName) -> str:
+    """THE scope: ``<adapter>_<filename_stem>``, a pure function of the path.
+
+    The stem (basename without extension) is sanitized to the scope charset;
+    an empty result falls back to ``config``. Config CONTENT never enters —
+    edits cannot re-mint a scope, and no DB state is consulted. ASSUMPTION:
+    two configs sharing a stem in different directories on the same adapter
+    address the SAME scope (an operator error the rival-config audit warning
+    already surfaces); there is deliberately no disambiguation machinery.
+    """
+    stem = Path(config_path).stem
+    return scope_of(ScopeParts(adapter, slug_segment(stem) or "config", ""))
 
 
 def config_name_of(cfg: LiveConfig) -> str:
@@ -110,3 +135,29 @@ def config_hash(cfg: LiveConfig) -> str:
         strategy_intent_payload(cfg), sort_keys=True, separators=(",", ":"), default=str
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+
+
+@dataclass(frozen=True)
+class FieldChange:
+    """One intent field that differs between two audited revisions."""
+
+    field: str
+    old: object
+    new: object
+
+
+def intent_diff(
+    old: Mapping[str, object], new: Mapping[str, object]
+) -> tuple[FieldChange, ...]:
+    """Per-field differences between two intent payloads, in sorted field order.
+
+    Pure. A field present on only one side diffs against ``None`` on the other,
+    so a payload-shape change is reported, never silently dropped. Payload
+    values compare by equality: JSON-shaped intent data (str/num/list/dict)
+    is the only input this ever sees.
+    """
+    return tuple(
+        FieldChange(field, old.get(field), new.get(field))
+        for field in sorted(set(old) | set(new))
+        if old.get(field) != new.get(field)
+    )

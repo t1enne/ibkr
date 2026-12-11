@@ -315,6 +315,44 @@ async def test_dry_run_takes_no_lease(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_pre_place_runs_inside_lease_before_placement(
+    tmp_path: Path,
+) -> None:
+    """Cat 6: ``pre_place`` runs under the cycle lease; raising places nothing."""
+    from src.live.cycle import BotLiveRefusal
+
+    db = tmp_path / "c.sqlite"
+    make_candle_db(db, "AAPL", TS)
+    ledger = live_ledger(tmp_path / "l.sqlite")
+    adapter = FakeAdapter(book())
+    held: list[bool] = []
+
+    def guard() -> None:
+        try:
+            with SqliteLedger(tmp_path / "l.sqlite").cycle_lease("S1"):
+                held.append(False)
+        except CycleInProgressError:
+            held.append(True)
+        raise BotLiveRefusal("bot appeared")
+
+    with pytest.raises(BotLiveRefusal, match="bot appeared"):
+        await run_cycle(
+            CFG,
+            adapter=adapter,
+            ledger=ledger,
+            strategy_id="S1",
+            scope="S1",
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            signal_source=_source_fn(LONG_10),
+            pre_place=guard,
+        )
+    assert held == [True]
+    assert adapter.placed == []
+
+
+@pytest.mark.asyncio
 async def test_sim_unnamed_open_records_nothing(tmp_path: Path) -> None:
     # A lot the broker did not name can never be targeted by a close: not owned.
     db = tmp_path / "c.sqlite"

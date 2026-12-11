@@ -5,12 +5,11 @@ the ibkr backend behind the ONE seam without rewriting its read/routing edges in
 the same change, so the engine can be adapter-shaped while ibkr behaviour stays
 byte-identical.
 
-Two consequences of the shim, both accepted for now:
+One consequence of the shim, accepted for now:
 
-- ``place_cohort`` must ``seed`` the wrapped broker with the passed book, because
-  ``IbkrBroker`` holds the replayed book as instance metadata (it consults it for
-  a close's lot side). A native adapter would take the book as a parameter all
-  the way down and drop the held field.
+- The book travels as an explicit parameter into the broker's
+  ``place``/``place_cohort`` (it consults it for a close's lot side); the
+  broker holds no book state between calls.
 - The wrapped broker instance is constructed PER CYCLE, not per adapter: the
   factory wires one broker the cycle uses and then closes. A native adapter owns
   its client lifetime explicitly.
@@ -28,8 +27,8 @@ from src.data.ibkr.client import IbkrClient
 from src.live.adapters.ibkr.broker import IbkrBroker
 from src.live.adapters.ibkr.mapping import series_symbols
 from src.live.adapters.ibkr.portfolio_source import IbkrPortfolioSource
-from src.live.pure import OrderResult
 from src.live.ledger import SqliteLedger
+from src.live.pure import OrderResult
 from src.live.result import Result
 from src.live.types import (
     FeedError,
@@ -63,14 +62,12 @@ class IbkrAdapter:
     async def place(
         self, book: PortfolioState, intent: OrderIntent
     ) -> Result[OrderResult, FeedError]:
-        self.broker.seed(book)
-        return await self.broker.place(intent)
+        return await self.broker.place(intent, book)
 
     async def place_cohort(
         self, book: PortfolioState, intents: tuple[OrderIntent, ...]
     ) -> Result[tuple[OrderResult, ...], FeedError]:
-        self.broker.seed(book)
-        return await self.broker.place_cohort(intents)
+        return await self.broker.place_cohort(intents, book)
 
     async def cancel_order(self, order_id: str) -> Result[None, FeedError]:
         return await self.broker.cancel_order(order_id)

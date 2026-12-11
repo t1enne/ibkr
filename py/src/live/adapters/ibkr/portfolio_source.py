@@ -22,7 +22,7 @@ from the summary. The summary is read for display context only.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import pandas as pd
 
@@ -148,12 +148,32 @@ def _to_position(row: BookRow, mkt_price: float, as_of: pd.Timestamp) -> Positio
     )
 
 
+def persist_advanced_book(
+    ledger: SqliteLedger,
+    scope: str,
+    advanced: StrategyBook,
+    executions: tuple[Execution, ...],
+    initial_capital: float,
+) -> None:
+    """Fold this window's fills into the DURABLE book — the one write in a read.
+
+    Extracted as a free function so ``fetch``'s persist side effect is an
+    explicit call with explicit state, not a method hiding a write inside a
+    "read". ``read_book`` is therefore not side-effect-free
+    (``LiveAdapter.read_book`` documents the seam's contract): the advanced
+    rows, the execution rows and the scope's cash move together. Dry runs
+    never call this.
+    """
+    ledger.save_book(scope, advanced, executions, initial_capital)
+
+
+@dataclass(frozen=True)
 class IbkrPortfolioSource:
     """``PortfolioSource`` over the gateway: summary (display) + our scope book.
 
-    The book advances from the trades window via ``trades.reconcile`` and is
-    persisted to the scope's sqlite rows (``_persist_advanced_book``). A dry run
-    persists nothing.
+    Frozen dep bundle: the book advances from the trades window via
+    ``trades.reconcile`` and is persisted by :func:`persist_advanced_book`. A
+    dry run persists nothing.
 
     ``symbols`` translates the gateway's BARE ``contractDesc``/trade symbols to the
     scope's series keys (``ENI`` -> ``ENI.MI``) at this read boundary, BEFORE the
@@ -163,42 +183,19 @@ class IbkrPortfolioSource:
     is the identity, which is the historical US path.
     """
 
-    owns_book = False
+    client: IbkrClient
+    scope: str
+    ledger: SqliteLedger
+    initial_capital: float
+    account: str | None = None
+    dry_run: bool = False
+    now: pd.Timestamp | None = None
+    symbols: SeriesSymbols = field(default_factory=SeriesSymbols)
 
-    def __init__(
-        self,
-        client: IbkrClient,
-        *,
-        scope: str,
-        ledger: SqliteLedger,
-        initial_capital: float,
-        account: str | None = None,
-        dry_run: bool = False,
-        now: pd.Timestamp | None = None,
-        symbols: SeriesSymbols | None = None,
-    ) -> None:
-        self._client = client
-        self._scope = scope
-        self._ledger = ledger
-        self._initial_capital = initial_capital
-        self._account = account
-        self._dry_run = dry_run
-        self._now = now
-        self._symbols = symbols if symbols is not None else SeriesSymbols()
-
-    def _persist_advanced_book(
-        self, advanced: StrategyBook, executions: tuple[Execution, ...]
-    ) -> None:
-        """Fold this window's fills into the DURABLE book — the one write in a read.
-
-        ``read_book`` is therefore not side-effect-free (``LiveAdapter.read_book``
-        documents the seam's contract): the advanced rows, the execution rows and
-        the scope's cash all move together. A dry run writes nothing, which the
-        caller then compensates for in memory.
-        """
-        if self._dry_run:
-            return
-        self._ledger.save_book(self._scope, advanced, executions, self._initial_capital)
+    @property
+    def owns_book(self) -> bool:
+        """This source never owns the account book (the sqlite fold does)."""
+        return False
 
     async def fetch(self) -> Result[PortfolioSnapshot, FeedError]:
         """Read summary/positions/trades; ADVANCE + persist the scope's book.
@@ -207,9 +204,9 @@ class IbkrPortfolioSource:
         ``LiveAdapter.read_book`` for why the seam's contract says so.
         """
         try:
-            summary_raw = await self._client.portfolio_summary(self._account)
-            positions_raw = await self._client.positions_all(self._account)
-            trades_raw = await self._client.trades()
+            summary_raw = await self.client.portfolio_summary(self.account)
+            positions_raw = await self.client.positions_all(self.account)
+            trades_raw = await self.client.trades()
         except IbkrError as exc:
             return Err(feed_error(exc.kind, str(exc)))
 
@@ -217,23 +214,26 @@ class IbkrPortfolioSource:
         executions, execution_warnings = parse_executions(trades_raw)
         # Both the fold and the persisted rows must name a lot by SERIES KEY, so
         # the translation happens once, here, before either consumes it.
-        keyed = executions_in_keys(executions, self._symbols)
+        keyed = executions_in_keys(executions, self.symbols)
         summary, summary_warnings = parse_summary(summary_raw)
 
-        book = self._ledger.load_book(self._scope)
-        advanced, reconcile_warnings = reconcile(self._scope, keyed, book)
+        book = self.ledger.load_book(self.scope)
+        advanced, reconcile_warnings = reconcile(self.scope, keyed, book)
         new_ids = advanced.applied - book.applied
-        self._persist_advanced_book(advanced, keyed)
+        if not self.dry_run:
+            persist_advanced_book(
+                self.ledger, self.scope, advanced, keyed, self.initial_capital
+            )
 
-        seed = self._ledger.initial_capital_of(self._scope) or self._initial_capital
-        cash = self._ledger.cash_of(self._scope, self._initial_capital)
-        if self._dry_run:
+        seed = self.ledger.initial_capital_of(self.scope) or self.initial_capital
+        cash = self.ledger.cash_of(self.scope, self.initial_capital)
+        if self.dry_run:
             # Nothing was persisted, so fold this window's new fills in by hand.
             cash += sum(
                 execution_cash_delta(e) for e in keyed if e.execution_id in new_ids
             )
         marks = {p.conid: p.mkt_price for p in positions if p.mkt_price > 0}
-        as_of = self._now if self._now is not None else pd.Timestamp.now(tz="UTC")
+        as_of = self.now if self.now is not None else pd.Timestamp.now(tz="UTC")
         built = build_snapshot(
             advanced.rows,
             marks,
@@ -252,7 +252,7 @@ class IbkrPortfolioSource:
         logger.info(
             "ibkr read scope=%s: cash %.2f derived from our own executions "
             "(account summary net_liquidation %.2f is display-only)",
-            self._scope,
+            self.scope,
             cash,
             summary.net_liquidation,
         )
@@ -263,4 +263,5 @@ __all__ = [
     "IbkrBook",
     "IbkrPortfolioSource",
     "build_snapshot",
+    "persist_advanced_book",
 ]

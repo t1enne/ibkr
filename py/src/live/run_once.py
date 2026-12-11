@@ -13,38 +13,46 @@ import asyncio
 import json
 import os
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal, cast
 
 import click
 import pandas as pd
-from src.bot.liveness import BotStartInProgressError
-from src.bot.registry import BotRegistry
+
 from src.bt import load_strategy
 from src.bt.cmds._shared import _json_default
 from src.bt.state import PortfolioState
-from src.bt.table import Col, Table, render as render_table
+from src.bt.table import Col, Table
+from src.bt.table import render as render_table
 from src.bt.types import StrategyConfig
 from src.data.ibkr.client import IbkrClient
 from src.data.ibkr.gateway import IbkrGateway
-from src.db.path import resolve_live_db_path
 from src.live.adapter import LiveAdapter, resolve_adapter
-from src.live.divergence import Divergence
 from src.live.console import console_log
-from src.live.ledger import SqliteLedger, config_hash
-from src.live.options import LiveOptions
-from src.live.pipeline import run_cycle
-from src.live.pure import OrderResult
-from src.live.report import CycleReport, unsafe_outcomes
-from src.live.scope import (
-    AdapterName,
-    ScopeParts,
-    config_name_of,
-    config_hash as config_scope_hash,
-    scope_of,
+from src.live.cycle import (
+    UNSAFE_EXIT_CODE,
+    BotLiveRefusal,
+    CycleOutcome,
+    CycleRequest,
+    CycleSyncError,
+    exit_code_of,
+    intent_guard,
+    render_refusal,
+    run_live_cycle,
 )
+from src.live.divergence import Divergence, book_from_executions
+from src.live.ledger import SqliteLedger
+from src.live.options import LiveOptions, effective_max_age
+from src.live.pipeline import SignalSource, run_cycle
+from src.live.ports import BotStartInProgressError, RegistryPort, SyncPort
+from src.live.pure import OrderResult
+from src.live.report import CycleReport
+from src.live.scope import AdapterName, filename_scope
+from src.live.scope import config_hash as intent_config_hash
+from src.live.signals import live_signals
 from src.live.types import CostProvenance, LiveConfig, cost_provenance
 from src.shared.runtime_log import info as _log_info
 
@@ -53,7 +61,7 @@ SizeMode = Literal["equity", "cash", "fixed"]
 _SIZE_MODES = frozenset({"equity", "cash", "fixed"})
 #: The keys ``StrategyConfig`` itself defines — everything else is a live-only key.
 _STRATEGY_FIELDS = frozenset(f.name for f in fields(StrategyConfig))
-_UNSAFE_EXIT_CODE = 3
+_UNSAFE_EXIT_CODE = UNSAFE_EXIT_CODE
 
 
 _stderr_log = console_log
@@ -64,6 +72,11 @@ def run_once(
     *,
     options: LiveOptions,
     allow_unsafe: bool = False,
+    registry: RegistryPort | None = None,
+    force_with_bot: bool = False,
+    accept_intent_change: bool = False,
+    sync: SyncPort | None = None,
+    signal_source: SignalSource | None = None,
 ) -> int:
     """Run ONE live cycle for *config_path*; return its machine exit code.
 
@@ -72,6 +85,13 @@ def run_once(
     exceptions ``live_run`` translates — the caller retries (bot §5) or fails a
     cron line. ``allow_unsafe`` forces ``0`` for an unsafe cycle; it is the ONE
     knob that is flag-only and never a ``[live]`` setting.
+
+    This is the MANUAL entry over the shared core (:func:`run_live_cycle`):
+    it refuses (exit 1 via :class:`BotLiveRefusal`) while the scope's bot is
+    live unless ``force_with_bot``, registers/stamps the manual pid row when a
+    ``registry`` port is supplied, echoes the rendered report (or the
+    scope-continuity refusal) and returns the exit code. The bot builds the
+    same ``CycleRequest`` directly with ``manual=False``.
 
     *options* is the ALREADY MERGED option set
     (:func:`src.live.options.merge_live_options`) — this function never re-reads
@@ -83,22 +103,88 @@ def run_once(
     A live bot's row is never touched, and a cycle that raises stays unstamped
     (``stale``).
     """
-    cfg = load_strat_config(config_path)
-    raw = _read_json(config_path)
+    outcome = run_live_cycle(
+        CycleRequest(
+            config_path=config_path,
+            options=options,
+            allow_unsafe=allow_unsafe,
+            accept_intent_change=accept_intent_change,
+            sync=sync,
+            registry=registry,
+            force_with_bot=force_with_bot,
+            refuse_if_bot_live=True,
+            manual=True,
+            signal_source=signal_source,
+        )
+    )
+    if outcome.report is None:
+        click.echo(render_refusal(outcome))
+        return outcome.exit_code
+    click.echo(render_report(outcome.report, options.format, outcome.scope))
+    _log_info(f"cycle exit {outcome.exit_code}")
+    return outcome.exit_code
+
+
+def _run_cycle_core(req: CycleRequest) -> CycleOutcome:
+    """The shared cycle body behind :func:`src.live.cycle.run_live_cycle`.
+
+    Order is the safety contract: load → filename scope → intent guard
+    (refuse BEFORE any write/placement) → optional sync → manual-run
+    registration (bot-live refusal) → strategy row → one pipeline pass at
+    the ONE ``effective_max_age``. A dry run writes nothing, takes no lease
+    and places nothing — but a guard refusal is STILL reported exactly as a
+    non-dry refusal (same refusal fields, same exit 3): a preview that
+    hides a refusal would run clean in dry mode and refuse for real.
+    """
+    cfg = load_strat_config(req.config_path)
+    raw = _read_json(req.config_path)
+    options = req.options
     resolved = options.adapter
     dry_run = options.dry_run
-    # Audit key vs ownership key (plan §1.4): the config hash identifies the
-    # revision that wrote the scope; the scope keys the book, the cOID prefix and
-    # the lease. The scope is minted ONCE here from the ORIGINAL raw config, never
-    # the strategy-only temp projection (a random path must not change identity).
-    strategy_id = config_hash(raw)
-    scope = scope_of(ScopeParts(resolved, config_name_of(cfg), config_scope_hash(cfg)))
-    strategy = _strategy_config(config_path, raw)
+    # Audit key vs ownership key (plan §1.4): the intent hash identifies the
+    # strategy revision that wrote the scope (stored on the existing
+    # live_strategy row); the filename scope keys the book, the cOID prefix
+    # and the lease. Scope is a pure function of (adapter, config path) —
+    # config content never enters it, so edits cannot re-mint it. The hash
+    # is ``scope.config_hash(cfg)`` over the intent payload ONLY, so
+    # friction edits (fees/capital/name) never trip the guard while exposed.
+    # One-time effect: books written before this change store a whole-
+    # document hash, which differs from every intent hash — the first
+    # post-change cycle on an exposed book trips the guard once until
+    # ``--accept-intent-change`` advances the stored hash (flat books and
+    # first cycles are unaffected).
+    strategy_id = intent_config_hash(cfg)
     ledger = SqliteLedger()
+    scope = filename_scope(req.config_path, resolved)
+    existing_hash = ledger.audit_hash_of(scope)
+    changed = existing_hash is not None and existing_hash != strategy_id
+    exposed, removed = _exposure(ledger, scope, changed, cfg)
+    refusal = intent_guard(
+        existing_hash,
+        strategy_id,
+        exposed,
+        removed,
+        req.accept_intent_change,
+    )
+    if refusal is not None:  # dry previews the refusal too (same exit 3)
+        return CycleOutcome(UNSAFE_EXIT_CODE, None, scope, refusal)
+    if req.sync is not None and not dry_run:
+        try:
+            req.sync(cfg, today=date.today())
+        except Exception as exc:  # a failed sync never reaches the cycle
+            raise CycleSyncError(str(exc)) from exc
+    strategy = _strategy_config(req.config_path, raw)
     manual: _ManualRun | None = None
     if not dry_run:  # a dry run writes nothing (not even the strategy row)
+        if req.manual and req.registry is not None:
+            manual = _register_manual_run(
+                scope,
+                req.config_path,
+                req.registry,
+                refuse_if_live=req.refuse_if_bot_live,
+                force_with_bot=req.force_with_bot,
+            )
         ledger.ensure_strategy(strategy_id, scope, strategy.name, cfg.initial_capital)
-        manual = _register_manual_run(scope, config_path)
     backend, gateway = _build_backend(
         cfg, resolved, scope, ledger, dry_run, allow_oth=options.allow_oth
     )
@@ -113,17 +199,40 @@ def run_once(
         strategy=strategy,
         strategy_id=strategy_id,
         scope=scope,
-        max_age_days=options.max_age,
+        max_age_days=effective_max_age(cfg, options),
         dry_run=dry_run,
         gateway=gateway,
         cost=cost,
+        signal_source=req.signal_source,
+        pre_place=_pre_place_guard(req, scope, dry_run),
     )
-    code = _exit_code(report, allow_unsafe)
+    code = exit_code_of(report, req.allow_unsafe)
     if manual is not None:
         manual.record_exit(code)
-    click.echo(render_report(report, options.format, scope))
-    _log_info(f"cycle exit {code}")
-    return code
+    return CycleOutcome(code, report, scope)
+
+
+def _exposure(
+    ledger: SqliteLedger,
+    scope: str,
+    changed: bool,
+    cfg: LiveConfig,
+) -> tuple[bool, tuple[str, ...]]:
+    """(exposed, removed_symbols) from the fill fold — only when hash changed.
+
+    Unchanged audits short-circuit with NO ledger read: the common path
+    pays nothing for the guard, and test fakes need no fold stub.
+    """
+    if not changed:
+        return False, ()
+    book = book_from_executions(ledger.executions_of(scope))
+    open_symbols = tuple(
+        symbol
+        for symbol, lots in sorted(book.positions.items())
+        if any(lot.qty != 0 for lot in lots)
+    )
+    removed = tuple(s for s in open_symbols if s not in cfg.symbols)
+    return bool(open_symbols), removed
 
 
 @dataclass(frozen=True)
@@ -135,7 +244,7 @@ class _ManualRun:
     in the meantime is never overwritten by a late stamp.
     """
 
-    registry: BotRegistry
+    registry: RegistryPort
     scope: str
     pid: int
     started_at: pd.Timestamp
@@ -147,7 +256,53 @@ class _ManualRun:
         )
 
 
-def _register_manual_run(scope: str, config_path: str) -> _ManualRun | None:
+def _refuse_if_bot_live(registry: RegistryPort, scope: str) -> None:
+    """Raise :class:`BotLiveRefusal` when *scope*'s row currently reads live."""
+    record = registry.probe(scope)
+    if record is not None and record.state == "live":
+        raise BotLiveRefusal(
+            f"scope {scope} is live under a bot; "
+            "stop the bot or pass --force-with-bot"
+        )
+
+
+def _pre_place_guard(
+    req: CycleRequest, scope: str, dry_run: bool
+) -> Callable[[], None] | None:
+    """The in-lease bot-live re-probe, or ``None`` when it must not run.
+
+    The claim-side probe in :func:`_register_manual_run` runs BEFORE the
+    cycle lease is taken (the lease is the pipeline's, taken later), so a bot
+    can become live in between. This guard runs INSIDE that lease,
+    immediately after acquisition and before any read/resync that can mutate
+    adapter/store state, and refuses (exit 1, nothing placed or mutated) if
+    the bot appeared meanwhile. ``None`` for bot-owned cycles (the bot IS the
+    writer), dry runs (no lease, no placement) and ``force_with_bot``.
+    """
+    if (
+        dry_run
+        or not req.manual
+        or req.registry is None
+        or not req.refuse_if_bot_live
+        or req.force_with_bot
+    ):
+        return None
+    registry = req.registry
+
+    def _guard() -> None:
+        _refuse_if_bot_live(registry, scope)
+
+    return _guard
+
+
+def _register_manual_run(
+    scope: str,
+    config_path: str,
+    registry: RegistryPort,
+    *,
+    refuse_if_live: bool = False,
+    force_with_bot: bool = False,
+) -> _ManualRun | None:
     """Register a manual ``live run``'s scope; ``None`` when it must not.
 
     A one-shot run is tracked exactly like a bot-owned scope: the registry row is
@@ -158,7 +313,10 @@ def _register_manual_run(scope: str, config_path: str) -> _ManualRun | None:
     ``live``: its row is present and that row's lifetime lock is held, i.e. a
     resident bot owns it. Rewriting that row's pid/``started_at`` would break the
     bot's own ``record_exit_code`` identity check, so its ``bot ls`` exit codes
-    would silently stop being stamped.
+    would silently stop being stamped. With ``refuse_if_live`` (the manual
+    entry, Decision 4) a live row instead RAISES :class:`BotLiveRefusal` before
+    anything is written or placed — one writer per scope — unless
+    ``force_with_bot``.
 
     Also returns ``None`` when a ``bot start`` currently holds the spawning claim
     for this scope: a bot is being spawned for it, which is the outcome we want
@@ -173,11 +331,12 @@ def _register_manual_run(scope: str, config_path: str) -> _ManualRun | None:
     cycle that RAISES leaves the row unstamped, which reads as ``stale`` — the
     honest report of a run that never reached a verdict.
     """
-    registry = BotRegistry(resolve_live_db_path())
     try:
         with registry.claim(scope):
             record = registry.probe(scope)
             if record is not None and record.state == "live":
+                if refuse_if_live and not force_with_bot:
+                    _refuse_if_bot_live(registry, scope)
                 return None
             run = _ManualRun(registry, scope, os.getpid(), pd.Timestamp.now())
             registry.write_pid_record(
@@ -189,18 +348,8 @@ def _register_manual_run(scope: str, config_path: str) -> _ManualRun | None:
 
 
 def _exit_code(report: CycleReport, allow_unsafe: bool) -> int:
-    """The machine-readable exit code for one cycle (stdout is the contract).
-
-    The report already prints the error/unsafe outcomes, so the code is
-    out-of-band and never duplicates a message. ``--allow-unsafe`` forces 0 and
-    logs what it suppressed, derived from the report (never a fixed string).
-    """
-    if not report.is_unsafe():
-        return 0
-    if not allow_unsafe:
-        return _UNSAFE_EXIT_CODE
-    _stderr_log(f"allow-unsafe suppressed: {', '.join(unsafe_outcomes(report))}")
-    return 0
+    """Back-compat alias for :func:`src.live.cycle.exit_code_of`."""
+    return exit_code_of(report, allow_unsafe)
 
 
 def _build_backend(
@@ -247,6 +396,8 @@ def _execute(
     dry_run: bool,
     gateway: IbkrGateway | None,
     cost: CostProvenance,
+    signal_source: SignalSource | None = None,
+    pre_place: Callable[[], None] | None = None,
 ) -> CycleReport:
     """Run one cycle over a strategy-only projection of the config, with costs.
 
@@ -267,6 +418,8 @@ def _execute(
                     max_age_days=max_age_days,
                     dry_run=dry_run,
                     gateway=gateway,
+                    signal_source=signal_source,
+                    pre_place=pre_place,
                 )
             ),
             cost=cost,
@@ -284,6 +437,8 @@ async def _run_cycle(
     max_age_days: int,
     dry_run: bool,
     gateway: IbkrGateway | None,
+    signal_source: SignalSource | None = None,
+    pre_place: Callable[[], None] | None = None,
 ) -> CycleReport:
     """Run the cycle, closing the gateway client when it is done.
 
@@ -301,6 +456,8 @@ async def _run_cycle(
             config_path=config_path,
             max_age_days=max_age_days,
             dry_run=dry_run,
+            signal_source=signal_source or live_signals,
+            pre_place=pre_place,
         )
     finally:
         # The client is shared with the portfolio source and outlives the read;

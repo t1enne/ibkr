@@ -20,11 +20,14 @@ by default — so it stays a per-invocation flag and never a file setting.
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
 from typing import Literal, cast, get_args
 
 from src.config import LiveConfig
 from src.live.scope import AdapterName
+from src.live.types import LiveConfig as StrategyLiveConfig
 
 #: Every adapter name a scope may name — DERIVED from the ONE typing definition
 #: (``src.live.scope.AdapterName``), never a second literal list that can drift.
@@ -34,7 +37,9 @@ _ADAPTER_NAMES: tuple[str, ...] = get_args(AdapterName)
 FormatName = Literal["text", "json"]
 _FORMAT_NAMES: tuple[str, ...] = get_args(FormatName)
 
-#: Days before the newest data bar counts as stale, when nothing configures it.
+#: Legacy flat default, kept only as ``pipeline.run_cycle``'s direct-call
+#: fallback. Cycles through ``run_live_cycle`` never see it: unset resolves
+#: bar-derived via :func:`effective_max_age`.
 DEFAULT_MAX_AGE_DAYS = 5
 
 
@@ -54,13 +59,19 @@ class LiveOptions:
 
     ``adapter`` names the backend the cycle reads and trades through;
     ``allow_oth`` lets the IBKR broker auto-confirm orders outside NYSE hours;
-    ``max_age`` is the staleness gate in days; ``dry_run`` reconciles and reports
-    without placing; ``format`` selects the report encoding.
+    ``max_age`` is the staleness gate in days (``None`` → bar-derived, see
+    :func:`effective_max_age`); ``dry_run`` reconciles and reports without
+    placing; ``format`` selects the report encoding.
     """
 
     adapter: AdapterName = "ibkr"
     allow_oth: bool = False
-    max_age: int = DEFAULT_MAX_AGE_DAYS
+    # ``None`` = unset at every layer: :func:`effective_max_age` derives the
+    # bar-based default. An int here is an explicit flag/file override and
+    # always wins over the derivation. (Was a baked ``5``; that default made
+    # "unset" indistinguishable from "explicit 5" and forced bot's
+    # ``replace(max_age=...)`` hack.)
+    max_age: int | None = None
     dry_run: bool = False
     format: FormatName = "text"
 
@@ -86,10 +97,56 @@ def merge_live_options(
     return LiveOptions(
         adapter=_validate_adapter(_pick(adapter, cfg.adapter, default.adapter)),
         allow_oth=_pick(allow_oth, cfg.allow_oth, default.allow_oth),
-        max_age=_pick(max_age, cfg.max_age, default.max_age),
+        max_age=_pick_opt(max_age, cfg.max_age, default.max_age),
         dry_run=_pick(dry_run, cfg.dry_run, default.dry_run),
         format=_validate_format(_pick(fmt, cfg.format, default.format)),
     )
+
+
+def _pick_opt(
+    flag: int | None, configured: int | None, default: int | None
+) -> int | None:
+    """First non-``None`` of flag/configured/default, preserving "unset"."""
+    if flag is not None:
+        return flag
+    if configured is not None:
+        return configured
+    return default
+
+
+## The ONE staleness rule (both entry points)
+
+_BAR_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-z]+)\s*$")
+_UNIT_DAYS = {"m": 60.0 / 86_400, "h": 3_600.0 / 86_400, "d": 1.0, "w": 7.0}
+
+
+def effective_max_age(cfg: StrategyLiveConfig, options: LiveOptions) -> int:
+    """The staleness gate in days for one cycle — the single rule both CLIs use.
+
+    An explicit ``options.max_age`` (CLI flag or ``[live]`` file, already
+    merged) always wins. Unset derives from the strategy's first bar:
+    ``max(1, ceil(2 × bars[0] in days))`` — one day for any sub-daily bar, two
+    for daily. This replaces live's old flat 5-day default AND bot's
+    per-tick ``replace(max_age=...)`` injection, which together made the same
+    JSON screen differently per entry point. A bar with no calendar unit is a
+    config error, never a silent guess.
+    """
+    if options.max_age is not None:
+        return options.max_age
+    if not cfg.bars:
+        raise ValueError("cannot derive max_age: config has no bars")
+    return max(1, math.ceil(2 * _bar_days(cfg.bars[0])))
+
+
+def _bar_days(bar: str) -> float:
+    """One bar's span in days; unknown/upper-case units raise (fail loud)."""
+    match = _BAR_RE.match(bar)
+    if match is None or match.group(2) not in _UNIT_DAYS:
+        raise ValueError(f"cannot derive max_age from bar {bar!r}")
+    days = float(match.group(1)) * _UNIT_DAYS[match.group(2)]
+    if days <= 0:
+        raise ValueError(f"bar {bar!r} spans no time; a cadence must be positive")
+    return days
 
 
 def _pick[T](flag: T | None, configured: T | None, default: T) -> T:
@@ -122,6 +179,7 @@ __all__ = [
     "FormatName",
     "LiveOptions",
     "adapter_names",
+    "effective_max_age",
     "format_names",
     "merge_live_options",
 ]

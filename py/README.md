@@ -466,15 +466,17 @@ uv run ibkr gw stop       # tear the compose stack down
 # The gateway lifecycle is `ibkr gw`; a cycle only needs the session there.
 # Top up candles separately with the existing orchestrator when you need them.
 
-# Clear one wedged intent key so the next cycle may re-mint it.
-uv run ibkr live abandon --scope <scope> --symbol AAPL --action long --yes
+# Close lots manually through the normal cycle (synthetic close signals).
+uv run ibkr live flatten strats/pass/<cfg>.json --scope <scope>
+uv run ibkr live close strats/pass/<cfg>.json --scope <scope> --symbol AAPL
+# Cancel one resting order by ref (broker-only; foreign refs refused).
+uv run ibkr live cancel strats/pass/<cfg>.json --scope <scope> --order-ref <ref>
 ```
 
 `--adapter sim` settles a paper book locally from a JSON fixture; `--adapter ibkr`
-places real orders (and is the default). Precedence is `--adapter` > the config's
-`adapter` key > the legacy `broker` key > `[live] adapter` in `config.toml` —
-that file is the one place the default lives, so change it there rather than at a
-call site.
+places real orders (and is the default). Precedence is `--adapter` > `[live] adapter`
+in `config.toml` — that file is the one place the default lives, so change it there
+rather than at a call site. (There is no `adapter` key in the strategy JSON.)
 
 The gateway lifecycle lives in `ibkr gw`: `gw start` (the default subcommand)
 brings the compose stack up detached, logs the session in via Playwright when
@@ -499,14 +501,15 @@ chased; the shortfall is reported on the order instead.
 
 ### Order identity
 
-Every order carries a client order id of the form `scope_tag-token-attempt`,
-derived only from `(scope, symbol, action, position_id)` plus a re-send counter —
-**never** from the clock or the decision bar. A re-run over the same decision
-therefore re-uses the same id, while a legitimate re-send after a partial fill
-gets a fresh one. The durable `live_order_intent` table records what was sent,
-and a cycle that cannot prove what happened to an order reports it as unknown
-rather than guessing. Adoption looks for our own `order_ref` on the gateway's
-working-orders read, so an order placed by any other client can never be adopted.
+Every order carries a client order id of the form `scope_tag-token`, derived
+only from `(scope, symbol, action, position_id)` — **never** from the clock or
+the decision bar — so a re-run over the same decision re-uses the same id and a
+duplicate submission is absorbed by the broker's cOID dedupe. OPEN order state
+lives at the broker, not in a local table: a cycle decides what exists from the
+gateway's working-orders and executions reads, and reports an order it cannot
+prove as unknown (`unresolved`) rather than guessing. Adoption looks for our own
+`order_ref` on the gateway's working-orders read, so an order placed by any other
+client can never be adopted.
 
 ### Guards on the order edge
 
@@ -525,7 +528,10 @@ working-orders read, so an order placed by any other client can never be adopted
 ### State and locking
 
 One sqlite file (`../data/live.db`, overridable via `IBKR_LIVE_DB_PATH`)
-holds `live_strategy`, `live_execution` and `live_order_intent`. There is no
+holds `live_strategy` and `live_execution`. A scope is
+`<adapter>_<filename_stem>` — derived purely from the adapter and the config
+path, so config edits never re-mint it; the config hash is an audit column on
+`live_strategy`. There is no
 separate position/cash table: the book is DERIVED from `live_execution` (cash is
 the scope's `initial_capital` plus its `SUM(cash_delta)`). The live file is built
 by one clean baseline migration (`live_0001_baseline`) and carries no legacy shape

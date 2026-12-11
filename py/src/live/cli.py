@@ -8,32 +8,33 @@ reconciles and reports without placing anything. Everything the cycle reads
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TextIO, cast
 
 import click
 import pandas as pd
 import peewee
 
+from src.bot.liveness import bot_pid_path
+
+# CLI-edge composition: this module constructs the bot-registry impl and
+# passes it to the live core as a ``RegistryPort`` — the core itself
+# (``run_once``/``cycle``) no longer imports ``src.bot``.
+from src.bot.registry import BotRegistry
+from src.bot.sync import sync_cfg
+from src.bt.state import PortfolioState
+from src.bt.table import Col, Table, render
 from src.config import read_live_config
-from src.shared.style import COLOR, PLAIN, Styler
 from src.data.ibkr.client import IbkrClient, IbkrError
 from src.data.ibkr.gateway import IbkrGateway
-from src.live.pipeline import PortfolioFetchError
-from src.live.freshness import StaleDataError
-from src.live.lease import CycleInProgressError
-from src.bt.table import Col, Table, render
-from src.live.adopt import AdoptPlan, AdoptRow, ConidOwner, plan_adoption
-from src.live.ledger import (
-    AdoptConflictError,
-    LedgerReadError,
-    SqliteLedger,
-    config_hash,
-)
-from src.live.result import Err, Result
+from src.db.path import resolve_live_db_path
+from src.live.adapters.ibkr.adapter import IbkrAdapter
 from src.live.adapters.ibkr.mapping import (
     series_symbols,
 )
@@ -46,15 +47,19 @@ from src.live.adapters.ibkr.stable_positions import (
     WaitFn,
     read_stable_positions,
 )
-from src.db.path import resolve_live_db_path
-from src.bot.registry import BotRegistry
+from src.live.adapters.sim.store import SimBookStore, resolve_sim_book_path
+from src.live.adopt import AdoptPlan, AdoptRow, ConidOwner, plan_adoption
+from src.live.cycle import BotLiveRefusal, CycleSyncError
+from src.live.freshness import StaleDataError
+from src.live.identity import ref_is_ours
+from src.live.lease import CycleInProgressError
+from src.live.ledger import AdoptConflictError, LedgerReadError, SqliteLedger
 from src.live.options import (
     LiveOptions,
     adapter_names,
     format_names,
     merge_live_options,
 )
-from src.live.adapters.sim.store import SimBookStore, resolve_sim_book_path
 from src.live.pf import (
     BrokerSide,
     PfReport,
@@ -66,25 +71,28 @@ from src.live.pf import (
     render_pf,
     scope_holds_positions,
 )
-from src.live.scope import (
-    AdapterName,
-    ScopeParts,
-    config_name_of,
-    config_hash as config_scope_hash,
-    parse_scope,
-    scope_of,
-)
+from src.live.pipeline import PortfolioFetchError
+from src.live.pure import manual_close_signals
+from src.live.result import Err, Result
 
 # The cycle orchestration lives in ``src.live.run_once`` (plan §3): ``src/bot``
 # imports it directly, so this module is a CONSUMER, never the implementation.
 # Importing the names here keeps ONE definition for ``live run``/``live pf``
 # and their tests, rather than a second copy that would drift.
 from src.live.run_once import (
+    _build_backend,
     _read_json,
     load_strat_config,
     run_once,
 )
-from src.live.types import FeedError, LiveConfig
+from src.live.scope import (
+    AdapterName,
+    filename_scope,
+    parse_scope,
+)
+from src.live.scope import config_hash as intent_config_hash
+from src.live.types import FeedError, LiveConfig, LiveSignal
+from src.shared.style import COLOR, PLAIN, Styler
 
 #: Adapters ``--adapter`` accepts, DERIVED from the ONE typing definition
 #: (``scope.AdapterName``): a second literal list would let a name be accepted by
@@ -126,7 +134,7 @@ def live_group() -> None:
     "-a",
     type=int,
     default=None,
-    help="Staleness gate in days. Unset: `[live] max_age`, then 5.",
+    help="Staleness gate in days. Unset: `[live] max_age`, then bar-derived (see effective_max_age).",
 )
 @click.option(
     "--format",
@@ -162,6 +170,28 @@ def live_group() -> None:
         "(Mon-Fri 9:30-16:00 ET). Unset: `[live] allow_oth`, then refuse and warn."
     ),
 )
+@click.option(
+    "--force-with-bot",
+    is_flag=True,
+    help=(
+        "Run even while this scope's bot is live (two writers). Default: "
+        "refuse exit 1 while the bot is live; stop the bot instead."
+    ),
+)
+@click.option(
+    "--accept-intent-change",
+    is_flag=True,
+    help=(
+        "Continue this scope after a config edit while "
+        "exposed. Flag-only; without it the cycle refuses exit 3. While "
+        "flat, intent edits continue freely without this flag."
+    ),
+)
+@click.option(
+    "--sync",
+    is_flag=True,
+    help="Download the config's bars before the cycle (same sync bots run every tick).",
+)
 def live_run(
     config_path: str,
     dry_run: bool | None,
@@ -170,6 +200,9 @@ def live_run(
     adapter: str | None,
     allow_unsafe: bool,
     allow_oth: bool | None,
+    force_with_bot: bool,
+    accept_intent_change: bool,
+    sync: bool,
 ) -> None:
     """Run ONE live cycle (cron-friendly). --dry-run reconciles without placing.
 
@@ -192,6 +225,10 @@ def live_run(
             config_path,
             options=options,
             allow_unsafe=allow_unsafe,
+            registry=BotRegistry(resolve_live_db_path()),
+            force_with_bot=force_with_bot,
+            accept_intent_change=accept_intent_change,
+            sync=sync_cfg if sync else None,
         )
     except (
         ValueError,
@@ -199,6 +236,8 @@ def live_run(
         PortfolioFetchError,
         CycleInProgressError,
         LedgerReadError,
+        BotLiveRefusal,
+        CycleSyncError,
     ) as exc:
         # An unsized open (ValueError by default policy) and the typed cycle
         # failures are config/environment problems, not a traceback: they map to
@@ -321,6 +360,7 @@ def live_pf(
         )
     except (SessionNotReady, ValueError, LedgerReadError) as exc:
         raise click.ClickException(str(exc)) from exc
+    _warn_legacy_scopes(ledger)
     click.echo(render_pf(report, fmt, _styler(fmt, sys.stdout.isatty())))
 
 
@@ -369,7 +409,9 @@ def _config_report(
         adapter, None, read_live_config(), LiveOptions()
     ).adapter
     store = read_store(
-        ledger, _config_scope(cfg, resolved), initial_capital=cfg.initial_capital
+        ledger,
+        _config_scope(config_path, resolved),
+        initial_capital=cfg.initial_capital,
     )
     broker = _pf_broker(
         ledger,
@@ -386,16 +428,42 @@ def _config_report(
     )
 
 
-def _config_scope(cfg: LiveConfig, resolved_adapter: AdapterName) -> str:
-    """The scope a config addresses: ``<adapter>_<config_name>_<config_hash>``.
+def _legacy_scopes(ledger: SqliteLedger) -> tuple[str, ...]:
+    """Store scopes still in the legacy ``<adapter>_<name>_<8hex>`` shape.
 
-    The SAME mint ``live run`` uses, so ``pf``/``status`` read the scope a cycle
-    writes. *resolved_adapter* is the caller's merge result, so the CLI
-    ``--adapter`` flag selects the scope exactly as it does a run.
+    Detected purely by the existing :func:`parse_scope` legacy rule
+    (``instance`` non-empty); filename scopes never carry an instance, so
+    they are never listed. Warning only — no auto-migration, no dynamic
+    resolution, no runtime aliasing: the operator migrates explicitly.
     """
-    return scope_of(
-        ScopeParts(resolved_adapter, config_name_of(cfg), config_scope_hash(cfg))
+    return tuple(
+        scope
+        for scope in ledger.scopes_of_store()
+        if (parts := parse_scope(scope)) is not None and parts.instance
     )
+
+
+def _warn_legacy_scopes(ledger: SqliteLedger) -> None:
+    """Warn (stderr) about un-migrated legacy scopes in the store, if any."""
+    legacy = _legacy_scopes(ledger)
+    if legacy:
+        click.echo(
+            "warning: un-migrated legacy scope(s) in store: "
+            + ", ".join(legacy)
+            + " — migrate each with `live migrate-scope --from <scope> "
+            "--to <filename-scope>`",
+            err=True,
+        )
+
+
+def _config_scope(config_path: str, resolved_adapter: AdapterName) -> str:
+    """The scope a config addresses: ``filename_scope(config_path, adapter)``.
+
+    The SAME pure resolution ``live run`` uses, so ``pf``/``status`` read the
+    scope a cycle writes. *resolved_adapter* is the caller's merge result, so
+    the CLI ``--adapter`` flag selects the scope exactly as it does a run.
+    """
+    return filename_scope(config_path, resolved_adapter)
 
 
 def _pf_broker(
@@ -576,12 +644,21 @@ def _open_watch_session(
     cfg = load_strat_config(config_path)
     if adapter != "ibkr":
         return _WatchSession(
-            _store_frame(ledger, cfg, adapter, adapter, style, all_scopes, show_closed),
+            _store_frame(
+                ledger,
+                cfg,
+                adapter,
+                adapter,
+                style,
+                all_scopes,
+                show_closed,
+                config_path,
+            ),
             _noop,
         )
     return _ibkr_watch_session(
         ledger,
-        lambda: (_config_scope(cfg, adapter),),
+        lambda: (_config_scope(config_path, adapter),),
         cfg.initial_capital,
         style,
         show_closed=show_closed,
@@ -674,6 +751,7 @@ def _store_frame(
     style: Styler = PLAIN,
     all_scopes: bool = False,
     show_closed: bool = False,
+    config_path: str | None = None,
 ) -> Callable[[], str]:
     """A store (+ sim broker) frame builder for the scopes a watch covers.
 
@@ -684,7 +762,7 @@ def _store_frame(
 
     def frame() -> str:
         stores, broker = _store_and_broker(
-            ledger, cfg, adapter, resolved_adapter, all_scopes
+            ledger, cfg, adapter, resolved_adapter, all_scopes, config_path
         )
         return render_pf(
             PfReport(
@@ -706,6 +784,7 @@ def _store_and_broker(
     adapter: str | None,
     resolved_adapter: AdapterName,
     all_scopes: bool = False,
+    config_path: str | None = None,
 ) -> tuple[tuple[StoreSide, ...], BrokerSide | None]:
     """Re-read the store side and (for ``sim``) the store's account book, per tick.
 
@@ -719,7 +798,8 @@ def _store_and_broker(
         if not all_scopes:
             stores = tuple(store for store in stores if scope_holds_positions(store))
     else:
-        scope = _config_scope(cfg, resolved_adapter)
+        assert config_path is not None  # a cfg frame always carries its path
+        scope = _config_scope(config_path, resolved_adapter)
         stores = (read_store(ledger, scope, initial_capital=cfg.initial_capital),)
     if adapter != "sim":
         return stores, None
@@ -868,13 +948,289 @@ def _rm_refusal(
         return f"(bot is LIVE, pid {record.pid}) — `ibkr bot stop` it first"
     if not force_flat and scope_holds_positions(read_store(ledger, scope)):
         return (
-            "(book holds OPEN lots) — flatten it with a cycle first, or pass "
-            "--force-flat to forget the position (the broker lot stays)"
+            "(book holds OPEN lots) — flatten it first (`ibkr live flatten "
+            "<config> --scope <scope>`), or pass --force-flat to forget the "
+            "position (the broker lot stays)"
         )
     return None
 
 
 live_group.add_command(live_rm)
+
+
+def _manual_close(
+    config_path: str, scope: str, symbol: str | None, dry_run: bool
+) -> None:
+    """Run one cycle whose signals are synthetic closes for *scope*'s lots.
+
+    The identical pipeline tail as a strategy cycle (lease, divergence,
+    protection attest, cohort, persist) — only the signal source differs, so
+    a manual close can never diverge from a strategy-signalled one. The
+    config must resolve (filename scope) to exactly *scope*; anything else is
+    refused before a cycle starts. ``accept_intent_change`` is set: closing
+    is the safe direction even after an intent edit. One exception stays
+    unconditional: a symbol REMOVED from the config while its lots are open
+    still refuses (exit 3) even here — reconcile can never close a symbol
+    the config no longer sizes, so flatten cannot rescue it; re-add the
+    symbol, flatten, then remove it.
+    """
+    parts = parse_scope(scope)
+    if parts is None:
+        raise click.ClickException(f"unparseable scope: {scope!r}")
+    ledger = SqliteLedger()
+    resolved_scope = filename_scope(config_path, parts.adapter)
+    if resolved_scope != scope:
+        raise click.ClickException(
+            f"config resolves to {resolved_scope!r}, not {scope!r}; "
+            "pass the config that owns this scope"
+        )
+
+    def source(
+        config_path: str,
+        max_age_days: int | None = None,
+        *,
+        book: PortfolioState | None = None,
+    ) -> tuple[LiveSignal, ...]:
+        if book is None:
+            return ()
+        return manual_close_signals(book, ledger.owned_ids(scope), symbol=symbol)
+
+    try:
+        code = run_once(
+            config_path,
+            options=LiveOptions(adapter=parts.adapter, dry_run=dry_run),
+            registry=BotRegistry(resolve_live_db_path()),
+            accept_intent_change=True,
+            signal_source=source,
+        )
+    except (
+        ValueError,
+        StaleDataError,
+        PortfolioFetchError,
+        CycleInProgressError,
+        LedgerReadError,
+        BotLiveRefusal,
+        CycleSyncError,
+    ) as exc:
+        raise click.ClickException(str(exc)) from exc
+    if code:
+        raise click.exceptions.Exit(code)
+
+
+@click.command("close")
+@click.argument("config_path", type=click.Path(exists=True, dir_okay=False))
+@click.option("--scope", required=True, help="The scope whose lots to close.")
+@click.option("--symbol", required=True, help="Symbol whose owned lots to close.")
+@click.option("--dry-run", is_flag=True, help="Reconcile + report; place nothing.")
+def live_close(config_path: str, scope: str, symbol: str, dry_run: bool) -> None:
+    """Close every lot *scope* owns in *symbol*, through the normal cycle."""
+    _manual_close(config_path, scope, symbol, dry_run)
+
+
+@click.command("flatten")
+@click.argument("config_path", type=click.Path(exists=True, dir_okay=False))
+@click.option("--scope", required=True, help="The scope to flatten.")
+@click.option("--dry-run", is_flag=True, help="Reconcile + report; place nothing.")
+def live_flatten(config_path: str, scope: str, dry_run: bool) -> None:
+    """Close every lot *scope* owns, all symbols, through the normal cycle."""
+    _manual_close(config_path, scope, None, dry_run)
+
+
+live_group.add_command(live_close)
+live_group.add_command(live_flatten)
+
+
+@click.command("cancel")
+@click.argument("config_path", type=click.Path(exists=True, dir_okay=False))
+@click.option("--scope", required=True, help="Owning scope; the ref must be its own.")
+@click.option("--order-ref", required=True, help="Bar-free cOID ref to cancel.")
+@click.option("--dry-run", is_flag=True, help="Print the resolved broker order id.")
+def live_cancel(config_path: str, scope: str, order_ref: str, dry_run: bool) -> None:
+    """Cancel one working order by ref, under the scope's cycle lease.
+
+    Foreign refs are refused by exact ``scope_tag`` prefix — never by
+    symbol/side. The ref resolves to a broker order id through the broker's
+    working-orders read (the OPEN-state authority); nothing is recorded
+    locally, so the next cycle's report reflects the broker truth. Dry-run
+    prints the resolved id and cancels nothing. Sim scopes refuse: sim
+    orders do not rest between cycles.
+    """
+    parts = parse_scope(scope)
+    if parts is None:
+        raise click.ClickException(f"unparseable scope: {scope!r}")
+    if not ref_is_ours(scope, order_ref):
+        raise click.ClickException(f"order ref {order_ref!r} is not {scope!r}'s")
+    if parts.adapter != "ibkr":
+        raise click.ClickException("cancel is broker-only; sim orders do not rest")
+    cfg = load_strat_config(config_path)
+    ledger = SqliteLedger()
+    adapter, gateway = _build_backend(cfg, "ibkr", scope, ledger, True)
+    try:
+        assert isinstance(adapter, IbkrAdapter)  # build guarantees ibkr here
+        broker = adapter.broker
+        if dry_run:
+            found = asyncio.run(broker.find_working(order_ref))
+            if isinstance(found, Err):
+                raise click.ClickException(str(found.error.message))
+            click.echo(
+                f"{order_ref}: broker order id "
+                f"{found.value.order_id if found.value else '(not working)'}"
+            )
+            return
+        with ledger.cycle_lease(scope):
+            found = asyncio.run(broker.find_working(order_ref))
+            if isinstance(found, Err) or found.value is None:
+                msg = (
+                    "not working" if not isinstance(found, Err) else found.error.message
+                )
+                raise click.ClickException(f"{order_ref}: {msg}")
+            cancelled = asyncio.run(adapter.cancel_order(found.value.order_id))
+            if isinstance(cancelled, Err):
+                raise click.ClickException(str(cancelled.error.message))
+        click.echo(f"{order_ref}: cancelled (broker order {found.value.order_id})")
+    finally:
+        if gateway is not None:
+            asyncio.run(gateway.aclose())
+
+
+live_group.add_command(live_cancel)
+
+
+@click.command("migrate-scope")
+@click.option("--from", "source", required=True, help="Orphaned source scope.")
+@click.option("--to", "target", required=True, help="Canonical destination scope.")
+@click.option(
+    "--yes", "confirmed", is_flag=True, help="Execute; default prints the plan."
+)
+def live_migrate_scope(source: str, target: str, confirmed: bool) -> None:
+    """Move a legacy hash scope's fold onto its filename scope (one-off).
+
+    The ONLY migration path for pre-filename-scope books — never automatic.
+    Copies fills + the strategy row (cash seed travels), renames the bot pid
+    row and the sim book entry, then deletes the source rows in the same
+    transaction after count verification. Refuses when the destination
+    already holds fills or a bot is live on either scope. The plan mode
+    (no ``--yes``) takes NO lease and writes nothing; execution holds BOTH
+    scopes' cycle leases (fixed sorted order) around probe + move + renames.
+    A rename failure after the ledger move surfaces loudly (nonzero exit)
+    and states plainly that the ledger move already committed. Rollback:
+    invoke in reverse while flat — rows move, never drop.
+    """
+    if source == target:
+        raise click.ClickException("--from and --to must differ")
+    src_parts, dst_parts = parse_scope(source), parse_scope(target)
+    if src_parts is None or dst_parts is None:
+        raise click.ClickException(
+            "both scopes must parse (<adapter>_<stem> or legacy <adapter>_<name>_<hash>)"
+        )
+    ledger = SqliteLedger()
+    registry = BotRegistry(resolve_live_db_path())
+    for scope in (source, target):
+        _refuse_live_bot_row(registry, scope)
+    fills = ledger.executions_count_of(source)
+    click.echo(f"plan: move {source} -> {target}: {fills} fills + strategy row")
+    click.echo("rename bot pid row + sim book entry")
+    if not confirmed:  # plan mode: no lease, no writes (probe above is read-only)
+        click.echo("(dry run — pass --yes to execute)")
+        return
+    moved = _execute_migrate_scope(ledger, registry, source, target)
+    click.echo(f"moved {moved} fills {source} -> {target}")
+
+
+def _refuse_live_bot_row(registry: BotRegistry, scope: str) -> None:
+    """Refuse when *scope*'s bot row reads live (migrate-scope guard)."""
+    record = registry.probe(scope)
+    if record is not None and record.state == "live":
+        raise click.ClickException(
+            f"{scope}: bot is LIVE (pid {record.pid}); stop it first"
+        )
+
+
+def _execute_migrate_scope(
+    ledger: SqliteLedger, registry: BotRegistry, source: str, target: str
+) -> int:
+    """Execute a confirmed migrate-scope; return fills moved.
+
+    Holds BOTH scopes' cycle leases (acquired in fixed sorted order, so two
+    opposite migrations cannot deadlock) around the live-bot probe, the
+    ledger move and both file renames — a cycle on either scope cannot race
+    the move. Rename failures raise ``ClickException`` (nonzero exit) naming
+    the failed rename and stating the ledger move already committed; no
+    rename error is ever swallowed. A missing pid row / sim entry is not a
+    failure (nothing to rename), but a present-but-unreadable one is.
+    """
+    try:
+        with ExitStack() as stack:
+            for scope in sorted({source, target}):
+                stack.enter_context(ledger.cycle_lease(scope))
+            for scope in (source, target):
+                _refuse_live_bot_row(registry, scope)
+            try:
+                moved, _ = ledger.move_scope(source, target)
+            except ValueError as exc:
+                raise click.ClickException(str(exc)) from exc
+            try:
+                _rename_bot_row(source, target)
+                _rename_sim_entry(source, target)
+            except Exception as exc:
+                raise click.ClickException(
+                    f"{exc}; ledger move {source} -> {target} already "
+                    f"committed ({moved} fills) — fix the rename manually"
+                ) from exc
+    except CycleInProgressError as exc:
+        raise click.ClickException(str(exc)) from exc
+    return moved
+
+
+def _rename_bot_row(source: str, target: str) -> None:
+    """Rewrite the source pid row under the target scope.
+
+    No pid row is not an error (nothing to rename). A row that exists but
+    cannot be read, parsed, written or unlinked raises ``RuntimeError``
+    naming the failed rename — never swallowed.
+    """
+    db = resolve_live_db_path()
+    src = Path(bot_pid_path(db, source))
+    if not src.exists():
+        return
+    try:
+        row = json.loads(src.read_text())
+        row["scope"] = target
+        Path(bot_pid_path(db, target)).write_text(json.dumps(row))
+        src.unlink(missing_ok=True)
+    except (OSError, ValueError, TypeError) as exc:
+        raise RuntimeError(
+            f"rename bot pid row {source} -> {target} failed: {exc}"
+        ) from exc
+
+
+def _rename_sim_entry(source: str, target: str) -> None:
+    """Move the source scope's entry in the shared sim book JSON.
+
+    No file / no entry is not an error (nothing to rename). A present but
+    unreadable or unwritable book raises ``RuntimeError`` naming the failed
+    rename — never swallowed.
+    """
+    store = SimBookStore(resolve_sim_book_path())
+    path = store.path
+    if not path.exists():
+        return
+    try:
+        raw = json.loads(path.read_text())
+        scopes = raw.get("scopes")
+        if not isinstance(scopes, dict) or source not in scopes:
+            return
+        store.write(target, store.read(source))
+        scopes = json.loads(path.read_text()).get("scopes", {})
+        scopes.pop(source, None)
+        path.write_text(json.dumps({"scopes": scopes}))
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        raise RuntimeError(
+            f"rename sim book entry {source} -> {target} failed: {exc}"
+        ) from exc
+
+
+live_group.add_command(live_migrate_scope)
 
 
 @click.command("adopt")
@@ -964,7 +1320,7 @@ def _adopt(config_path: str, adapter: str | None, confirmed: bool) -> None:
     # The RAW config is the audit hash's input, exactly as `run_once` mints it, so
     # the seeded row carries the same `strategy_id` the next cycle will write.
     raw = _read_json(config_path)
-    scope = _config_scope(cfg, resolved)
+    scope = _config_scope(config_path, resolved)
     ledger = SqliteLedger()
     # The lease spans the probe AND the write. `_refuse_live_bot` alone is a
     # PROBE, not a lock: a MANUAL live run (non-dry) holds this lease while its
@@ -1026,8 +1382,10 @@ def _adopt_locked(
     # adopted fills are added to a 0.00 base that `ensure_strategy` then makes
     # permanent (it seeds on the FIRST write and never resets). An EXISTING row
     # keeps its original seed untouched: that method never re-seeds.
+    # Seed with the INTENT hash (the audit identity cycles diff against):
+    # a whole-document hash would trip the exposed-intent guard spuriously.
     ledger.ensure_strategy(
-        config_hash(raw), scope, cfg.config_name, cfg.initial_capital
+        intent_config_hash(cfg), scope, cfg.config_name, cfg.initial_capital
     )
     written = ledger.adopt_executions(scope, plan.rows)
     store = read_store(ledger, scope)

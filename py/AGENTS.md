@@ -25,11 +25,20 @@ Full text in `SKILL.md` § Workflow. In order:
 
 1. **Minimum parameters.** Use as few params as possible. Before adding one, ask
    whether the signal generation can be rewritten so the param is unnecessary.
-   Every param is a fitted degree of freedom.
+   Every param is a fitted degree of freedom. Doctrine (full text SKILL.md
+   Stage 0): declare Mean Reversion / Trend / Arbitrage; VIX is the only
+   leading indicator (price-derived indicators only confirm/time/exit);
+   prefer dynamic score→size (damp/amplify size via bands/distances/
+   fundamentals/macros) over binary filters + fixed size.
 2. **Develop on 1 symbol, ≤1 year.** Keep the trading window to max 1 year and a
-   single symbol. Then spawn a specialized subagent to **review every trade, one
-   by one**, against the stated entry/exit rules. Report trades + verdict; do not
-   proceed until the **user approves the entries and exits**.
+   single symbol. Then spawn a specialized subagent to **trade-review the run**:
+   mechanical correctness is a one-line gate (rules faithful? lookahead? entries/
+   exits as stated?); the body stress-tests the idea — hold vs the episode the
+   entry presupposes (flag too-short/too-tight/whipsawed-out trades), MFE/MAE
+   capture vs giveback, DD concentration, regime fragility, trigger noise — and
+   ends with ranked improvement proposals (max ~5, minimal-param first). Report
+   gate + findings + proposals; do not proceed until the **user approves the
+   entries and exits**.
 3. **Expand exponentially after approval.** Grow one axis at a time — symbols
    1 → 2 → 4 → 8 → …, window 1y → 2y → 4y → full. Re-run `bt run` after each
    doubling step and use `bt split --folds` to separate IS from OOS. The step
@@ -261,7 +270,10 @@ resident unattended bots per config (operator contract in
 ```bash
 uv run ibkr live run strats/pass/<cfg>.json --adapter sim --dry-run  # places/writes nothing
 uv run ibkr live run strats/pass/<cfg>.json --adapter ibkr
-uv run ibkr live abandon --scope <scope> --symbol AAPL --action long --yes
+uv run ibkr live flatten strats/pass/<cfg>.json --scope <scope>  # manual close of every owned lot, through the normal cycle (--dry-run previews)
+uv run ibkr live close strats/pass/<cfg>.json --scope <scope> --symbol AAPL  # one symbol only
+uv run ibkr live cancel strats/pass/<cfg>.json --scope <scope> --order-ref <ref>  # broker-only; refuses foreign refs
+uv run ibkr live rm <scope>  # retire a scope's durable record (never closes broker lots)
 uv run ibkr live adopt strats/pass/<cfg>.json  # dry run: repair the scope's fill fold from the broker's CURRENT positions (--yes writes; refuses a live bot)
 ```
 
@@ -269,7 +281,7 @@ uv run ibkr live adopt strats/pass/<cfg>.json  # dry run: repair the scope's fil
   keeps the session fresh (`/tickle` + daily bounce) and decides `paper` vs
   `live`. A cycle only uses the gateway client to read/place — it never probes
   readiness, resolves the account or mentions a session mode.
-- **Adapter resolution:** CLI `--adapter` (unset by default) > config `adapter` >
+- **Adapter resolution:** CLI `--adapter` (unset by default) >
   `[live] adapter` in `py/config.toml` (read by
   `src/config.py`, overridable with `IBKR_CONFIG_PATH`; a typo raises, never a
   silent fallback). That file is the ONE place a default adapter literal lives.
@@ -277,13 +289,18 @@ uv run ibkr live adopt strats/pass/<cfg>.json  # dry run: repair the scope's fil
   the fetched book travels in as a parameter and the settled results come back
   out; the durable book lives in sqlite (`live_execution` + `live_strategy`),
   never on the adapter.
-- **Scope grammar:** `scope = <adapter>_<config_name>_<config_hash>`, where
-  `<config_hash>` is a short digest of the **strategy-intent fields only**
-  (strategy type, symbols, params, bars, warm-up, sizing — `src/live/scope.py`).
-  Friction/capital/broker/bookkeeping edits do NOT re-mint it. **Operator risk:**
-  a strategy-intent edit while exposed re-mints the scope, and the OLD scope's
-  book is no longer reconciled by the new one → the new scope can enter the same
-  position again, doubling exposure. Edit strategy intent while FLAT.
+- **Scope grammar:** `scope = <adapter>_<filename_stem>` — a pure function
+  of (adapter, config path) (`filename_scope`, `src/live/scope.py`). Config
+  content NEVER enters the scope, so no edit can re-mint it; adapters never
+  share a scope (the adapter prefix). ASSUMPTION: two configs with the same
+  stem in different directories address the SAME scope — an operator error,
+  deliberately not disambiguated. The config **audit hash** lives on the
+  existing `live_strategy.strategy_id` row only. **Guardrail:** while the
+  book is EXPOSED, a changed audit hash refuses exit 3 until
+  `--accept-intent-change`; symbols removed while holding lots refuse
+  unconditionally. While flat, edits proceed and advance the audit hash.
+  Legacy `<adapter>_<name>_<hash>` books move only via the explicit one-off
+  `live migrate-scope --from <old> --to <filename-scope>`.
 - **One executions table, one strategy row:** `live_execution` is the append-only
   fold of our own fills, keyed `(scope, execution_id)`, and is the ONLY durable
   position record — the book is DERIVED from it (`book_rows_from_executions`).
@@ -301,9 +318,11 @@ uv run ibkr live adopt strats/pass/<cfg>.json  # dry run: repair the scope's fil
   scheduled run.
 - `--dry-run` must place nothing, write nothing and take no lease. Tests assert
   zero DDL on a dry run; keep them passing.
-- `ibkr live abandon` clears OUR durable record only. It does not cancel anything
-  at the broker, so verify broker-side before passing `--yes`, or the next cycle
-  places a duplicate.
+- `ibkr live rm` clears OUR durable record only. It does not cancel or close
+  anything at the broker, so verify broker-side before passing `--yes`, or the
+  next cycle places a duplicate. To actually close lots use `live flatten` /
+  `live close` (same cycle core, synthetic close signals); to cancel a resting
+  order use `live cancel` (exact scope prefix only).
 
 ### Invariants — do not weaken these
 
@@ -317,10 +336,13 @@ uv run ibkr live adopt strats/pass/<cfg>.json  # dry run: repair the scope's fil
    working-orders read proves nothing: that endpoint lists working orders **and**
    orders filled/cancelled in the current session. Unknown is reported as
    `unresolved`, never as `rejected`.
-4. **`live_order_intent` is the only owner of OPEN state.** Never re-mint an
-   order whose predecessor is still OPEN or still working; never downgrade a
-   `WORKING` record to `UNRESOLVED` (it carries the provenance a later cycle
-   needs).
+4. **The broker is the only owner of OPEN state.** There is no
+   `live_order_intent` table (dropped by `live_0002`): whether an order exists
+   is decided from the broker's working-orders + executions reads alone.
+   Never re-mint an order whose predecessor may still be working — a re-send
+   is absorbed by IBKR cOID dedupe on the bar-free `scope_tag-token` ref
+   only after those reads prove absence; ambiguity reports `unresolved`,
+   never "not placed" (see invariant 3).
 5. **Adoption matches our own `order_ref` by exact `scope_tag` prefix.** Never
    symbol+side — the account is shared with other scopes and with a human.
 
@@ -423,8 +445,8 @@ The live book has its **OWN sqlite file**, `../data/live.db` (overridable via
 `src/db/path.py::resolve_live_db_path`. It is split from the candle file because
 the book is durable state no download can rebuild (todo D18). Tables:
 `live_strategy` (one merged row per scope: ownership, audit hash, cash seed),
-`live_execution` (the append-only fill fold, the ONLY position record) and
-`live_order_intent` (the owner of OPEN order state). The cycle lease is an OS
+`live_execution` (the append-only fill fold, the ONLY position record).
+OPEN order state lives at the broker, not in a table (invariant 4). The cycle lease is an OS
 advisory lock on `<db>.<scope_tag>.cycle.lock` — sound on a single host with a
 local filesystem only.
 
@@ -656,7 +678,7 @@ src/live/
 ├── divergence.py       # our fill-derived book vs the account book
 ├── pf.py               # portfolio views / reconciliation inputs
 ├── result.py           # cycle result + reported outcomes
-├── cli.py              # `ibkr live run` / `abandon`, report rendering, exit codes
+├── cli.py              # `ibkr live run` / `close` / `flatten` / `cancel` / `rm`, rendering, exit codes
 └── adapters/ibkr/      # the real edge: broker, orders, trades, mapping, authz
 ```
 

@@ -17,7 +17,7 @@ import pytest
 
 from src.data.db import get_connection
 from src.exec.refs import scope_tag
-from src.live.cli import _config_report, load_strat_config
+from src.live.cli import _config_report, _legacy_scopes, load_strat_config
 from src.live.ledger import ExecutionRecord, SqliteLedger
 from src.live.pf import (
     BrokerLot,
@@ -327,13 +327,15 @@ def test_pf_adapter_flag_selects_the_scope(
 
     monkeypatch.setattr("src.live.cli.read_store", fake_read)
     monkeypatch.setattr("src.live.cli._pf_broker", lambda *a, **k: None)
-    ledger = cast("SqliteLedger", object())
+    from src.live.tests.ledgers import live_ledger
+
+    ledger = live_ledger(tmp_path / "live.db")
 
     _config_report(ledger, str(path), None)  # no flag: the config's own scope
     _config_report(ledger, str(path), "sim")  # flag: the sim scope
 
-    assert seen[0].startswith("ibkr_pf_test_")
-    assert seen[1].startswith("sim_pf_test_")
+    assert seen[0] == "ibkr_cfg"  # filename scope: stem of cfg.json
+    assert seen[1] == "sim_cfg"
 
 
 # --- (e) ibkr broker read: ownership by our own ref prefix (INV-5) ------------
@@ -411,3 +413,14 @@ class _StubClient:
 
 
 # --- (f) sim broker side reads the store's own account rows -------------------
+
+
+def test_legacy_scopes_lists_only_legacy_shape(tmp_path: Path) -> None:
+    """Cats 5/6: legacy ``<adapter>_<name>_<8hex>`` listed; filename scopes not."""
+    from src.live.tests.ledgers import live_ledger
+
+    ledger = live_ledger(tmp_path / "live.db")
+    ledger.ensure_strategy("h1", "ibkr_old_deadbeef", "old", 1000.0)
+    ledger.ensure_strategy("h2", "ibkr_strat", "strat", 1000.0)
+    ledger.ensure_strategy("h3", "sim_other_cafebabe", "other", 1000.0)
+    assert _legacy_scopes(ledger) == ("ibkr_old_deadbeef", "sim_other_cafebabe")

@@ -29,6 +29,7 @@ from src.bot.cli import bot_group, load_scope
 from src.bot.loop import BotOptions, Cadence, derive_cadence, run_loop
 from src.bot.registry import BotRegistry
 from src.bot.stop import StopOutcome, stop_one
+from src.live.cycle import CycleOutcome
 from src.live.types import LiveConfig
 
 BASE_CONFIG = {
@@ -64,16 +65,28 @@ def _mini_cfg(*, bars: str = "1d", warmup: str = "300d") -> LiveConfig:
 
 
 class CycleCounter:
-    """The ``RunCycleFn`` seam: records each call and replays scripted codes."""
+    """The ``RunCycleFn`` seam: records each call and replays scripted codes.
 
-    def __init__(self, codes: Sequence[int]) -> None:
+    Returns a ``CycleOutcome`` with an empty scope (the loop's scope assertion
+    only fires on a non-empty scope, which production always supplies).
+    """
+
+    def __init__(
+        self, codes: Sequence[int], *, scope: str = "", calls: int = 0
+    ) -> None:
         self.codes = list(codes)
-        self.calls = 0
+        self.calls = calls
+        self.scope = scope
 
-    def __call__(self, config_path: str, max_age_days: int) -> int:
+    def __call__(self, config_path: str, max_age_days: int) -> CycleOutcome:
         self.calls += 1
         index = self.calls - 1
-        return self.codes[index] if index < len(self.codes) else self.codes[-1]
+        code = self.codes[index] if index < len(self.codes) else self.codes[-1]
+        return CycleOutcome(
+            exit_code=code,
+            report=None,
+            scope=self.scope,
+        )
 
 
 class RaisingSync:
@@ -235,6 +248,30 @@ def test_terminal_exit_returns_immediately(tmp_path: Path, terminal: int) -> Non
 
     assert code == terminal
     assert cycle.calls == 1  # 2 and 3 are terminal: exactly one cycle, no retry
+
+
+def test_cycle_scope_mismatch_is_terminal_exit_1(tmp_path: Path) -> None:
+    """A cycle returning a foreign scope exits 1 immediately (no retry).
+
+    Category 5 (identity/scope): the loop asserts ``outcome.scope == held
+    scope`` per tick; a mismatch means identity moved under the lifetime
+    lock, so no further tick may trade — even with retries remaining.
+    """
+    registry = _registry(tmp_path)
+    scope = "sim_bot_loop_deadbeef"
+    cycle = CycleCounter([0], scope="sim_other_12345678")
+    code = run_loop(
+        "/cfg.json",
+        cfg=_mini_cfg(),
+        scope=scope,
+        registry=registry,
+        options=BotOptions(retries=5),
+        run_cycle=cycle,
+        sync=CountingSync(),
+        sleep=StopOnSleep(registry.stop_flag_path(scope)),
+    )
+    assert code == 1
+    assert cycle.calls == 1
 
 
 # --- §5.6 per-cycle record stamping (status must see a LIVE bot's code) ------

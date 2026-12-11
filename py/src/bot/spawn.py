@@ -54,6 +54,8 @@ def child_argv(
     max_age: int | None = None,
     no_sync: bool = False,
     retries: int | None = None,
+    allow_oth: bool = False,
+    accept_intent_change: bool = False,
 ) -> list[str]:
     """The hidden child invocation for one config.
 
@@ -82,6 +84,10 @@ def child_argv(
         argv += ["--no-sync"]
     if retries is not None:
         argv += ["--retries", str(retries)]
+    if allow_oth:
+        argv += ["--allow-oth"]
+    if accept_intent_change:
+        argv += ["--accept-intent-change"]
     return argv
 
 

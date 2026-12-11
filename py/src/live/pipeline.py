@@ -15,23 +15,25 @@ between cycles and the ledger stays the single durable book.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Protocol, cast
 
 import pandas as pd
 
+from src.bt.exchange import execute_signal
 from src.bt.state import PortfolioState
 from src.live.adapter import LiveAdapter
 from src.live.divergence import Divergence, book_from_executions, guard_divergence
 from src.live.freshness import StaleDataError, assert_data_fresh
 from src.live.ledger import ExecutionRecord
-from src.live.pure import OrderResult
 from src.live.protect import (
     ProtectionTarget,
     unprotected_results,
 )
-from src.live.reconcile import reconcile
+from src.live.pure import OrderResult
+from src.live.reconcile import PricingFn, reconcile
 from src.live.report import CycleReport
 from src.live.result import Err, Ok, Result
 from src.live.signals import live_signals
@@ -108,7 +110,9 @@ async def run_cycle(
     db_path: str | Path | None = None,
     now: pd.Timestamp | None = None,
     signal_source: SignalSource = live_signals,
+    pre_place: Callable[[], None] | None = None,
     allow_oth: bool = False,
+    pricing: PricingFn = execute_signal,
 ) -> CycleReport:
     """One full batch pass. Not a loop; the caller drives cadence.
 
@@ -121,11 +125,17 @@ async def run_cycle(
     OWNERSHIP key the book is keyed by and the lease is taken for.
     ``dry_run=True`` takes no lease and writes nothing at all, so the next cycle
     recomputes the same intents (see :func:`_lease`/:func:`_persist`).
+    ``pre_place``, when given, runs INSIDE the lease immediately after it is
+    acquired, before any read/resync that can mutate adapter/store state
+    (never on a dry run); raising aborts the cycle before anything is placed
+    or mutated — the caller's in-lease re-check hook.
     ``allow_oth`` when true, the broker is allowed to auto-confirm BUY/SELL MKT
     orders placed outside trading hours. Default (false) rejects them.
     """
     now_ts = now if now is not None else pd.Timestamp.now(tz="UTC")
     with _lease(ledger, scope, dry_run):
+        if not dry_run and pre_place is not None:
+            pre_place()
         # Cheapest gate first: refuse a stale universe before paying for the
         # broker read (pure DB check, no I/O on the adapter).
         assert_data_fresh(config.symbols, max_age_days, now_ts, db_path)
@@ -138,7 +148,7 @@ async def run_cycle(
         resync_results, resync_error = await _resync(adapter, dry_run)
         divergences = _divergences(ledger, scope, pf.portfolio)
         owned = ledger.owned_ids(scope) if adapter.owns_book else None
-        intents = diff_intents(signals, pf.portfolio, config, owned)
+        intents = diff_intents(signals, pf.portfolio, config, owned, pricing)
         placed = await execute_cohort(adapter, pf.portfolio, intents, dry_run)
         results, placement_error = _merge(resync_results + attested, placed)
         if not dry_run:
@@ -188,9 +198,10 @@ def diff_intents(
     book: PortfolioState,
     config: LiveConfig,
     owned: frozenset[str] | None,
+    pricing: PricingFn = execute_signal,
 ) -> tuple[OrderIntent, ...]:
     """Reconcile the signals against the pre-order book into intents (pure)."""
-    return reconcile(signals, book, config, owned)
+    return reconcile(signals, book, config, owned, pricing)
 
 
 async def execute_cohort(

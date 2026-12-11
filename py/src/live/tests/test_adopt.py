@@ -44,7 +44,7 @@ from src.live.adapters.ibkr.stable_positions import (
     StableSnapshot,
     UnstableSnapshot,
 )
-from src.live.cli import _config_scope, load_strat_config
+from src.live.cli import _config_scope
 from src.live.ledger import AdoptConflictError, SqliteLedger
 from src.live.lease import CycleInProgressError
 from src.live.result import Ok, Result as Outcome
@@ -440,7 +440,7 @@ def _adopt(*args: str) -> Result:
 
 
 def _scope(config_path: str) -> str:
-    return _config_scope(load_strat_config(config_path), "ibkr")
+    return _config_scope(config_path, "ibkr")
 
 
 def test_without_yes_nothing_is_written(wired: tuple[SqliteLedger, str]) -> None:

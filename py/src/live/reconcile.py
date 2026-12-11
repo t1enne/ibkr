@@ -23,15 +23,16 @@ and folded through the shared ``apply_fills`` (non-opens-first), so the freed
 cash and dropped lots are the broker's actual accounting — not a
 ``Σ qty*ref_price`` approximation of it.
 
-NOTE: this module prices through the module-level ``execute_signal``
-(``src.bt.exchange``), NOT through an injected exchange. Swapping the live
-broker's exchange adapter therefore does NOT reroute reconcile's sizing book —
-the two must be kept in step deliberately.
+Pricing is an injected ``PricingFn`` (default: the module-level
+``execute_signal`` from ``src.bt.exchange``, unchanged); the pipeline passes
+the default explicitly, so swapping the pricing function reroutes reconcile's
+sizing book in exactly one place.
 """
 
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Literal, cast
 
 import pandas as pd
@@ -41,9 +42,17 @@ from src.bt.portfolio.pure import apply_fills
 from src.bt.size.pure import SizingParams, equity_of, sized_signal
 from src.bt.state import (
     ActionType,
+    Candle,
+    ExecutionParams,
+    FillEvent,
     PortfolioState,
     Position,
+    TradeSignal,
 )
+
+#: The close-pricing seam: signal + ref candle + params → fill. The default
+#: binding is today's module-level ``execute_signal`` (behaviour unchanged).
+PricingFn = Callable[[TradeSignal, Candle, ExecutionParams], FillEvent]
 from src.live.pure import intent_to_signal, ref_candle, trade_signal
 from src.live.types import (
     LiveConfig,
@@ -98,6 +107,7 @@ def reconcile(
     portfolio: PortfolioView,
     config: LiveConfig,
     owned: frozenset[str] | None = None,
+    pricing: PricingFn = execute_signal,
 ) -> tuple[OrderIntent, ...]:
     """Posture diff → orders. Deterministic, closes-before-opens, config order.
 
@@ -139,7 +149,7 @@ def reconcile(
     # Only settle this cycle's closes if an open actually needs sizing against
     # them; a closes-only cycle never has to lift the (possibly minimal) view to
     # a full PortfolioState.
-    view = _settled_book(portfolio, closes, config) if specs else portfolio
+    view = _settled_book(portfolio, closes, config, pricing) if specs else portfolio
     opens = [_open_intent(sig, view, config, cur, tgt) for sig, cur, tgt in specs]
     return tuple(closes + opens)
 
@@ -177,7 +187,10 @@ def _plan_symbol(
 
 
 def _settled_book(
-    portfolio: PortfolioView, closes: list[OrderIntent], config: LiveConfig
+    portfolio: PortfolioView,
+    closes: list[OrderIntent],
+    config: LiveConfig,
+    pricing: PricingFn = execute_signal,
 ) -> PortfolioView:
     """The book opens are sized against: this cycle's closes settled for real.
 
@@ -200,7 +213,7 @@ def _settled_book(
     )
     params = exec_params_of(config)
     fills = tuple(
-        execute_signal(
+        pricing(
             intent_to_signal(intent, _SETTLE_TS, state),
             ref_candle(intent.ref_price, intent.symbol, _SETTLE_TS),
             params,

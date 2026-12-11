@@ -534,3 +534,55 @@ async def test_backstop_reports_a_lot_resting_nothing_as_unprotected(
     # ``--allow-unsafe`` / attest-only / lone-sl silence are pinned on the ibkr
     # edge and the shared pure builders — see test_ibkr_broker_protect.py and
     # test_protect.py, the sim feeds the same builders by construction.
+
+
+# --- the bot-live guard runs before any mutating resync ---------------------
+
+
+@pytest.mark.asyncio
+async def test_guard_refusal_fires_no_stop_and_mutates_nothing(
+    tmp_path: Path,
+) -> None:
+    """REGRESSION (cat 6): a raising ``pre_place`` guard aborts BEFORE resync.
+
+    Pre-fix ordering ran the sim resync first: its breached-stop fire wrote
+    the store, then the guard raised before ``_persist`` advanced the fold
+    — a partial mutation contradicting "nothing placed". Post-fix the
+    guard runs immediately after lease acquisition, so the store file is
+    byte-identical, the lot/bracket/trades are untouched, and the ledger
+    fold holds zero placements.
+    """
+    from src.live.cycle import BotLiveRefusal
+
+    _make_candle_db(tmp_path / "c.sqlite", TS)
+    ledger = live_ledger(tmp_path / "l.sqlite")
+    store = SimBookStore(tmp_path / "sim.json")
+    store.write(SCOPE, _pair_book(mark=88.0))  # below the 92.0 stop: breached
+    before = store.path.read_bytes()
+    assert ledger.executions_of(SCOPE) == ()
+
+    def guard() -> None:
+        raise BotLiveRefusal("bot appeared")
+
+    with pytest.raises(BotLiveRefusal, match="bot appeared"):
+        await run_cycle(
+            _config(),
+            _adapter(ledger, store),
+            ledger=ledger,
+            strategy_id="S1",
+            scope=SCOPE,
+            config_path="x.json",
+            now=TS,
+            db_path=tmp_path / "c.sqlite",
+            signal_source=_long_source,
+            max_age_days=0,
+            pre_place=guard,
+        )
+
+    assert store.path.read_bytes() == before
+    book = store.read(SCOPE)
+    (lot_row,) = book.positions
+    assert _num(dict(lot_row), "position") == 10.0  # no stop fired
+    assert len(book.orders) == 2  # OCA pair still resting
+    assert book.trades == ()
+    assert ledger.executions_of(SCOPE) == ()  # zero placements persisted

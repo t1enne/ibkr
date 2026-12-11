@@ -20,7 +20,6 @@ from typing import cast
 
 import pandas as pd
 
-from src.exec.refs import scope_tag
 from src.bot.liveness import (
     Flock,
     PosixFlock,
@@ -32,6 +31,7 @@ from src.bot.liveness import (
     spawn_claim,
 )
 from src.bot.types import BotRecord, BotState
+from src.exec.refs import scope_tag
 
 #: Env override for the bot runtime dir (logs). Read at CALL time so tests can
 #: repoint it in-process.
@@ -208,25 +208,47 @@ def forget_pid_row(db: str | Path, scope: str) -> bool:
     return True
 
 
+@dataclass(frozen=True)
+class BotPaths:
+    """Where registry state lives: the db file and the runtime dir (frozen)."""
+
+    db: str
+    runtime: Path
+
+
+@dataclass(frozen=True)
 class BotRegistry:
     """Registry surface: probe/list/claim for the supervisor, record helpers
     for the child. One instance = one db + one runtime dir; the flock seam is
-    injectable for fakes.
+    injectable for fakes. Frozen: paths/flock are bundle state set once at
+    construction — the free functions underneath (``read_pid_row`` etc.) do
+    the work; this class only binds them to ``BotPaths`` and satisfies
+    ``src.live.ports.RegistryPort`` structurally.
     """
 
-    def __init__(
-        self,
-        db: str | Path,
-        runtime: str | Path | None = None,
-        flock: Flock | None = None,
-    ) -> None:
-        self._db = str(db)
-        self._runtime = Path(runtime) if runtime is not None else runtime_dir()
-        self._flock: Flock = flock if flock is not None else PosixFlock()
+    db: str | Path
+    runtime: str | Path | None = None
+    flock: Flock | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "db", str(self.db))
+        object.__setattr__(
+            self,
+            "runtime",
+            Path(self.runtime) if self.runtime is not None else runtime_dir(),
+        )
+        object.__setattr__(
+            self, "flock", self.flock if self.flock is not None else PosixFlock()
+        )
+
+    @property
+    def paths(self) -> BotPaths:
+        """The frozen path bundle the free registry functions operate on."""
+        return BotPaths(db=str(self.db), runtime=Path(str(self.runtime)))
 
     def probe(self, scope: str) -> BotRecord | None:
         """The scope's current row; ``None`` when the registry holds none."""
-        row = read_pid_row(self._db, scope)
+        row = read_pid_row(self.db, scope)
         if row is None:
             return None
         return self._record(scope, row)
@@ -237,7 +259,7 @@ class BotRegistry:
         The scope comes from the row itself — the filename only carries the
         one-way scope tag — so a row always knows which scope it describes.
         """
-        base = Path(self._db)
+        base = Path(self.db)
         found: list[BotRecord] = []
         for pid_file in sorted(base.parent.glob(f"{base.name}.*.bot.pid")):
             try:
@@ -251,13 +273,13 @@ class BotRegistry:
     @contextmanager
     def claim(self, scope: str) -> Iterator[None]:
         """Hold the short-lived spawning claim (raises mid-flight starts)."""
-        with spawn_claim(self._db, scope, self._flock):
+        with spawn_claim(self.db, scope, cast("Flock", self.flock)):
             yield
 
     @contextmanager
     def hold_lifetime(self, scope: str) -> Iterator[None]:
         """Hold the scope lock for the bot's life (raises if a bot already does)."""
-        with lifetime_lock(self._db, scope, self._flock):
+        with lifetime_lock(self.db, scope, cast("Flock", self.flock)):
             yield
 
     def acquire_lifetime(self, scope: str) -> int:
@@ -266,14 +288,14 @@ class BotRegistry:
         The raw form lets a fake child in tests hold a claim past the call,
         exactly like the real child process does.
         """
-        return acquire_lifetime_fd(self._db, scope, self._flock)
+        return acquire_lifetime_fd(self.db, scope, cast("Flock", self.flock))
 
     def write_pid_record(
         self, scope: str, *, pid: int, started_at: pd.Timestamp, config_path: str
     ) -> None:
         """Atomically (re)write the scope's pid row."""
         write_pid_row(
-            self._db, scope, pid=pid, started_at=started_at, config_path=config_path
+            self.db, scope, pid=pid, started_at=started_at, config_path=config_path
         )
 
     def record_exit_code(
@@ -285,7 +307,7 @@ class BotRegistry:
         started_at: pd.Timestamp,
     ) -> bool:
         """Stamp this life's exit code; a no-op when the row is a newer life's."""
-        return write_exit_code(self._db, scope, code, pid=pid, started_at=started_at)
+        return write_exit_code(self.db, scope, code, pid=pid, started_at=started_at)
 
     def forget(self, scope: str) -> bool:
         """Drop the scope's registry row and stop flag (never touches a live bot).
@@ -294,19 +316,19 @@ class BotRegistry:
         bot did, and an operator can delete one deliberately.
         """
         self.stop_flag_path(scope).unlink(missing_ok=True)
-        return forget_pid_row(self._db, scope)
+        return forget_pid_row(self.db, scope)
 
     def log_path(self, scope: str) -> Path:
         """The bot's log: ``<runtime>/<scope_tag>.log``."""
-        return self._runtime / f"{scope_tag(scope)}.log"
+        return cast("Path", self.runtime) / f"{scope_tag(scope)}.log"
 
     def stop_flag_path(self, scope: str) -> Path:
         """The stop flag ``bot stop`` writes; the loop polls this between sleeps."""
-        return Path(bot_stop_flag_path(self._db, scope))
+        return Path(bot_stop_flag_path(self.db, scope))
 
     def _record(self, scope: str, row: PidRecord) -> BotRecord:
         """Derive the reportable row: lock held = live, freed = exited/stale."""
-        live = probe_live(self._db, scope, self._flock)
+        live = probe_live(self.db, scope, cast("Flock", self.flock))
         state: BotState = (
             "live" if live else ("exited" if row.exit_code is not None else "stale")
         )
@@ -321,6 +343,7 @@ class BotRegistry:
 
 
 __all__ = [
+    "BotPaths",
     "BotRegistry",
     "PidRecord",
     "runtime_dir",

@@ -33,7 +33,7 @@ from src.bt.state import (
     TradeSignal,
 )
 from src.live.identity import OrderOutcome
-from src.live.types import OrderIntent, PortfolioView
+from src.live.types import LiveSignal, OrderIntent, PortfolioView
 
 
 @dataclass(frozen=True)
@@ -349,3 +349,42 @@ def _result(
         position_id=position_id,
         filled_qty=fill.filled_qty,
     )
+
+
+def manual_close_signals(
+    book: PortfolioView,
+    owned: frozenset[str] | None,
+    *,
+    symbol: str | None = None,
+) -> tuple[LiveSignal, ...]:
+    """Synthetic ``close`` signals for every owned open lot (pure).
+
+    The manual-ops core: ``live close``/``live flatten`` inject these as the
+    cycle's ``SignalSource``, so a manual close runs the IDENTICAL pipeline
+    tail (reconcile → cohort → persist under lease) as a strategy-signalled
+    close — no second placement path. ``owned=None`` means every lot (the
+    reconcile ``owned`` convention); otherwise only lots whose ``position_id``
+    the scope's fill fold owns. ``symbol`` scopes to one symbol. Each lot gets
+    its own signal targeted by ``position_id``; flat/zero lots are skipped.
+    """
+    signals: list[LiveSignal] = []
+    for lots in book.positions.values():
+        for lot in lots:
+            if lot.qty == 0 or (symbol is not None and lot.symbol != symbol):
+                continue
+            if owned is not None and lot.position_id not in owned:
+                continue
+            signals.append(
+                LiveSignal(
+                    symbol=lot.symbol,
+                    action="close",
+                    score=0.0,
+                    reasons=("manual close",),
+                    signal_ts=None,
+                    price=lot.last_price or lot.entry_price,
+                    qty=abs(lot.qty),
+                    position_id=lot.position_id or None,
+                    tag="manual",
+                )
+            )
+    return tuple(signals)

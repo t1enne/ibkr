@@ -35,6 +35,7 @@ from src.live.adapters.ibkr.tests.conftest import (
     failure,
     open_intent,
 )
+from src.live.cycle import CycleOutcome
 from src.live.types import LiveConfig
 
 OPEN_ORDERS = f"{BASE}iserver/account/orders"
@@ -104,10 +105,14 @@ class ScriptedCycle:
     codes: Sequence[int]
     calls: int = 0
 
-    def __call__(self, config_path: str, max_age_days: int) -> int:
+    def __call__(self, config_path: str, max_age_days: int) -> CycleOutcome:
         self.calls += 1
         index = min(self.calls - 1, len(self.codes) - 1)
-        return self.codes[index]
+        return CycleOutcome(
+            exit_code=self.codes[index],
+            report=None,
+            scope="",
+        )
 
 
 @dataclass
@@ -380,12 +385,12 @@ def test_target_resolves_from_registry_after_config_edit(tmp_path: Path) -> None
     registry.write_pid_record(
         original, pid=4242, started_at=pd.Timestamp.now(), config_path=config
     )
-    # A strategy-intent edit re-mints the scope — the operator risk AGENTS.md
-    # names. A read-only command must NOT follow it to the new scope.
+    # A strategy-intent edit cannot re-mint the filename scope, so the row
+    # and the mint agree by construction; registry-first still wins.
     edited = {**BASE_CONFIG, "symbols": ["AAPL", "MSFT", "NVDA"], "name": "bot_regress"}
     Path(config).write_text(json.dumps(edited))
     minted = load_scope(config)[1]
-    assert minted != original
+    assert minted == original
 
     resolved = resolve_targets(registry, [name_of(config)], mint=lambda p: minted)
 
@@ -427,27 +432,26 @@ def test_scope_is_never_reminted_by_read_only_commands(
 # --- §5 identity/scope: a re-mint is refused, never half-followed ----------
 
 
-def test_start_refuses_a_target_whose_config_remints_the_scope(
+def test_start_refuses_a_row_whose_scope_is_not_the_filename_scope(
     tmp_path: Path, isolated: CliRunner, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A re-minting config over a live row spawns NOTHING, exit 1.
+    """A legacy hash-scope row over a config spawns NOTHING, exit 1.
 
-    The parent would claim the row's scope while the child trades another — the
-    double-exposure hazard. ``--dry-run`` reports the same refusal.
+    Config edits can no longer re-mint (filename scope), so the remaining
+    conflict is a pre-filename row: the parent would claim the row's legacy
+    scope while the child trades the filename scope — the double-exposure
+    hazard. ``--dry-run`` reports the same refusal. Category 5 (identity).
     """
     registry = _registry(tmp_path)
     monkeypatch.setattr("src.bot.cli._build_registry", lambda: registry)
     monkeypatch.setattr("src.bot.cli._build_spawner", lambda: _no_spawn_spawner())
     config = write_config(tmp_path / "cfg.json")
-    _, original = load_scope(config)
+    _, minted = load_scope(config)
+    original = f"{minted}_deadbeef"  # a pre-filename legacy hash scope
     fd = registry.acquire_lifetime(original)
     registry.write_pid_record(
         original, pid=4242, started_at=pd.Timestamp.now(), config_path=config
     )
-    Path(config).write_text(
-        json.dumps({**BASE_CONFIG, "symbols": ["AAPL", "MSFT", "NVDA"]})
-    )
-    minted = load_scope(config)[1]
     rows_before = sorted(row.scope for row in registry.list_bots())
     try:
         started = isolated.invoke(bot_group, ["start", config])

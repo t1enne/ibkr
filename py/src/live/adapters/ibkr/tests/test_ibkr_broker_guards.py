@@ -4,6 +4,11 @@ These source paths (``_pre_guard`` / ``_open_exposure_guard`` / ``_close_guard``
 / ``_open_cash_guard``) are unchanged by the refactor and still deadly. Every
 one of them fails CLOSED: a read we cannot trust sends nothing, and a bound the
 account cannot absorb refuses rather than flips a position.
+
+Characterisation test: passes before and after the ``seed()``/``_book``
+deletion by design (the book now travels as an explicit parameter); it pins
+existing guard behaviour against captured gateway fixtures, it is not a
+regression test for new behaviour.
 """
 
 from __future__ import annotations
@@ -289,9 +294,9 @@ async def test_close_on_a_flat_account_is_refused_before_submitting() -> None:
     )
     respx.get(POSITIONS).mock(return_value=httpx.Response(200, json=[]))  # flat
     wired = broker()
-    wired.seed(long_lot("555000111"))
+    seeded_book_1 = long_lot("555000111")
 
-    error = failure(await wired.place(close_intent()))
+    error = failure(await wired.place(close_intent(), seeded_book_1))
 
     assert "flat" in error.message
     assert error.kind == "divergence"  # unsafe, not a safe "rejected"
@@ -322,9 +327,9 @@ async def test_close_larger_than_a_shared_net_is_refused_before_submitting() -> 
     )
     mock_no_working_orders()
     wired = broker()
-    wired.seed(long_lot("555000111", qty=60.0))
+    seeded_book_2 = long_lot("555000111", qty=60.0)
 
-    error = failure(await wired.place(close_intent(qty=60.0)))
+    error = failure(await wired.place(close_intent(qty=60.0), seeded_book_2))
 
     assert "exceeds the account net" in error.message
     assert error.kind == "divergence"  # unsafe, not a safe "rejected"
@@ -345,9 +350,9 @@ async def test_close_against_the_opposite_net_side_is_refused() -> None:
     )
     mock_no_working_orders()
     wired = broker()
-    wired.seed(long_lot("555000111", qty=1.0))
+    seeded_book_3 = long_lot("555000111", qty=1.0)
 
-    error = failure(await wired.place(close_intent()))
+    error = failure(await wired.place(close_intent(), seeded_book_3))
 
     assert "opposite side" in error.message
     assert error.kind == "divergence"  # unsafe, not a safe "rejected"
@@ -378,9 +383,9 @@ async def test_a_refused_close_reports_the_unsafe_divergence_outcome() -> None:
     )
     mock_no_working_orders()
     wired = broker()
-    wired.seed(long_lot("555000111", qty=60.0))
+    seeded_book_4 = long_lot("555000111", qty=60.0)
 
-    result = await wired.place_cohort((close_intent(qty=60.0),))
+    result = await wired.place_cohort((close_intent(qty=60.0),), seeded_book_4)
 
     (close_result,) = cohort_ok(result)
     assert close_result.ok is False

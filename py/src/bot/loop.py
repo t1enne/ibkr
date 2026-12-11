@@ -23,16 +23,17 @@ import os
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from typing import Literal, Protocol
 
 import pandas as pd
 
-from src.live.types import LiveConfig
 from src.bot.journal import Journal, build_journal
 from src.bot.registry import BotRegistry
 from src.bot.sync import SyncFn, sync_cfg
+from src.live.cycle import CycleOutcome
+from src.live.types import LiveConfig
 
 #: Exit code for a transient failure (stale data, gateway, config) — retried.
 EXIT_TRANSIENT = 1
@@ -60,9 +61,18 @@ class SleepFn(Protocol):
 
 
 class RunCycleFn(Protocol):
-    """One live cycle for a config; returns its machine exit code (§6)."""
+    """One live cycle for a config; returns the cycle outcome (§6).
 
-    def __call__(self, config_path: str, max_age_days: int) -> int: ...
+    ``max_age_days`` is retained for seam compatibility; the production
+    implementation derives staleness through the ONE ``effective_max_age``
+    rule inside the cycle instead of accepting a per-tick override.
+    """
+
+    def __call__(self, config_path: str, max_age_days: int) -> CycleOutcome: ...
+
+
+class ScopeMismatchError(RuntimeError):
+    """A cycle traded a scope other than the bot's held scope (terminal)."""
 
 
 @dataclass(frozen=True)
@@ -73,6 +83,8 @@ class BotOptions:
     max_age: int | None = None  # --max-age; None => 2x cadence, clamped >= 1
     no_sync: bool = False
     retries: int = 1
+    allow_oth: bool = False  # --allow-oth; broker may auto-confirm off-hours
+    accept_intent_change: bool = False  # --accept-intent-change; exposed guard override
 
 
 @dataclass(frozen=True)
@@ -103,6 +115,10 @@ class _Life:
     sleep: SleepFn
     today: Callable[[], date]
     journal: Journal
+    # Per-tick config reload; ``None`` keeps the startup cfg for the bot's
+    # life (the test seam). Production passes a loader so ONE load per tick
+    # feeds sync derivation, cadence and the cycle — no stale-cfg split.
+    load_cfg: Callable[[str], LiveConfig] | None = None
 
 
 def bar_seconds(bar: str) -> int:
@@ -159,6 +175,7 @@ def run_loop(
     today: Callable[[], date] = date.today,
     on_ready: Callable[[], None] | None = None,
     journal: Journal | None = None,
+    load_cfg: Callable[[str], LiveConfig] | None = None,
 ) -> int:
     """The resident loop for one bot; returns the process exit code (§5).
 
@@ -191,6 +208,7 @@ def run_loop(
             sleep,
             today,
             log,
+            load_cfg,
         )
         log.emit("INFO", "start.ready", {"config": config_path})
         code = _loop_body(registry, life)
@@ -221,7 +239,11 @@ def _loop_body(registry: BotRegistry, life: _Life) -> int:
     while True:
         cycle += 1
         started = time.monotonic()
-        code = _tick(life)
+        try:
+            code, life = _tick(life)
+        except ScopeMismatchError as exc:
+            life.journal.emit("ERROR", "scope.mismatch", {"err": str(exc)})
+            return EXIT_TRANSIENT
         failure_of = _outcome_of(code, failures, life.options.retries)
         life.journal.emit("INFO", "cycle.exit", _cycle_fields(cycle, code, started))
         if failure_of == "exhausted":
@@ -241,15 +263,35 @@ def _loop_body(registry: BotRegistry, life: _Life) -> int:
             return 0
 
 
-def _tick(life: _Life) -> int:
-    """One sync-then-cycle pass; a failed sync returns 1 WITHOUT the cycle."""
+def _tick(life: _Life) -> tuple[int, _Life]:
+    """One sync-then-cycle pass; a failed sync returns 1 WITHOUT the cycle.
+
+    Reloads the config first when a loader is wired: the fresh cfg drives
+    sync, cadence derivation and the cycle, and the returned life carries
+    them into the sleep. After the cycle, the outcome's scope must equal the
+    held scope — a mismatch raises :class:`ScopeMismatchError` (terminal
+    exit 1, journaled by the caller): the cycle derives its scope from the
+    same (adapter, path) the bot claimed, so a mismatch means the identity
+    moved under the lock and no further tick may trade.
+    """
+    if life.load_cfg is not None:
+        cfg = life.load_cfg(life.config_path)
+        cadence = derive_cadence(
+            cfg.bars[0], interval=life.options.interval, max_age=life.options.max_age
+        )
+        life = replace(life, cfg=cfg, cadence=cadence)
     if not life.options.no_sync:
         try:
             life.sync(life.cfg, today=life.today())
         except Exception as exc:  # sync raise/timeout => exit 1, never a cycle
             life.journal.emit("WARN", "sync.fail", {"err": str(exc)})
-            return EXIT_TRANSIENT
-    return life.run_cycle(life.config_path, life.cadence.max_age_days)
+            return EXIT_TRANSIENT, life
+    outcome = life.run_cycle(life.config_path, life.cadence.max_age_days)
+    if outcome.scope and outcome.scope != life.scope:
+        raise ScopeMismatchError(
+            f"cycle traded scope {outcome.scope!r}, bot holds {life.scope!r}"
+        )
+    return outcome.exit_code, life
 
 
 def _sleep_until_stop(registry: BotRegistry, life: _Life) -> bool:

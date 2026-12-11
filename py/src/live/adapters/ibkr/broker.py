@@ -54,6 +54,7 @@ from src.data.ibkr.client import IbkrClient, IbkrError
 from src.data.ibkr.lookup import search_contracts
 from src.data.types import SymbolSchema
 from src.data.venue import UnmappedVenueError, series_key, venue_for_key
+from src.exec.refs import scope_tag
 from src.exec.types import Fill, OrderSide, OrderState
 from src.live.adapters.ibkr.mapping import (
     SeriesSymbols,
@@ -82,9 +83,6 @@ from src.live.adapters.ibkr.orders import (
 )
 from src.live.adapters.ibkr.protect import BracketProtectionMixin
 from src.live.adapters.ibkr.trades import Execution
-from src.exec.refs import scope_tag
-from src.live.protect import ProtectionTarget, resting_legs
-from src.live.pure import OrderResult, position_side_of, trade_signal
 from src.live.identity import (
     IntentKey,
     OrderOutcome,
@@ -96,6 +94,8 @@ from src.live.identity import (
 )
 from src.live.ledger_base import LedgerReadError
 from src.live.ports import BookExposure
+from src.live.protect import ProtectionTarget, resting_legs
+from src.live.pure import OrderResult, position_side_of, trade_signal
 from src.live.result import Err, Ok, Result
 from src.live.types import (
     FLAT_QTY_EPS,
@@ -303,19 +303,25 @@ class IbkrBroker(BracketProtectionMixin):
         self._monotonic = monotonic
         self._now = now if now is not None else lambda: pd.Timestamp.now(tz="UTC")
         self._log = log if log is not None else (lambda _message: None)
-        self._book: PortfolioView | None = None
+        # The ONE sanctioned mutable-at-edge: a per-broker conid cache. The
+        # broker is constructed per cycle by the adapter factory, so the cache
+        # lifetime IS the cycle — no cross-cycle state leaks through it.
         self._conid_cache: dict[str, int] = {}
 
     # -- LiveBroker --------------------------------------------------------
 
-    def seed(self, portfolio: PortfolioState) -> None:
-        """Record the replayed book — metadata only, never a settle target.
+    async def find_working(
+        self, order_ref: str
+    ) -> Result[WorkingOrder | None, FeedError]:
+        """Resolve a cOID ref to its working broker order (cancel-by-ref seam).
 
-        The book is consulted for one thing: the side of the lot a close targets.
-        It is NOT settled through ``apply_fills`` — IBKR is the truth, and the
-        next cycle's execution replay is what turns this cycle's fills into lots.
+        ``Ok(None)`` when no working order carries the ref; ``Err`` when the
+        working-orders read failed — ambiguity is never reported as absent.
         """
-        self._book = portfolio
+        index = await self._working_index()
+        if isinstance(index, Err):
+            return Err(cast("FeedError", index.error))
+        return Ok(index.value.get(order_ref))
 
     async def resync(self) -> Result[tuple[OrderResult, ...], FeedError]:
         """Reconcile at cycle start — a no-op now that reads are the authority.
@@ -365,7 +371,9 @@ class IbkrBroker(BracketProtectionMixin):
         )
         return Ok(await self._attest_protection(targets))
 
-    async def place(self, intent: OrderIntent) -> Result[OrderResult, FeedError]:
+    async def place(
+        self, intent: OrderIntent, book: PortfolioView | None = None
+    ) -> Result[OrderResult, FeedError]:
         """Submit or ADOPT one MKT order and settle its outcome.
 
         Fail-closed at the pre-flight: an ``open_orders`` read failure is an
@@ -377,10 +385,14 @@ class IbkrBroker(BracketProtectionMixin):
         exposure guard is given a zero in-cycle delta; a cohort leg threads the
         delta its own already-confirmed closes produced (:meth:`place_cohort`).
         """
-        return await self._place(intent, in_cycle_delta=0.0)
+        return await self._place(intent, in_cycle_delta=0.0, book=book)
 
     async def _place(
-        self, intent: OrderIntent, *, in_cycle_delta: float
+        self,
+        intent: OrderIntent,
+        *,
+        in_cycle_delta: float,
+        book: PortfolioView | None = None,
     ) -> Result[OrderResult, FeedError]:
         """One placement, excusing ``in_cycle_delta`` of our own confirmed closes.
 
@@ -400,7 +412,7 @@ class IbkrBroker(BracketProtectionMixin):
                 )
             )
         account = await self._account_id()
-        prepared = await self._prepare_leg(intent)
+        prepared = await self._prepare_leg(intent, book)
         if isinstance(prepared, Err):
             return Err(cast("FeedError", prepared.error))
         side, conid = prepared.value
@@ -431,7 +443,9 @@ class IbkrBroker(BracketProtectionMixin):
         return await self._submit_new(account, intent, key, side, conid)
 
     async def place_cohort(
-        self, intents: tuple[OrderIntent, ...]
+        self,
+        intents: tuple[OrderIntent, ...],
+        book: PortfolioView | None = None,
     ) -> Result[tuple[OrderResult, ...], FeedError]:
         """A deterministic loop of ``place`` — closes first, then opens.
 
@@ -485,7 +499,7 @@ class IbkrBroker(BracketProtectionMixin):
                     close_failed = True
                     continue
             placed = await self._place(
-                scaled.get(ident, intent), in_cycle_delta=in_cycle_delta
+                scaled.get(ident, intent), in_cycle_delta=in_cycle_delta, book=book
             )
             if isinstance(placed, Err):
                 error = cast("FeedError", placed.error)
@@ -498,7 +512,7 @@ class IbkrBroker(BracketProtectionMixin):
                 # book yet; carry its signed change so a same-cohort OPEN is not
                 # refused as a divergence our own close fully explains.
                 in_cycle_delta += _confirmed_reduce_delta(
-                    intent, placed.value, position_side_of(self._book, intent)
+                    intent, placed.value, position_side_of(book, intent)
                 )
                 if (
                     placed.value.ok
@@ -511,7 +525,7 @@ class IbkrBroker(BracketProtectionMixin):
                 ):
                     results.extend(
                         await self._protect_after_fill(
-                            intent, placed.value, in_cycle_delta
+                            intent, placed.value, in_cycle_delta, book
                         )
                     )
             if intent.action is ActionType.close and not results[-1].ok:
@@ -562,6 +576,7 @@ class IbkrBroker(BracketProtectionMixin):
         intent: OrderIntent,
         result: OrderResult,
         in_cycle_delta: float,
+        book: PortfolioView | None = None,
     ) -> tuple[OrderResult, ...]:
         """Place the OCA pair for a confirmed entry fill; a failure is NAKED.
 
@@ -602,6 +617,7 @@ class IbkrBroker(BracketProtectionMixin):
             result=result,
             conid=conid,
             in_cycle_delta=in_cycle_delta,
+            book=book,
         )
         if isinstance(closed, Err):
             close_error = cast("FeedError", closed.error)
@@ -619,6 +635,7 @@ class IbkrBroker(BracketProtectionMixin):
         result: OrderResult,
         conid: int,
         in_cycle_delta: float,
+        book: PortfolioView | None = None,
     ) -> Result[OrderResult, FeedError]:
         """Close a NAKED lot at market (spec §4.2): the protective response to a
         bracket that cannot be proven resting."""
@@ -640,7 +657,7 @@ class IbkrBroker(BracketProtectionMixin):
             position_id=str(conid),
             decision_ts=fill.timestamp,
         )
-        return await self._place(close, in_cycle_delta=in_cycle_delta)
+        return await self._place(close, in_cycle_delta=in_cycle_delta, book=book)
 
     async def _cancel_pair_before_close(
         self, intent: OrderIntent
@@ -765,13 +782,14 @@ class IbkrBroker(BracketProtectionMixin):
     # -- internals: pre-flight --------------------------------------------
 
     async def _prepare_leg(
-        self, intent: OrderIntent
+        self, intent: OrderIntent, book: PortfolioView | None = None
     ) -> Result[tuple[OrderSide, int], FeedError]:
         """Validate the intent and resolve its side + conid, before any POST.
 
-        A close whose lot is not in the seeded book, an unsupported order type or
+        A close whose lot is not in the passed book, an unsupported order type or
         a stop-carrying intent all fail here — an ``Err`` with no network round
-        trip and no ticket.
+        trip and no ticket. ``book`` is this cycle's replayed book, threaded
+        explicitly (the deleted ``seed()``/``_book`` held state is gone).
         """
         try:
             validate_order(intent)
@@ -780,7 +798,7 @@ class IbkrBroker(BracketProtectionMixin):
         try:
             # Resolve the side FIRST: a close whose lot is not in the seeded book
             # is an error, and it must fail before any network round trip.
-            side = order_side(intent, position_side_of(self._book, intent))
+            side = order_side(intent, position_side_of(book, intent))
             conid = await self._conid(intent.symbol)
         except (OrderMappingError, ValueError, IbkrError) as exc:
             kind = exc.kind if isinstance(exc, IbkrError) else "rejected"

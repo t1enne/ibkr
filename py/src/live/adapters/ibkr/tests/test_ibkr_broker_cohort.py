@@ -1,5 +1,10 @@
 """``IbkrBroker.place_cohort``: deterministic sequencing, scaling, unsafe drops.
 
+Characterisation test: passes before and after the ``seed()``/``_book``
+deletion by design (the book now travels as an explicit parameter); it pins
+existing placement/protection behaviour against captured gateway fixtures,
+it is not a regression test for new behaviour.
+
 The cohort loop is broker-truth too: one bad symbol never abandons the rest, an
 open cohort is scaled by ONE shared cash factor, and a STRUCTURAL drop (no shared
 cash bound / scaled to 0 shares) reports ``UNFUNDED`` — unsafe at exit — unlike a
@@ -211,9 +216,9 @@ async def test_close_is_sequenced_before_open_in_the_cohort() -> None:
     mock_flip_positions()
     mock_no_working_orders()
     wired = broker(exposure=FakeExposure(1.0))
-    wired.seed(long_lot("555000111"))
+    seeded_book_1 = long_lot("555000111")
 
-    await wired.place_cohort((open_intent(), close_intent()))
+    await wired.place_cohort((open_intent(), close_intent()), seeded_book_1)
 
     bodies = [
         call.request.content.decode()
@@ -245,9 +250,9 @@ async def test_flip_close_then_open_is_allowed_once_the_close_fills() -> None:
     mock_flip_positions()
     mock_no_working_orders()
     wired = broker(exposure=FakeExposure(1.0))
-    wired.seed(long_lot("555000111"))
+    seeded_book_2 = long_lot("555000111")
 
-    result = await wired.place_cohort((open_intent(), close_intent()))
+    result = await wired.place_cohort((open_intent(), close_intent()), seeded_book_2)
 
     placed = cohort_ok(result)
     opens = [r for r in placed if r.intent.action is ActionType.long]
@@ -283,9 +288,9 @@ async def test_flip_open_is_refused_when_the_account_holds_more_than_our_close()
     )
     mock_no_working_orders()
     wired = broker(exposure=FakeExposure(1.0))
-    wired.seed(long_lot("555000111"))
+    seeded_book_3 = long_lot("555000111")
 
-    result = await wired.place_cohort((open_intent(), close_intent()))
+    result = await wired.place_cohort((open_intent(), close_intent()), seeded_book_3)
 
     placed = cohort_ok(result)
     opens = [r for r in placed if r.intent.action is ActionType.long]

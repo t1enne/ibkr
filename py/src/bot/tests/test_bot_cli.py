@@ -291,14 +291,16 @@ def test_restart_dry_run_spawns_nothing_and_writes_nothing(
     assert not spawner.registry.stop_flag_path(scope).exists()
 
 
-def test_restart_all_refuses_a_row_whose_config_remints_and_isolates_the_rest(
+def test_restart_all_after_intent_edit_keeps_filename_scope(
     tmp_path: Path, runner: CliRunner, spawner: StopAwareSpawner
 ) -> None:
-    """``--all`` over an edited config: that row is REFUSED, the rest still run.
+    """``--all`` over an intent-edited config: filename scope never re-mints.
 
-    The parent would claim the row's scope while the child mints a new one from
-    the config — the double-exposure hazard. Refusing is a real (operational,
-    exit 1) failure, and it must never spawn the confused bot.
+    An intent edit used to change the minted scope and strand the row; with
+    the filename scope the row and the mint agree by construction, so both
+    bots restart cleanly. (The cycle-level exposed-intent guard may still
+    refuse inside the child — that is ``live``'s Decision-2 guard, pinned in
+    ``test_scope_filename``.) Category 5 (identity/scope).
     """
     keep = write_config(tmp_path / "keep.json", name="bot_keep")
     edited = write_config(tmp_path / "edited.json", name="bot_edited")
@@ -306,25 +308,26 @@ def test_restart_all_refuses_a_row_whose_config_remints_and_isolates_the_rest(
     edited_scope = load_scope(edited)[1]
     assert runner.invoke(bot_group, ["start", keep, edited]).exit_code == 0
     keep_before = spawner.registry.probe(keep_scope)
+    edited_before = spawner.registry.probe(edited_scope)
     assert keep_before is not None and keep_before.state == "live"
-    # A strategy-intent edit: the config would now mint a DIFFERENT scope.
+    assert edited_before is not None and edited_before.state == "live"
+    # A strategy-intent edit: the filename scope CANNOT change.
     Path(edited).write_text(
         json.dumps({**BASE_CONFIG, "name": "bot_edited", "symbols": ["AAPL", "NVDA"]})
     )
-    reminted = load_scope(edited)[1]
-    assert reminted != edited_scope
+    assert load_scope(edited)[1] == edited_scope
 
     with Watcher(spawner):
         result = runner.invoke(bot_group, ["restart", "--all", "--wait", "10"])
         keep_after = spawner.registry.probe(keep_scope)
+        edited_after = spawner.registry.probe(edited_scope)
     drain(spawner)
 
-    assert result.exit_code == 1, result.output
-    assert edited_scope in result.output and reminted in result.output
-    # The healthy row was still restarted; the confused one never came up.
+    assert result.exit_code == 0, result.output
     assert keep_after is not None and keep_after.state == "live"
     assert keep_after.pid != keep_before.pid
-    assert spawner.registry.probe(reminted) is None
+    assert edited_after is not None and edited_after.state == "live"
+    assert edited_after.pid != edited_before.pid
 
 
 # --- logs -------------------------------------------------------------------

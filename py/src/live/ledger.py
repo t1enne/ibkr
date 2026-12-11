@@ -50,15 +50,13 @@ from peewee import SqliteDatabase, fn
 
 from src.db.path import resolve_live_db_path
 from src.exec.refs import scope_tag
-
-from src.live.types import Execution, StrategyBook
 from src.live.lease import file_lease
 from src.live.ledger_base import (
+    LedgerReadError,
     _is_missing_table,
     _ms,
     _SqliteOps,
     _ts,
-    LedgerReadError,
 )
 from src.live.models import (
     LIVE_MODELS,
@@ -71,7 +69,7 @@ from src.live.pure_plan import (
     execution_cash_delta,
     plan_result_writes,
 )
-from src.live.types import ExecutionRecord, StrategyAudit
+from src.live.types import Execution, ExecutionRecord, StrategyAudit, StrategyBook
 
 __all__ = [
     "AdoptConflictError",
@@ -155,8 +153,9 @@ class MetadataStore(_SqliteOps):
         """Upsert the scope's row: first write seeds, later writes only audit.
 
         Ownership is the ``scope`` (one book, one cash seed, one cOID prefix);
-        ``strategy_id`` is the config HASH and changes on ANY parameter edit, so
-        it is stored as the latest revision rather than a key. ``initial_capital``
+        ``strategy_id`` is the INTENT hash (``scope.config_hash``: intent
+        fields only, so friction edits do not change it) and is stored as the
+        latest revision rather than a key. ``initial_capital``
         and ``created_at`` are set on the FIRST write and never reset — a later
         cycle with a different config value must not silently re-seed the book.
 
@@ -184,6 +183,73 @@ class MetadataStore(_SqliteOps):
             LiveStrategy.update(
                 strategy_id=strategy_id, name=name, updated_at=now
             ).where(LiveStrategy.scope == scope).execute()
+
+    def audit_hash_of(self, scope: str) -> str | None:
+        """The stored audit hash (``live_strategy.strategy_id``) for *scope*.
+
+        ``None`` when the scope has no strategy row yet (first cycle). This is
+        the existing audit field the intent-change guard diffs against — no
+        scope-resolution state lives in the DB.
+        """
+
+        def query() -> str | None:
+            row = LiveStrategy.get_or_none(LiveStrategy.scope == scope)
+            return row.strategy_id if row is not None else None
+
+        return _read(self._database, query, None)
+
+    def move_scope(self, source: str, target: str) -> tuple[int, int]:
+        """Move a scope's fold to *target* in one transaction (migrate-scope).
+
+        Copies every ``live_execution`` row and the ``live_strategy`` row
+        (cash seed travels with the source row), verifies counts, then
+        deletes the source rows — all-or-nothing
+        under ``_write``. Refuses (``ValueError``) when the target already
+        holds fills or a strategy row under a different identity: two folds are
+        never silently merged. Returns ``(executions_moved, strategies_moved)``.
+        """
+        with self._write():
+            if LiveExecution.select().where(LiveExecution.scope == target).count():
+                raise ValueError(f"destination scope {target!r} already holds fills")
+            src_rows = list(LiveExecution.select().where(LiveExecution.scope == source))
+            src_strategy = LiveStrategy.get_or_none(LiveStrategy.scope == source)
+            if src_strategy is None:
+                raise ValueError(f"source scope {source!r} has no strategy row")
+            LiveStrategy.insert(
+                scope=target,
+                strategy_id=src_strategy.strategy_id,
+                adapter=src_strategy.adapter,
+                config_name=src_strategy.config_name,
+                instance=src_strategy.instance,
+                name=src_strategy.name,
+                initial_capital=src_strategy.initial_capital,
+                created_at=src_strategy.created_at,
+                last_cycle_at=src_strategy.last_cycle_at,
+                updated_at=_ms(pd.Timestamp.now()),
+            ).execute()
+            for row in src_rows:
+                LiveExecution.insert(
+                    scope=target,
+                    execution_id=row.execution_id,
+                    position_id=row.position_id,
+                    symbol=row.symbol,
+                    side=row.side,
+                    qty=row.qty,
+                    price=row.price,
+                    cash_delta=row.cash_delta,
+                    ts=row.ts,
+                ).execute()
+                LiveExecution.delete().where(
+                    (LiveExecution.scope == source)
+                    & (LiveExecution.execution_id == row.execution_id)
+                ).execute()
+            LiveStrategy.delete().where(LiveStrategy.scope == source).execute()
+            moved = LiveExecution.select().where(LiveExecution.scope == target).count()
+            if moved != len(src_rows):
+                raise ValueError(
+                    f"migrate-scope count mismatch: moved {moved} of {len(src_rows)}"
+                )
+        return len(src_rows), 1
 
     def touch_cycle(self, scope: str, at: pd.Timestamp) -> None:
         """Stamp the scope's ``last_cycle_at`` (the audit clock)."""

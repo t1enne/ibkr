@@ -133,6 +133,9 @@ def _invoke_run(
     """Run one CLI cycle with a scripted report, returning the CliRunner result."""
 
     class FakeLedger:
+        def audit_hash_of(self, *a: object, **k: object) -> None:
+            return None
+
         def ensure_strategy(self, *a: object, **k: object) -> None: ...
 
     async def fake_cycle(*a: object, **k: object) -> CycleReport:
@@ -489,8 +492,7 @@ def test_dry_run_leaves_every_row_count_unchanged(
 
     assert _row_counts(db) == before
     assert not (
-        db.parent
-        / f"{db.name}.{scope_tag(_config_scope(load_strat_config(path), 'sim'))}.cycle.lock"
+        db.parent / f"{db.name}.{scope_tag(_config_scope(path, 'sim'))}.cycle.lock"
     ).exists()
 
 
@@ -518,6 +520,9 @@ def test_ibkr_dry_run_adapter_still_refuses_to_place(
             return None
 
     class FakeLedger:
+        def audit_hash_of(self, *a: object, **k: object) -> None:
+            return None
+
         def ensure_strategy(self, *a: object, **k: object) -> None: ...
 
         def prune(self, *a: object, **k: object) -> int:
@@ -607,6 +612,9 @@ def _invoke_with_settings(
     seen: dict[str, object] = {}
 
     class FakeLedger:
+        def audit_hash_of(self, *a: object, **k: object) -> None:
+            return None
+
         def ensure_strategy(self, *a: object, **k: object) -> None:
             seen["ensured"] = True
 
@@ -708,4 +716,4 @@ def test_the_ibkr_adapter_wires_the_venue_into_both_edges(tmp_path: Path) -> Non
     assert adapter.broker._venue_of("ENI.MI") == "BVME"  # suffix's venue
     assert adapter.broker._venue_of("AAPL") == "BVME"  # the universe default
     assert adapter.broker._symbols.broker_of("ENI.MI") == "ENI"
-    assert adapter.source._symbols.key_of("ENI") == "ENI.MI"
+    assert adapter.source.symbols.key_of("ENI") == "ENI.MI"

@@ -18,14 +18,15 @@ from pathlib import Path
 from typing import Protocol
 
 from src.exec.refs import scope_tag
+from src.live.ports import BotStartInProgressError
 
 
 class BotAlreadyRunningError(RuntimeError):
     """Another live bot already holds this scope's lifetime lock."""
 
 
-class BotStartInProgressError(RuntimeError):
-    """Another ``bot start`` currently holds the spawning claim for this scope."""
+# ``BotStartInProgressError`` is DEFINED in ``src.live.ports`` (the live cycle
+# catches it without importing ``src.bot``) and re-exported here for bot callers.
 
 
 class Flock(Protocol):
