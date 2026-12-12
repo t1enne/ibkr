@@ -123,8 +123,8 @@ one. The parity check is two `bt run`s on the same code: one `["1d"]`, one
 ### Why the venue switch carries the approval
 
 Re-pointing a strategy at `["1h","1d"]` changes the fills it takes, and AGENTS.md
-hard rule 1 + SKILL.md's trade-by-trade review gate mean the result is
-**reviewed trade by trade before it is trusted**. An intraday run is not
+hard rule 1 + SKILL.md's trade-review gate mean the result is
+**trade-reviewed (gate + idea stress-test) before it is trusted**. An intraday run is not
 "config-only" in effect, so it cannot be waved through. Frame it as the expected
 path and get the review; do not treat the extra work as a reason to fall back to
 a bar-count-scaled `["1h"]`-only config.
@@ -212,8 +212,8 @@ Two consequences:
 
 ## Step 5 — Expand symbols, then window
 
-Only after the entries AND exits have survived trade-by-trade review (SKILL.md
-Stage 1 → user approval):
+Only after the entries AND exits have survived SKILL.md trade review
+(Stage 1 → user approval):
 
 - Symbols 1 → 2 → 4 → 8 → … (all parent symbols last). Re-run `bt run` after
   each doubling and compare against the daily run on the SAME symbol set.

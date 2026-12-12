@@ -41,8 +41,10 @@ Full text in `SKILL.md` § Workflow. In order:
    entries and exits**.
 3. **Expand exponentially after approval.** Grow one axis at a time — symbols
    1 → 2 → 4 → 8 → …, window 1y → 2y → 4y → full. Re-run `bt run` after each
-   doubling step and use `bt split --folds` to separate IS from OOS. The step
-   where the edge breaks is the finding. Classify into `strats/<pass|wip|fail>/`
+   doubling step and use `bt split --folds` to separate IS from OOS — only
+   after Sharpe > 1.5 clears the SKILL.md validation gate; below that, search
+   on. The step where the edge breaks is the finding. Classify into
+   `strats/<pass|wip|fail>/`
    only after the expanded run survives.
 
 ## Development Workflow

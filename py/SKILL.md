@@ -45,19 +45,106 @@ A param is a fitted degree of freedom. Every one you add trades robustness for
 Hard-coding a structural constant is allowed and encouraged; adding a param to
 absorb a bad signal is not. State the justification when you do add a param.
 
+**Doctrine — archetype first, leading edge, dynamic sizing (Stage 0, before
+any run).** Declare the archetype in the module docstring (no config field
+exists — don't invent one): **Mean Reversion, Trend, or Arbitrage**
+(relative-value/pairs/spread). Rules must match it: MR fades extremes toward a
+level/mean (POC, VWAP, bands, z-scores) and exits on normalization; Trend
+enters on alignment/breakout momentum and exits on alignment decay/flip; Arb
+trades linked legs as a unit on relative mispricing. Mixed signals: name the
+dominant (exit) archetype — it governs the hold. Archetype-mismatched rules
+are design smells.
+
+**VIX is the only leading indicator.** Price-derived indicators (EMA, RSI,
+MACD, price/distance z-scores, VP/POC, return entropy…) lag or coincide —
+they confirm, time, and exit; they do not predict. VIX (implied vol,
+forward-looking) may lead/gate/regime-condition entries. Build the leading
+edge from VIX/macro/fundamental context where available; never claim another
+indicator leads.
+
+**Dynamic params almost always win.** Prefer score→size over binary filters +
+fixed size: assign a score from bands, distances, fundamentals, or macros,
+then damp or amplify position size with it (gate only at score extremes).
+Binary is fine to arm/confirm a signal; the score scales size. Static
+thresholds/sizes are fitted degrees of freedom; a continuous band→score→size
+map uses the regime and degrades gracefully — one score map replaces many
+static thresholds, so justify each score input (minimum-params payoff).
+Structural caps (max size, cash) still bind.
+
 ### Stage 1 — Develop on 1 symbol, ≤1 year
 
 Develop and iterate with **`symbols` = one instrument** and a trading window of
 **at most 1 year**. Fast iteration, and a small sample hides less.
 
-When the run completes, **spawn a specialized subagent to review each trade (`quant` or `trader`, one
-by one**, against the entry/exit logic. Ask for: does every entry match the
-stated rule, does every exit fire for the stated reason, any lookahead or
-off-by-one, any bar where the rule should have fired and did not. Trade-by-trade
-review is the point of the small window — a 1-year single-symbol log fits.
+When the run completes, **spawn a specialized subagent to trade-review the run
+(`quant`, `trader`, or `reviewer`)**. The review stress-tests the **idea**, not the
+run: mechanical correctness (rules faithful? lookahead/off-by-one? arm/entry/exit
+as stated?) is a one-line gate — verdict + counts, decisive bar if it fails —
+not the body. The body asks: are holds matched to the episode the entry
+presupposes (flag trades closed in a bar or two against a longer-lived regime
+as too short/too tight/whipsawed out), what did MFE/MAE capture vs give back,
+where is DD concentrated, what single regime assumption kills the idea, and is
+the trigger noisy/stale? Archetype mismatch and static-where-dynamic-would-do
+(Stage 0 doctrine) are standing proposal candidates. It ends with **ranked, mandatory improvement proposals
+(max ~5)**: change → mechanism → minimal param cost → how to test next
+(`bt run`/`sweep`/`split`) → expected capture/DD effect. Per-trade detail only
+where it serves capture analysis. Full doctrine: the reviewer agent definition.
 
-Report the trades + the subagent's verdict; **do not proceed until the user
-approves the entries and exits.**
+Report the gate verdict, capture/DD findings, and proposals; **do not proceed
+until the user approves the entries and exits.**
+
+**Validation gate — find edge before splitting.** Search first: `bt run`/`sweep`
+(or `optimize`'s IS tune) on the development window until canonical-report
+Sharpe > 1.5. Only then spend splits/OOS validation (`bt split` folds,
+expand-and-validate). Below 1.5 keep searching (sweeps, ablations, design
+changes) or kill/refine — splitting a Sharpe <1.5 variant validates noise.
+Sequence: Stage 1 fidelity/trade review → search to Sharpe > 1.5 → split
+validation → expansion classification. The gate waives nothing else:
+Scaled/Rejected = 0 credibility, honestly reported Kurt/DD/PF, and Stage 1
+per-trade review still bind. `1.5` is a user-set gate, written as-is — not a
+measured stat to re-derive.
+
+### Recovery from a losing run — diagnose, flip-test, pivot, or kill
+
+A loser (negative expectancy / poor `bt run`) is evidence, not a tuning
+prompt. Never silently discard it, and never sweep params to rescue it. Work
+this loop in order; do not expand (Stage 2) from a losing or unapproved run.
+
+1. **Diagnose before changing anything.** Read the full `bt run` output —
+   never `grep`/`head`/filter it, never re-derive metrics (Hard rules).
+   Split the loss by: long vs short; per-symbol; regime/period; drawdown
+   concentration; hold time vs the episode the entry presupposes; MFE/MAE
+   capture vs giveback; entry/exit timing; whipsaw/churn; and costs, scaling,
+   and rejected fills. State one falsifiable hypothesis for the loss
+   ("X causes it because Y; if X is removed/changed, Z should follow").
+   No hypothesis, no change. This extends the Stage 1 trade-review body.
+2. **Sign-flip diagnostic — only if step 1 suggests the signal is
+   systematically backwards.** Invert direction/score/threshold and run
+   `bt run` as a diagnostic only: same params, same window, 1 symbol, ≤1y.
+   If the inverted signal wins and clears the Sharpe > 1.5 validation gate
+   above, validate IS/OOS with `bt split` before believing it — a sign error
+   found by flipping is a hypothesis, not an edge. Do not flip (record this
+   in the fail note) when losses are at
+   noise level, when costs/fills dominate either direction, or when the
+   apparent gain is a plausible one-symbol artifact.
+3. **Signal research pivot — if diagnosis and flip test do not explain or
+   rescue it.** Return to Stage 0: redeclare Mean Reversion / Trend /
+   Arbitrage; VIX is the only leading indicator, price-derived indicators
+   only confirm/time/exit. Try a different signal family, trigger, or exit
+   thesis — minimum new params, prefer dynamic score→size over binary
+   filters. Each pivot is a new hypothesis: test on 1 symbol, ≤1y, then
+   Stage 1 trade-review and user approval before any Stage 2 expansion.
+4. **Anti-overfit / kill.** Hard rules: no `bt sweep` to save a loser; no
+   new params or filters to patch a broken thesis; no re-running the same
+   hypothesis with tweaks. Kill criteria: after diagnosis, a justified
+   sign-flip test, and one genuine pivot (or a stated reason fewer suffice),
+   classify to `strats/fail/` and stop. The fail note (module docstring /
+   report — no new config field) must record: archetype and original
+   hypothesis; the falsifiable loss hypothesis and the splits that support
+   or refute it; the flip result, or why flipping was not justified; the
+   pivot tried, or why none was; the role of costs/fills; and what new
+   evidence (data, regime, mechanism — not new params) would reopen it.
+   Without that note, the same loss will be retried later under a new name.
 
 ### Stage 2 — Expand only after approval
 
@@ -69,8 +156,8 @@ axis at a time, exponentially** — do not jump to the final universe/window:
 
 Exponential growth means the doubling step where the edge breaks is the answer
 you were looking for — a metric that collapses at 4 symbols or 2 years is
-evidence, not a setback. Use `bt split --folds` to separate IS from OOS as the
-window grows; never tune on the expanded window without an OOS check.
+evidence, not a setback. Post-gate, use `bt split --folds` to separate IS from
+OOS as the window grows; never tune on the expanded window without an OOS check.
 
 Only after the expanded run survives do you move the config to its earned
 bucket under `strats/<pass|wip|fail>/`.
