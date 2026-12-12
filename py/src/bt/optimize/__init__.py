@@ -142,6 +142,7 @@ def run_optimize(
     sort_metric: str = "sharpe_ratio",
     on_result: Callable[..., None] | None = None,
     workers: int = 1,
+    max_gap: pd.Timedelta | None = None,
 ) -> tuple[list[OptimizeResult], dict[str, float]]:
     """Walk-forward optimize: tune params per fold's IS, validate on its OOS.
 
@@ -168,9 +169,10 @@ def run_optimize(
 
     from src.bt import warmup_load_start
     from src.bt.engine.backtest import Backtest
-    from src.bt.data_feed import load_candles
+    from src.bt.data_feed import DEFAULT_MAX_GAP, load_candles
     from src.bt.parallel import run_in_processes
 
+    effective_max_gap = DEFAULT_MAX_GAP if max_gap is None else max_gap
     if not folds:
         raise ValueError("No folds to run — check the split windows")
 
@@ -187,6 +189,7 @@ def run_optimize(
         load_start,
         probe.window.test_end,
         cfg.bars[0],
+        max_gap=effective_max_gap,
     )
 
     # Benchmark candles are stateless — load once, slice per window. Even a
@@ -199,6 +202,7 @@ def run_optimize(
             load_start,
             probe.window.test_end,
             cfg.bars[0],
+            max_gap=effective_max_gap,
         )
 
     # Fail fast on windows that fall in a data gap instead of sweeping an

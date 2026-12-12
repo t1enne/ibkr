@@ -127,6 +127,7 @@ def run_screen_from_strategy(
     initial_state: BacktestState | None = None,
     include_trades: bool = False,
     warmup_days: int | None = None,
+    max_gap: pd.Timedelta | None = None,
 ) -> ScreenRun:
     """Score a universe by running its strategy through the real engine.
 
@@ -177,7 +178,7 @@ def run_screen_from_strategy(
         trading_end=_iso(data_end),
     )
     bt = Backtest(config)
-    df = _load_feed(config)
+    df = _load_feed(config, max_gap=max_gap)
     strat_mod = init_strat(config.strategy_type)
 
     collector = SignalCollector(tuple(config.symbols))
@@ -245,9 +246,12 @@ def _filter_recent(
     return tuple(keep)
 
 
-def _load_feed(config: StrategyConfig) -> pd.DataFrame:
+def _load_feed(
+    config: StrategyConfig, max_gap: pd.Timedelta | None = None
+) -> pd.DataFrame:
     """Load the MultiIndex-column OHLCV frame the engine generator consumes."""
     from src.bt import warmup_load_start
+    from src.bt.data_feed import DEFAULT_MAX_GAP
 
     bt = Backtest(config)
     return load_candles(
@@ -255,6 +259,7 @@ def _load_feed(config: StrategyConfig) -> pd.DataFrame:
         warmup_load_start(config, bt.window.test_start),
         bt.window.test_end,
         config.bars[0],
+        max_gap=DEFAULT_MAX_GAP if max_gap is None else max_gap,
     )
 
 

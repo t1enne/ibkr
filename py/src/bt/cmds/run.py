@@ -7,7 +7,7 @@ import os
 
 import click
 
-from src.bt.cmds._shared import _json_default
+from src.bt.cmds._shared import _json_default, parse_max_gap
 
 
 @click.command(name="run")
@@ -45,6 +45,14 @@ from src.bt.cmds._shared import _json_default
     help="Include the full trade list in the output.",
 )
 @click.option(
+    "--max-gap",
+    "max_gap",
+    type=str,
+    default=None,
+    help="Max tolerated gap between consecutive bars (e.g. '7d', '168h', "
+    "'1w'; default 4d/96h). 'off' disables the data-integrity gap check.",
+)
+@click.option(
     "--no-plot-spec",
     "no_plot_spec",
     is_flag=True,
@@ -58,6 +66,7 @@ def run(
     output: str | None,
     plot: bool,
     trades: bool,
+    max_gap: str | None,
     no_plot_spec: bool,
 ):
     """Run a backtest from a strategy JSON config file.
@@ -96,7 +105,7 @@ def run(
     )
 
     config = load_strategy(strategy_file)
-    results = run_backtest_results(config)
+    results = run_backtest_results(config, max_gap=parse_max_gap(max_gap))
     spec = _plot_spec_enabled(no_plot_spec)
     if plot:
         launch_dashboard(render_plot_json(results, plot=spec))

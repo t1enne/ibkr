@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from typing import cast
 
 import click
 import pandas as pd
@@ -49,6 +50,39 @@ def parse_param_grid(raw: str) -> dict:
     if not isinstance(parsed, dict):
         raise ValueError("param_grid must be a JSON object.")
     return parsed
+
+
+def parse_max_gap(raw: str | None) -> pd.Timedelta:
+    """Parse a ``--max-gap`` value into the loader's gap threshold.
+
+    Uses the codebase's existing calendar-duration convention (the same
+    unit strings as a config ``warmup``, via ``parse_warmup_days``):
+    ``"7d"``, ``"168h"``, ``"1w"`` — a unit is required, plain numbers
+    are rejected rather than silently guessed as days. ``None`` (flag
+    absent) returns the loader default (96h) unchanged. ``"off"`` /
+    ``"none"`` map to the loader's documented ``Timedelta.max``
+    skip-the-check sentinel — an explicit opt-out, never ``0`` (which
+    would mean "fail on any gap", not "disable").
+    """
+    from src.bt.data_feed import DEFAULT_MAX_GAP
+    from src.bt.warmup import WarmupParseError, parse_warmup_days
+
+    if raw is None:
+        return DEFAULT_MAX_GAP
+    if raw.strip().lower() in {"off", "none"}:
+        return pd.Timedelta.max
+    try:
+        days = parse_warmup_days(raw)
+    except WarmupParseError as exc:
+        raise click.UsageError(
+            f"Invalid --max-gap {raw!r}; expected a duration such as "
+            "'7d', '168h' or '1w', or 'off' to disable the gap check."
+        ) from exc
+    if days <= 0:
+        raise click.UsageError(
+            f"Invalid --max-gap {raw!r}; must be > 0 (or 'off' to disable)."
+        )
+    return cast(pd.Timedelta, pd.Timedelta(days=days))
 
 
 def cli_ts(dt) -> pd.Timestamp:

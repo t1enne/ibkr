@@ -163,6 +163,7 @@ def run_sweep(
     on_result: Callable[[int, int, dict[str, Any], PortfolioResult], None]
     | None = None,
     workers: int = 1,
+    max_gap: pd.Timedelta | None = None,
 ) -> list[SweepResult]:
     """Sweep ``merge`` (partial config JSON) over ``cfg``, ranked by sort_metric.
 
@@ -192,7 +193,7 @@ def run_sweep(
             f"{', '.join(sorted(metric_names))}"
         )
 
-    from src.bt.data_feed import load_candles
+    from src.bt.data_feed import DEFAULT_MAX_GAP, load_candles
     from src.bt.parallel import run_in_processes
 
     combos = grid_combos(merge)
@@ -211,7 +212,11 @@ def run_sweep(
         load_start = min(s for s, _ in spans)
         load_end = max(e for _, e in spans)
         feed_cache[(symbols, bar)] = load_candles(
-            list(symbols), load_start, load_end, bar
+            list(symbols),
+            load_start,
+            load_end,
+            bar,
+            max_gap=DEFAULT_MAX_GAP if max_gap is None else max_gap,
         )
 
     # One task per combo: (symbols, bar, patch). The shared feed, base config

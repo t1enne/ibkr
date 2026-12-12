@@ -6,7 +6,7 @@ import json
 
 import click
 
-from src.bt.cmds._shared import cli_ts, parse_param_grid
+from src.bt.cmds._shared import cli_ts, parse_max_gap, parse_param_grid
 from src.bt.parallel import MAX_WORKERS
 
 
@@ -45,6 +45,13 @@ from src.bt.parallel import MAX_WORKERS
     ),
 )
 @click.option(
+    "--max-gap",
+    "max_gap",
+    type=str,
+    default=None,
+    help="Max tolerated bar gap (e.g. '7d'; default 4d/96h). 'off' disables.",
+)
+@click.option(
     "--format",
     "-F",
     "fmt",
@@ -60,6 +67,7 @@ def optimize(
     min_is_years,
     sort_by: str,
     workers: int,
+    max_gap: str | None,
     fmt: str,
 ):
     """Walk-forward optimize: tune params per fold's IS, validate on its OOS.
@@ -128,6 +136,7 @@ def optimize(
             sort_metric=sort_by,
             on_result=_stream_fold,
             workers=workers,
+            max_gap=parse_max_gap(max_gap),
         )
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc

@@ -6,7 +6,7 @@ import json
 
 import click
 
-from src.bt.cmds._shared import parse_param_grid
+from src.bt.cmds._shared import parse_max_gap, parse_param_grid
 from src.bt.parallel import MAX_WORKERS
 
 
@@ -35,6 +35,13 @@ from src.bt.parallel import MAX_WORKERS
     ),
 )
 @click.option(
+    "--max-gap",
+    "max_gap",
+    type=str,
+    default=None,
+    help="Max tolerated bar gap (e.g. '7d'; default 4d/96h). 'off' disables.",
+)
+@click.option(
     "--format",
     "-F",
     "fmt",
@@ -48,6 +55,7 @@ def sweep(
     sort_by: str,
     top_n: int | None,
     workers: int,
+    max_gap: str | None,
     fmt: str,
 ):
     """Sweep a strategy's params over a grid and rank backtest results.
@@ -91,6 +99,7 @@ def sweep(
         sort_metric=sort_by,
         on_result=None if fmt == "json" else _stream_result,
         workers=workers,
+        max_gap=parse_max_gap(max_gap),
     )
 
     if fmt == "json":

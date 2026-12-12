@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 import click
 
-from src.bt.cmds._shared import _json_default
+from src.bt.cmds._shared import _json_default, parse_max_gap
 from src.bt.table import render_from_dicts
 
 if TYPE_CHECKING:
@@ -89,6 +89,13 @@ TRADE_COLS = [
     "for a live trading system; actionable long/short/close signals only).",
 )
 @click.option(
+    "--max-gap",
+    "max_gap",
+    type=str,
+    default=None,
+    help="Max tolerated bar gap (e.g. '7d'; default 4d/96h). 'off' disables.",
+)
+@click.option(
     "--trades",
     "trades",
     is_flag=True,
@@ -100,6 +107,7 @@ def screen(
     warmup: int | None,
     max_age: int,
     fmt: str,
+    max_gap: str | None,
     trades: bool,
 ) -> None:
     """Run a strategy and surface its current-bar intent (opens AND closes).
@@ -139,6 +147,7 @@ def screen(
         max_age_days=max_age or None,
         include_trades=trades,
         warmup_days=warmup,
+        max_gap=parse_max_gap(max_gap),
     )
 
     if fmt == "json":

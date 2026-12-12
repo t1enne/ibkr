@@ -46,14 +46,21 @@ def warmup_load_start(
     return warmup_start(trading_start, config.warmup)
 
 
-def run_backtest_results(strategy_conf: StrategyConfig):
+def run_backtest_results(
+    strategy_conf: StrategyConfig,
+    max_gap: pd.Timedelta | None = None,
+):
     """Run a strategy backtest and return the structured BacktestResults.
 
     Returns the full ``BacktestResults`` (metrics, trades, equity curve,
     benchmark curves) — not a rendered string. The CLI renders text from
     this; structured output uses it directly with no text round-trip.
+
+    ``max_gap=None`` (default) preserves the loader's 96h integrity
+    check byte-for-byte; pass a ``pd.Timedelta`` to widen it, or
+    ``pd.Timedelta.max`` to skip it (see ``load_candles``).
     """
-    from src.bt.data_feed import load_candles
+    from src.bt.data_feed import DEFAULT_MAX_GAP, load_candles
 
     bt = Backtest(strategy_conf)
     df = load_candles(
@@ -61,6 +68,7 @@ def run_backtest_results(strategy_conf: StrategyConfig):
         warmup_load_start(strategy_conf, bt.window.test_start),
         bt.window.test_end,
         strategy_conf.bars[0],
+        max_gap=DEFAULT_MAX_GAP if max_gap is None else max_gap,
     )
     strat_mod = init_strat(strategy_conf.strategy_type)
     return run(bt, df, strat_mod=strat_mod)

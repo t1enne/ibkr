@@ -249,6 +249,7 @@ def run_split(
     on_result: Callable[[TestFold, PortfolioResult, PortfolioResult], None]
     | None = None,
     workers: int = 1,
+    max_gap: pd.Timedelta | None = None,
 ) -> SplitReport:
     """Run one backtest per IS and OOS window of every fold.
 
@@ -269,9 +270,10 @@ def run_split(
         raise ValueError("No folds to run — check the split windows")
 
     from src.bt import warmup_load_start
-    from src.bt.data_feed import load_candles
+    from src.bt.data_feed import DEFAULT_MAX_GAP, load_candles
     from src.bt.parallel import run_in_processes
 
+    effective_max_gap = DEFAULT_MAX_GAP if max_gap is None else max_gap
     # Every fold is fed ``warmup + fold bars``: the load reaches back far enough
     # that the EARLIEST fold's ``is_start`` has its own warmup span of history
     # in front of it. Each window then re-derives its warmup from its own
@@ -282,6 +284,7 @@ def run_split(
         load_start,
         parse_timestamp(cfg.trading_end),
         cfg.bars[0],
+        max_gap=effective_max_gap,
     )
 
     # Benchmark candles are stateless — load once, slice per window.
@@ -292,6 +295,7 @@ def run_split(
             load_start,
             parse_timestamp(cfg.trading_end),
             cfg.bars[0],
+            max_gap=effective_max_gap,
         )
 
     # Fail fast on windows that fall in a data gap before dispatching workers.

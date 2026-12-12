@@ -6,7 +6,7 @@ import json
 
 import click
 
-from src.bt.cmds._shared import cli_ts
+from src.bt.cmds._shared import cli_ts, parse_max_gap
 from src.bt.parallel import MAX_WORKERS
 
 
@@ -39,6 +39,13 @@ from src.bt.parallel import MAX_WORKERS
     ),
 )
 @click.option(
+    "--max-gap",
+    "max_gap",
+    type=str,
+    default=None,
+    help="Max tolerated bar gap (e.g. '7d'; default 4d/96h). 'off' disables.",
+)
+@click.option(
     "--format",
     "-F",
     "fmt",
@@ -52,6 +59,7 @@ def split(
     folds,
     min_is_years,
     workers: int,
+    max_gap: str | None,
     fmt: str,
 ):
     """Walk-forward / single-split in-sample vs out-of-sample validation.
@@ -99,6 +107,7 @@ def split(
             folds_list,
             on_result=None if fmt == "json" else _stream_fold,
             workers=workers,
+            max_gap=parse_max_gap(max_gap),
         )
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc
