@@ -22,6 +22,7 @@ from src.db.migrations.versions import (
     data_0001_baseline,
     data_0002_drop_migrated_live_tables,
     data_0003_symbol_ticker_unique,
+    data_0004_broker_symbol,
     live_0001_baseline,
     live_0002_drop_order_intent,
 )
@@ -59,6 +60,11 @@ DATA_MIGRATIONS: Registry = (
         name=data_0003_symbol_ticker_unique.NAME,
         up=data_0003_symbol_ticker_unique.up,
         down=data_0003_symbol_ticker_unique.down,
+    ),
+    Migration(
+        name=data_0004_broker_symbol.NAME,
+        up=data_0004_broker_symbol.up,
+        down=None,
     ),
 )
 

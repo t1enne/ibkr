@@ -13,30 +13,42 @@ from __future__ import annotations
 
 from peewee import Model
 
+from src.db.models.broker_symbol import (
+    BROKER_SYMBOL_MODELS,
+    BrokerSymbolSchema,
+    canonical_broker_id,
+    ensure_broker_symbol_indexes,
+)
 from src.db.models.candles import CANDLE_MODELS, CandleSchema, SymbolSchema
 from src.db.models.fundamentals import (
     FUNDAMENTAL_MODELS,
-    FundamentalSchema,
     NATURAL_KEY_COLUMNS,
     NATURAL_KEY_DDL,
     NATURAL_KEY_INDEX,
+    FundamentalSchema,
     ensure_natural_key_index,
 )
 
 #: Every table in the candle/research file. ``create_tables`` builds these; the
 #: natural-key index on ``fundamental`` is created separately (see
 #: :func:`~src.db.models.fundamentals.ensure_natural_key_index`).
-DATA_MODELS: tuple[type[Model], ...] = CANDLE_MODELS + FUNDAMENTAL_MODELS
+DATA_MODELS: tuple[type[Model], ...] = (
+    CANDLE_MODELS + FUNDAMENTAL_MODELS + BROKER_SYMBOL_MODELS
+)
 
 __all__ = [
+    "BROKER_SYMBOL_MODELS",
     "CANDLE_MODELS",
-    "CandleSchema",
     "DATA_MODELS",
     "FUNDAMENTAL_MODELS",
-    "FundamentalSchema",
     "NATURAL_KEY_COLUMNS",
     "NATURAL_KEY_DDL",
     "NATURAL_KEY_INDEX",
+    "BrokerSymbolSchema",
+    "CandleSchema",
+    "FundamentalSchema",
     "SymbolSchema",
+    "canonical_broker_id",
+    "ensure_broker_symbol_indexes",
     "ensure_natural_key_index",
 ]

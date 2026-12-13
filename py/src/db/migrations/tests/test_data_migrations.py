@@ -24,8 +24,9 @@ import pytest
 
 from src.db.migrations.runner import run_down, run_pending
 from src.db.migrations.types import Migration, MigrationRefused, Registry
-from src.db.migrations.versions import data_0003_symbol_ticker_unique as m0003
 from src.db.migrations.versions import DATA_MIGRATIONS
+from src.db.migrations.versions import data_0003_symbol_ticker_unique as m0003
+from src.db.migrations.versions import data_0004_broker_symbol as m0004
 from src.db.models import CANDLE_MODELS
 
 pytestmark = pytest.mark.db
@@ -71,6 +72,7 @@ def test_a_fresh_file_applies_the_registry_in_tuple_order_once(db):
         "data_0001_baseline",
         "data_0002_drop_migrated_live_tables",
         m0003.NAME,
+        m0004.NAME,
     )
     assert run_pending(db, DATA_MIGRATIONS) == (), "a second run applies once"
     assert "symbol_ticker_unique" in _indexes(db)
@@ -106,6 +108,7 @@ def test_a_split_series_needs_no_migration(db):
         "data_0001_baseline",
         "data_0002_drop_migrated_live_tables",
         m0003.NAME,
+        m0004.NAME,
     )
 
 
@@ -132,3 +135,43 @@ def test_the_migration_carries_its_own_frozen_vocabulary():
     assert m0003.series_key("EA", "MEXI") == "EA.MX"
     assert m0003.series_key("SHOP", "TSX") is None
     assert m0003.series_key("AAPL", "SMART") == "AAPL"
+
+
+def test_data_0004_backfills_ibkr_rows_once_and_preserves_symbol(db):
+    """Every symbol row gains exactly one ('ibkr', ticker, str(conid)) row.
+
+    Zero etoro rows come from the migration; a registry re-run is a no-op
+    (idempotence is the version registry, never INSERT OR IGNORE); symbol
+    rows themselves are untouched.
+    """
+    _seed(db, ((_US_CONID, "EA", "SMART"), (_MEXI_CONID, "SHOP", "SMART")))
+    run_pending(db, DATA_MIGRATIONS)
+    rows = _rows(
+        db,
+        "SELECT broker, ticker, broker_id, source FROM broker_symbol ORDER BY ticker",
+    )
+    assert rows == [
+        ("ibkr", "EA", str(_US_CONID), "seed"),
+        ("ibkr", "SHOP", str(_MEXI_CONID), "seed"),
+    ]
+    assert run_pending(db, DATA_MIGRATIONS) == ()
+    assert _rows(db, "SELECT COUNT(*) FROM broker_symbol") == [(2,)]
+    assert _rows(db, "SELECT COUNT(*) FROM symbol") == [(2,)]
+
+
+def test_data_0004_fresh_file_has_table_and_ticker_check(db):
+    """Fresh path: baseline create_tables + data_0004 IF NOT EXISTS both hold.
+
+    The uppercase CHECK is a series-key invariant on BOTH paths; the UNIQUE
+    (broker, broker_id) index refuses a second ticker for one broker id.
+    """
+    run_pending(db, DATA_MIGRATIONS)
+    db.execute_sql("INSERT INTO broker_symbol VALUES ('ibkr', 'EA', '1', 't', 'seed')")
+    with pytest.raises(peewee.IntegrityError):
+        db.execute_sql(
+            "INSERT INTO broker_symbol VALUES ('ibkr', 'ea', '2', 't', 'seed')"
+        )
+    with pytest.raises(peewee.IntegrityError):
+        db.execute_sql(
+            "INSERT INTO broker_symbol VALUES ('ibkr', 'SHOP', '1', 't', 'seed')"
+        )
