@@ -78,7 +78,11 @@ Design rules (all adopted from audit):
    fresh portfolio GET, compare attached rates per positionID; missing/mismatch
    ⇒ `UNPROTECTED` row; failed read ⇒ `UNPROTECTED` for every armed target.
    No POST from attest. Level tighten/ratchet DEFERRED (no amend endpoint, Q9;
-   close+reopen forbidden substitute).
+   close+reopen forbidden substitute). Decode (2026-12-13 probes, fixtures
+   README): TP attaches exact as requested; long SL clamps to a ~10%
+   min-distance (a −15% request is preserved exact), while code never
+   auto-clamps — any armed mismatch stays `UNPROTECTED` until decoded
+   reliance is separately approved.
 5. **Cohort scale = shared pure fn.** `cohort_cash_scale`
    (`src/bt/portfolio/pure.py:319`) called from `place_cohort` in place.
    No fork. Live tail mirrors ibkr: floor scaled qty, never round up;
@@ -92,8 +96,12 @@ Design rules (all adopted from audit):
    casing: PascalCase open (`InstrumentID`), sic `InstrumentId` on close —
    two literal sets, no casing framework.
 8. **Ambiguity = `unresolved`, never re-POST same cycle.** POST timeout /
-   unparseable reply ⇒ ONE settle re-read; unique fingerprint match
-   (instrument, side, units≈sent) ⇒ `PLACED`; zero/ambiguous ⇒ `UNRESOLVED`.
+   unparseable reply ⇒ bounded GET-only settle poll (deadline ~12s,
+   exponential-ish backoff over portfolio reads; amended §B.8 from the
+   one-re-read design after capture lag evidence — lots visible ~8s,
+   flat ~10s after close POST); unique fingerprint match
+   (instrument, side, units≈sent) ⇒ `PLACED`; poll exhausted with
+   zero/ambiguous ⇒ `UNRESOLVED`. NO re-POST under any poll outcome.
    Never `REJECTED` on ambiguity (AGENTS invariant 3). Next cycle's portfolio
    read + divergence guard is the resolving net.
 9. **Fail-closed guards (pre-POST, every batch):** (a) ONE fresh portfolio GET
@@ -151,7 +159,7 @@ Legend: `=` parity · `GAP-API` intentional (eToro API lacks it) · `RISK` accid
 | resync | fires sim stops | no-op | no-op (SL/TP server-side) | = ibkr |
 | place opens | shared settle | MKT+guards+wait | by-units market, Leverage=1 | = core; GAP-API leverage fixed |
 | closes/flips | per-lot intents | opposite MKT, cancel pair first | `POST .../positions/{pid}`, `UnitsToDeduct=null`=full; flip = close then open sequential | = core; RISK close-settle latency before same-symbol open unverified |
-| partial fills | n/a | partial→`unfilled`+`filled_qty`, never topped up | unknown until Q2 | RISK — report actual units from settle read, never invent, never top up |
+| partial fills | n/a | partial→`unfilled`+`filled_qty`, never topped up | executed shape = queued shape (Q2 partial): orderID only, settle-read units | RISK — report actual units from settle read, never invent, never top up |
 | cohort scale / lone drop | shared rule | `scale_open_cohort` | same `cohort_cash_scale` in `place_cohort` | = achievable, pure reuse |
 | attest SL/TP | resting-leg read | working-orders read | fresh portfolio compare per pid | GAP-API semantics differ (attached fields, no OCA, no amend) |
 | cancel | adapter yes, CLI refused | by-ref | DELETE by broker `orderId` only (3 endpoints, kind ambiguity Q10) | GAP-API; CLI cancel deferred (§B) |
@@ -349,7 +357,9 @@ Flattening lives at this definition (plain `get_args(AdapterName)` in
 3. New adapter implementation (its own package under `src/live/adapters/`,
    sim-shape if it can own its book).
 4. Seed rows: offline seed tool (§D.7) after P0-style fixtures prove ids;
-   rows carry `source='seed'`/`'search:<date>'`. **No migration** (no CHECK
+   rows carry `source='seed'`/`'search:<date>'` (or `'capture:<date>'` for
+   the Q5 executed-fill anchor — the only source the etoro resolver accepts).
+   **No migration** (no CHECK
    to rebuild, no per-broker column) — this is the payoff of decision (i).
 5. Tests: scope parse, dispatch, seed-tool vocab acceptance for the new
    name, resolver read-only contract (§D.7), `make check`.
@@ -430,17 +440,14 @@ signal/strategy ticker (UPPERCASE series key, closed 1h bar — §B.15)
 - **etoro: seeded candidate + mandatory per-cycle live verification.**
   1. Read candidate row `(etoro, ticker)` → `broker_id`. Miss ⇒ `Err`
      (fail-closed; runtime never creates rows).
-  2. Verify against live sources **this cycle**: `GET
-     /market-data/search?internalSymbolFull=<ticker>` (fields required) +
-     instruments metadata. Accept only if: exactly one search result matches
-     `internalSymbolFull == ticker` exactly (futures trap `SILVER` vs
-     `SILVER.APR26`, Q5); that result's instrument id, canonicalized (§D.3),
-     equals the stored `broker_id`; metadata proves the instrument tradable
-     for this adapter (quote ccy USD-compatible, by-units capable — Q5
-     fields). This live exact-match re-check replaces secdef's
-     restricted/venue checks for etoro: there is no venue/restricted concept
-     proven in P0 fixtures until Q5 says otherwise, so identity + tradability
-     + exact-ticker uniqueness is the verification, performed fresh per cycle.
+  2. Verify against live sources **this cycle** (Q5 redesigned — reviewer
+     gate, capture-proven: no metadata currency/tradability/by-units field
+     exists on search/instruments/rates/exchanges, fixtures README):
+     > Resolver accepts iff stored `(etoro,ticker)→id` has `source=capture:<date>` (executed demo fill for that id) AND live search returns exactly one `internalSymbolFull==ticker` with canonical id == stored id AND instruments row id+`symbolFull` match. No metadata currency/tradability field required (API-proven absent); any miss ⇒ Err, opens only.
+     Per-ticker only: a BTC capture does not license ETH/equities — each
+     ticker needs its own executed capture (equities in live hours). The
+     triple-anchor replaces secdef's restricted/venue checks for etoro;
+     performed fresh per cycle, no row written.
   3. Miss / zero / multiple exact matches / id mismatch / stale row /
      metadata unproven / live read failure ⇒ `Err(rejected)` **for opens and
      flip's open-leg only**, **no fallback to the stored id alone, no row
@@ -645,16 +652,16 @@ Verify: `uv run pytest src/live/tests/test_cli.py src/live/tests/test_pf.py -q`,
 
 | Q | Question | Gates |
 |---|---|---|
-| Q1 | Idempotency / `x-request-id` reuse dedupe? | Real money (P3 decision; demo P2 proceeds fail-closed) |
-| Q2 | Open-POST response: `positionId`? units/price? | P2 placement/settle |
-| Q3 | Portfolio shape + net-vs-per-trade positions; `orders[]` semantics | P1 read, P2 close/guards — REQUIRED: captured-nonflat portfolio capture before re-enabling position mapping in `read_book` (P1: non-empty `positions[]` ⇒ Err, fail-closed) |
+| Q1 | Idempotency / `x-request-id` reuse dedupe? | **REFUTED** (2026-12-13 capture): same-`x-request-id` resend executed a second lot. Fresh UUID per POST + settle-read attribution is the only guard; real money (P3) decides on that basis |
+| Q2 | Open-POST response: `positionId`? units/price? | **Proven-partial**: executed shape = queued shape (`orderID` only; no positionId/price/filled units) — settle-read attribution stands |
+| Q3 | Portfolio shape + net-vs-per-trade positions; `orders[]` semantics | **Partial-lifted** (2026-12-13 capture): per-trade lots proven, `read_book` maps one Position per lot/pid; SL/TP conservative (`_level` guard: wrong-side/>50%-away ⇒ `None`), unknown-instrument Err stays. `portfolio_with_positions.json` remains hand-built/non-authoritative |
 | Q4 | History shape/pagination (captured P0, unused MVP) | Post-MVP fallback only |
-| Q5 | Metadata: tradable, shortable, min units, fractional, quote ccy; futures-variant exact-match proof | P1 mapping, shorts refusal |
+| Q5 | Metadata: tradable, shortable, min units, fractional, quote ccy; futures-variant exact-match proof | **Redesigned** (§D.7): metadata fields capture-proven absent everywhere hunted; gate = `capture:<date>`-source seed (per-ticker executed fill) + live search/instruments triple-anchor. Shorts still refused (no shortable proof); ETH/equities gated until own captures |
 | Q6 | Market-closed POST at a closed **1h** bar: reject vs queue? | P2 |
 | Q7 | Error bodies → `auth/rate_limit/transport/rejected` map (401/403/429 fixtures) | P1 client |
 | Q8 | Rate limits; portfolio pagination (single-shot assumed) | P1 client |
-| Q9 | SL/TP amend endpoint? (none documented) | P3 ratchet decision |
-| Q10 | Cancel kind ambiguity (`market-open` vs `limit` vs `market-close` DELETE) | P3 cancel CLI |
+| Q9 | SL/TP amend endpoint? (none documented) | **Attach-only** (2026-12-13 probes): TP attaches exact, long SL min-distance clamp ~10% decoded (P2 −15% preserved exact ⇒ clamp, not default); amend/ratchet still none — P3 ratchet decision. Code never auto-clamps; armed mismatch stays UNPROTECTED |
+| Q10 | Cancel kind ambiguity (`market-open` vs `limit` vs `market-close` DELETE) | **Unchanged**: market-open DELETE proven only; limit/market-close kinds unproven. P3 cancel CLI |
 
 Top risks: (1) no idempotency — duplicate POST net is pre-read +
 fingerprint block + `UNRESOLVED` only; timed-out POST that landed may

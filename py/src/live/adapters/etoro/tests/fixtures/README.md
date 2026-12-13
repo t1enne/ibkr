@@ -158,3 +158,31 @@ DELETE sent this run). Attempts: 3 open POSTs (unarmed, dedupe resend,
 armed) + 3 close POSTs, 0 DELETEs, all /demo/. Leftover: NONE (final GET
 flat, positions/ordersForOpen empty). Code changed: NO (fixtures + this
 note only).
+
+## SL decode probes (2026-12-13 later, demo /demo/ only, BTC 0.01u Lev=1)
+
+Numbers table only (no new JSON fixtures: executed/close shapes already
+proven above; levels below are the decisive scalars). Levels computed
+from live bid at send; each lot closed by pid after read, flat-confirmed
+between probes. 4 open POSTs + 4 close POSTs, 0 DELETEs.
+
+| Probe | Requested | Broker position row (openRate, stopLossRate, takeProfitRate) |
+|---|---|---|
+| P1 SL-only −5% | SL 45544.08 (bid 47941.14), no TP arg | openRate 47941.15, SL **43147.15** (= −9.9998% of openRate, 0.9×openRate, Δ0.11), TP 0.0/`isNoTakeProfit` |
+| P2 SL-only −15% | SL 40742.91 (bid 47932.84), no TP arg | openRate 47930.01, SL **40742.91 exact** as requested (request computed off bid; = 0.85005×openRate fill base, bid≠fill), TP 0.0 |
+| P3 TP-only +1% | TP 48406.60 (bid 47927.33), no SL arg | openRate 47923.42, TP **48406.60 exact**, SL 0.42 (sentinel-class, `isNoStopLoss` false) |
+| P4 unarmed re-reads | neither arg | SL 0.01 at first sight (~8s), t+60s and t+300s — **stable, no drift** |
+
+Verdict: **min-distance clamp** (hypothesis 1), NOT broker default: P2's
+−15% request is preserved exactly while P1's −5% is clamped to −10%
+(0.9 × openRate, Δ≈0.1). Long-side SL minimum distance ≈10% of openRate;
+TP attaches exact at +1% (unclamped). P3 shows a TP-only open still gets
+a sentinel-class SL (0.42), and P4 shows the unarmed sentinel is stable
+at 0.01 over 300s (the earlier 0.21 reading was a second lot's sentinel;
+sentinel value is lot-varying, never trusted — treat any near-zero SL
+as sentinel regardless). Settle lag observed: lots
+visible ~8s after POST, flat ~10s after close POST — the bounded
+GET-only settle poll (~12s) replaces the single re-read. Armed reliance
+stays gated: clamp decoded for longs only; code does NOT auto-clamp
+requests, armed mismatch stays UNPROTECTED. Final GET flat, no leftover
+positions, no queued orders.

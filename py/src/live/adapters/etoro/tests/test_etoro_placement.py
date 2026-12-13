@@ -6,9 +6,10 @@ ambiguous POST settle (placed/unresolved, never re-POSTed), cohort scale
 + lone reject, close-by-pid under resolver failure, flip, dry-run,
 pid-namespacing, and a happy open->ledger->close->flat round trip on a
 temp sqlite ledger. The fake mutates served portfolio on POST (moving
-state) and serves the P2-captured open-response shape; tradability
-fields in the fake's metadata are the P1-hypothesised names ONLY (Q5
-unproven live — pinned by serving captured instruments.json elsewhere).
+state) and serves the P2-captured open-response shape; the fake's
+metadata rows carry legacy tradability fields the redesigned Q5 gate no
+longer consults (capture: seed + live anchors decide — pinned against the
+real captured instruments.json in the adapter tests).
 """
 
 from __future__ import annotations
@@ -80,15 +81,18 @@ def _posts(router: RecordingRouter) -> list[Request]:
 
 
 def _seed_spy(data_db: Path) -> None:
-    seed_broker_row(data_db, "etoro", "SPY", "3000")
-    seed_broker_row(data_db, "etoro", "QQQ", "3006")
+    # Q5 capture gate (§D.7): fake opens need capture:-source rows; the live
+    # captured-metadata test below seeds a search: row instead (still gated).
+    seed_broker_row(data_db, "etoro", "SPY", "3000", source="capture:2026-12-13")
+    seed_broker_row(data_db, "etoro", "QQQ", "3006", source="capture:2026-12-13")
 
 
 async def test_live_captured_metadata_opens_fail_closed_no_post(
     tmp_path: Path, data_db: Path, router: RecordingRouter
 ) -> None:
-    """Real captured instruments.json (no tradability) => open Err, 0 POSTs."""
-    _seed_spy(data_db)
+    """Search:-source seed (no capture) => open Err at the Q5 gate, 0 POSTs."""
+    seed_broker_row(data_db, "etoro", "SPY", "3000", source="search:2026-12-13")
+    seed_broker_row(data_db, "etoro", "QQQ", "3006", source="capture:2026-12-13")
     serve_portfolio(router)
     from src.live.adapters.etoro.tests.conftest import serve_search_and_instruments
 
@@ -194,6 +198,50 @@ async def test_queued_closed_market_open_unresolved(
     assert isinstance(result, Ok)
     assert result.value[0].outcome is OrderOutcome.UNRESOLVED
     assert broker.positions == [] and len(broker.queued) == 1
+
+
+async def test_settle_poll_delayed_visibility_finds_lot(
+    tmp_path: Path,
+    data_db: Path,
+    router: RecordingRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Flat on the first 2 settle reads, lot on the 3rd => PLACED, 1 POST."""
+    import src.live.adapters.etoro.adapter as etoro_adapter
+
+    monkeypatch.setattr(etoro_adapter, "_SETTLE_DELAYS_S", (0.0, 0.0, 0.0, 0.0))
+    broker = MovingBroker()
+    broker.flat_reads_after_open = 2
+    broker.install(router)
+    _seed_spy(data_db)
+    adapter = _adapter(tmp_path, data_db)
+    result = await adapter.place_cohort(_book(), (_open(),))
+    assert isinstance(result, Ok)
+    assert result.value[0].ok and result.value[0].position_id == "etoro:920000001"
+    assert len([p for p in _posts(router) if p.method == "POST"]) == 1
+
+
+async def test_settle_poll_exhausted_unresolved_no_repost(
+    tmp_path: Path,
+    data_db: Path,
+    router: RecordingRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Always flat across the whole poll => UNRESOLVED, exactly 1 POST ever."""
+    import src.live.adapters.etoro.adapter as etoro_adapter
+
+    monkeypatch.setattr(etoro_adapter, "_SETTLE_DELAYS_S", (0.0, 0.0, 0.0))
+    broker = MovingBroker(post_mode="ambiguous_none")
+    broker.install(router)
+    _seed_spy(data_db)
+    adapter = _adapter(tmp_path, data_db)
+    result = await adapter.place_cohort(_book(), (_open(),))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert not row.ok and row.outcome is OrderOutcome.UNRESOLVED
+    assert len([p for p in _posts(router) if p.method == "POST"]) == 1
+    # pre-read + initial settle read + one re-read per delay, all GETs.
+    assert broker.portfolio_reads == 1 + 1 + 3
 
 
 async def test_close_by_pid_with_resolver_down(

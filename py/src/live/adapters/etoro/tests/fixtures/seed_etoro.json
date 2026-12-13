@@ -7,6 +7,12 @@
   },
   {
     "broker": "etoro",
+    "ticker": "BTC",
+    "broker_id": "100000",
+    "source": "capture:2026-12-13"
+  },
+  {
+    "broker": "etoro",
     "ticker": "CPER",
     "broker_id": "14480",
     "source": "search:2026-12-13"

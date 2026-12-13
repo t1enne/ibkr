@@ -35,7 +35,10 @@ from typing import get_args
 from src.db.models.broker_symbol import canonical_broker_id
 from src.live.scope import BrokerName
 
-_SOURCE_SHAPE = re.compile(r"(seed|search:[0-9]{4}-[0-9]{2}-[0-9]{2})")
+# Public: adapter resolver reuses this exact shape (no second copy).
+SOURCE_SHAPE = re.compile(
+    r"(seed|search:[0-9]{4}-[0-9]{2}-[0-9]{2}|capture:[0-9]{4}-[0-9]{2}-[0-9]{2})"
+)
 _UPSERT = (
     "INSERT INTO broker_symbol (broker, ticker, broker_id, updated_at, source) "
     "VALUES (?, ?, ?, ?, ?) "
@@ -94,8 +97,10 @@ def validate_rows(
             raise SeedRejected(
                 f"broker_id {broker_id!r} is not canonical ASCII decimal"
             )
-        if not isinstance(source, str) or _SOURCE_SHAPE.fullmatch(source) is None:
-            raise SeedRejected(f"source {source!r} is not 'seed' or 'search:<date>'")
+        if not isinstance(source, str) or SOURCE_SHAPE.fullmatch(source) is None:
+            raise SeedRejected(
+                f"source {source!r} is not 'seed', 'search:<date>', or 'capture:<date>'"
+            )
         known = conn.execute(
             "SELECT 1 FROM symbol WHERE ticker = ? UNION SELECT 1 FROM candle "
             "WHERE ticker = ? LIMIT 1",

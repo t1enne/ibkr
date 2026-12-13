@@ -62,6 +62,33 @@ def test_seed_rejects_non_brokername_spellings(data_db: Path, broker: str) -> No
     assert broker_rows(data_db) == []
 
 
+def test_seed_accepts_capture_source_shape(data_db: Path) -> None:
+    """Q5 gate seed: ``capture:<date>`` (executed-fill anchor) validates."""
+    seed_symbol_row(data_db, "BTC")
+    conn = _conn(data_db)
+    try:
+        rows = validate_rows(
+            [_raw(ticker="BTC", broker_id="100000", source="capture:2026-12-13")],
+            conn,
+        )
+    finally:
+        conn.close()
+    assert rows[0].source == "capture:2026-12-13"
+    btc = [
+        r
+        for r in load_seed_file(FIXTURES / "seed_etoro.json")
+        if isinstance(r, dict) and r.get("ticker") == "BTC"
+    ]
+    assert btc == [
+        {
+            "broker": "etoro",
+            "ticker": "BTC",
+            "broker_id": "100000",
+            "source": "capture:2026-12-13",
+        }
+    ]
+
+
 def test_seed_rejects_orphan_ticker(data_db: Path) -> None:
     """A ticker in neither symbol nor candle is refused before any SQL."""
     conn = _conn(data_db)
@@ -139,11 +166,11 @@ def test_p0_seed_file_applies_all_proven_rows(data_db: Path) -> None:
         plan = plan_rows(conn, rows)
     finally:
         conn.close()
-    assert len(rows) == 19
+    assert len(rows) == 20
     assert all(line.startswith("insert ") for line in plan)
     apply_rows(data_db, rows, stamp="2026-12-13T00:00:00+00:00")
     stored = broker_rows(data_db)
-    assert len(stored) == 19
+    assert len(stored) == 20
     assert {row[1] for row in stored} == {row.ticker for row in rows}
     # The file on disk stays the reviewed list the tool consumed.
     assert json.loads((FIXTURES / "seed_etoro.json").read_text()) == raw

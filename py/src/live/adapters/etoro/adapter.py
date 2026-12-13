@@ -4,20 +4,21 @@ Sim-shape (``owns_book=True``): ``read_book`` is one demo-portfolio GET; it
 never persists, so a dry run writes nothing by construction. P2 capture
 (2026-12-13, weekend): by-units POST -> ``{orderForOpen{orderID,...},token}``
 (no positionId; market-closed orders queue in ``ordersForOpen[]`` and a
-market-open DELETE cancels them). No position executed (rates dated the
-Friday close), so Q3 position-entry semantics stay skill-documented and
-``read_book`` keeps its fail-closed gate on non-empty ``positions[]``. Q5
-tradability/currency/by-units metadata was found NOWHERE in GET shapes, so
-the resolver's tradability proof is still False on every real row and live
-OPENS stay Err-gated (fail-closed) until eToro exposes proven fields; the
-placement machinery below is exercised only where a resolver proof exists
-(faked metadata in tests) with opens otherwise refused pre-POST. Closes
-resolve by pid only and never consult the resolver. The HTTP edge raises
+market-open DELETE cancels them). Post-P2 capture (2026-12-13) proved
+per-trade lots on demo BTC, so ``read_book`` maps lots per pid with a
+conservative SL/TP guard (Q3 partial-lift: wrong-side/>50%-away levels map
+to ``None``; armed mismatches stay UNPROTECTED). Q5 was redesigned around
+that capture: no metadata currency/tradability field exists (capture-
+proven absent), so the resolver accepts iff the stored row's source is
+``capture:<date>`` AND live search/instruments triple-anchor agrees (§D.7).
+Per-ticker only — ETH/equities stay Err-gated until their own captures.
+Closes resolve by pid only and never consult the resolver. The HTTP edge raises
 :class:`EtoroError` only; adapter methods convert it at the boundary.
 """
 
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 import sqlite3
@@ -36,6 +37,7 @@ from src.bt.state import ActionType, FillEvent, PortfolioState, Position
 from src.db.models.broker_symbol import canonical_broker_id
 from src.db.path import resolve_db_path
 from src.exec.types import OrderType
+from src.live.adapters.etoro.seed import SOURCE_SHAPE
 from src.live.identity import OrderOutcome
 from src.live.ledger import SqliteLedger
 from src.live.pure import OrderResult, intent_to_signal, ref_candle, trade_signal
@@ -62,6 +64,14 @@ _PROBE_TS = cast("pd.Timestamp", pd.Timestamp(0))
 _AMBIGUOUS_KINDS = frozenset({"transport", "bad_fixture", "rate_limit", "unresolved"})
 _SEARCH_FIELDS = "instrumentId,internalSymbolFull,displayname"
 _FLAT_QTY_EPS = 1e-9
+#: Bounded GET-only settle poll (spec §B.8): reads at 0, 0.5, 1.5, 3.5, 6.5,
+#: 9.5, 12s — capture lag evidence ~6-10s. Tests monkeypatch this tuple.
+_SETTLE_DELAYS_S = (0.5, 1.0, 2.0, 3.0, 3.0, 2.5)
+
+
+async def _sleep(seconds: float) -> None:
+    """Sleep seam for the settle poll (tests monkeypatch; no fake-time pattern)."""
+    await asyncio.sleep(seconds)
 
 
 @dataclass(frozen=True)
@@ -106,10 +116,31 @@ class ParsedPosition:
     take_profit: float | None
 
 
-def _level(value: object) -> float | None:
-    """A protective rate, or ``None`` when absent/zero (wire "no leg")."""
+def _level(
+    value: object, *, is_buy: bool, is_stop: bool, open_rate: float
+) -> float | None:
+    """A protective rate, or ``None`` when absent/wrong-side/>50% away.
+
+    Direction-aware sanity (Q3 partial-lift): a long SL sits below openRate
+    and its TP above (short mirrored); equality counts as wrong-side.
+    Exactly 50% of openRate away is KEPT; strictly more drops to ``None``
+    (sentinel 0.01/0.21 vs a ~47957 openRate therefore maps to ``None``,
+    while an armed broker-clamped level within 50% is kept as captured).
+    """
     number = _float(value)
-    return number if number not in (None, 0.0) else None
+    if number is None or number <= 0 or open_rate <= 0:
+        return None
+    if is_buy and is_stop and number >= open_rate:
+        return None
+    if is_buy and not is_stop and number <= open_rate:
+        return None
+    if not is_buy and is_stop and number <= open_rate:
+        return None
+    if not is_buy and not is_stop and number >= open_rate:
+        return None
+    if abs(number - open_rate) > 0.5 * open_rate:
+        return None
+    return number
 
 
 def parse_position(raw: object, reverse: Mapping[str, str]) -> ParsedPosition:
@@ -132,8 +163,18 @@ def parse_position(raw: object, reverse: Mapping[str, str]) -> ParsedPosition:
         is_buy=is_buy,
         units=abs(units),
         open_rate=open_rate,
-        stop_loss=_level(_pick(raw, "stopLossRate", "StopLossRate")),
-        take_profit=_level(_pick(raw, "takeProfitRate", "TakeProfitRate")),
+        stop_loss=_level(
+            _pick(raw, "stopLossRate", "StopLossRate"),
+            is_buy=is_buy,
+            is_stop=True,
+            open_rate=open_rate,
+        ),
+        take_profit=_level(
+            _pick(raw, "takeProfitRate", "TakeProfitRate"),
+            is_buy=is_buy,
+            is_stop=False,
+            open_rate=open_rate,
+        ),
     )
 
 
@@ -245,23 +286,6 @@ def parse_instrument_row(
         ):
             return row
     return None
-
-
-def _tradability_proven(row: Mapping[str, object]) -> bool:
-    """True only if captured metadata proves USD quote AND tradable/by-units.
-
-    P0 metadata carries neither field family, so this is False on proven
-    shapes today — the resolver fails closed (Q5) rather than inventing
-    tradability. When real fields land, both proofs must be present.
-    """
-    currency = _pick(row, "quoteCurrency", "QuoteCurrency", "currency", "Currency")
-    flags = [
-        _pick(row, name)
-        for name in ("isTradable", "tradable", "supportsByUnits", "allowByUnits")
-    ]
-    currency_ok = isinstance(currency, str) and currency.upper() == "USD"
-    tradable_ok = any(flag is True for flag in flags)
-    return currency_ok and tradable_ok
 
 
 @dataclass(frozen=True)
@@ -404,21 +428,25 @@ def _ro_connect(db_path: Path) -> sqlite3.Connection | None:
         return None
 
 
-def _candidate_id(db_path: Path, ticker: str) -> str | None:
-    """The stored ``(etoro, ticker)`` candidate id — read-only, never written."""
+def _candidate_row(db_path: Path, ticker: str) -> tuple[str, str] | None:
+    """Stored ``(etoro, ticker)`` -> (canonical id, source); read-only."""
     conn = _ro_connect(db_path)
     if conn is None:
         return None
     try:
         found = conn.execute(
-            "SELECT broker_id FROM broker_symbol WHERE broker = 'etoro' AND ticker = ?",
+            "SELECT broker_id, source FROM broker_symbol "
+            "WHERE broker = 'etoro' AND ticker = ?",
             (ticker.upper(),),
         ).fetchone()
     except sqlite3.Error:
         return None
     finally:
         conn.close()
-    return canonical_broker_id(found[0]) if found is not None else None
+    if found is None:
+        return None
+    canon = canonical_broker_id(found[0])
+    return (canon, str(found[1])) if canon is not None else None
 
 
 def _reverse_map(db_path: Path) -> dict[str, str]:
@@ -466,6 +494,15 @@ def _level_attached(want: float | None, got: float | None) -> bool:
     """True iff an armed level verifies on the fresh position (exact match)."""
     return want is None or (
         got is not None and math.isclose(want, got, rel_tol=0, abs_tol=1e-9)
+    )
+
+
+def _attached_ok(
+    want_sl: float | None, want_tp: float | None, live: ParsedPosition
+) -> bool:
+    """True iff both armed levels verify exact on the fresh position."""
+    return _level_attached(want_sl, live.stop_loss) and _level_attached(
+        want_tp, live.take_profit
     )
 
 
@@ -536,6 +573,24 @@ def _bare_pid(position_id: str | None) -> str | None:
     if not isinstance(position_id, str) or not position_id.startswith("etoro:"):
         return None
     return canonical_broker_id(position_id.removeprefix("etoro:"))
+
+
+def _fresh_lots(
+    positions: tuple[ParsedPosition, ...],
+    pre_pids: set[str],
+    instrument_id: str,
+    is_buy: bool,
+    qty: float,
+) -> list[ParsedPosition]:
+    """New lots from a settle read matching instrument+side and units <= sent."""
+    return [
+        p
+        for p in positions
+        if p.position_id not in pre_pids
+        and p.instrument_id == instrument_id
+        and p.is_buy is is_buy
+        and p.units <= qty + 1e-9
+    ]
 
 
 def _fill(
@@ -696,21 +751,29 @@ class EtoroAdapter:
         if isinstance(fetched, Err):
             return Err(cast("FeedError", fetched.error))
         positions, cash = fetched.value
-        if positions:
-            return Err(
-                feed_error(
-                    "bad_fixture",
-                    "etoro portfolio positions[] non-empty: Q3 unproven-shape "
-                    "gate — captured portfolio is flat; position mapping in "
-                    "read_book disabled until captured-nonflat capture proves "
-                    "semantics (P2 gate)",
+        as_of = pd.Timestamp.now(tz="UTC")
+        # Q3 partial-lift: one Position per lot/pid (capture-proven per-trade
+        # shape), grouped by ticker like the sim book. SL/TP conservatism
+        # lives in parse_position/_level; unknown instruments already Err'd
+        # in parse_portfolio, so divergence vs the ledger fold stays honest.
+        grouped: dict[str, list[Position]] = {}
+        for pos in positions:
+            grouped.setdefault(pos.ticker, []).append(
+                Position(
+                    symbol=pos.ticker,
+                    qty=pos.units,
+                    entry_price=pos.open_rate,
+                    entry_time=as_of,
+                    stop_loss=pos.stop_loss,
+                    take_profit=pos.take_profit,
+                    last_price=pos.open_rate,
+                    type=ActionType.long if pos.is_buy else ActionType.short,
+                    position_id=pos.position_id,
                 )
             )
-        as_of = pd.Timestamp.now(tz="UTC")
-        # P2 re-enable: grouped Position mapping here once Q3 captured-nonflat proves positions[].
         book = PortfolioState(
             cash=cash,
-            positions={},
+            positions={sym: tuple(lots) for sym, lots in grouped.items()},
             trades=(),
             equity_curve=(),
             initial_capital=(
@@ -725,22 +788,33 @@ class EtoroAdapter:
         return Ok(())
 
     async def resolve_ticker(self, ticker: str) -> Result[str, FeedError]:
-        """Read-only resolver for OPENS: candidate row + live exact verification.
+        """Read-only resolver for OPENS: capture-seeded row + live triple-anchor.
 
-        Verifies THIS cycle: exactly-one exact search match whose canonical
-        id equals the stored candidate, plus a metadata row naming the same
-        ticker/id with proven USD/tradable fields. Any miss, mismatch,
-        ambiguity, stale metadata position, or unproven tradability (Q5: P0
-        metadata has no such fields) is ``Err(rejected)`` with NO fallback
-        to the stored id and NO data-DB write — in dry and non-dry cycles
-        alike. Closes/attest never call this (pid-only resolution, §D.7).
+        Q5 redesign (§D.7): accept iff the stored ``(etoro, ticker)`` row's
+        source is ``capture:<date>`` (an executed demo fill anchors that
+        id, per-ticker — no class generalization) AND live search returns
+        exactly one ``internalSymbolFull == ticker`` whose canonical id
+        equals the stored id AND the instruments row shares id+symbolFull.
+        No metadata currency/tradability field is required (capture-proven
+        absent). Any miss is ``Err(rejected)`` with NO fallback to the
+        stored id alone and NO data-DB write. Closes/attest never call
+        this (pid-only resolution, §D.7).
         """
         key = ticker.upper()
         if key in self._cache:
             return Ok(self._cache[key])
-        candidate = _candidate_id(self.data_db_path, key)
-        if candidate is None:
+        stored = _candidate_row(self.data_db_path, key)
+        if stored is None:
             return Err(feed_error("rejected", f"no etoro mapping row for {key}", key))
+        candidate, source = stored
+        # Same date-shape regex as the seed tool (seed.SOURCE_SHAPE):
+        # a hand-edited ``capture:x`` row must not open the gate.
+        if not (source.startswith("capture:") and SOURCE_SHAPE.fullmatch(source)):
+            return Err(
+                feed_error(
+                    "rejected", f"etoro capture-source seed unproven for {key}", key
+                )
+            )
         try:
             found = parse_search_exact(await self.client.search(key), key)
             row = (
@@ -752,16 +826,12 @@ class EtoroAdapter:
             )
         except EtoroError as exc:
             return Err(feed_error(exc.kind, exc.message, key))
-        symbol = _pick(row, "symbolFull", "internalSymbolFull") if row else None
+        # Verbatim spec gate: instruments anchor is symbolFull ONLY
+        # (internalSymbolFull is the search anchor, not interchangeable).
+        symbol = _pick(row, "symbolFull") if row else None
         if found != candidate or row is None or symbol != key:
             return Err(
                 feed_error("rejected", f"etoro verification failed for {key}", key)
-            )
-        if not _tradability_proven(row):
-            return Err(
-                feed_error(
-                    "rejected", f"etoro metadata tradability unproven for {key}", key
-                )
             )
         self._cache[key] = candidate
         return Ok(candidate)
@@ -809,10 +879,10 @@ class EtoroAdapter:
 
         Guards (spec §B.9): dry-run refuses at the edge; ONE fresh portfolio
         read gates the whole batch (Err => Err, zero POSTs); a failed close
-        drops every open it funded; an ambiguous POST settles by ONE re-read
-        to PLACED/UNRESOLVED and is never re-POSTed this cycle. Live opens
-        additionally fail closed at the resolver while Q5 stays unproven
-        (real metadata carries no tradability fields — see module docstring).
+        drops every open it funded; an ambiguous POST settles by a bounded
+        GET-only poll (~12s, §B.8) to PLACED/UNRESOLVED and is never
+        re-POSTed this cycle. Live opens pass the resolver only under the
+        Q5 capture gate (§D.7; per-ticker ``capture:`` seed + live anchors).
         """
         if self.dry_run:
             return Err(feed_error("rejected", "etoro dry-run: refusing placement"))
@@ -924,6 +994,33 @@ class EtoroAdapter:
         order_id, costs = _parse_open_response(body)
         return await self._settle_open(intent, instrument_id, pre_pids, order_id, costs)
 
+    async def _poll_until(
+        self,
+        done: Callable[
+            [
+                tuple[
+                    tuple[ParsedPosition, ...],
+                    float,
+                    tuple[ParsedQueuedOrder, ...],
+                ]
+            ],
+            bool,
+        ],
+    ) -> Result[
+        tuple[tuple[ParsedPosition, ...], float, tuple[ParsedQueuedOrder, ...]],
+        FeedError,
+    ]:
+        """Bounded GET-only settle poll (§B.8): re-read until ``done`` or delays
+        exhaust (~12s total). NEVER re-POSTs; a failed read is not-done and
+        polling continues, so exhaustion surfaces the last state as-is."""
+        fetched = await self._fetch_full()
+        for delay in _SETTLE_DELAYS_S:
+            if isinstance(fetched, Ok) and done(fetched.value):
+                break
+            await _sleep(delay)
+            fetched = await self._fetch_full()
+        return fetched
+
     async def _settle_open(
         self,
         intent: OrderIntent,
@@ -932,8 +1029,22 @@ class EtoroAdapter:
         order_id: str | None,
         costs: float,
     ) -> OrderResult:
-        """ONE settle re-read: unique new position => PLACED; else UNRESOLVED."""
-        fetched = await self._fetch_full()
+        """Settle poll: unique new position => PLACED; else UNRESOLVED."""
+        is_buy = intent.action is ActionType.long
+
+        def _done(
+            value: tuple[
+                tuple[ParsedPosition, ...], float, tuple[ParsedQueuedOrder, ...]
+            ],
+        ) -> bool:
+            positions, _cash, queued = value
+            fresh = _fresh_lots(positions, pre_pids, instrument_id, is_buy, intent.qty)
+            queued_hit = order_id is not None and any(
+                q.order_id == order_id for q in queued
+            )
+            return len(fresh) == 1 or queued_hit
+
+        fetched = await self._poll_until(_done)
         if isinstance(fetched, Err):
             return _failed(
                 intent,
@@ -942,17 +1053,9 @@ class EtoroAdapter:
                 "unresolved",
             )
         positions, _cash, queued = fetched.value
-        is_buy = intent.action is ActionType.long
         # Partial adoption (units <= sent): an external lot same instrument+side
         # opened between pre-read and settle is indistinguishable (residual).
-        fresh = [
-            p
-            for p in positions
-            if p.position_id not in pre_pids
-            and p.instrument_id == instrument_id
-            and p.is_buy is is_buy
-            and p.units <= intent.qty + 1e-9
-        ]
+        fresh = _fresh_lots(positions, pre_pids, instrument_id, is_buy, intent.qty)
         if len(fresh) == 1:
             pos = fresh[0]
             queued_cost = next(
@@ -961,10 +1064,7 @@ class EtoroAdapter:
             )
             fill = _fill(intent, pos.units, pos.open_rate, queued_cost, pos.position_id)
             armed = intent.stop_loss is not None or intent.take_profit is not None
-            if armed and not (
-                _level_attached(intent.stop_loss, pos.stop_loss)
-                and _level_attached(intent.take_profit, pos.take_profit)
-            ):
+            if armed and not _attached_ok(intent.stop_loss, intent.take_profit, pos):
                 return OrderResult(
                     intent=intent,
                     fill=fill,
@@ -1033,9 +1133,20 @@ class EtoroAdapter:
     async def _settle_close(
         self, intent: OrderIntent, lot: Position, live: ParsedPosition
     ) -> OrderResult:
-        """ONE settle re-read: pid gone/reduced => PLACED at modelled ref; else UNRESOLVED."""
+        """Settle poll: pid gone/reduced => PLACED at modelled ref; else UNRESOLVED."""
         assert intent.position_id is not None
-        fetched = await self._fetch_full()
+
+        def _done(
+            value: tuple[
+                tuple[ParsedPosition, ...], float, tuple[ParsedQueuedOrder, ...]
+            ],
+        ) -> bool:
+            now = next(
+                (p for p in value[0] if p.position_id == intent.position_id), None
+            )
+            return now is None or now.units < live.units - _FLAT_QTY_EPS
+
+        fetched = await self._poll_until(_done)
         if isinstance(fetched, Err):
             return _failed(
                 intent,

@@ -1,11 +1,11 @@
 """P1 etoro read path: captured-fixture mapping, resolver, dispatch, attest.
 
 Pinned behaviours (spec §E P1, live-critical categories only): a captured
-flat portfolio reads as a funded empty book; non-empty hand-built
-``positions[]`` fails closed in ``read_book`` (Q3 gate) while
-``parse_position`` pins only the ``etoro:``-pid namespacing identity
-invariant; a 401 is an auth ``Err``; the resolver is
-read-only and fails closed on unproven metadata tradability; placement
+flat portfolio reads as a funded empty book; captured non-flat portfolios
+map per-lot/per-pid in ``read_book`` (Q3 partial-lift) while hand-built
+shapes pin only the ``etoro:``-pid namespacing identity invariant; a 401
+is an auth ``Err``; the resolver is read-only behind the Q5 capture gate
+(``capture:`` seed + live anchors, no tradability metadata); placement
 methods refuse under dry-run with ZERO POSTs (P2 placement exercised in
 ``test_etoro_placement.py``); attest agrees/disagrees on attached SL/TP
 and never consults the resolver (pid-only).
@@ -14,11 +14,12 @@ and never consults the resolver (pid-only).
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 
 import pandas as pd
 import pytest
-from httpx import Response
+from httpx import Request, Response
 
 from src.bt.state import ActionType, PortfolioState, Position
 from src.live.adapters.etoro.adapter import (
@@ -139,18 +140,82 @@ async def test_parse_position_pid_namespacing_invariant() -> None:
     assert unknown.ticker == "ETORO#999001"
 
 
-async def test_read_book_nonempty_positions_fails_closed_q3(
+async def test_read_book_captured_two_lots_per_trade_sentinel_levels_dropped(
     tmp_path: Path, data_db: Path, router: RecordingRouter
 ) -> None:
-    """Q3 gate: hand-built non-flat shape => whole-book Err, never mis-mapped."""
-    seed_broker_row(data_db, "etoro", "SPY", "3000")
-    seed_broker_row(data_db, "etoro", "QQQ", "3006")
-    serve_portfolio(router, "portfolio_with_positions.json")
+    """Q3 partial-lift on the executed capture: 2 lots, distinct pids, one
+    Position per lot; sentinel SL 0.01/0.21 and TP 0.0 map to ``None``."""
+    seed_broker_row(data_db, "etoro", "BTC", "100000", source="capture:2026-12-13")
+    serve_portfolio(router, "portfolio_executed_positions.json")
     result = await _adapter(tmp_path, data_db).read_book()
-    assert isinstance(result, Err)
-    assert "Q3" in result.error.message
-    assert "unproven" in result.error.message
+    assert isinstance(result, Ok)
+    lots = result.value.portfolio.positions["BTC"]
+    assert [lot.position_id for lot in lots] == ["etoro:910000001", "etoro:910000002"]
+    assert [lot.qty for lot in lots] == [0.01, 0.01]
+    assert all(lot.stop_loss is None and lot.take_profit is None for lot in lots)
+    assert all(lot.type is ActionType.long for lot in lots)
+    # Divergence-only assert: broker net (0.02) vs an EMPTY ledger fold (0)
+    # must disagree (held lots visible, never dropped). This alone passes
+    # even if grouping were wrong — the pid/qty asserts above carry the
+    # real per-lot grouping signal.
+    from src.live.divergence import book_from_executions
+
+    ledger_book = book_from_executions(())
+    broker_net = sum(lot.qty for lot in lots)
+    book_net = sum(lot.qty for lot in ledger_book.positions.get("BTC", ()))
+    assert broker_net == pytest.approx(0.02)
+    assert broker_net != book_net
     assert router.posts == []
+
+
+async def test_read_book_captured_armed_tp_exact_sl_clamped_kept(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """Armed capture as-is: TP exact as requested, broker-clamped SL kept
+    verbatim (semantics truth beyond the fixture is NOT asserted)."""
+    seed_broker_row(data_db, "etoro", "BTC", "100000", source="capture:2026-12-13")
+    serve_portfolio(router, "portfolio_executed_armed.json")
+    result = await _adapter(tmp_path, data_db).read_book()
+    assert isinstance(result, Ok)
+    (lot,) = result.value.portfolio.positions["BTC"]
+    assert lot.position_id == "etoro:910000003"
+    assert lot.take_profit == 48447.1
+    assert lot.stop_loss == 43170.44
+    assert router.posts == []
+
+
+def _level_lot(is_buy: bool, open_rate: float, sl: object, tp: object):
+    """One synthetic parse_position row for _level edge pins."""
+    return parse_position(
+        {
+            "positionID": 910000099,
+            "instrumentID": 3000,
+            "isBuy": is_buy,
+            "units": 1.0,
+            "openRate": open_rate,
+            "stopLossRate": sl,
+            "takeProfitRate": tp,
+        },
+        {"3000": "SPY"},
+    )
+
+
+async def test_level_guard_exactly_50pct_kept_more_drops_wrong_side_drops() -> None:
+    """Boundary: exactly 50% away kept; >50%, wrong-side, equal-to-open drop."""
+    long50 = _level_lot(True, 100.0, 50.0, 150.0)
+    assert (long50.stop_loss, long50.take_profit) == (50.0, 150.0)
+    long_far = _level_lot(True, 100.0, 49.99, 150.01)
+    assert (long_far.stop_loss, long_far.take_profit) == (None, None)
+    wrong = _level_lot(True, 100.0, 101.0, 99.0)
+    assert (wrong.stop_loss, wrong.take_profit) == (None, None)
+    equal = _level_lot(True, 100.0, 100.0, 100.0)
+    assert (equal.stop_loss, equal.take_profit) == (None, None)
+    short50 = _level_lot(False, 100.0, 150.0, 50.0)
+    assert (short50.stop_loss, short50.take_profit) == (150.0, 50.0)
+    short_wrong = _level_lot(False, 100.0, 99.0, 101.0)
+    assert (short_wrong.stop_loss, short_wrong.take_profit) == (None, None)
+    sentinel = _level_lot(True, 47957.95, 0.01, 0.0)
+    assert (sentinel.stop_loss, sentinel.take_profit) == (None, None)
 
 
 async def test_auth_failure_is_err_not_snapshot(
@@ -244,22 +309,48 @@ async def test_placement_methods_refuse_with_zero_posts(
     assert router.posts == []
 
 
+@pytest.mark.parametrize(
+    "source",
+    ["search:2026-12-13", "seed", "capture:x"],
+    ids=["search-date", "seed", "capture-no-date"],
+)
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "non-dry"])
-async def test_resolver_unproven_tradability_fails_closed_zero_writes(
-    tmp_path: Path, data_db: Path, router: RecordingRouter, dry_run: bool
+async def test_resolver_bad_source_fails_closed_zero_writes(
+    tmp_path: Path,
+    data_db: Path,
+    router: RecordingRouter,
+    dry_run: bool,
+    source: str,
 ) -> None:
-    """Candidate + search agree, but P0 metadata proves no tradability (Q5).
+    """Q5 gate: non-``capture:<date>`` source never resolves, even when live.
 
-    Err(rejected), and the data DB contents are identical afterwards in
-    BOTH dry and non-dry modes: the resolver never writes (§E gate).
+    Search+instruments agree with the stored id, but the row lacks a
+    ``capture:<date>`` source (per-ticker executed-fill anchor; ``capture:x``
+    without the date shape is equally rejected) => Err(rejected), and the
+    data DB is identical afterwards in BOTH modes (§E gate).
     """
-    seed_broker_row(data_db, "etoro", "SPY", "3000")
+    seed_broker_row(data_db, "etoro", "SPY", "3000", source=source)
     serve_search_and_instruments(router)
     before = broker_rows(data_db)
     result = await _adapter(tmp_path, data_db, dry_run=dry_run).resolve_ticker("SPY")
     assert isinstance(result, Err)
     assert result.error.kind == "rejected"
-    assert "tradability unproven" in result.error.message
+    assert "capture-source" in result.error.message
+    assert broker_rows(data_db) == before
+    assert router.posts == []
+
+
+async def test_resolver_capture_seed_passes_on_real_captured_metadata(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """Q5 redesigned pass: capture: seed + captured search/instruments (which
+    carry NO tradability fields) resolve Ok with zero DB writes."""
+    seed_broker_row(data_db, "etoro", "SPY", "3000", source="capture:2026-12-13")
+    serve_search_and_instruments(router)
+    before = broker_rows(data_db)
+    result = await _adapter(tmp_path, data_db).resolve_ticker("SPY")
+    assert isinstance(result, Ok)
+    assert result.value == "3000"
     assert broker_rows(data_db) == before
     assert router.posts == []
 
@@ -272,7 +363,7 @@ async def test_resolver_miss_and_id_mismatch_refuse(
     adapter = _adapter(tmp_path, data_db)
     missing = await adapter.resolve_ticker("SPY")
     assert isinstance(missing, Err) and missing.error.kind == "rejected"
-    seed_broker_row(data_db, "etoro", "SPY", "999")
+    seed_broker_row(data_db, "etoro", "SPY", "999", source="capture:2026-12-13")
     mismatched = await adapter.resolve_ticker("SPY")
     assert isinstance(mismatched, Err) and mismatched.error.kind == "rejected"
     assert router.posts == []
@@ -284,7 +375,8 @@ async def test_read_and_attest_write_nothing_to_data_db(
 ) -> None:
     """Contents contract (§E): read_book + attest write nothing, dry or not.
 
-    Non-flat fixture: read_book Errs (Q3 gate) — still zero writes.
+    Non-flat hand-built fixture maps lots (Q3 partial-lift) — still zero
+    writes, and a QQQ short lot with 0.0 levels reads as unarmed (None).
     """
     seed_broker_row(data_db, "etoro", "SPY", "3000")
     seed_broker_row(data_db, "etoro", "QQQ", "3006")
@@ -293,6 +385,29 @@ async def test_read_and_attest_write_nothing_to_data_db(
     before = broker_rows(data_db)
     adapter = _adapter(tmp_path, data_db, dry_run=dry_run)
     result = await adapter.read_book()
-    assert isinstance(result, Err)
+    assert isinstance(result, Ok)
+    assert set(result.value.portfolio.positions) == {"SPY", "QQQ"}
     await adapter.attest_protection(_armed_book())
     assert broker_rows(data_db) == before
+
+
+async def test_client_requests_carry_distinct_wellformed_request_ids(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """Every request mints a fresh UUID x-request-id (Q1-refuted world: ids
+    never dedupe, so reuse across requests would be a silent footgun)."""
+    seen: list[str] = []
+
+    def _capture(request: Request) -> Response:
+        seen.append(request.headers["x-request-id"])
+        _status, body = fixture_body("portfolio_demo.json")
+        return Response(200, json=body)
+
+    router.get(f"{BASE}/trading/info/demo/portfolio").mock(side_effect=_capture)
+    adapter = _adapter(tmp_path, data_db)
+    await adapter.read_book()
+    await adapter.read_book()
+    assert len(seen) >= 2
+    assert len(set(seen[:2])) == 2
+    for header in seen[:2]:
+        assert str(uuid.UUID(header)) == header

@@ -25,10 +25,21 @@ from src.db.models.broker_symbol import (
     create_broker_symbol_table,
     ensure_broker_symbol_indexes,
 )
+from src.live.adapters.etoro import adapter as etoro_adapter
 from src.live.types import LiveConfig
 
 FIXTURES = Path(__file__).parent / "fixtures"
 BASE = "https://public-api.etoro.com/api/v1"
+
+
+@pytest.fixture(autouse=True)
+def _fast_settle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Settle poll is GET-only with monkeypatched delays: tests stay instant.
+
+    Poll-specific tests override ``_SETTLE_DELAYS_S`` again on top of this.
+    """
+    monkeypatch.setattr(etoro_adapter, "_SETTLE_DELAYS_S", (0.0, 0.0, 0.0))
+
 
 CFG = LiveConfig(
     strategy_type="momo_breadth_div",
@@ -124,6 +135,9 @@ class MovingBroker:
         self.search_status = search_status
         self.positions: list[dict[str, object]] = []
         self.queued: list[dict[str, object]] = []
+        self.portfolio_reads = 0
+        self.flat_reads_after_open = 0
+        self._flat_shown = 0
         self.next_pid = 920000001
         self.next_oid = 410000001
         self.open_price = 500.0
@@ -135,9 +149,16 @@ class MovingBroker:
         }
 
     def portfolio_body(self) -> dict[str, object]:
+        self.portfolio_reads += 1
+        # Delayed visibility (capture lag): after an open, serve flat for
+        # the first ``flat_reads_after_open`` reads, then the real lots.
+        shown = self.positions
+        if shown and self._flat_shown < self.flat_reads_after_open:
+            self._flat_shown += 1
+            shown = []
         return {
             "clientPortfolio": {
-                "positions": self.positions,
+                "positions": shown,
                 "mirrors": [],
                 "credit": 129895.04,
                 "orders": [],
@@ -172,6 +193,7 @@ class MovingBroker:
         }
 
     def _apply_open(self, body: dict[str, object]) -> None:
+        self._flat_shown = 0
         row = self._order_row(body)
         self.next_oid += 1
         if self.post_mode == "queue":
