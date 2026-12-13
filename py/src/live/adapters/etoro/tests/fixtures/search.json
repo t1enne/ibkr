@@ -1,0 +1,397 @@
+{
+  "SPMO": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 1,
+      "items": [
+        {
+          "displayname": "Invesco S&P 500 Momentum ETF",
+          "internalSymbolFull": "SPMO",
+          "instrumentId": 15633
+        }
+      ]
+    }
+  },
+  "RSP": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 3,
+      "items": [
+        {
+          "displayname": "Invesco S&P 500 Equal Weight ETF ",
+          "internalSymbolFull": "RSP",
+          "instrumentId": 1078
+        },
+        {
+          "displayname": "Invesco S&P 500 Equal Weight Technology ETF ",
+          "internalSymbolFull": "RSPT",
+          "instrumentId": 3424
+        },
+        {
+          "displayname": "Invesco S&P 500 Equal Weight",
+          "internalSymbolFull": "RSPD",
+          "instrumentId": 10827
+        }
+      ]
+    }
+  },
+  "XLE": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 1,
+      "items": [
+        {
+          "displayname": "State Street Energy Select Sector SPDR ETF",
+          "internalSymbolFull": "XLE",
+          "instrumentId": 3008
+        }
+      ]
+    }
+  },
+  "XLB": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 1,
+      "items": [
+        {
+          "displayname": "State Street Materials Select Sector SPDR ETF",
+          "internalSymbolFull": "XLB",
+          "instrumentId": 4438
+        }
+      ]
+    }
+  },
+  "XBI": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 2,
+      "items": [
+        {
+          "displayname": "SPDR Series Trust - SPDR S&P Biotech ETF",
+          "internalSymbolFull": "XBI",
+          "instrumentId": 4431
+        },
+        {
+          "displayname": "XBiotech Inc",
+          "internalSymbolFull": "XBIT",
+          "instrumentId": 6570
+        }
+      ]
+    }
+  },
+  "MTUM": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 1,
+      "items": [
+        {
+          "displayname": "iShares Edge MSCI USA Momentum",
+          "internalSymbolFull": "MTUM",
+          "instrumentId": 4402
+        }
+      ]
+    }
+  },
+  "SLV": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 3,
+      "items": [
+        {
+          "displayname": "iShares Silver Trust",
+          "internalSymbolFull": "SLV",
+          "instrumentId": 4430
+        },
+        {
+          "displayname": "Sylvamo Corp.",
+          "internalSymbolFull": "SLVM",
+          "instrumentId": 8999
+        },
+        {
+          "displayname": "WisdomTree Silver",
+          "internalSymbolFull": "SLVR.L",
+          "instrumentId": 12157
+        }
+      ]
+    }
+  },
+  "XLU": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 1,
+      "items": [
+        {
+          "displayname": "State Street Utilities Select Sector SPDR ETF",
+          "internalSymbolFull": "XLU",
+          "instrumentId": 3013
+        }
+      ]
+    }
+  },
+  "USO": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 2,
+      "items": [
+        {
+          "displayname": "United States Oil Fund",
+          "internalSymbolFull": "USO",
+          "instrumentId": 3007
+        },
+        {
+          "displayname": "United States Oil Fund LP",
+          "internalSymbolFull": "USO.RTH",
+          "instrumentId": 15635
+        }
+      ]
+    }
+  },
+  "TLT": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 1,
+      "items": [
+        {
+          "displayname": "iShares 20+ Year Treasury Bond ETF ",
+          "internalSymbolFull": "TLT",
+          "instrumentId": 3020
+        }
+      ]
+    }
+  },
+  "CPER": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 1,
+      "items": [
+        {
+          "displayname": "United States Copper Index Fund",
+          "internalSymbolFull": "CPER",
+          "instrumentId": 14480
+        }
+      ]
+    }
+  },
+  "UNG": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 1,
+      "items": [
+        {
+          "displayname": "US Natural Gas",
+          "internalSymbolFull": "UNG",
+          "instrumentId": 3018
+        }
+      ]
+    }
+  },
+  "XLV": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 1,
+      "items": [
+        {
+          "displayname": "State Street Health Care Select Sector SPDR ETF",
+          "internalSymbolFull": "XLV",
+          "instrumentId": 3017
+        }
+      ]
+    }
+  },
+  "XLY": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 1,
+      "items": [
+        {
+          "displayname": "State Street Consumer Discretionary Select Sector SPDR ETF",
+          "internalSymbolFull": "XLY",
+          "instrumentId": 3024
+        }
+      ]
+    }
+  },
+  "UUP": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 1,
+      "items": [
+        {
+          "displayname": "Invesco DB US Dollar Index Bullish Fund",
+          "internalSymbolFull": "UUP",
+          "instrumentId": 8749
+        }
+      ]
+    }
+  },
+  "DBA": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 2,
+      "items": [
+        {
+          "displayname": "Invesco DB Agriculture Fund",
+          "internalSymbolFull": "DBA",
+          "instrumentId": 3102
+        },
+        {
+          "displayname": "Deutsche Beteiligungs AG",
+          "internalSymbolFull": "DBAN.DE",
+          "instrumentId": 12249
+        }
+      ]
+    }
+  },
+  "QQQ": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 4,
+      "items": [
+        {
+          "displayname": "Invesco QQQ",
+          "internalSymbolFull": "QQQ",
+          "instrumentId": 3006
+        },
+        {
+          "displayname": "Invesco QQQ",
+          "internalSymbolFull": "QQQ.RTH",
+          "instrumentId": 3418
+        },
+        {
+          "displayname": "Invesco NASDAQ Next Gen 100 ETF",
+          "internalSymbolFull": "QQQJ",
+          "instrumentId": 8102
+        },
+        {
+          "displayname": "Invesco Nasdaq 100 ETF",
+          "internalSymbolFull": "QQQM",
+          "instrumentId": 16015
+        }
+      ]
+    }
+  },
+  "SPY": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 10,
+      "items": [
+        {
+          "displayname": "SS SPDR S&P 500 UCITS ETF",
+          "internalSymbolFull": "SPY5.L",
+          "instrumentId": 2864
+        },
+        {
+          "displayname": "State Street SPDR S&P 500 ETF",
+          "internalSymbolFull": "SPY",
+          "instrumentId": 3000
+        },
+        {
+          "displayname": "SPDR Portfolio S&P 500 High Dividend ETF",
+          "internalSymbolFull": "SPYD",
+          "instrumentId": 3233
+        },
+        {
+          "displayname": "SPDR Portfolio S&P 500 Growth ETF",
+          "internalSymbolFull": "SPYG",
+          "instrumentId": 3234
+        },
+        {
+          "displayname": "State Street SPDR S&P 500 ETF",
+          "internalSymbolFull": "SPY.RTH",
+          "instrumentId": 3417
+        },
+        {
+          "displayname": "MAX S&P 500 4X Leveraged ETN ",
+          "internalSymbolFull": "SPYU",
+          "instrumentId": 3430
+        },
+        {
+          "displayname": "SPYtest",
+          "internalSymbolFull": "SPYtest",
+          "instrumentId": 8787
+        },
+        {
+          "displayname": "SPDR S&P 400 US Mid Cap UCITS ETF",
+          "internalSymbolFull": "SPY4.DE",
+          "instrumentId": 10583
+        },
+        {
+          "displayname": "SS SPDR MSCI Europe Energy UCITS ETF",
+          "internalSymbolFull": "SPYN.DE",
+          "instrumentId": 10596
+        },
+        {
+          "displayname": "SPDR S&P 500 Fossil Fuel Reserves Free ETF",
+          "internalSymbolFull": "SPYX",
+          "instrumentId": 10811
+        }
+      ]
+    }
+  },
+  "AAPL": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 4,
+      "items": [
+        {
+          "displayname": "Apple",
+          "internalSymbolFull": "AAPL",
+          "instrumentId": 1001
+        },
+        {
+          "displayname": "Apple",
+          "internalSymbolFull": "AAPL.RTH",
+          "instrumentId": 8754
+        },
+        {
+          "displayname": "Apple",
+          "internalSymbolFull": "AAPL.EUR",
+          "instrumentId": 14254
+        },
+        {
+          "displayname": "Apple 24/7",
+          "internalSymbolFull": "AAPL.24-7",
+          "instrumentId": 15569
+        }
+      ]
+    }
+  }
+}

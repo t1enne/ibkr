@@ -1,0 +1,39 @@
+{
+  "status": 200,
+  "body": {
+    "clientPortfolio": {
+      "positions": [
+        {
+          "positionID": 910000001,
+          "instrumentID": 3000,
+          "isBuy": true,
+          "amount": 750.0,
+          "leverage": 1,
+          "openRate": 500.0,
+          "units": 1.5,
+          "takeProfitRate": 520.0,
+          "stopLossRate": 490.0
+        },
+        {
+          "positionId": 910000002,
+          "instrumentId": 999001,
+          "IsBuy": false,
+          "openRate": 10.0,
+          "units": 2.0,
+          "takeProfitRate": 0,
+          "stopLossRate": 0
+        }
+      ],
+      "mirrors": [],
+      "credit": 129895.04,
+      "orders": [],
+      "stockOrders": [],
+      "entryOrders": [],
+      "exitOrders": [],
+      "ordersForOpen": [],
+      "ordersForClose": [],
+      "ordersForCloseMultiple": [],
+      "bonusCredit": 0.0
+    }
+  }
+}

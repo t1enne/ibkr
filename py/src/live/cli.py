@@ -148,7 +148,7 @@ def live_group() -> None:
     "--adapter",
     type=click.Choice(_ADAPTERS),
     default=None,
-    help="Broker adapter to run through. Unset: `[live] adapter`, then `ibkr`.",
+    help=f"Broker adapter to run through ({' | '.join(_ADAPTERS)}). Unset: `[live] adapter`, then `ibkr`.",
 )
 @click.option(
     "--allow-unsafe",

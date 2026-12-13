@@ -29,10 +29,11 @@ from typing import Protocol
 
 from src.bt.state import PortfolioState
 from src.data.ibkr.client import IbkrClient
+from src.live.adapters.etoro.adapter import EtoroClient, build_etoro_adapter
 from src.live.adapters.ibkr.adapter import build_ibkr_adapter
 from src.live.adapters.sim.adapter import build_sim_adapter
-from src.live.pure import OrderResult
 from src.live.ledger import SqliteLedger
+from src.live.pure import OrderResult
 from src.live.result import Result
 from src.live.scope import AdapterName
 from src.live.types import FeedError, LiveConfig, OrderIntent, PortfolioSnapshot
@@ -111,6 +112,7 @@ def resolve_adapter(
     log: Callable[[str], None],
     *,
     client: IbkrClient | None = None,
+    etoro_client: EtoroClient | None = None,
     allow_oth: bool = False,
 ) -> LiveAdapter:
     """Build the adapter *adapter_name* names. No mutation, no shared state.
@@ -118,14 +120,27 @@ def resolve_adapter(
     ``dry_run`` is threaded into BOTH factories as defence in depth: an adapter
     built for a read-only cycle places nothing, so a missing CLI guard cannot
     become a real order. ``client`` is the ibkr gateway client, unused by sim.
-    ``allow_oth`` when true, the broker may auto-confirm orders placed outside
-    trading hours.
+    ``etoro_client`` is the injected eToro HTTP client (``None`` builds one
+    from the environment). ``allow_oth`` when true, the broker may
+    auto-confirm orders placed outside trading hours.
     """
     if adapter_name == "sim":
         return build_sim_adapter(cfg, scope, ledger, dry_run, log)
-    return build_ibkr_adapter(
-        cfg, scope, ledger, client, dry_run, log, allow_oth=allow_oth
-    )
+    if adapter_name == "etoro":
+        return build_etoro_adapter(
+            cfg,
+            scope,
+            ledger,
+            dry_run,
+            log,
+            client=etoro_client,
+            allow_oth=allow_oth,
+        )
+    if adapter_name == "ibkr":
+        return build_ibkr_adapter(
+            cfg, scope, ledger, client, dry_run, log, allow_oth=allow_oth
+        )
+    raise ValueError(f"unknown adapter {adapter_name!r}: refusing to fall through")
 
 
 __all__ = ["LiveAdapter", "resolve_adapter"]

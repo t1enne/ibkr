@@ -30,7 +30,8 @@ from src.live.scope import AdapterName
 from src.live.types import LiveConfig as StrategyLiveConfig
 
 #: Every adapter name a scope may name — DERIVED from the ONE typing definition
-#: (``src.live.scope.AdapterName``), never a second literal list that can drift.
+#: (``src.live.scope.AdapterName``, flattened at its definition), never a
+#: second literal list that can drift.
 _ADAPTER_NAMES: tuple[str, ...] = get_args(AdapterName)
 
 #: Report formats a live command can emit.

@@ -1,0 +1,18 @@
+{
+  "status": 200,
+  "body": {
+    "clientPortfolio": {
+      "positions": [],
+      "mirrors": [],
+      "credit": 129895.04,
+      "orders": [],
+      "stockOrders": [],
+      "entryOrders": [],
+      "exitOrders": [],
+      "ordersForOpen": [],
+      "ordersForClose": [],
+      "ordersForCloseMultiple": [],
+      "bonusCredit": 0.0
+    }
+  }
+}

@@ -8,13 +8,11 @@ falls back to the default adapter and trades on the wrong side).
 from __future__ import annotations
 
 from pathlib import Path
-from typing import get_args
 
 import pytest
 
 from src.config import LiveConfig, read_live_config
 from src.live.options import LiveOptions, adapter_names, merge_live_options
-from src.live.scope import AdapterName
 
 _DEFAULT = LiveOptions()
 
@@ -26,7 +24,9 @@ def test_every_layer_shares_one_adapter_vocabulary() -> None:
     from ``scope.AdapterName``: a name accepted by the flag but rejected by the
     merge (or the reverse) is the bug this pins.
     """
-    assert set(adapter_names()) == set(get_args(AdapterName))
+
+    assert set(adapter_names()) == {"ibkr", "etoro", "sim"}
+    assert adapter_names() == ("ibkr", "etoro", "sim")
 
 
 def test_code_default_is_used_when_nothing_is_configured() -> None:

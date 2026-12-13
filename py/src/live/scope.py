@@ -21,18 +21,25 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast, get_args
 
 from src.live.types import LiveConfig
 
-#: Adapters a scope may name. Anything else fails to parse.
-AdapterName = Literal["ibkr", "sim"]
+#: Brokers the mapping table may name — THE broker enum (spec §D.4). One
+#: spelling, defined here only; ``src/bt/types.BrokerName`` is a different
+#: (StrategyConfig) vocabulary and must never be confused for this one.
+BrokerName = Literal["ibkr", "etoro"]
+
+#: Adapters a scope may name, derived from ``BrokerName`` plus synthetic sim.
+#: Anything else fails to parse. Flattened HERE (not re-derived in options.py)
+#: so plain ``get_args(AdapterName)`` yields every name.
+AdapterName = Literal[*get_args(BrokerName), "sim"]  # ty: ignore[invalid-type-form]
 
 #: One or more characters outside the allowed slug set, replaced by a single ``-``.
 _DISALLOWED = re.compile(r"[^A-Za-z0-9_-]+")
 
-#: Longest adapter token that can open a scope string ("ibkr").
-_ADAPTERS = ("ibkr", "sim")
+#: Every adapter token that can open a scope string, derived from the enum.
+_ADAPTERS = (*get_args(BrokerName), "sim")
 
 
 @dataclass(frozen=True)
@@ -70,9 +77,10 @@ def parse_scope(scope: str) -> ScopeParts | None:
     ambiguity, not a guarantee the stem never misparses. The adapter must
     be ``ibkr``/``sim`` and the name segment non-empty.
     """
-    adapter, sep, rest = scope.partition("_")
-    if not sep or not rest or adapter not in _ADAPTERS:
+    adapter_raw, sep, rest = scope.partition("_")
+    if not sep or not rest or adapter_raw not in _ADAPTERS:
         return None
+    adapter = cast("AdapterName", adapter_raw)
     name, sep2, tail = rest.rpartition("_")
     if sep2 and name and re.fullmatch(r"[0-9a-f]{8}", tail):
         return ScopeParts(adapter=adapter, config_name=name, instance=tail)

@@ -1,0 +1,873 @@
+{
+  "status": 200,
+  "body": {
+    "instrumentDisplayDatas": [
+      {
+        "instrumentID": 1001,
+        "instrumentDisplayName": "Apple",
+        "instrumentTypeID": 5,
+        "exchangeID": 4,
+        "images": [
+          {
+            "instrumentID": 1001,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/aapl/35x35.png"
+          },
+          {
+            "instrumentID": 1001,
+            "width": 80.0,
+            "height": 80.0,
+            "uri": "/medium/Apple.png"
+          },
+          {
+            "instrumentID": 1001,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/aapl/50x50.png"
+          },
+          {
+            "instrumentID": 1001,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/aapl/150x150.png"
+          },
+          {
+            "instrumentID": 1001,
+            "width": 90.0,
+            "height": 90.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/aapl/90x90.png"
+          },
+          {
+            "instrumentID": 1001,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/1001/1001_494D5A_F7F7F7.svg",
+            "backgroundColor": "#494D5A",
+            "textColor": "#F7F7F7"
+          }
+        ],
+        "symbolFull": "AAPL",
+        "stocksIndustryID": 3,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 1078,
+        "instrumentDisplayName": "Invesco S&P 500 Equal Weight ETF ",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 1078,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/1078/35x35.png"
+          },
+          {
+            "instrumentID": 1078,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/1078/50x50.png"
+          },
+          {
+            "instrumentID": 1078,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/1078/150x150.png"
+          }
+        ],
+        "symbolFull": "RSP",
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 3000,
+        "instrumentDisplayName": "State Street SPDR S&P 500 ETF",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 3000,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/spy/35x35.png"
+          },
+          {
+            "instrumentID": 3000,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/spy/50x50.png"
+          },
+          {
+            "instrumentID": 3000,
+            "width": 80.0,
+            "height": 80.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/spy/80x80.png"
+          },
+          {
+            "instrumentID": 3000,
+            "width": 90.0,
+            "height": 90.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/spy/90x90.png"
+          },
+          {
+            "instrumentID": 3000,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/spy/150x150.png"
+          },
+          {
+            "instrumentID": 3000,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/3000/3000_4EBA3A_F7F7F7.svg",
+            "backgroundColor": "#4EBA3A",
+            "textColor": "#F7F7F7"
+          }
+        ],
+        "symbolFull": "SPY",
+        "stocksIndustryID": 4,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 3006,
+        "instrumentDisplayName": "Invesco QQQ",
+        "instrumentTypeID": 6,
+        "exchangeID": 4,
+        "images": [
+          {
+            "instrumentID": 3006,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/qqq/35x35.png"
+          },
+          {
+            "instrumentID": 3006,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/qqq/50x50.png"
+          },
+          {
+            "instrumentID": 3006,
+            "width": 80.0,
+            "height": 80.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/qqq/80x80.png"
+          },
+          {
+            "instrumentID": 3006,
+            "width": 90.0,
+            "height": 90.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/qqq/90x90.png"
+          },
+          {
+            "instrumentID": 3006,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/qqq/150x150.png"
+          },
+          {
+            "instrumentID": 3006,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/3006/3006_282F71_F7F7F7.svg",
+            "backgroundColor": "#282F71",
+            "textColor": "#F7F7F7"
+          }
+        ],
+        "symbolFull": "QQQ",
+        "stocksIndustryID": 4,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 3007,
+        "instrumentDisplayName": "United States Oil Fund",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 3007,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/uso/35x35.png"
+          },
+          {
+            "instrumentID": 3007,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/uso/50x50.png"
+          },
+          {
+            "instrumentID": 3007,
+            "width": 80.0,
+            "height": 80.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/uso/80x80.png"
+          },
+          {
+            "instrumentID": 3007,
+            "width": 90.0,
+            "height": 90.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/uso/90x90.png"
+          },
+          {
+            "instrumentID": 3007,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/uso/150x150.png"
+          },
+          {
+            "instrumentID": 3007,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/3007/3007_F7F7F7_2C2C2C.svg",
+            "backgroundColor": "#F7F7F7",
+            "textColor": "#2C2C2C"
+          }
+        ],
+        "symbolFull": "USO",
+        "stocksIndustryID": 4,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 3008,
+        "instrumentDisplayName": "State Street Energy Select Sector SPDR ETF",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 3008,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xle/35x35.png"
+          },
+          {
+            "instrumentID": 3008,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xle/50x50.png"
+          },
+          {
+            "instrumentID": 3008,
+            "width": 80.0,
+            "height": 80.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xle/80x80.png"
+          },
+          {
+            "instrumentID": 3008,
+            "width": 90.0,
+            "height": 90.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xle/90x90.png"
+          },
+          {
+            "instrumentID": 3008,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xle/150x150.png"
+          },
+          {
+            "instrumentID": 3008,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/3008/3008_4EBA3A_F7F7F7.svg",
+            "backgroundColor": "#4EBA3A",
+            "textColor": "#F7F7F7"
+          }
+        ],
+        "symbolFull": "XLE",
+        "stocksIndustryID": 4,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 3013,
+        "instrumentDisplayName": "State Street Utilities Select Sector SPDR ETF",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 3013,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xlu/35x35.png"
+          },
+          {
+            "instrumentID": 3013,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xlu/50x50.png"
+          },
+          {
+            "instrumentID": 3013,
+            "width": 80.0,
+            "height": 80.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xlu/80x80.png"
+          },
+          {
+            "instrumentID": 3013,
+            "width": 90.0,
+            "height": 90.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xlu/90x90.png"
+          },
+          {
+            "instrumentID": 3013,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xlu/150x150.png"
+          },
+          {
+            "instrumentID": 3013,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/3013/3013_4EBA3A_F7F7F7.svg",
+            "backgroundColor": "#4EBA3A",
+            "textColor": "#F7F7F7"
+          }
+        ],
+        "symbolFull": "XLU",
+        "stocksIndustryID": 4,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 3017,
+        "instrumentDisplayName": "State Street Health Care Select Sector SPDR ETF",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 3017,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xlv/35x35.png"
+          },
+          {
+            "instrumentID": 3017,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xlv/50x50.png"
+          },
+          {
+            "instrumentID": 3017,
+            "width": 80.0,
+            "height": 80.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xlv/80x80.png"
+          },
+          {
+            "instrumentID": 3017,
+            "width": 90.0,
+            "height": 90.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xlv/90x90.png"
+          },
+          {
+            "instrumentID": 3017,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xlv/150x150.png"
+          },
+          {
+            "instrumentID": 3017,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/3017/3017_4EBA3A_F7F7F7.svg",
+            "backgroundColor": "#4EBA3A",
+            "textColor": "#F7F7F7"
+          }
+        ],
+        "symbolFull": "XLV",
+        "stocksIndustryID": 4,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 3018,
+        "instrumentDisplayName": "US Natural Gas",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 3018,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/ung/35x35.png"
+          },
+          {
+            "instrumentID": 3018,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/ung/50x50.png"
+          },
+          {
+            "instrumentID": 3018,
+            "width": 80.0,
+            "height": 80.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/ung/80x80.png"
+          },
+          {
+            "instrumentID": 3018,
+            "width": 90.0,
+            "height": 90.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/ung/90x90.png"
+          },
+          {
+            "instrumentID": 3018,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/ung/150x150.png"
+          },
+          {
+            "instrumentID": 3018,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/3018/3018_F7F7F7_2C2C2C.svg",
+            "backgroundColor": "#F7F7F7",
+            "textColor": "#2C2C2C"
+          }
+        ],
+        "symbolFull": "UNG",
+        "stocksIndustryID": 4,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 3020,
+        "instrumentDisplayName": "iShares 20+ Year Treasury Bond ETF ",
+        "instrumentTypeID": 6,
+        "exchangeID": 4,
+        "images": [
+          {
+            "instrumentID": 3020,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/tlt/35x35.png"
+          },
+          {
+            "instrumentID": 3020,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/tlt/50x50.png"
+          },
+          {
+            "instrumentID": 3020,
+            "width": 80.0,
+            "height": 80.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/tlt/80x80.png"
+          },
+          {
+            "instrumentID": 3020,
+            "width": 90.0,
+            "height": 90.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/tlt/90x90.png"
+          },
+          {
+            "instrumentID": 3020,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/tlt/150x150.png"
+          },
+          {
+            "instrumentID": 3020,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/3020/3020_FFCE00_2C2C2C.svg",
+            "backgroundColor": "#FFCE00",
+            "textColor": "#2C2C2C"
+          }
+        ],
+        "symbolFull": "TLT",
+        "stocksIndustryID": 4,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 3024,
+        "instrumentDisplayName": "State Street Consumer Discretionary Select Sector SPDR ETF",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 3024,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xly/35x35.png"
+          },
+          {
+            "instrumentID": 3024,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xly/50x50.png"
+          },
+          {
+            "instrumentID": 3024,
+            "width": 80.0,
+            "height": 80.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xly/80x80.png"
+          },
+          {
+            "instrumentID": 3024,
+            "width": 90.0,
+            "height": 90.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xly/90x90.png"
+          },
+          {
+            "instrumentID": 3024,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/xly/150x150.png"
+          },
+          {
+            "instrumentID": 3024,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/3024/3024_4EBA3A_F7F7F7.svg",
+            "backgroundColor": "#4EBA3A",
+            "textColor": "#F7F7F7"
+          }
+        ],
+        "symbolFull": "XLY",
+        "stocksIndustryID": 4,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 3102,
+        "instrumentDisplayName": "Invesco DB Agriculture Fund",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 3102,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/dba/35x35.png"
+          },
+          {
+            "instrumentID": 3102,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/dba/50x50.png"
+          },
+          {
+            "instrumentID": 3102,
+            "width": 80.0,
+            "height": 80.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/dba/80x80.png"
+          },
+          {
+            "instrumentID": 3102,
+            "width": 90.0,
+            "height": 90.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/dba/90x90.png"
+          },
+          {
+            "instrumentID": 3102,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/dba/150x150.png"
+          },
+          {
+            "instrumentID": 3102,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/3102/3102_282F71_F7F7F7.svg",
+            "backgroundColor": "#282F71",
+            "textColor": "#F7F7F7"
+          }
+        ],
+        "symbolFull": "DBA",
+        "stocksIndustryID": 4,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 4402,
+        "instrumentDisplayName": "iShares Edge MSCI USA Momentum",
+        "instrumentTypeID": 6,
+        "exchangeID": 20,
+        "images": [
+          {
+            "instrumentID": 4402,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4402/35x35.png"
+          },
+          {
+            "instrumentID": 4402,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4402/50x50.png"
+          },
+          {
+            "instrumentID": 4402,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4402/150x150.png"
+          },
+          {
+            "instrumentID": 4402,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4402/4402_429B54_F7F7F7.svg",
+            "backgroundColor": "#429B54",
+            "textColor": "#F7F7F7"
+          },
+          {
+            "instrumentID": 4402,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4402/4402_FFCE00_F7F7F7.svg",
+            "backgroundColor": "#FFCE00",
+            "textColor": "#F7F7F7"
+          },
+          {
+            "instrumentID": 4402,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4402/4402_FFCE00_2C2C2C.svg",
+            "backgroundColor": "#FFCE00",
+            "textColor": "#2C2C2C"
+          }
+        ],
+        "symbolFull": "MTUM",
+        "stocksIndustryID": 4,
+        "instrumentTypeSubCategoryID": 0,
+        "priceSource": "eToro",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 4430,
+        "instrumentDisplayName": "iShares Silver Trust",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 4430,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4430/35x35.png"
+          },
+          {
+            "instrumentID": 4430,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4430/50x50.png"
+          },
+          {
+            "instrumentID": 4430,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4430/150x150.png"
+          },
+          {
+            "instrumentID": 4430,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4430/4430_429B54_F7F7F7.svg",
+            "backgroundColor": "#429B54",
+            "textColor": "#F7F7F7"
+          },
+          {
+            "instrumentID": 4430,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4430/4430_FFCE00_F7F7F7.svg",
+            "backgroundColor": "#FFCE00",
+            "textColor": "#F7F7F7"
+          },
+          {
+            "instrumentID": 4430,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4430/4430_FFCE00_2C2C2C.svg",
+            "backgroundColor": "#FFCE00",
+            "textColor": "#2C2C2C"
+          }
+        ],
+        "symbolFull": "SLV",
+        "stocksIndustryID": 4,
+        "instrumentTypeSubCategoryID": 0,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 4431,
+        "instrumentDisplayName": "SPDR Series Trust - SPDR S&P Biotech ETF",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 4431,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4431/35x35.png"
+          },
+          {
+            "instrumentID": 4431,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4431/50x50.png"
+          },
+          {
+            "instrumentID": 4431,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4431/150x150.png"
+          },
+          {
+            "instrumentID": 4431,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4431/4431_4EBA3A_F7F7F7.svg",
+            "backgroundColor": "#4EBA3A",
+            "textColor": "#F7F7F7"
+          }
+        ],
+        "symbolFull": "XBI",
+        "stocksIndustryID": 4,
+        "instrumentTypeSubCategoryID": 0,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 4438,
+        "instrumentDisplayName": "State Street Materials Select Sector SPDR ETF",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 4438,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4438/35x35.png"
+          },
+          {
+            "instrumentID": 4438,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4438/50x50.png"
+          },
+          {
+            "instrumentID": 4438,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4438/150x150.png"
+          },
+          {
+            "instrumentID": 4438,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/4438/4438_4EBA3A_F7F7F7.svg",
+            "backgroundColor": "#4EBA3A",
+            "textColor": "#F7F7F7"
+          }
+        ],
+        "symbolFull": "XLB",
+        "stocksIndustryID": 4,
+        "instrumentTypeSubCategoryID": 0,
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 8749,
+        "instrumentDisplayName": "Invesco DB US Dollar Index Bullish Fund",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 8749,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/8749/35x35.png"
+          },
+          {
+            "instrumentID": 8749,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/8749/50x50.png"
+          },
+          {
+            "instrumentID": 8749,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/8749/150x150.png"
+          }
+        ],
+        "symbolFull": "UUP",
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 14480,
+        "instrumentDisplayName": "United States Copper Index Fund",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 14480,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/14480/35x35.png"
+          },
+          {
+            "instrumentID": 14480,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/14480/50x50.png"
+          },
+          {
+            "instrumentID": 14480,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/14480/150x150.png"
+          },
+          {
+            "instrumentID": 14480,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/14480/14480_F7F7F7_2C2C2C.svg",
+            "backgroundColor": "#F7F7F7",
+            "textColor": "#2C2C2C"
+          }
+        ],
+        "symbolFull": "CPER",
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      },
+      {
+        "instrumentID": 15633,
+        "instrumentDisplayName": "Invesco S&P 500 Momentum ETF",
+        "instrumentTypeID": 6,
+        "exchangeID": 5,
+        "images": [
+          {
+            "instrumentID": 15633,
+            "width": 35.0,
+            "height": 35.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/15633/35x35.png"
+          },
+          {
+            "instrumentID": 15633,
+            "width": 50.0,
+            "height": 50.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/15633/50x50.png"
+          },
+          {
+            "instrumentID": 15633,
+            "width": 150.0,
+            "height": 150.0,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/15633/150x150.png"
+          },
+          {
+            "instrumentID": 15633,
+            "uri": "https://etoro-cdn.etorostatic.com/market-avatars/15633/15633_000AD2_F7F7F7.svg",
+            "backgroundColor": "#000AD2",
+            "textColor": "#F7F7F7"
+          }
+        ],
+        "symbolFull": "SPMO",
+        "priceSource": "NASDAQ",
+        "hasExpirationDate": false,
+        "isInternalInstrument": false,
+        "distributionType": 5
+      }
+    ]
+  }
+}

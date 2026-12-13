@@ -1,0 +1,116 @@
+[
+  {
+    "broker": "etoro",
+    "ticker": "AAPL",
+    "broker_id": "1001",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "CPER",
+    "broker_id": "14480",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "DBA",
+    "broker_id": "3102",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "MTUM",
+    "broker_id": "4402",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "QQQ",
+    "broker_id": "3006",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "RSP",
+    "broker_id": "1078",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "SLV",
+    "broker_id": "4430",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "SPMO",
+    "broker_id": "15633",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "SPY",
+    "broker_id": "3000",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "TLT",
+    "broker_id": "3020",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "UNG",
+    "broker_id": "3018",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "USO",
+    "broker_id": "3007",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "UUP",
+    "broker_id": "8749",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "XBI",
+    "broker_id": "4431",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "XLB",
+    "broker_id": "4438",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "XLE",
+    "broker_id": "3008",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "XLU",
+    "broker_id": "3013",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "XLV",
+    "broker_id": "3017",
+    "source": "search:2026-12-13"
+  },
+  {
+    "broker": "etoro",
+    "ticker": "XLY",
+    "broker_id": "3024",
+    "source": "search:2026-12-13"
+  }
+]
