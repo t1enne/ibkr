@@ -1,0 +1,25 @@
+**Verdict: APPROVE-WITH-CHANGES** — commit P2 after Majors below (small fixes + missing §E tests). No live-money blocker today: opens Err-gated on real metadata, closes unreachable via pipeline while `read_book` Q3 gate stands, placement demo-paths only.
+
+**Blockers (live today): none.**
+
+**Majors**
+1. `adapter.py:912-958` `_settle_open` never compares fresh position SL/TP vs intent-armed rates. Wrong `StopLossRate/TakeProfitRate` names (`_open_body:563`, skill-only, never live-sent armed) ⇒ binder ignores field ⇒ naked open booked `ok`; pipeline attest runs pre-placement on prior book (`pipeline.py:147,216`), so same-cycle naked slips, caught only next cycle — and next cycle `read_book` Errs on any non-flat book today. Violates spec §E-P2 "armed-but-unattached ⇒ fill + UNPROTECTED". Fix: settle-time rate check → UNPROTECTED row (fill attached), + test. Required before Q5 gate lifts; first armed live open must verify attached rates on settle read.
+2. `adapter.py:1027` `_settle_close` books fill at `live.open_rate` (entry price) ⇒ zero PnL, fictitious cash on every close. No exit-price source in settle read (Q3 unproven). Fix before close gate lifts: modelled `ref_price` or explicit UNRESOLVED-until-priced; + cash assertion in round-trip test (currently none).
+3. Spec §E-P2 test gates missing in `test_etoro_placement.py` (10 funcs/11 cases): open-guard divergence refuse, close-guard foreign/unprefixed pid, LMT/short/protective refusal (code present `:544-561`, untested), exact wire body keys, partial-units=actual, scale-to-zero⇒UNFUNDED, close-fail-drops-opens, armed-unattached, queued-duplicate guard. Code-inspected OK; unpinned = regression-blind. Add category tests (fake already supports reject/partial modes).
+
+**Minors**
+- `adapter.py:349,354` demo guard is `assert` (stripped under `-O`); no caller can pass a real path today (constants fixed, no real switch), but make it `raise EtoroError` + test.
+- `adapter.py:682-699` P1-rereview dead code unresolved: `read_book` grouped-`Position` mapping unreachable (Err at `:672` precedes; empty loop no-op). Delete or mark re-enable point. Stale docstrings `:643` "No POSTs", `:1087` "P1 has no placement path"; P1 test header likewise.
+- Duplicate guard (`:887`) checks only `ordersForOpen`; spec §B.9(d) says any portfolio order same instrument+side. Other arrays unparsed (Q3) — gated today, note for Q3.
+- Settle fingerprint uses `units <= qty` (`:938`), not §B.8 "units≈sent": intentional partial adoption per §C, but a concurrent external new lot same instrument+side between pre-read and settle can be adopted. Single-cycle lease mitigates own cycles only.
+- `cancel_order:1041` transport-ambiguous DELETE returns `Err(transport)` without re-read (safe direction, internal-only; CLI refused P3).
+
+**Claims verified**
+- Fixtures honest: open = `{orderForOpen{orderID, no positionId}, token}`; queued = `ordersForOpen[]` row, `positions: []`, statusID 11; cancel = `{token}`. Sanitized: dummy token/IDs, secret grep 0 (demo credit figure retained, not a credential).
+- Q-verdicts in README match artifacts: Q1/Q9 unproven, Q2 partial, Q3/Q5 unproven, Q6 proven queued, Q10 market-open-kind only. 0.01u POST has no fixture artifact (README narrative only) — unverifiable beyond claim.
+- Live opens cannot POST today: `_tradability_proven:249` false on captured `instruments.json` (verified: no currency/tradable fields in any captured GET); `test_live_captured_metadata_opens_fail_closed_no_post:83` pins Err + zero POST pre-POST.
+- Pre-read Err⇒zero POST, dry-run zero POST, ambiguous settle-once/no-re-POST, queued⇒UNRESOLVED, close-by-pid with resolver down, prefix-strip fail-closed (`_bare_pid:506`, canonical digits), `_fetch_full` unknown-instrument⇒Err (no invented tickers), cohort calls shared `cohort_cash_scale` (pure.py:319, no fork), 4dp floor + scale-zero code path, close-fail drops opens (code `:836`), moving fake mutates on POST (`conftest.py` MovingBroker). Hand-built `portfolio_with_positions.json` labelled, tests assert only pid identity/attest logic, Q3-gated. Happy-path fake tradability fields labelled hypothesised (`conftest.py`, placement docstring) — characterisation only, correctly not asserted as truth; live gate separate.
+- Close wrong-shape consequence (if adapter called directly, bypassing pipeline `read_book` gate): 400⇒REJECTED, 200-noop⇒settle pid-unchanged⇒UNRESOLVED. Not silent, not wrong-position (pid verified in fresh portfolio + book-owned).
+- Reran: `uv run pytest src/live/adapters/etoro/tests -q` → 45 passed. test-fast 919 / ruff / ty claims not rerun.
+
+**Residual live-gates (must stay Err until proven, do not lift silently):** Q3 captured-nonflat `positions[]` semantics (read_book gate), Q5 real tradability/currency/by-units field names (resolver gate), Q2 executed-fill response shape, close endpoint live exercise (skill-only today), armed-open SL/TP attachment proof (Major 1), close exit-price source (Major 2), Q1 idempotency, Q9 amend, Q10 non-market-open DELETE kinds, market-open (executed, non-closed) capture.
