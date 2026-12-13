@@ -74,3 +74,87 @@ market-open POST queues in `ordersForOpen[]` (not rejected, not a
 position) and cancels via market-open DELETE. Q9 unproven (no amend
 endpoint in skill or capture). Q10 proven for market-open DELETE only.
 Leftover paper positions: NONE (final GET flat).
+
+## Market-open capture (2026-12-13 evening UTC, demo /demo/ only)
+
+Freshness first: SPY (instrumentID 3000) rates at 21:08:43Z and 21:08:49Z
+were byte-identical (`date` 2026-12-11T20:59:56Z, bid 705.35/ask 705.36) —
+Friday close, market still closed for SPY (no 24/5 session evident); no SPY
+POST was sent this run. Portfolio flat. Q5 re-hunt: requesting
+currency/quoteCurrency/isTradable/tradable/supportsByUnits/minUnits/
+minimumUnits/shortable/exchangeId/marketId/instrumentTypeId on search and
+instruments returned ONLY the baseline keys (`displayname`,
+`internalSymbolFull`, `instrumentId` / `instrumentID`, `symbolFull`,
+`instrumentDisplayName`, `instrumentTypeID`, `exchangeID`, images, etc.) —
+extra fields silently ignored, still absent for SPY and BTC alike.
+
+Pivoted to BTC (instrumentID 100000, skill-documented; exact search match
+`internalSymbolFull=BTC`): rates live and moving (21:09:04Z bid 47958.23 →
+21:09:10Z bid 47958.64). POST by-units AmountInUnits=0.01, Leverage=1:
+
+- `open_executed_response.json` — POST 200 `{orderForOpen{...same shape as
+  the queued Sunday echo: amount 0.0, lotCount 0.0, statusID 1, orderID
+  present, NO positionId, NO price/filled units}, token}`. Executed fill is
+  indistinguishable from queued at response level — settle-read only.
+- `portfolio_executed_positions.json` — settle-read (after dedupe probe,
+  see below) with TWO lots: per-trade positions, NOT netted. Each row:
+  `positionID, CID, openDateTime, openRate, instrumentID, isBuy, amount,
+  leverage, orderID, orderType, units (positive 0.01 for buy), takeProfitRate
+  0.0, stopLossRate, mirrorID, parentPositionID, isTslEnabled, totalFees,
+  initialAmountInDollars, isSettled, redeemStatusID, initialUnits,
+  isPartiallyAltered, unitsBaseValueDollars, isDiscounted,
+  openPositionActionType, settlementTypeID, isDetached, openConversionRate,
+  pnlVersion, totalExternalFees, totalExternalTaxes, isNoTakeProfit,
+  isNoStopLoss, lotCount, stopLossVersion`.
+  Unarmed rows: takeProfitRate 0.0 + isNoTakeProfit true; stopLossRate
+  0.01/0.21 (near-zero sentinel-like, isNoStopLoss false) — SL sentinel
+  semantics ambiguous, NOT a clean "0 = no leg" (skill `_level` maps 0→None
+  but 0.01 would pass through as a real level).
+- `open_dedupe_response.json` — Q1 probe: identical body re-sent reusing the
+  SAME `x-request-id` → 200 with a NEW orderID/token, and settle-read then
+  showed a SECOND executed lot (distinct positionID, same units). Q1
+  REFUTED: x-request-id reuse does not dedupe execution (note settlement
+  lag: immediate re-read still showed 1 lot; second lot visible ~8s later).
+- `close_executed_response.json` — POST
+  `/demo/market-close-orders/positions/{positionID}` body
+  `{InstrumentId, UnitsToDeduct: null}` (full close) → 200
+  `{orderForClose{positionID, instrumentID, orderID, orderType 19,
+  statusID 1, CID, openDateTime, lastUpdate}, token}`. Both lots closed;
+  flat re-confirmed after settle lag (~6s: immediate re-read still showed
+  both lots). One representative close retained; second close identical
+  shape (200, its own orderID).
+- `open_armed_response.json` + `portfolio_executed_armed.json` — armed open
+  `StopLossRate`/`TakeProfitRate` at bid ±1% (47487.76/48447.1 at bid
+  47967.43): POST echo carries both requested rates; position row carries
+  takeProfitRate EXACTLY as requested (isNoTakeProfit false) but
+  stopLossRate 43170.44 ≠ requested 47487.76 (isNoStopLoss false) — TP
+  attaches as-requested, SL attaches at a broker-set different level
+  (semantics unexplained by capture alone). Closed by pid, flat confirmed.
+- `close_armed_response.json` — armed lot's close, same shape as above.
+
+Id scrubbing follows the existing convention: CID→0, token→`dummy-token`,
+orderID→400000001…, positionID→910000001… (dummy ids, same ranges as the
+hand-built fixture). Real ids/orderIDs/tokens appear nowhere (grep=0).
+
+Verdicts post-attempt: Q1 REFUTED (same-request-id resend executed a second
+lot; fresh-UUID + settle-read attribution is the only guard). Q2
+proven-partial, executed shape = queued shape (orderID only; price/units/
+positionId absent from response — settle-read attribution stands, no
+settle-from-response beyond present fields). Q3 captured-nonflat PROVEN as
+per-trade lots with all `parse_position` fields present — BUT read_book
+position mapping NOT re-enabled: unarmed stopLossRate sentinel (0.01/0.21)
+and armed SL≠requested make SL/TP level semantics ambiguous for the
+mapping's stop_loss/take_profit, so the task gate ("any needed field
+absent/ambiguous => no code change") keeps the fail-closed gate;
+`portfolio_with_positions.json` remains hand-built/non-authoritative.
+Q5 UNPROVEN still (no currency/tradable/by-units/minimum fields on fresh
+SPY/BTC search+instruments rows; spec §D.7 requires metadata-proven
+"quote ccy USD-compatible, by-units capable" — an empirical successful POST
+does not meet that metadata gate; resolver stays fail-closed). Q6 stands
+(SPY stale-rate evidence above; no SPY POST sent). Q9 unproven for amend
+(no amend endpoint exercised; armed attach-only proof above, SL level
+broker-adjusted). Q10 unchanged (market-open DELETE proven previously; no
+DELETE sent this run). Attempts: 3 open POSTs (unarmed, dedupe resend,
+armed) + 3 close POSTs, 0 DELETEs, all /demo/. Leftover: NONE (final GET
+flat, positions/ordersForOpen empty). Code changed: NO (fixtures + this
+note only).

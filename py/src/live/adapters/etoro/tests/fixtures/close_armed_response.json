@@ -1,0 +1,16 @@
+{
+  "status": 200,
+  "body": {
+    "orderForClose": {
+      "positionID": 910000003,
+      "instrumentID": 100000,
+      "orderID": 400000006,
+      "orderType": 19,
+      "statusID": 1,
+      "CID": 0,
+      "openDateTime": "2026-12-13T21:10:18.6722183Z",
+      "lastUpdate": "2026-12-13T21:10:18.6722183Z"
+    },
+    "token": "dummy-token"
+  }
+}
