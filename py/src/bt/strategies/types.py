@@ -146,6 +146,21 @@ class Leg:
 
 
 @dataclass(frozen=True)
+class Profile:
+    """A volume profile anchored at one bar: horizontal price/volume bins.
+
+    ``bins`` are ``((bin_mid_price, volume), ...)`` pairs and ``poc`` is the
+    price of the max-volume bin, so a profile cannot be reduced to the
+    time-series a ``Marker``/``Overlay`` carries. ``kind`` colours it.
+    """
+
+    ts: int
+    bins: tuple[tuple[float, float], ...]
+    poc: float
+    kind: Literal["long", "short"]
+
+
+@dataclass(frozen=True)
 class PlotSpec:
     """Declarative chart description returned by a module-level ``plot``.
 
@@ -157,3 +172,4 @@ class PlotSpec:
     panels: tuple[Panel, ...] = ()
     markers: tuple[Marker, ...] = ()
     legs: tuple[Leg, ...] = ()
+    profiles: tuple[Profile, ...] = ()

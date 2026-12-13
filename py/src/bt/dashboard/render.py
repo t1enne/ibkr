@@ -212,6 +212,7 @@ def _add_plot_artifacts(
     _add_overlays(fig, plot.get("overlays", []), price, row=row)
     _add_markers(fig, plot.get("markers", []), row=row)
     _add_legs(fig, plot.get("legs", []), row=row)
+    _add_profiles(fig, plot.get("profiles", []), price, row=row)
 
 
 def _add_trace(
@@ -310,6 +311,51 @@ def _add_legs(
             showlegend=False,
         )
         _add_trace(fig, trace, row=row)
+
+
+def _add_profiles(
+    fig: go.Figure, profiles: list[dict[str, Any]], price: pd.DataFrame, row: int | None = None
+) -> None:
+    """Anchored volume profiles: a horizontal segment per price bin.
+
+    Each segment runs right from the anchor bar; its length is the bin's
+    volume relative to that profile's POC bin, scaled to a fixed number of
+    median bar spacings so widths stay comparable across profiles. The POC
+    bin is drawn bolder than the rest.
+    """
+    if not profiles or len(price) < 2:
+        return
+    spacing = price.index.to_series().diff().median()
+    if spacing != spacing or spacing <= pd.Timedelta(0):  # NaN or degenerate
+        spacing = pd.Timedelta(hours=1)
+    max_span = spacing * 24
+    for prof in profiles:
+        bins = [(float(p), float(v)) for p, v in prof.get("bins", []) if float(v) > 0]
+        if not bins:
+            continue
+        anchor = pd.Timestamp(int(prof["ts"]), unit="ms")
+        top = max(v for _, v in bins)
+        color = _GREEN if prof.get("kind") == "long" else _RED
+        for label, chosen, width, opacity in (
+            ("profile poc", [b for b in bins if b[0] == float(prof["poc"])], 3, 0.95),
+            ("profile", [b for b in bins if b[0] != float(prof["poc"])], 1.5, 0.35),
+        ):
+            if not chosen:
+                continue
+            xs: list[Any] = []
+            ys: list[Any] = []
+            for price_mid, vol in chosen:
+                xs += [anchor, anchor + max_span * (vol / top), None]
+                ys += [price_mid, price_mid, None]
+            _add_trace(
+                fig,
+                go.Scatter(
+                    x=xs, y=ys, mode="lines",
+                    line=dict(color=color, width=width),
+                    opacity=opacity, name=label, showlegend=False,
+                ),
+                row=row,
+            )
 
 
 def _add_open_markers(
