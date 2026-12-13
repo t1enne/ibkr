@@ -1,0 +1,30 @@
+**Verdict: APPROVE-WITH-CHANGES** — all prior blockers closed in design; 2 new majors to pin before P1 coding (close-path resolver exemption, hourly cfg gate).
+
+## Closure table
+
+| Item | Status | Evidence |
+|---|---|---|
+| B1 secdef-always / live re-verify | CLOSED | Spec §D.7:362-415 ibkr never consults `broker_symbol`; etoro candidate must re-verify live exact-match per cycle, miss/mismatch ⇒ Err, no stored-id fallback. Code verified: `broker.py:167-186` tie-break only, `:218-249` always secdef + restricted reject. Minor: P1 pin (§E:533) leans on existing ibkr tests — add explicit poisoned-row test (wrong ibkr row seeded, resolution unchanged). |
+| B2 correction path | CLOSED | §D.3 `updated_at`/`source`; §D.7:416-448 reviewed diff + `ON CONFLICT(broker,ticker) DO UPDATE`, `INSERT OR IGNORE` banned, `UNIQUE(broker,broker_id)` loud. Migration backfill plain INSERT §D.5:340. New gap below (atomicity). |
+| B3 read-only runtime | CLOSED | §D.7:362-374 contract all paths incl dry-run, call-sites read/place/attest named; P1 test §E:531 asserts zero data-DB writes dry+non-dry on DB contents. |
+| B4 FK dropped | CLOSED | §D.2:206-212 + §D.3:258-261. Verified: `grep PRAGMA foreign_keys src/` = 0, `ForeignKeyField` = 0. Seed-tool orphan check §D.7:427 (symbol OR candle). Rationale consistent. |
+| B5 DATA_MODELS + ensure precedent | CLOSED | Pattern real: `models/__init__.py:29` DATA_MODELS tuple; `fundamentals.py:91` `ensure_natural_key_index` post-create IF NOT EXISTS; `data_0001_baseline.py:48-51` create+ensure same up. Spec §D.3:221-256 mirrors. Minor: pin fresh-path mechanism — rely on `data_0004` IF NOT EXISTS only; do not edit frozen `data_0001.up` (its docstring :23-28 reserves edits for fresh-only). Also P1 gate runs `src/db/tests` (§E:530) but reddening exact-registry-tuple test lives at `src/db/migrations/tests/test_data_migrations.py:69-76` — add to P1 gate. |
+| M1 concurrency | CLOSED | Resolved by B3: runtime zero writers; seed tool single-operator offline §D.7:418-421. |
+| M2 drop-CHECK, Literal sole source | CLOSED w/ attack notes | Decision (i) §D.4:276-310 sound; expansion §D.4.1:312-325 genuinely zero-migration. Attacks that land (minor): (1) "only Python writers" false — spec's own manual-SQL runbook §D.7:444-448 bypasses vocab validation; consequence still fail-closed (typo row dead, correct row missing ⇒ Err), but runbook must carry a broker-spelling check. (2) Non-Python readers: none found in repo (grep sqlite writers all Python); TS pipeline owns symbol/candle only per §D.1 — spec should state TS must never write `broker_symbol`. (3) Seed rejection test §E:532 must parametrize `'sim'`, `'ETORO'`, `''` — `'sim'` is the live trap (AdapterName, not BrokerName). |
+| M4/D.8 `net_exposure` pin | CLOSED | §D.8:469-473 + §E P1 pin explicit. Feasible: `net_exposure` is `BookExposure` protocol (`ports.py:96-102`, ibkr-only), not LiveBroker — etoro sim-shape never implements it (`ledger.py:534` ibkr fold only). |
+
+## New findings
+
+**MAJOR — close path must be resolver-independent (trapped-position risk).** §D.7:374-382 says resolver "safe to call from read_book, place_cohort, attest_protection alike" and any miss ⇒ Err. But a mid-position live-search disagreement (transient 429, metadata field dropped, instrument renamed) then blocks the automated **close** too if implementation resolves per-intent in `place_cohort`. §B.9(c) close guard is pid-based and §B.4 attest is pid-based — design intent already close-by-pid — but never pinned. One sentence fix: "closes, attest, and manual flatten resolve by pid only; resolver failure blocks opens (and flip's open leg) only, never exits." FAIL-closed on entry correct; FAIL-closed on exit = trapped position.
+
+**MAJOR — seed apply atomicity unpinned.** §D.7:429-442 per-row upsert, no single-transaction requirement. Half-applied reviewed diff = unreviewed state. Fix: whole apply in one `BEGIN IMMEDIATE`…commit; any UNIQUE violation rolls back all. (Also: id-swap between two tickers in one file trips UNIQUE mid-apply though final state valid — loud abort acceptable, note in runbook.)
+
+**Minor — `BrokerName` name collision.** `src/bt/types.py:53` already defines `BrokerName = Literal["sim", "ibkr"]` (StrategyConfig vocab). Spec §D.4 grep gate scoped to `src/live`+`src/db` (§E:536) passes while two `BrokerName` symbols exist with different vocab. Fix: pin seed-tool import `from src.live.scope import BrokerName` explicitly + extend grep gate to `src/` noting bt's is distinct. One line in §D.4.
+
+**Minor — canonical-decimal edge.** §D.3:262-266 "non-digit rejected" — if implemented via `str.isdigit()` (precedent: `ledger._conid_of`), Unicode digits (`'١٢٣'`, `'²'`) pass isdigit, survive `lstrip('0')`, then `int()` at edge parses them while live-id canonical form won't match ⇒ spurious Err (fail-closed, safe but wrong). Pin ASCII regex `[0-9]+` at both write + parse edges. Other edges good: `+123`/spaces/`1e3`/empty rejected, all-zero→`"0"`, JSON int ids fine.
+
+**Per-cycle re-verify cost:** fine. Hourly cadence, 1 search + metadata per ticker per cycle, memoized in-cycle (§B.6:97-100). No cost objection.
+
+## Hourly verdict
+
+PARTIAL. Spec text clean — grep `1d|daily` hits only negations (§B.15:116, §C:160, §E P0:506/P2:568; market-closed hourly fixture P0/P2 present). But no gate enforces it: base interval is `config.bars[0]` (`signals.py:75`), 3 of 5 pass configs are 1d-base (`mfi_pivotdiv_long`, `momentum_compression…SPY`, `vwatr_sel35_topk5` all `['1d']`), the 2 hourly ones carry 1d HTF (`momo_breadth_div_us`, `vwatr_div_htf_vix_topk` = `['1h','1d']` — so "no daily anywhere" §B.15 is literally false for eligible strats), and P1 verify names only placeholder `<cfg>.json` (§E:539). Fix: name an eligible cfg (`bars[0]=='1h'`) in P1/P2 gates + reword §B.15 to "1h base; 1d HTF bars permitted, cadence never daily."
