@@ -1,0 +1,30 @@
+{
+  "name": "pairs-soxx-smh-kalman-chand",
+  "warmup": "250d",
+  "trading_start": "2022-12-11",
+  "trading_end": "2026-12-11",
+  "commission": 0.05,
+  "initial_capital": 100000,
+  "strategy_type": "kalman_pairs_dsl",
+  "bars": [
+    "1d"
+  ],
+  "benchmark_symbols": [
+    "SOXX",
+    "SMH"
+  ],
+  "symbols": [
+    "SOXX",
+    "SMH"
+  ],
+  "strategy_params": {
+    "z_entry": 2.0,
+    "z_exit": 0.5,
+    "z_exit_stop": 3.5,
+    "position_size": 0.25,
+    "z_window": 20,
+    "vol_window": 20,
+    "chandelier_mult": 3.0,
+    "asym_sizing": true
+  }
+}

@@ -1,0 +1,77 @@
+[1/18] strategy_params.z_window=10 strategy_params.z_entry=1.5 strategy_params.z_exit=0.0  ann=-0.39%  sharpe=-0.48  maxdd=-2.84%  trades=176
+[2/18] strategy_params.z_window=10 strategy_params.z_entry=1.5 strategy_params.z_exit=0.5  ann=-0.23%  sharpe=-0.24  maxdd=-3.04%  trades=174
+[3/18] strategy_params.z_window=10 strategy_params.z_entry=2.0 strategy_params.z_exit=0.0  ann=-0.10%  sharpe=-0.22  maxdd=-0.85%  trades=60
+[4/18] strategy_params.z_window=10 strategy_params.z_entry=2.0 strategy_params.z_exit=0.5  ann=-0.27%  sharpe=-0.42  maxdd=-1.90%  trades=58
+[5/18] strategy_params.z_window=10 strategy_params.z_entry=2.5 strategy_params.z_exit=0.0  ann=-0.10%  sharpe=-0.38  maxdd=-0.55%  trades=22
+[6/18] strategy_params.z_window=10 strategy_params.z_entry=2.5 strategy_params.z_exit=0.5  ann=0.05%  sharpe=0.22  maxdd=-0.37%  trades=22
+[7/18] strategy_params.z_window=20 strategy_params.z_entry=1.5 strategy_params.z_exit=0.0  ann=-0.15%  sharpe=-0.16  maxdd=-2.13%  trades=194
+[8/18] strategy_params.z_window=20 strategy_params.z_entry=1.5 strategy_params.z_exit=0.5  ann=-0.45%  sharpe=-0.45  maxdd=-2.93%  trades=190
+[9/18] strategy_params.z_window=20 strategy_params.z_entry=2.0 strategy_params.z_exit=0.0  ann=0.06%  sharpe=0.13  maxdd=-0.75%  trades=84
+[10/18] strategy_params.z_window=20 strategy_params.z_entry=2.0 strategy_params.z_exit=0.5  ann=0.09%  sharpe=0.16  maxdd=-1.09%  trades=86
+[11/18] strategy_params.z_window=20 strategy_params.z_entry=2.5 strategy_params.z_exit=0.0  ann=0.08%  sharpe=0.26  maxdd=-0.35%  trades=28
+[12/18] strategy_params.z_window=20 strategy_params.z_entry=2.5 strategy_params.z_exit=0.5  ann=0.07%  sharpe=0.20  maxdd=-0.49%  trades=28
+[13/18] strategy_params.z_window=40 strategy_params.z_entry=1.5 strategy_params.z_exit=0.0  ann=-0.02%  sharpe=-0.02  maxdd=-1.94%  trades=178
+[14/18] strategy_params.z_window=40 strategy_params.z_entry=1.5 strategy_params.z_exit=0.5  ann=0.12%  sharpe=0.13  maxdd=-1.68%  trades=170
+[15/18] strategy_params.z_window=40 strategy_params.z_entry=2.0 strategy_params.z_exit=0.0  ann=0.26%  sharpe=0.46  maxdd=-0.57%  trades=82
+[16/18] strategy_params.z_window=40 strategy_params.z_entry=2.0 strategy_params.z_exit=0.5  ann=0.28%  sharpe=0.38  maxdd=-0.89%  trades=80
+[17/18] strategy_params.z_window=40 strategy_params.z_entry=2.5 strategy_params.z_exit=0.0  ann=0.13%  sharpe=0.39  maxdd=-0.44%  trades=34
+[18/18] strategy_params.z_window=40 strategy_params.z_entry=2.5 strategy_params.z_exit=0.5  ann=0.12%  sharpe=0.29  maxdd=-0.57%  trades=34
+
+Sweep: 18 combos · sorted by annual_return
+(swept params in the `params` column; metrics as usual)
+params                       Sharpe    Ann  MaxDD   Kurt   Skew  Win  Trades  Scaled  Rejected
+----------------------------------------------------------------------------------------------
+strategy_params.z_window=40    0.38   0.3%  -0.9%   41.6   1.60  45%      80       0         0
+strategy_params.z_entry=2.0                                                                   
+strategy_params.z_exit=0.5                                                                    
+strategy_params.z_window=40    0.46   0.3%  -0.6%   63.8   3.78  50%      82       0         0
+strategy_params.z_entry=2.0                                                                   
+strategy_params.z_exit=0.0                                                                    
+strategy_params.z_window=40    0.39   0.1%  -0.4%   73.5   4.99  50%      34       0         0
+strategy_params.z_entry=2.5                                                                   
+strategy_params.z_exit=0.0                                                                    
+strategy_params.z_window=40    0.13   0.1%  -1.7%   22.3   1.13  46%     170       0         0
+strategy_params.z_entry=1.5                                                                   
+strategy_params.z_exit=0.5                                                                    
+strategy_params.z_window=40    0.29   0.1%  -0.6%   57.1   3.72  47%      34       0         0
+strategy_params.z_entry=2.5                                                                   
+strategy_params.z_exit=0.5                                                                    
+strategy_params.z_window=20    0.16   0.1%  -1.1%   26.9   2.01  44%      86       0         0
+strategy_params.z_entry=2.0                                                                   
+strategy_params.z_exit=0.5                                                                    
+strategy_params.z_window=20    0.26   0.1%  -0.3%   95.4   6.03  46%      28       0         0
+strategy_params.z_entry=2.5                                                                   
+strategy_params.z_exit=0.0                                                                    
+strategy_params.z_window=20    0.20   0.1%  -0.5%  100.3   5.81  46%      28       0         0
+strategy_params.z_entry=2.5                                                                   
+strategy_params.z_exit=0.5                                                                    
+strategy_params.z_window=20    0.13   0.1%  -0.8%   29.9   2.25  46%      84       0         0
+strategy_params.z_entry=2.0                                                                   
+strategy_params.z_exit=0.0                                                                    
+strategy_params.z_window=10    0.22   0.1%  -0.4%  100.0   4.89  41%      22       0         0
+strategy_params.z_entry=2.5                                                                   
+strategy_params.z_exit=0.5                                                                    
+strategy_params.z_window=40   -0.02  -0.0%  -1.9%   25.8   2.60  50%     178       0         0
+strategy_params.z_entry=1.5                                                                   
+strategy_params.z_exit=0.0                                                                    
+strategy_params.z_window=10   -0.38  -0.1%  -0.5%   79.5   2.07  45%      22       0         0
+strategy_params.z_entry=2.5                                                                   
+strategy_params.z_exit=0.0                                                                    
+strategy_params.z_window=10   -0.22  -0.1%  -0.9%   36.1   0.74  48%      60       0         0
+strategy_params.z_entry=2.0                                                                   
+strategy_params.z_exit=0.0                                                                    
+strategy_params.z_window=20   -0.16  -0.1%  -2.1%   21.1   1.49  49%     194       0         0
+strategy_params.z_entry=1.5                                                                   
+strategy_params.z_exit=0.0                                                                    
+strategy_params.z_window=10   -0.24  -0.2%  -3.0%   15.1  -0.03  48%     174       0         0
+strategy_params.z_entry=1.5                                                                   
+strategy_params.z_exit=0.5                                                                    
+strategy_params.z_window=10   -0.42  -0.3%  -1.9%   50.2  -1.22  47%      58       0         0
+strategy_params.z_entry=2.0                                                                   
+strategy_params.z_exit=0.5                                                                    
+strategy_params.z_window=10   -0.48  -0.4%  -2.8%   17.8   0.92  49%     176       0         0
+strategy_params.z_entry=1.5                                                                   
+strategy_params.z_exit=0.0                                                                    
+strategy_params.z_window=20   -0.45  -0.4%  -2.9%   19.6   0.61  47%     190       0         0
+strategy_params.z_entry=1.5                                                                   
+strategy_params.z_exit=0.5

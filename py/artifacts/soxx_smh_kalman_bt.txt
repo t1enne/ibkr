@@ -1,0 +1,76 @@
+
+Backtest Results
+================================================================================
+
+Worst Drawdown Periods
+  (none)
+
+Period Drawdowns (peak-to-trough within period)
+Period  Max DD              Peak            Valley
+--------------------------------------------------
+Month    0.17%  2026-01-02 00:00  2026-01-22 00:00
+
+Trades
+Sym   Notional$       Entry        Exit  Entry$   Exit$      PnL$  Pos  Exit Reason                 SL/TP
+---------------------------------------------------------------------------------------------------------
+SMH    24882.09  2026-01-07  2026-01-09  385.37  382.11   -210.93    L  kalman convergence z=-0.21  —    
+SOXX   24735.34  2026-01-07  2026-01-09  108.30  107.65    149.00    S  kalman convergence z=-0.21  —    
+SMH    25403.33  2026-01-21  2026-01-22  394.93  408.00    840.53    L  kalman convergence z=0.48   —    
+SOXX   25319.54  2026-01-21  2026-01-22  113.89  118.17   -952.93    S  kalman convergence z=0.48   —    
+SMH    25400.86  2026-03-04  2026-03-05  396.03  396.24    -13.32    S  kalman convergence z=-0.35  —    
+SOXX   25419.35  2026-03-04  2026-03-05  113.41  112.92   -110.34    L  kalman convergence z=-0.35  —    
+SMH    25489.21  2026-03-31  2026-04-08  368.54  423.35  -3791.16    S  kalman convergence z=0.14   —    
+SOXX   25481.15  2026-03-31  2026-04-08  105.25  122.51   4180.49    L  kalman convergence z=0.14   —    
+SMH    24367.53  2026-04-28  2026-05-04  487.92  512.70  -1237.61    S  kalman convergence z=0.18   —    
+SOXX   24027.94  2026-04-28  2026-05-04  145.95  155.91   1640.36    L  kalman convergence z=0.18   —    
+SMH    28051.82  2026-07-28  2026-07-29  531.94  525.75   -326.48    L  kalman convergence z=0.47   —    
+SOXX   24014.59  2026-07-28  2026-07-29  495.78  489.67    295.69    S  kalman convergence z=0.47   —    
+SMH    29279.14  2026-08-28  2026-09-01  568.46  546.73   1119.54    S  kalman convergence z=-0.03  —    
+SOXX   24804.69  2026-08-28  2026-09-01  521.22  501.37   -944.39    L  kalman convergence z=-0.03  —    
+SMH    29957.75  2026-09-29  2026-10-01  608.93  610.95    -99.92    S  kalman convergence z=-0.37  —    
+SOXX   25421.90  2026-09-29  2026-10-01  570.25  568.93    -58.93    L  kalman convergence z=-0.37  —    
+SMH    26599.88  2026-11-03  2026-11-04  520.45  511.40    462.22    S  kalman convergence z=-0.41  —    
+SOXX   25695.24  2026-11-03  2026-11-04  155.43  152.69   -452.12    L  kalman convergence z=-0.41  —    
+
+Trading Statistics
+Metric                      Value
+---------------------------------
+Starting Capital       100,000.00
+Total Trades                   18
+Closed Trades                  18
+Win Rate                   38.89%
+Total P&L (Net)            489.70
+Gross P&L                  933.76
+Commission Costs             1.80
+Spread+Slippage Costs      442.25
+Net P&L                    489.70
+Capital Utilization          3.9%
+
+Return Drivers (per Symbol)
+Symbol        P&L  Trades  Win Rate  % of Total
+-----------------------------------------------
+SOXX     3,746.83       9       44%      765.1%
+SMH     -3,257.13       9       33%     -665.1%
+
+Data: 2025-12-11 → 2026-12-10
+Duration: 251 periods · 12.0 months
+
+Performance Metrics
+Metric             Strategy    50/50      SMH     SOXX
+------------------------------------------------------
+Total Return          0.49%   56.75%   11.56%   22.85%
+Annual Return         0.49%   56.99%   11.60%   22.94%
+Annual Volatility     0.55%  114.52%   48.72%  212.95%
+Sharpe Ratio           0.90     0.50     0.24     0.11
+Max Drawdown         -0.30%  -57.96%  -40.22%  -79.09%
+                                                      
+Calmar Ratio           1.65        —        —        —
+Sortino Ratio          0.82        —        —        —
+Omega Ratio            1.57        —        —        —
+Stability              0.65        —        —        —
+Skewness               3.88        —        —        —
+Kurtosis              30.46        —        —        —
+Scaled Trades             0        —        —        —
+Rejected Trades           0        —        —        —
+Alpha                     —     0.00     0.00     0.00
+Beta                      —     0.00     0.00     0.00

@@ -1,0 +1,23 @@
+[1/6] strategy_params.chandelier_mult=0.0 strategy_params.asym_sizing=False  ann=0.09%  sharpe=0.16  maxdd=-1.09%  trades=86
+[2/6] strategy_params.chandelier_mult=0.0 strategy_params.asym_sizing=True  ann=0.14%  sharpe=0.26  maxdd=-0.84%  trades=86
+[3/6] strategy_params.chandelier_mult=2.0 strategy_params.asym_sizing=False  ann=0.05%  sharpe=0.09  maxdd=-1.09%  trades=86
+[4/6] strategy_params.chandelier_mult=2.0 strategy_params.asym_sizing=True  ann=0.13%  sharpe=0.24  maxdd=-0.84%  trades=86
+[5/6] strategy_params.chandelier_mult=3.0 strategy_params.asym_sizing=False  ann=0.09%  sharpe=0.16  maxdd=-1.09%  trades=86
+[6/6] strategy_params.chandelier_mult=3.0 strategy_params.asym_sizing=True  ann=0.14%  sharpe=0.26  maxdd=-0.84%  trades=86
+
+Sweep: 6 combos · sorted by sharpe_ratio
+(swept params in the `params` column; metrics as usual)
+params                               Sharpe   Ann  MaxDD  Kurt  Skew  Win  Trades  Scaled  Rejected
+---------------------------------------------------------------------------------------------------
+strategy_params.chandelier_mult=0.0    0.26  0.1%  -0.8%  40.2  2.82  44%      86       0         0
+strategy_params.asym_sizing=True                                                                   
+strategy_params.chandelier_mult=3.0    0.26  0.1%  -0.8%  40.2  2.82  44%      86       0         0
+strategy_params.asym_sizing=True                                                                   
+strategy_params.chandelier_mult=2.0    0.24  0.1%  -0.8%  40.1  2.81  44%      86       0         0
+strategy_params.asym_sizing=True                                                                   
+strategy_params.chandelier_mult=0.0    0.16  0.1%  -1.1%  26.9  2.01  44%      86       0         0
+strategy_params.asym_sizing=False                                                                  
+strategy_params.chandelier_mult=3.0    0.16  0.1%  -1.1%  26.9  2.01  44%      86       0         0
+strategy_params.asym_sizing=False                                                                  
+strategy_params.chandelier_mult=2.0    0.09  0.1%  -1.1%  26.5  1.95  44%      86       0         0
+strategy_params.asym_sizing=False

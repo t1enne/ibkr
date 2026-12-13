@@ -1,7 +1,7 @@
 {
   "name": "momo-breadth-div",
   "warmup": "120d",
-  "trading_start": "2018-11-26",
+  "trading_start": "2019-09-12",
   "trading_end": "2026-12-08",
   "commission": 0.05,
   "initial_capital": 100000,

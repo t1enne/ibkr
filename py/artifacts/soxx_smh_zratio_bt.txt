@@ -1,0 +1,80 @@
+
+Backtest Results
+================================================================================
+
+Worst Drawdown Periods
+Net DD %   Peak Date  Valley Date  Recovery  Days
+-------------------------------------------------
+  12.23%  2026-10-30   2026-11-03         —    41
+
+Period Drawdowns (peak-to-trough within period)
+Period  Max DD              Peak            Valley
+--------------------------------------------------
+Month    1.62%  2026-07-27 00:00  2026-07-30 00:00
+
+Trades
+Sym   Notional$       Entry        Exit  Entry$   Exit$       PnL$  Pos  Exit Reason                     SL/TP
+--------------------------------------------------------------------------------------------------------------
+SMH    24769.76  2025-12-29  2026-01-07  362.46  385.37   -1565.91    S  zratio exit short-spread z=...  —    
+SOXX   24827.38  2025-12-29  2026-01-07  101.32  108.30    1711.74    L  zratio exit short-spread z=...  —    
+SMH    24846.38  2026-01-14  2026-02-23  389.17  413.38    1545.56    L  zratio exit long-spread z=0.09  —    
+SOXX   24817.57  2026-01-14  2026-02-23  110.28  119.23   -2015.20    S  zratio exit long-spread z=0.09  —    
+SMH    25317.22  2026-03-04  2026-03-19  396.03  384.17     758.03    S  zratio exit short-spread z=...  —    
+SOXX   25419.35  2026-03-04  2026-03-19  113.41  109.54    -867.58    L  zratio exit short-spread z=...  —    
+SMH    25031.95  2026-04-09  2026-05-19  423.35  535.22    6614.49    L  zratio exit long-spread z=0.48  —    
+SOXX   25057.11  2026-04-09  2026-05-19  123.70  161.54   -7665.13    S  zratio exit long-spread z=0.48  —    
+SMH    25428.86  2026-05-27  2026-07-06  612.30  606.78    -229.34    L  zratio exit long-spread z=0.74  —    
+SOXX   25605.25  2026-05-27  2026-07-06  194.70  194.73      -3.42    S  zratio exit long-spread z=0.74  —    
+SMH    24070.74  2026-07-17  2026-07-28  547.64  531.89     692.14    S  zratio exit short-spread z=...  —    
+SOXX   23980.02  2026-07-17  2026-07-28  169.60  495.78   46120.10    L  zratio exit short-spread z=...  —    
+SMH    24867.17  2026-07-29  2026-08-24  526.28  553.93    1306.45    L  zratio exit long-spread z=0.91  —    
+SOXX   24919.50  2026-07-29  2026-08-24  489.23  512.20   -1170.14    S  zratio exit long-spread z=0.91  —    
+SMH    24810.79  2026-08-28  2026-09-10  568.46  561.79     291.07    S  zratio exit short-spread z=...  —    
+SOXX   24804.69  2026-08-28  2026-09-10  521.22  518.17    -145.24    L  zratio exit short-spread z=...  —    
+SMH    24824.56  2026-09-22  2026-10-06  591.94  638.09    1935.61    L  zratio exit long-spread z=0.17  —    
+SOXX   24732.55  2026-09-22  2026-10-06  553.50  593.40   -1783.07    S  zratio exit long-spread z=0.17  —    
+SMH    25781.08  2026-10-19  2026-12-01  556.48  459.14    4509.69    S  zratio exit short-spread z=...  —    
+SOXX   25923.20  2026-10-19  2026-12-01  511.35  140.91  -18779.97    L  zratio exit short-spread z=...  —    
+
+Trading Statistics
+Metric                      Value
+---------------------------------
+Starting Capital       100,000.00
+Total Trades                   20
+Closed Trades                  20
+Win Rate                   50.00%
+Total P&L (Net)         31,259.88
+Gross P&L               31,760.43
+Commission Costs             2.00
+Spread+Slippage Costs      498.55
+Net P&L                 31,259.88
+Capital Utilization         29.3%
+
+Return Drivers (per Symbol)
+Symbol        P&L  Trades  Win Rate  % of Total
+-----------------------------------------------
+SMH     15,857.80      10       80%       50.7%
+SOXX    15,402.08      10       20%       49.3%
+
+Data: 2025-12-11 → 2026-12-10
+Duration: 251 periods · 12.0 months
+
+Performance Metrics
+Metric             Strategy    50/50      SMH     SOXX
+------------------------------------------------------
+Total Return         31.26%   56.75%   11.56%   22.85%
+Annual Return        31.38%   56.99%   11.60%   22.94%
+Annual Volatility    50.82%  114.52%   48.72%  212.95%
+Sharpe Ratio           0.73     0.50     0.24     0.11
+Max Drawdown        -12.23%  -57.96%  -40.22%  -79.09%
+                                                      
+Calmar Ratio           2.57        —        —        —
+Sortino Ratio          1.80        —        —        —
+Omega Ratio            2.40        —        —        —
+Stability              0.61        —        —        —
+Skewness              14.48        —        —        —
+Kurtosis             225.90        —        —        —
+Scaled Trades             0        —        —        —
+Rejected Trades           0        —        —        —
+Alpha                     —     0.01     0.48    -0.01
+Beta                      —     0.38    -0.08     0.23

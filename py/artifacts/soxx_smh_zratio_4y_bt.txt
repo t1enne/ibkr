@@ -1,0 +1,132 @@
+
+Backtest Results
+================================================================================
+
+Worst Drawdown Periods
+Net DD %   Peak Date  Valley Date    Recovery  Days
+---------------------------------------------------
+  12.58%  2026-10-30   2026-11-03           —    41
+   6.66%  2024-06-17   2026-05-11  2026-07-27   770
+
+Period Drawdowns (peak-to-trough within period)
+Period  Max DD              Peak            Valley
+--------------------------------------------------
+Month    1.66%  2026-07-27 00:00  2026-07-30 00:00
+
+Trades
+Sym   Notional$       Entry        Exit  Entry$   Exit$       PnL$  Pos  Exit Reason                     SL/TP
+--------------------------------------------------------------------------------------------------------------
+SMH    24879.62  2022-12-16  2022-12-20  107.10  103.41     858.31    S  zratio exit long-spread z=3.10  —    
+SOXX   24877.94  2022-12-16  2022-12-20   40.32   39.20    -691.00    L  zratio exit long-spread z=3.10  —    
+SMH    25189.66  2022-12-21  2023-01-18  104.53  114.53    2410.11    L  zratio exit short-spread z=...  —    
+SOXX   25163.50  2022-12-21  2023-01-18   39.73   43.46   -2363.55    S  zratio exit short-spread z=...  —    
+SMH    24754.03  2023-01-19  2023-02-02  111.74  125.59   -3067.62    S  zratio exit long-spread z=0.67  —    
+SOXX   24791.35  2023-01-19  2023-02-02   42.38   47.65    3079.71    L  zratio exit long-spread z=0.67  —    
+SMH    24670.93  2023-03-13  2023-05-16  117.30  125.77   -1781.84    S  zratio exit long-spread z=0.31  —    
+SOXX   24749.96  2023-03-13  2023-05-16   44.54   46.71    1205.13    L  zratio exit long-spread z=0.31  —    
+SMH    25221.04  2023-05-26  2023-06-08  141.71  144.71    -532.79    S  zratio exit long-spread z=0.17  —    
+SOXX   25393.25  2023-05-26  2023-06-08   51.87   53.54     813.77    L  zratio exit long-spread z=0.17  —    
+SMH    25202.01  2023-08-17  2023-09-11  147.65  152.26    -786.09    S  zratio exit long-spread z=0.21  —    
+SOXX   25074.36  2023-08-17  2023-09-11   53.81   55.54     808.57    L  zratio exit long-spread z=0.21  —    
+SMH    24826.42  2023-10-03  2023-11-21  145.22  163.76   -3169.38    S  zratio exit long-spread z=0.07  —    
+SOXX   24782.01  2023-10-03  2023-11-21   52.43   57.63    2460.30    L  zratio exit long-spread z=0.07  —    
+SMH    24815.90  2023-12-05  2024-01-08  157.59  167.32    1532.68    L  zratio exit short-spread z=...  —    
+SOXX   24743.88  2023-12-05  2024-01-08   56.12   60.65   -1996.64    S  zratio exit short-spread z=...  —    
+SMH    25018.99  2024-01-12  2024-04-10  173.67  221.10   -6832.48    S  zratio exit long-spread z=0.61  —    
+SOXX   25045.92  2024-01-12  2024-04-10   62.32   73.50    4489.79    L  zratio exit long-spread z=0.61  —    
+SMH    25157.06  2024-05-24  2024-07-03  241.40  264.21   -2377.41    S  zratio exit long-spread z=0.32  —    
+SOXX   25239.00  2024-05-24  2024-07-03   78.72   83.53    1544.40    L  zratio exit long-spread z=0.32  —    
+SMH    24105.43  2024-07-17  2024-08-02  263.94  219.82   -4029.08    L  zratio exit short-spread z=...  —    
+SOXX   24123.91  2024-07-17  2024-08-02   84.20   69.72    4148.63    S  zratio exit short-spread z=...  —    
+SMH    24730.60  2024-09-05  2024-09-13  222.16  234.89    1417.47    L  zratio exit short-spread z=...  —    
+SOXX   24636.31  2024-09-05  2024-09-13   70.36   73.65   -1152.71    S  zratio exit short-spread z=...  —    
+SMH    25998.14  2024-09-26  2024-11-26  255.39  245.93     962.36    S  zratio exit long-spread z=0.48  —    
+SOXX   26049.28  2024-09-26  2024-11-26   79.28   73.30   -1967.04    L  zratio exit long-spread z=0.48  —    
+SMH    25291.18  2025-01-07  2025-01-14  263.30  247.84    1484.89    S  zratio exit long-spread z=0.05  —    
+SOXX   25318.64  2025-01-07  2025-01-14   77.27   73.09   -1371.46    L  zratio exit long-spread z=0.05  —    
+SMH    25231.88  2025-01-28  2025-02-07  238.00  248.96    1161.94    L  zratio exit short-spread z=...  —    
+SOXX   25115.73  2025-01-28  2025-02-07   71.18   73.63    -866.42    S  zratio exit short-spread z=...  —    
+SMH    24114.46  2025-04-04  2025-04-25  188.58  207.27   -2391.16    S  zratio exit long-spread z=0.35  —    
+SOXX   24066.76  2025-04-04  2025-04-25   54.67   60.37    2510.36    L  zratio exit long-spread z=0.35  —    
+SMH    24411.32  2025-05-23  2025-06-10  235.10  258.48   -2427.27    S  zratio exit long-spread z=0.89  —    
+SOXX   24369.38  2025-05-23  2025-06-10   66.85   74.48    2780.01    L  zratio exit long-spread z=0.89  —    
+SMH    25153.28  2025-07-08  2025-08-14  281.46  298.13   -1490.68    S  zratio exit long-spread z=0.59  —    
+SOXX   25250.08  2025-07-08  2025-08-14   80.39   83.46     966.19    L  zratio exit long-spread z=0.59  —    
+SMH    24849.98  2025-10-01  2025-10-07  324.39  346.45   -1689.57    S  zratio exit long-spread z=0.43  —    
+SOXX   24850.73  2025-10-01  2025-10-07   89.83   96.95    1968.46    L  zratio exit long-spread z=0.43  —    
+SMH    25015.83  2025-11-06  2025-11-11  359.79  355.09    -326.72    L  zratio exit short-spread z=...  —    
+SOXX   24951.93  2025-11-06  2025-11-11  101.62   99.72     466.26    S  zratio exit short-spread z=...  —    
+SMH    24658.26  2025-11-18  2025-12-01  335.60  349.01    -985.26    S  zratio exit long-spread z=0.57  —    
+SOXX   24659.13  2025-11-18  2025-12-01   93.23   97.55    1141.15    L  zratio exit long-spread z=0.57  —    
+SMH    24769.76  2025-12-29  2026-01-07  362.46  385.37   -1565.91    S  zratio exit long-spread z=1.32  —    
+SOXX   24827.38  2025-12-29  2026-01-07  101.32  108.30    1711.74    L  zratio exit long-spread z=1.32  —    
+SMH    24846.38  2026-01-14  2026-02-23  389.17  413.38    1545.56    L  zratio exit short-spread z=...  —    
+SOXX   24817.57  2026-01-14  2026-02-23  110.28  119.23   -2015.20    S  zratio exit short-spread z=...  —    
+SMH    25317.22  2026-03-04  2026-03-19  396.03  384.17     758.03    S  zratio exit long-spread z=0.08  —    
+SOXX   25419.35  2026-03-04  2026-03-19  113.41  109.54    -867.58    L  zratio exit long-spread z=0.08  —    
+SMH    25031.95  2026-04-09  2026-05-19  423.35  535.22    6614.49    L  zratio exit short-spread z=...  —    
+SOXX   25057.11  2026-04-09  2026-05-19  123.70  161.54   -7665.13    S  zratio exit short-spread z=...  —    
+SMH    25428.86  2026-05-27  2026-07-06  612.30  606.78    -229.34    L  zratio exit short-spread z=...  —    
+SOXX   25605.25  2026-05-27  2026-07-06  194.70  194.73      -3.42    S  zratio exit short-spread z=...  —    
+SMH    24070.74  2026-07-17  2026-07-28  547.64  531.89     692.14    S  zratio exit long-spread z=4.24  —    
+SOXX   23980.02  2026-07-17  2026-07-28  169.60  495.78   46120.10    L  zratio exit long-spread z=4.24  —    
+SMH    24867.17  2026-07-29  2026-08-24  526.28  553.93    1306.45    L  zratio exit short-spread z=...  —    
+SOXX   24919.50  2026-07-29  2026-08-24  489.23  512.20   -1170.14    S  zratio exit short-spread z=...  —    
+SMH    24810.79  2026-08-28  2026-09-10  568.46  561.79     291.07    S  zratio exit long-spread z=0.17  —    
+SOXX   24804.69  2026-08-28  2026-09-10  521.22  518.17    -145.24    L  zratio exit long-spread z=0.17  —    
+SMH    24824.56  2026-09-22  2026-10-06  591.94  638.09    1935.61    L  zratio exit short-spread z=...  —    
+SOXX   24732.55  2026-09-22  2026-10-06  553.50  593.40   -1783.07    S  zratio exit short-spread z=...  —    
+SMH    25781.08  2026-10-19  2026-12-01  556.48  459.14    4509.69    S  zratio exit long-spread z=0.82  —    
+SOXX   25923.20  2026-10-19  2026-12-01  511.35  140.91  -18779.97    L  zratio exit long-spread z=0.82  —    
+
+Trading Statistics
+Metric                      Value
+---------------------------------
+Starting Capital       100,000.00
+Total Trades                   62
+Closed Trades                  62
+Win Rate                   50.00%
+Total P&L (Net)         27,174.21
+Gross P&L               28,692.18
+Commission Costs             6.20
+Spread+Slippage Costs    1,511.77
+Net P&L                 27,174.21
+Capital Utilization         26.9%
+
+Return Drivers (per Symbol)
+Symbol        P&L  Trades  Win Rate  % of Total
+-----------------------------------------------
+SOXX    33,376.01      31       52%      122.8%
+SMH     -6,201.80      31       48%      -22.8%
+
+Return Drivers (per Year)
+Year        P&L  Trades  Win Rate  % of Total
+---------------------------------------------
+2022     167.30       2       50%        0.6%
+2023    -923.67      12       50%       -3.4%
+2024  -4,260.02      12       50%      -15.7%
+2025     930.71      16       50%        3.4%
+2026  31,259.88      20       50%      115.0%
+
+Data: 2022-12-11 → 2026-12-10
+Duration: 1004 periods · 4.0 years
+
+Performance Metrics
+Metric             Strategy    50/50      SMH     SOXX
+------------------------------------------------------
+Total Return         27.17%  349.40%  269.27%  204.06%
+Annual Return         6.20%   45.67%   38.69%   32.10%
+Annual Volatility    26.46%   64.29%   38.09%  110.39%
+Sharpe Ratio           0.33     0.71     1.02     0.29
+Max Drawdown        -12.58%  -57.96%  -40.22%  -79.09%
+                                                      
+Calmar Ratio           0.49        —        —        —
+Sortino Ratio          0.62        —        —        —
+Omega Ratio            1.75        —        —        —
+Stability              0.14        —        —        —
+Skewness              29.01        —        —        —
+Kurtosis             905.87        —        —        —
+Scaled Trades             0        —        —        —
+Rejected Trades           0        —        —        —
+Alpha                     —    -0.08     0.11    -0.06
+Beta                      —     0.32    -0.03     0.22

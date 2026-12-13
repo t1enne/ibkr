@@ -1,0 +1,153 @@
+
+Backtest Results
+================================================================================
+
+Worst Drawdown Periods
+  (none)
+
+Period Drawdowns (peak-to-trough within period)
+Period  Max DD              Peak            Valley
+--------------------------------------------------
+Month    0.32%  2026-01-02 00:00  2026-01-22 00:00
+
+Trades
+Sym   Notional$       Entry        Exit  Entry$   Exit$      PnL$  Pos  Exit Reason                 SL/TP
+---------------------------------------------------------------------------------------------------------
+SMH    25240.57  2022-12-16  2022-12-19  107.10  105.79    309.62    S  kalman convergence z=-0.01  —    
+SOXX   24877.94  2022-12-16  2022-12-19   40.32   40.15   -105.14    L  kalman convergence z=-0.01  —    
+SMH    25170.89  2022-12-20  2022-12-22  103.41  103.95    132.97    L  kalman convergence z=-0.28  —    
+SOXX   24671.72  2022-12-20  2022-12-22   39.20   39.62   -264.07    S  kalman convergence z=-0.28  —    
+SMH    25686.53  2023-02-02  2023-02-06  125.59  122.42   -646.75    L  kalman convergence z=-0.16  —    
+SOXX   25240.40  2023-02-02  2023-02-06   47.64   46.58    562.96    S  kalman convergence z=-0.16  —    
+SMH    25810.49  2023-03-23  2023-03-27  128.35  127.70    131.00    S  kalman convergence z=-0.38  —    
+SOXX   25385.97  2023-03-23  2023-03-27   48.12   47.87   -133.67    L  kalman convergence z=-0.38  —    
+SMH    25395.17  2023-04-28  2023-05-01  122.18  124.10   -397.72    S  kalman convergence z=0.26   —    
+SOXX   25128.02  2023-04-28  2023-05-01   45.21   46.01    443.96    L  kalman convergence z=0.26   —    
+SMH    25408.75  2023-05-26  2023-05-31  141.71  145.81   -734.07    S  kalman convergence z=-0.45  —    
+SOXX   25393.25  2023-05-26  2023-05-31   51.87   53.42    755.05    L  kalman convergence z=-0.45  —    
+SMH    25321.51  2023-06-27  2023-07-03  147.50  153.10    962.09    L  kalman convergence z=-0.23  —    
+SOXX   25074.12  2023-06-27  2023-07-03   54.19   56.71  -1163.96    S  kalman convergence z=-0.23  —    
+SMH    25088.82  2023-08-25  2023-08-31  148.53  154.92  -1079.71    S  kalman convergence z=0.42   —    
+SOXX   25001.94  2023-08-25  2023-08-31   53.74   56.13   1111.99    L  kalman convergence z=0.42   —    
+SMH    25354.46  2023-09-27  2023-10-02  141.79  145.34   -634.78    S  kalman convergence z=-0.34  —    
+SOXX   25217.10  2023-09-27  2023-10-02   51.47   52.70    599.12    L  kalman convergence z=-0.34  —    
+SMH    25010.61  2023-10-06  2023-10-09  144.55  146.86   -399.02    S  kalman convergence z=-0.30  —    
+SOXX   24881.95  2023-10-06  2023-10-09   51.98   52.77    374.62    L  kalman convergence z=-0.30  —    
+SMH    24629.82  2023-10-18  2023-10-23  145.50  141.08   -748.15    L  kalman convergence z=0.21   —    
+SOXX   24562.27  2023-10-18  2023-10-23   52.39   50.53    869.03    S  kalman convergence z=0.21   —    
+SMH    25102.49  2023-10-24  2023-10-25  142.92  142.86      9.93    S  kalman convergence z=0.42   —    
+SOXX   25164.72  2023-10-24  2023-10-25   50.85   50.51   -171.13    L  kalman convergence z=0.42   —    
+SMH    25008.46  2023-12-12  2023-12-14  165.65  171.54    888.84    L  kalman convergence z=0.42   —    
+SOXX   24861.23  2023-12-12  2023-12-14   59.63   61.85   -925.98    S  kalman convergence z=0.42   —    
+SMH    25257.68  2023-12-15  2023-12-18  173.97  173.48    -70.71    L  kalman convergence z=-0.25  —    
+SOXX   25064.09  2023-12-15  2023-12-18   63.18   63.29    -42.51    S  kalman convergence z=-0.25  —    
+SMH    25078.58  2024-01-29  2024-01-30  188.62  190.20   -210.09    S  kalman convergence z=-0.14  —    
+SOXX   25060.21  2024-01-29  2024-01-30   66.58   66.70     45.08    L  kalman convergence z=-0.14  —    
+SMH    25236.77  2024-02-05  2024-02-12  193.43  204.20  -1405.01    S  kalman convergence z=0.43   —    
+SOXX   25226.38  2024-02-05  2024-02-12   66.87   69.91   1146.14    L  kalman convergence z=0.43   —    
+SMH    25102.91  2024-02-23  2024-02-27  211.93  211.30     75.65    S  kalman convergence z=0.45   —    
+SOXX   25146.71  2024-02-23  2024-02-27   71.91   71.73    -63.68    L  kalman convergence z=0.45   —    
+SMH    24712.40  2024-03-28  2024-04-02  224.41  224.15    -28.94    L  kalman convergence z=-0.05  —    
+SOXX   24956.36  2024-03-28  2024-04-02   75.10   74.88     71.34    S  kalman convergence z=-0.05  —    
+SMH    24653.72  2024-04-25  2024-04-26  207.18  212.43    624.76    L  kalman convergence z=0.21   —    
+SOXX   24928.74  2024-04-25  2024-04-26   69.31   70.75   -518.00    S  kalman convergence z=0.21   —    
+SMH    24819.32  2024-05-24  2024-05-28  241.40  247.80   -658.56    S  kalman convergence z=-0.12  —    
+SOXX   25239.00  2024-05-24  2024-05-28   78.72   80.41    544.47    L  kalman convergence z=-0.12  —    
+SMH    24220.44  2024-08-01  2024-08-05  243.93  201.07   4255.55    S  kalman convergence z=-0.41  —    
+SOXX   24589.73  2024-08-01  2024-08-05   77.17   64.38  -4075.87    L  kalman convergence z=-0.41  —    
+SMH    24983.32  2024-08-30  2024-09-04  242.56  221.73  -2145.46    L  kalman convergence z=-0.43  —    
+SOXX   25591.94  2024-08-30  2024-09-04   76.86   70.40   2149.62    S  kalman convergence z=-0.43  —    
+SMH    24437.94  2024-10-29  2024-11-04  252.01  245.20   -660.83    L  kalman convergence z=-0.25  —    
+SOXX   25009.09  2024-10-29  2024-11-04   76.60   73.36   1056.07    S  kalman convergence z=-0.25  —    
+SMH    24487.96  2024-11-26  2024-11-27  245.96  239.55   -637.60    L  kalman convergence z=0.03   —    
+SOXX   25184.51  2024-11-26  2024-11-27   73.30   71.45    633.79    S  kalman convergence z=0.03   —    
+SMH    24206.73  2025-01-08  2025-01-10  253.70  249.30   -420.09    L  kalman convergence z=-0.33  —    
+SOXX   24869.22  2025-01-08  2025-01-10   74.87   73.61    416.18    S  kalman convergence z=-0.33  —    
+SMH    24486.64  2025-01-28  2025-01-31  238.00  246.06    829.39    L  kalman convergence z=-0.13  —    
+SOXX   25115.73  2025-01-28  2025-01-31   71.18   73.30   -749.93    S  kalman convergence z=-0.13  —    
+SMH    24919.68  2025-03-12  2025-03-14  220.20  223.45   -368.09    S  kalman convergence z=-0.40  —    
+SOXX   25611.36  2025-03-12  2025-03-14   65.61   66.14    208.43    L  kalman convergence z=-0.40  —    
+SMH    23272.83  2025-04-04  2025-04-08  188.58  193.08   -555.68    S  kalman convergence z=0.45   —    
+SOXX   24066.76  2025-04-04  2025-04-08   54.67   55.85    521.47    L  kalman convergence z=0.45   —    
+SMH    23071.92  2025-04-10  2025-04-14  201.49  206.60    584.59    L  kalman convergence z=-0.41  —    
+SOXX   23755.85  2025-04-10  2025-04-14   58.16   59.14   -397.41    S  kalman convergence z=-0.41  —    
+SMH    23909.35  2025-07-16  2025-07-17  288.34  290.18   -152.61    S  kalman convergence z=0.42   —    
+SOXX   24810.16  2025-07-16  2025-07-17   81.47   81.80    102.39    L  kalman convergence z=0.42   —    
+SMH    24193.13  2025-08-13  2025-08-15  302.01  299.17   -227.66    L  kalman convergence z=0.08   —    
+SOXX   25187.00  2025-08-13  2025-08-15   84.01   84.10    -25.30    S  kalman convergence z=0.08   —    
+SMH    24306.02  2025-10-07  2025-10-10  346.48  345.81    -46.83    L  kalman convergence z=-0.32  —    
+SOXX   25214.93  2025-10-07  2025-10-10   96.95   96.98     -9.79    S  kalman convergence z=-0.32  —    
+SMH    24177.31  2025-11-06  2025-11-13  359.79  351.46   -559.60    L  kalman convergence z=0.48   —    
+SOXX   24951.93  2025-11-06  2025-11-13  101.62   98.69    719.27    S  kalman convergence z=0.48   —    
+SMH    24698.62  2026-01-05  2026-01-09  381.89  382.11     14.00    L  kalman convergence z=-0.33  —    
+SOXX   25533.33  2026-01-05  2026-01-09  106.85  107.65   -190.44    S  kalman convergence z=-0.33  —    
+SMH    24551.94  2026-01-21  2026-01-22  394.93  408.00    812.36    L  kalman convergence z=0.49   —    
+SOXX   25319.54  2026-01-21  2026-01-22  113.89  118.17   -952.93    S  kalman convergence z=0.49   —    
+SMH    23981.02  2026-02-02  2026-02-06  398.63  389.38    556.70    S  kalman convergence z=0.06   —    
+SOXX   24729.54  2026-02-02  2026-02-06  114.17  112.42   -379.58    L  kalman convergence z=0.06   —    
+SMH    24556.44  2026-03-04  2026-03-05  396.03  396.24    -12.88    S  kalman convergence z=0.04   —    
+SOXX   25419.35  2026-03-04  2026-03-05  113.41  112.92   -110.34    L  kalman convergence z=0.04   —    
+SMH    24643.01  2026-03-31  2026-04-08  368.54  423.35  -3665.30    S  kalman convergence z=0.14   —    
+SOXX   25481.15  2026-03-31  2026-04-08  105.25  122.51   4180.49    L  kalman convergence z=0.14   —    
+SMH    23619.65  2026-04-28  2026-05-04  487.92  512.70  -1199.62    S  kalman convergence z=0.03   —    
+SOXX   24027.94  2026-04-28  2026-05-04  145.95  155.91   1640.36    L  kalman convergence z=0.03   —    
+SMH    27449.56  2026-07-28  2026-07-29  531.94  525.75   -319.47    L  kalman convergence z=0.21   —    
+SOXX   24014.59  2026-07-28  2026-07-29  495.78  489.67    295.69    S  kalman convergence z=0.21   —    
+SMH    28375.91  2026-08-28  2026-09-01  568.46  546.73   1085.00    S  kalman convergence z=-0.09  —    
+SOXX   24804.69  2026-08-28  2026-09-01  521.22  501.37   -944.39    L  kalman convergence z=-0.09  —    
+SMH    29047.41  2026-09-29  2026-10-01  608.93  610.95    -96.89    S  kalman convergence z=-0.35  —    
+SOXX   25421.90  2026-09-29  2026-10-01  570.25  568.93    -58.93    L  kalman convergence z=-0.35  —    
+SMH    25911.79  2026-11-03  2026-11-04  520.45  511.40    450.26    S  kalman convergence z=-0.34  —    
+SOXX   25695.24  2026-11-03  2026-11-04  155.43  152.69   -452.12    L  kalman convergence z=-0.34  —    
+
+Trading Statistics
+Metric                      Value
+---------------------------------
+Starting Capital       100,000.00
+Total Trades                   86
+Closed Trades                  86
+Win Rate                   44.19%
+Total P&L (Net)            352.93
+Gross P&L                2,401.66
+Commission Costs             8.60
+Spread+Slippage Costs    2,040.13
+Net P&L                    352.93
+Capital Utilization          4.8%
+
+Return Drivers (per Symbol)
+Symbol        P&L  Trades  Win Rate  % of Total
+-----------------------------------------------
+SOXX     6,712.35      43       51%     1901.9%
+SMH     -6,359.42      43       37%    -1801.9%
+
+Return Drivers (per Year)
+Year      P&L  Trades  Win Rate  % of Total
+-------------------------------------------
+2022    73.39       4       50%       20.8%
+2023  -439.58      24       46%     -124.6%
+2024   198.42      20       50%       56.2%
+2025  -131.27      18       39%      -37.2%
+2026   651.97      20       40%      184.7%
+
+Data: 2022-12-11 → 2026-12-10
+Duration: 1004 periods · 4.0 years
+
+Performance Metrics
+Metric             Strategy    50/50      SMH     SOXX
+------------------------------------------------------
+Total Return          0.35%  349.40%  269.27%  204.06%
+Annual Return         0.09%   45.67%   38.69%   32.10%
+Annual Volatility     0.57%   64.29%   38.09%  110.39%
+Sharpe Ratio           0.16     0.71     1.02     0.29
+Max Drawdown         -1.09%  -57.96%  -40.22%  -79.09%
+                                                      
+Calmar Ratio           0.08        —        —        —
+Sortino Ratio          0.11        —        —        —
+Omega Ratio            1.07        —        —        —
+Stability              0.09        —        —        —
+Skewness               2.01        —        —        —
+Kurtosis              26.88        —        —        —
+Scaled Trades             0        —        —        —
+Rejected Trades           0        —        —        —
+Alpha                     —     0.00     0.00     0.00
+Beta                      —    -0.00    -0.00    -0.00

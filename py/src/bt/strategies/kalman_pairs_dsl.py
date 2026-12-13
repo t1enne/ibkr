@@ -15,17 +15,27 @@ hedge ``size * abs(beta)`` for the second leg is unchanged. The pair, warmup,
 stop/target params all come from ``Params`` via ``strategy_params`` (the config
 no longer carries a ``model_updater`` block).
 
-Exit behaviour (three regimes; anything else HOLDS the pair):
+Exit behaviour (four regimes; anything else HOLDS the pair):
 
 * ``|z| > z_exit_stop`` — divergence stop, the spread kept widening.
+* ``chandelier_mult > 0`` — chandelier trail on the Kalman spread (see
+  ``Params``): close when the spread retraces ``chandelier_mult`` spread-ATRs
+  from its favourable extreme since entry. Additional exit, whichever of
+  convergence / chandelier fires first; the divergence stop stays primary.
 * ``z_exit > 0`` — convergence band: close once ``|z| < z_exit``; between the
   band and the stop the pair is held.
 * ``z_exit <= 0`` — band disabled; zero-cross: hold until ``z`` flips sign
   against its value at entry (the spread reverted through zero).
+
+Sizing: ``position_size`` flat, unless ``asym_sizing`` scales it by the entry
+``|z|`` (see ``_size_mult``) — marginal entries are dampened, extreme
+dislocations amplified up to a hard 1.5x multiplier cap. The hedge leg keeps
+its ``size * abs(beta)`` scaling on the scaled base.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 
 from src.indicators.kalman.strategy import OnlinePairs
@@ -40,6 +50,12 @@ _KF_SHARED_KEY = "kf"
 # (``z_exit <= 0``) needs it: without the entry side there is no way to tell a
 # reversion through zero from a further divergence.
 _ENTRY_SIGN_KEY = "kf_entry_sign"
+# Chandelier state (only touched when ``chandelier_mult > 0``): the spread's
+# favourable extreme since entry, and the bounded spread history its ATR is
+# computed from. Seeding/clearing mirrors ``chandelier_rebound_dsl``: the
+# extreme is seeded with the entry bar's spread and dropped when flat.
+_FAV_KEY = "kf_chand_fav"
+_SPREAD_HIST_KEY = "kf_spread_hist"
 
 
 @dataclass(frozen=True)
@@ -61,6 +77,15 @@ class Params(StrategyParams):
     adaptive: bool = True
     vol_window: int = 20
     z_window: int = 20
+    # Chandelier trail width in spread-ATRs (mean |Δspread| over
+    # ``vol_window`` bars — the spread has no high/low, so its ATR is a
+    # close-only range proxy). ``0`` = OFF (canonical behaviour). Canonical
+    # price chandeliers use 3.0 (``vwatr_div_dsl``, ``chandelier_rebound_dsl``
+    # defaults; the rebound config runs 3.5).
+    chandelier_mult: float = 0.0
+    # Scale ``position_size`` by entry ``|z|`` band instead of a flat blast
+    # (see ``_size_mult``). ``False`` = OFF (canonical behaviour).
+    asym_sizing: bool = False
 
 
 def _pair(ctx: StrategyContext, params: Params) -> tuple[str, str] | None:
@@ -100,7 +125,8 @@ def on_candle(ctx: StrategyContext):
     # The Kalman signal is strategy-owned (see docstring) — read it from the
     # OnlinePairs filter held in ctx.shared, not from any engine ModelState.
     # ``observe`` is the accumulator feed, so it must run on warmup bars too.
-    result = _filter(ctx, ctx.params).observe(ctx.state, s1, s2, ctx.interval)
+    kf = _filter(ctx, ctx.params)
+    result = kf.observe(ctx.state, s1, s2, ctx.interval)
     # Warmup bars fill strategy state only — no fill can happen there, so the
     # DSL raises on any entry emitted during them.
     if ctx.phase == "warmup":
@@ -116,11 +142,17 @@ def on_candle(ctx: StrategyContext):
     if p1 <= 0 or p2 <= 0:
         return
 
+    # Kalman innovation (log-space spread) — the series ``z`` standardises,
+    # exposed read-only on the filter. Only read when the trail is on, so the
+    # OFF path touches no extra state.
+    spread_now = float(kf.kf.spread) if ctx.params.chandelier_mult > 0 else 0.0
+    spread_atr = _push_spread(ctx, spread_now) if ctx.params.chandelier_mult > 0 else None
+
     pos1 = ctx.position(s1)
     pos2 = ctx.position(s2)
     has_pos = pos1 is not None or pos2 is not None
 
-    _exit_if_due(ctx, s1, s2, z, has_pos)
+    _exit_if_due(ctx, s1, s2, z, has_pos, spread_now, spread_atr)
 
     # Re-check position after possible exit.
     has_pos = ctx.position(s1) is not None or ctx.position(s2) is not None
@@ -130,29 +162,136 @@ def on_candle(ctx: StrategyContext):
     if abs(z) < 1e-10:
         return
 
+    base = ctx.params.position_size * _size_mult(ctx.params, z)
+    if ctx.params.chandelier_mult > 0:
+        # Seed the trail channel with the entry bar's spread so the first
+        # fill bar continues it instead of restarting (rebound pattern).
+        ctx.shared[_FAV_KEY] = spread_now
     if z > 0:
         ctx.shared[_ENTRY_SIGN_KEY] = 1.0
-        ctx.short(s1, size=ctx.params.position_size, reason="kalman overpriced")
-        ctx.long(s2, size=ctx.params.position_size * abs(beta), reason="kalman hedge")
+        ctx.short(s1, size=base, reason="kalman overpriced")
+        ctx.long(s2, size=base * abs(beta), reason="kalman hedge")
     else:
         ctx.shared[_ENTRY_SIGN_KEY] = -1.0
-        ctx.long(s1, size=ctx.params.position_size, reason="kalman underprice")
-        ctx.short(s2, size=ctx.params.position_size * abs(beta), reason="kalman hedge")
+        ctx.long(s1, size=base, reason="kalman underprice")
+        ctx.short(s2, size=base * abs(beta), reason="kalman hedge")
+
+
+def _size_mult(params: Params, z: float) -> float:
+    """Entry-size multiplier from dislocation ``|z|`` (1.0 when OFF).
+
+    Bands are ratios of ``z_entry`` so the shape survives threshold changes;
+    at the canonical ``z_entry=2.0`` they read:
+
+    ============  ========
+    ``|z|``       mult
+    ============  ========
+    < 2.25        0.5  (just over threshold — dampened, not a blind blast)
+    2.25 – 2.75   1.0
+    2.75 – 3.25   1.25
+    >= 3.25       1.5  (hard cap)
+    ============  ========
+
+    The 1.5x cap is a cash-feasibility bound, not a fit: at the canonical
+    ``position_size=0.25`` a 2x cap put one pair's gross notional at ~100% of
+    capital and the engine cohort-scaled 10 fills (``Scaled=10`` in the
+    first ablation pass) — a scaled fill realizes less risk than authored.
+    At 1.5x the pair gross is ~75% of capital and no fill scales.
+
+    No extra stability filter: ``OnlinePairsResult`` exposes no residual
+    variance / uncertainty history, and the underlying filter's
+    ``innovation_S`` has no baseline to judge against without a new window
+    param. The dampened marginal band is the don't-trade-blindly mechanism —
+    it hits exactly the entries with the least dislocation evidence.
+    """
+    if not params.asym_sizing or params.z_entry <= 0:
+        return 1.0
+    ratio = abs(z) / params.z_entry
+    if ratio < 1.125:
+        return 0.5
+    if ratio < 1.375:
+        return 1.0
+    if ratio < 1.625:
+        return 1.25
+    return 1.5
+
+
+def _push_spread(ctx: StrategyContext, spread_now: float) -> float | None:
+    """Append the spread to the bounded history; return its ATR proxy.
+
+    Spread-ATR = mean absolute per-bar spread change over ``vol_window``
+    bars (the spread is close-only, so this is its true-range analogue).
+    ``None`` until at least 2 diffs exist — the trail then cannot fire.
+    """
+    hist = ctx.shared.get(_SPREAD_HIST_KEY)
+    if not isinstance(hist, deque):
+        hist = deque(maxlen=ctx.params.vol_window + 1)
+        ctx.shared[_SPREAD_HIST_KEY] = hist
+    hist.append(spread_now)
+    if len(hist) < 3:
+        return None
+    diffs = [abs(b - a) for a, b in zip(hist, list(hist)[1:])]
+    atr = sum(diffs) / len(diffs)
+    return atr if atr > 0 else None
+
+
+def _chandelier_due(
+    ctx: StrategyContext, z: float, spread_now: float, spread_atr: float | None
+) -> str | None:
+    """Update the favourable extreme; return an exit reason if retraced.
+
+    Favourable direction follows the entry side: a ``z > 0`` entry (short
+    s1 / long s2) profits as the spread *falls*, so the extreme is the
+    minimum spread since entry and a retrace is an upward bounce; mirrored
+    for ``z < 0`` entries. The current bar widens the channel first, then
+    tests its own retrace (``chandelier_rebound_dsl`` lookahead rule).
+    """
+    sign = ctx.shared.get(_ENTRY_SIGN_KEY)
+    if sign is None or spread_atr is None:
+        return None
+    fav = ctx.shared.get(_FAV_KEY)
+    if fav is None:
+        # Position predates this run: seed from the current spread, never
+        # fire on a stale/none channel this bar.
+        ctx.shared[_FAV_KEY] = spread_now
+        return None
+    if sign > 0:
+        fav = min(fav, spread_now)
+        ctx.shared[_FAV_KEY] = fav
+        retrace = spread_now - fav
+    else:
+        fav = max(fav, spread_now)
+        ctx.shared[_FAV_KEY] = fav
+        retrace = fav - spread_now
+    if retrace >= ctx.params.chandelier_mult * spread_atr:
+        return f"kalman chandelier retrace z={z:.2f}"
+    return None
 
 
 def _exit_if_due(
-    ctx: StrategyContext, s1: str, s2: str, z: float, has_pos: bool
+    ctx: StrategyContext,
+    s1: str,
+    s2: str,
+    z: float,
+    has_pos: bool,
+    spread_now: float = 0.0,
+    spread_atr: float | None = None,
 ) -> None:
     """Apply the pair's exit regimes; **hold** when none of them fires.
 
-    Three regimes, in order:
+    Four regimes, in order:
 
     1. Divergence stop — ``|z| > z_exit_stop``: the spread kept widening, the
        relationship is broken; close.
-    2. Convergence band — ``z_exit > 0`` and ``|z| < z_exit``: the spread
+    2. Chandelier trail — ``chandelier_mult > 0`` and the spread retraced
+       that many spread-ATRs from its favourable extreme since entry; close.
+       Checked before convergence so a bounce off a near-converged spread
+       locks in instead of re-diverging (whichever fires first wins; the
+       stop above stays primary).
+    3. Convergence band — ``z_exit > 0`` and ``|z| < z_exit``: the spread
        returned inside the exit band; close. Inside the stop band but outside
        the exit band the pair holds.
-    3. Zero-cross — ``z_exit <= 0`` (band exit disabled): hold until ``z`` flips
+    4. Zero-cross — ``z_exit <= 0`` (band exit disabled): hold until ``z`` flips
        sign relative to its value at entry, i.e. the spread has reverted
        through zero; then close. The entry-side sign lives in ``ctx.shared``.
 
@@ -165,6 +304,11 @@ def _exit_if_due(
     if abs(z) > ctx.params.z_exit_stop:
         _close_pair(ctx, s1, s2, f"kalman divergence stop z={z:.2f}")
         return
+    if ctx.params.chandelier_mult > 0:
+        reason = _chandelier_due(ctx, z, spread_now, spread_atr)
+        if reason is not None:
+            _close_pair(ctx, s1, s2, reason)
+            return
     if ctx.params.z_exit > 0:
         if abs(z) < ctx.params.z_exit:
             _close_pair(ctx, s1, s2, f"kalman convergence z={z:.2f}")
@@ -183,5 +327,8 @@ def _exit_if_due(
 def _close_pair(ctx: StrategyContext, s1: str, s2: str, reason: str) -> None:
     for sym in (s1, s2):
         ctx.close(sym, reason=reason)
-    # The pair is flat again: the next entry re-records its own z sign.
+    # The pair is flat again: the next entry re-records its own z sign and
+    # re-seeds its trail channel (a surviving extreme would restart the
+    # next position's channel on the previous pair's low/high).
     ctx.shared.pop(_ENTRY_SIGN_KEY, None)
+    ctx.shared.pop(_FAV_KEY, None)
