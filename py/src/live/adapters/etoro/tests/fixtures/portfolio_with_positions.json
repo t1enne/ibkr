@@ -16,7 +16,7 @@
         },
         {
           "positionId": 910000002,
-          "instrumentId": 999001,
+          "instrumentId": 3006,
           "IsBuy": false,
           "openRate": 10.0,
           "units": 2.0,

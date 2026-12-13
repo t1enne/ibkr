@@ -6,9 +6,9 @@ flat portfolio reads as a funded empty book; non-empty hand-built
 ``parse_position`` pins only the ``etoro:``-pid namespacing identity
 invariant; a 401 is an auth ``Err``; the resolver is
 read-only and fails closed on unproven metadata tradability; placement
-methods are ``Err(rejected)`` with ZERO POSTs; attest agrees/disagrees on
-attached SL/TP and never consults the resolver (pid-only). No POST code
-path exists in P1, so nothing here can place.
+methods refuse under dry-run with ZERO POSTs (P2 placement exercised in
+``test_etoro_placement.py``); attest agrees/disagrees on attached SL/TP
+and never consults the resolver (pid-only).
 """
 
 from __future__ import annotations
@@ -144,6 +144,7 @@ async def test_read_book_nonempty_positions_fails_closed_q3(
 ) -> None:
     """Q3 gate: hand-built non-flat shape => whole-book Err, never mis-mapped."""
     seed_broker_row(data_db, "etoro", "SPY", "3000")
+    seed_broker_row(data_db, "etoro", "QQQ", "3006")
     serve_portfolio(router, "portfolio_with_positions.json")
     result = await _adapter(tmp_path, data_db).read_book()
     assert isinstance(result, Err)
@@ -171,6 +172,7 @@ async def test_attest_agrees_then_disagrees_on_attached_rates(
 ) -> None:
     """Agreement is silent; a moved stop is UNPROTECTED; a dead read too."""
     seed_broker_row(data_db, "etoro", "SPY", "3000")
+    seed_broker_row(data_db, "etoro", "QQQ", "3006")
     serve_portfolio(router, "portfolio_with_positions.json")
     adapter = _adapter(tmp_path, data_db)
     book = _armed_book()
@@ -207,6 +209,7 @@ async def test_attest_failed_read_reports_every_armed_target(
 ) -> None:
     """A 500 portfolio read mid-attest: armed lots are naked, never clean."""
     seed_broker_row(data_db, "etoro", "SPY", "3000")
+    seed_broker_row(data_db, "etoro", "QQQ", "3006")
     serve_portfolio(router, "portfolio_with_positions.json")
     adapter = _adapter(tmp_path, data_db)
     book = _armed_book()
@@ -221,7 +224,7 @@ async def test_attest_failed_read_reports_every_armed_target(
 async def test_placement_methods_refuse_with_zero_posts(
     tmp_path: Path, data_db: Path, router: RecordingRouter
 ) -> None:
-    """P1 placement: place/cohort/cancel are Err(rejected); no POST exists."""
+    """Dry-run placement (P1-era pin): place/cohort/cancel Err(rejected), 0 POSTs."""
     serve_portfolio(router)
     adapter = _adapter(tmp_path, data_db)
     book = PortfolioState(
@@ -284,6 +287,7 @@ async def test_read_and_attest_write_nothing_to_data_db(
     Non-flat fixture: read_book Errs (Q3 gate) — still zero writes.
     """
     seed_broker_row(data_db, "etoro", "SPY", "3000")
+    seed_broker_row(data_db, "etoro", "QQQ", "3006")
     seed_symbol_row(data_db, "SPY")
     serve_portfolio(router, "portfolio_with_positions.json")
     before = broker_rows(data_db)

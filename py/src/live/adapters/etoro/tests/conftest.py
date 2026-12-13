@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import cast
 
+import httpx
 import peewee
 import pytest
 import respx
@@ -100,6 +101,216 @@ def serve_search_and_instruments(router: RecordingRouter) -> None:
     router.get(f"{BASE}/market-data/instruments").mock(
         return_value=Response(status, json=body)
     )
+
+
+def _num(value: object) -> float:
+    return float(value) if isinstance(value, (int, float)) else 0.0
+
+
+class MovingBroker:
+    """Moving-state respx fake (AGENTS rule): POSTs mutate served portfolio.
+
+    ``post_mode``: fill (position appears), queue (ordersForOpen only, the
+    captured closed-market shape), ambiguous_fill (transport error after
+    the fill landed), ambiguous_none (transport error, nothing landed),
+    reject (definitive 400 errorCode). Search/instruments serve a row
+    carrying the P1-hypothesised tradability fields — UNPROVEN field
+    names, fake-only; the captured instruments.json pin (live-shaped,
+    field-free) separately proves the resolver fails closed on real data.
+    """
+
+    def __init__(self, post_mode: str = "fill", *, search_status: int = 200) -> None:
+        self.post_mode = post_mode
+        self.search_status = search_status
+        self.positions: list[dict[str, object]] = []
+        self.queued: list[dict[str, object]] = []
+        self.next_pid = 920000001
+        self.next_oid = 410000001
+        self.open_price = 500.0
+        self.attach_rates = True
+        self.delete_mode = "ok"
+        self.rates_by_id: dict[int, tuple[float, float]] = {
+            3000: (510.0, 511.0),
+            3006: (510.0, 511.0),
+        }
+
+    def portfolio_body(self) -> dict[str, object]:
+        return {
+            "clientPortfolio": {
+                "positions": self.positions,
+                "mirrors": [],
+                "credit": 129895.04,
+                "orders": [],
+                "stockOrders": [],
+                "entryOrders": [],
+                "exitOrders": [],
+                "ordersForOpen": self.queued,
+                "ordersForClose": [],
+                "ordersForCloseMultiple": [],
+                "bonusCredit": 0.0,
+            }
+        }
+
+    def _order_row(self, body: dict[str, object]) -> dict[str, object]:
+        units = _num(body.get("AmountInUnits", 0))
+        return {
+            "instrumentID": body.get("InstrumentID"),
+            "amount": units * self.open_price,
+            "amountInUnits": units,
+            "isBuy": body.get("IsBuy", True),
+            "leverage": 1,
+            "stopLossRate": body.get("StopLossRate", 0.0),
+            "takeProfitRate": body.get("TakeProfitRate", 0.0),
+            "isTslEnabled": False,
+            "mirrorID": 0,
+            "totalExternalCosts": 1.06,
+            "lotCount": 1.0,
+            "orderID": self.next_oid,
+            "orderType": 18,
+            "statusID": 1,
+            "CID": 0,
+        }
+
+    def _apply_open(self, body: dict[str, object]) -> None:
+        row = self._order_row(body)
+        self.next_oid += 1
+        if self.post_mode == "queue":
+            self.queued.append(row)
+            return
+        units = _num(body.get("AmountInUnits", 0))
+        if self.post_mode == "partial":
+            units *= 0.5
+        rates = body if self.attach_rates else {}
+        self.positions.append(
+            {
+                "positionID": self.next_pid,
+                "instrumentID": body.get("InstrumentID"),
+                "isBuy": body.get("IsBuy", True),
+                "amount": units * self.open_price,
+                "leverage": 1,
+                "openRate": self.open_price,
+                "units": units,
+                "takeProfitRate": rates.get("TakeProfitRate", 0.0),
+                "stopLossRate": rates.get("StopLossRate", 0.0),
+            }
+        )
+        self.next_pid += 1
+
+    _router: RecordingRouter
+
+    def install(self, router: RecordingRouter) -> None:
+        """Route portfolio/search/instruments + moving POST/DELETE handlers.
+
+        The shared router fixture's catch-all POST/DELETE (599 + record)
+        was registered first and respx matches in registration order, so
+        it is moved to the end here; these handlers record into
+        ``router.posts`` themselves (same assertion surface as P1).
+        """
+        self._router = router
+        catchall = [
+            (i, r)
+            for i, r in enumerate(router.routes)
+            if "re.compile('.*')" in str(r.pattern)
+        ]
+        for i, _route in reversed(catchall):
+            router.routes._routes.pop(i)
+        router.get(f"{BASE}/trading/info/demo/portfolio").mock(
+            side_effect=lambda req: Response(200, json=self.portfolio_body())
+        )
+        search_doc = json.loads((FIXTURES / "search.json").read_text())
+        by_ticker = {t: d["body"] for t, d in search_doc.items() if isinstance(d, dict)}
+        ids = {
+            t: next(
+                i["instrumentId"]
+                for i in b["items"]
+                if i.get("internalSymbolFull") == t
+            )
+            for t, b in by_ticker.items()
+            if any(i.get("internalSymbolFull") == t for i in b["items"])
+        }
+
+        def _search(request: httpx.Request) -> Response:
+            if self.search_status != 200:
+                return Response(self.search_status, json={"errorCode": "X"})
+            ticker = request.url.params.get("internalSymbolFull", "")
+            body = by_ticker.get(ticker) or {"items": []}
+            return Response(200, json=body)
+
+        router.get(f"{BASE}/market-data/search").mock(side_effect=_search)
+        router.get(f"{BASE}/market-data/instruments/rates").mock(
+            side_effect=lambda req: Response(
+                200,
+                json={
+                    "rates": [
+                        {"instrumentID": iid, "bid": bid, "ask": ask}
+                        for iid, (bid, ask) in sorted(self.rates_by_id.items())
+                    ]
+                },
+            )
+        )
+
+        def _instruments(request: httpx.Request) -> Response:
+            wanted = request.url.params.get("instrumentIds", "")
+            rows = [
+                {
+                    "instrumentID": int(i),
+                    "symbolFull": t,
+                    "instrumentDisplayName": t,
+                    "quoteCurrency": "USD",
+                    "supportsByUnits": True,
+                }
+                for t, i in ids.items()
+                if str(i) == wanted
+            ]
+            return Response(200, json={"instrumentDisplayDatas": rows})
+
+        router.get(f"{BASE}/market-data/instruments").mock(side_effect=_instruments)
+        router.post(f"{BASE}/trading/execution/demo/market-open-orders/by-units").mock(
+            side_effect=self._open
+        )
+        router.post(
+            url__regex=f"{BASE}/trading/execution/demo/market-close-orders/positions/.*"
+        ).mock(side_effect=self._close)
+        router.delete(
+            url__regex=f"{BASE}/trading/execution/demo/market-open-orders/.*"
+        ).mock(side_effect=self._cancel)
+        for _i, route in catchall:
+            router.routes.add(route)
+
+    def _open(self, request: httpx.Request) -> Response:
+
+        self._router.posts.append(request)
+
+        body = json.loads(request.content.decode())
+        if self.post_mode == "reject":
+            return Response(400, json={"errorCode": "Bad", "errorMessage": "no"})
+        if self.post_mode != "ambiguous_none":
+            self._apply_open(body)
+        if self.post_mode.startswith("ambiguous"):
+            raise httpx.ConnectError("boom", request=request)
+        return Response(200, json={"orderForOpen": self._order_row(body), "token": "d"})
+
+    def _close(self, request: httpx.Request) -> Response:
+        self._router.posts.append(request)
+        pid = int(request.url.path.rsplit("/", 1)[-1])
+        body = json.loads(request.content.decode())
+        for pos in list(self.positions):
+            if pos["positionID"] == pid:
+                deduct = body.get("UnitsToDeduct")
+                if deduct is None:
+                    self.positions.remove(pos)
+                else:
+                    pos["units"] = _num(pos["units"]) - _num(deduct)
+        return Response(200, json={"token": "d"})
+
+    def _cancel(self, request: httpx.Request) -> Response:
+        self._router.posts.append(request)
+        oid = int(request.url.path.rsplit("/", 1)[-1])
+        if self.delete_mode != "ambiguous_present":
+            self.queued = [q for q in self.queued if q["orderID"] != oid]
+        if self.delete_mode.startswith("ambiguous"):
+            raise httpx.ConnectError("boom", request=request)
+        return Response(200, json={"token": "d"})
 
 
 @pytest.fixture()

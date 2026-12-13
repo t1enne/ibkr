@@ -1,18 +1,19 @@
-"""eToro adapter (P1): read-only portfolio book + resolver, no placement.
+"""eToro adapter (P2): demo-only placement behind capture-proven shapes.
 
-Sim-shape (``owns_book=True``): ``read_book`` is one demo-portfolio GET mapped
-to a snapshot — it never persists, so a dry run writes nothing by
-construction. Placement methods return ``Err(rejected)`` ("not wired") and
-contain NO POST code paths; P2 adds placement behind captured-response
-fixtures (spec §E). The HTTP edge raises :class:`EtoroError` only (never a
-``FeedError`` leak); adapter methods convert it at the boundary. Position
-fields follow the eToro skill's documented portfolio shape — the P0 capture
-was flat (0 positions), so entry shape beyond ``clientPortfolio``/``credit``
-remains skill-documented, not capture-proven (see fixtures README).
-``read_book`` fails closed (Err) on any non-empty ``positions[]`` (Q3
-unproven-shape gate): mapping hand-built qty/sign/SLTP semantics pre-P2
-would silently mis-book the cycle. ``parse_position`` survives only as the
-pid-namespacing identity invariant used by attest (``etoro:<pid>``).
+Sim-shape (``owns_book=True``): ``read_book`` is one demo-portfolio GET; it
+never persists, so a dry run writes nothing by construction. P2 capture
+(2026-12-13, weekend): by-units POST -> ``{orderForOpen{orderID,...},token}``
+(no positionId; market-closed orders queue in ``ordersForOpen[]`` and a
+market-open DELETE cancels them). No position executed (rates dated the
+Friday close), so Q3 position-entry semantics stay skill-documented and
+``read_book`` keeps its fail-closed gate on non-empty ``positions[]``. Q5
+tradability/currency/by-units metadata was found NOWHERE in GET shapes, so
+the resolver's tradability proof is still False on every real row and live
+OPENS stay Err-gated (fail-closed) until eToro exposes proven fields; the
+placement machinery below is exercised only where a resolver proof exists
+(faked metadata in tests) with opens otherwise refused pre-POST. Closes
+resolve by pid only and never consult the resolver. The HTTP edge raises
+:class:`EtoroError` only; adapter methods convert it at the boundary.
 """
 
 from __future__ import annotations
@@ -22,32 +23,43 @@ import os
 import sqlite3
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import cast
 
 import httpx
 import pandas as pd
 
-from src.bt.state import ActionType, PortfolioState, Position
+from src.bt.exchange import execute_signal
+from src.bt.portfolio.pure import cohort_cash_scale
+from src.bt.state import ActionType, FillEvent, PortfolioState, Position
 from src.db.models.broker_symbol import canonical_broker_id
 from src.db.path import resolve_db_path
+from src.exec.types import OrderType
 from src.live.identity import OrderOutcome
 from src.live.ledger import SqliteLedger
-from src.live.pure import OrderResult
+from src.live.pure import OrderResult, intent_to_signal, ref_candle, trade_signal
 from src.live.result import Err, Ok, Result
 from src.live.types import (
     FeedError,
     LiveConfig,
     OrderIntent,
     PortfolioSnapshot,
+    exec_params_of,
     feed_error,
 )
 
 BASE_URL = "https://public-api.etoro.com/api/v1"
 _DEMO_PORTFOLIO = "/trading/info/demo/portfolio"
+_DEMO_OPEN_BY_UNITS = "/trading/execution/demo/market-open-orders/by-units"
+_DEMO_CLOSE_POSITIONS = "/trading/execution/demo/market-close-orders/positions"
+_DEMO_CANCEL_OPEN = "/trading/execution/demo/market-open-orders"
 _SEARCH = "/market-data/search"
 _INSTRUMENTS = "/market-data/instruments"
+_RATES = "/market-data/instruments/rates"
+_PROBE_TS = cast("pd.Timestamp", pd.Timestamp(0))
+#: Kinds meaning "the POST may have landed" — settle by re-read, never retry.
+_AMBIGUOUS_KINDS = frozenset({"transport", "bad_fixture", "rate_limit", "unresolved"})
 _SEARCH_FIELDS = "instrumentId,internalSymbolFull,displayname"
 _FLAT_QTY_EPS = 1e-9
 
@@ -125,17 +137,82 @@ def parse_position(raw: object, reverse: Mapping[str, str]) -> ParsedPosition:
     )
 
 
+@dataclass(frozen=True)
+class ParsedQueuedOrder:
+    """One captured ``ordersForOpen[]`` row (closed-market pending open)."""
+
+    order_id: str
+    instrument_id: str
+    is_buy: bool
+    amount_in_units: float
+    amount: float
+    total_external_costs: float
+
+
+def _root_book(body: Mapping[str, object]) -> Mapping[str, object]:
+    root = _pick(body, "clientPortfolio", "ClientPortfolio")
+    return body if not isinstance(root, Mapping) else root
+
+
+def parse_queued_orders(
+    body: Mapping[str, object],
+) -> tuple[ParsedQueuedOrder, ...]:
+    """Map captured ``ordersForOpen[]`` rows; malformed rows are skipped.
+
+    Skipping (not failing) is safe here: a queued row is matched by bare
+    ``orderID`` only, so an unparseable row can never be adopted as a fill.
+    """
+    raw = _pick(_root_book(body), "ordersForOpen", "OrdersForOpen")
+    if not isinstance(raw, list):
+        return ()
+    out: list[ParsedQueuedOrder] = []
+    for row in raw:
+        if not isinstance(row, Mapping):
+            continue
+        oid = canonical_broker_id(_pick(row, "orderID", "orderId"))
+        iid = canonical_broker_id(_pick(row, "instrumentID", "instrumentId"))
+        units = _float(_pick(row, "amountInUnits", "AmountInUnits"))
+        is_buy = _pick(row, "isBuy", "IsBuy")
+        if oid is None or iid is None or units is None or not isinstance(is_buy, bool):
+            continue
+        out.append(
+            ParsedQueuedOrder(
+                order_id=oid,
+                instrument_id=iid,
+                is_buy=is_buy,
+                amount_in_units=units,
+                amount=_float(_pick(row, "amount", "Amount")) or 0.0,
+                total_external_costs=_float(
+                    _pick(row, "totalExternalCosts", "TotalExternalCosts")
+                )
+                or 0.0,
+            )
+        )
+    return tuple(out)
+
+
 def parse_portfolio(
     body: Mapping[str, object], reverse: Mapping[str, str]
 ) -> tuple[tuple[ParsedPosition, ...], float]:
-    """Map a captured portfolio body to (positions, credit cash)."""
-    root = _pick(body, "clientPortfolio", "ClientPortfolio")
-    book: Mapping[str, object] = body if not isinstance(root, Mapping) else root
+    """Map a captured portfolio body to (positions, credit cash).
+
+    An unknown ``instrumentID`` (no ``broker_symbol`` reverse row) is a
+    ``bad_fixture`` Err for the whole read — never a silently dropped or
+    ``ETORO#``-invented lot, so divergence/guards stay fail-closed.
+    """
+    book = _root_book(body)
     raw_positions = _pick(book, "positions", "Positions")
     cash = _float(_pick(book, "credit", "Credit"))
     if not isinstance(raw_positions, list) or cash is None:
         raise EtoroError("bad_fixture", "portfolio missing positions[] or credit")
     parsed = tuple(parse_position(raw, reverse) for raw in raw_positions)
+    for pos in parsed:
+        if pos.instrument_id not in reverse:
+            raise EtoroError(
+                "bad_fixture",
+                f"portfolio position instrumentID {pos.instrument_id} has no "
+                "etoro broker_symbol reverse row; refusing to book it",
+            )
     return parsed, cash
 
 
@@ -189,7 +266,7 @@ def _tradability_proven(row: Mapping[str, object]) -> bool:
 
 @dataclass(frozen=True)
 class EtoroClient:
-    """The httpx edge: demo base URL + skill auth headers, GETs ONLY (P1)."""
+    """The httpx edge: demo base URL + skill auth headers (GET/POST/DELETE)."""
 
     public_key: str
     user_key: str
@@ -203,39 +280,82 @@ class EtoroClient:
             user_key=os.environ.get("ETORO_API_KEY", ""),
         )
 
-    async def get_json(
-        self, path: str, params: Mapping[str, str] | None = None
-    ) -> Mapping[str, object]:
-        """One authenticated GET; every failure is an ``EtoroError``."""
-        if not self.public_key or not self.user_key:
-            raise EtoroError("auth", "etoro credentials not configured")
+    def _headers(self, *, json_body: bool = False) -> dict[str, str]:
         headers = {
             "x-request-id": str(uuid.uuid4()),
             "x-api-key": self.public_key,
             "x-user-key": self.user_key,
         }
+        if json_body:
+            headers["Content-Type"] = "application/json"
+        return headers
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        params: Mapping[str, str] | None = None,
+        payload: Mapping[str, object] | None = None,
+    ) -> Mapping[str, object]:
+        """One authenticated request; every failure is an ``EtoroError``.
+
+        Error kinds: ``auth`` (401/403 or missing keys), ``rate_limit`` (429),
+        ``rejected`` (other >=400 with a proven ``errorCode`` body, else also
+        rejected but flagged by status), ``transport`` (no reply — AMBIGUOUS
+        for a POST), ``bad_fixture`` (unparseable/non-object 2xx — AMBIGUOUS
+        for a POST: the order may have landed).
+        """
+        if not self.public_key or not self.user_key:
+            raise EtoroError("auth", "etoro credentials not configured")
         try:
             async with httpx.AsyncClient(base_url=self.base_url) as client:
-                response = await client.get(path, params=params, headers=headers)
+                response = await client.request(
+                    method,
+                    path,
+                    params=params,
+                    json=payload,
+                    headers=self._headers(json_body=payload is not None),
+                )
         except httpx.HTTPError as exc:
-            raise EtoroError("transport", f"etoro GET {path} failed: {exc}") from exc
+            raise EtoroError(
+                "transport", f"etoro {method} {path} failed: {exc}"
+            ) from exc
+        label = f"etoro {method} {path}"
         if response.status_code in (401, 403):
-            raise EtoroError("auth", f"etoro GET {path} -> {response.status_code}")
+            raise EtoroError("auth", f"{label} -> {response.status_code}")
         if response.status_code == 429:
-            raise EtoroError("rate_limit", f"etoro GET {path} -> 429")
+            raise EtoroError("rate_limit", f"{label} -> 429")
         if response.status_code >= 400:
-            raise EtoroError("rejected", f"etoro GET {path} -> {response.status_code}")
+            raise EtoroError(
+                "rejected", f"{label} -> {response.status_code}: {response.text[:200]}"
+            )
         try:
             body = response.json()
         except ValueError as exc:
-            raise EtoroError(
-                "bad_fixture", f"etoro GET {path} returned non-JSON"
-            ) from exc
+            raise EtoroError("bad_fixture", f"{label} returned non-JSON") from exc
         if not isinstance(body, Mapping):
-            raise EtoroError(
-                "bad_fixture", f"etoro GET {path} returned non-object JSON"
-            )
+            raise EtoroError("bad_fixture", f"{label} returned non-object JSON")
         return cast("Mapping[str, object]", body)
+
+    async def get_json(
+        self, path: str, params: Mapping[str, str] | None = None
+    ) -> Mapping[str, object]:
+        """One authenticated GET; every failure is an ``EtoroError``."""
+        return await self._request("GET", path, params=params)
+
+    async def post_json(
+        self, path: str, payload: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        """One authenticated POST (demo paths only — callers pass ``/demo/``)."""
+        if "/demo/" not in path:
+            raise EtoroError("rejected", "etoro placement is demo-only (P2)")
+        return await self._request("POST", path, payload=payload)
+
+    async def delete_json(self, path: str) -> Mapping[str, object]:
+        """One authenticated DELETE (demo paths only)."""
+        if "/demo/" not in path:
+            raise EtoroError("rejected", "etoro cancel is demo-only (P2)")
+        return await self._request("DELETE", path)
 
     async def portfolio(self) -> Mapping[str, object]:
         """The demo portfolio (captured shape: ``clientPortfolio.*``)."""
@@ -249,6 +369,29 @@ class EtoroClient:
     async def instruments(self, broker_id: str) -> Mapping[str, object]:
         """Metadata for one instrument id."""
         return await self.get_json(_INSTRUMENTS, {"instrumentIds": broker_id})
+
+    async def rates(self) -> Mapping[str, object]:
+        """All market rates (captured: ``rates[]`` with bid/ask per instrument)."""
+        return await self.get_json(_RATES)
+
+    async def open_by_units(self, body: Mapping[str, object]) -> Mapping[str, object]:
+        """Demo by-units market open (captured: ``{orderForOpen, token}``)."""
+        return await self.post_json(_DEMO_OPEN_BY_UNITS, body)
+
+    async def close_position(
+        self, bare_pid: str, instrument_id: int, units_to_deduct: float | None
+    ) -> Mapping[str, object]:
+        """Demo market close by pid; ``UnitsToDeduct=None`` = full close."""
+        body: dict[str, object] = {
+            "InstrumentId": instrument_id,
+            "UnitsToDeduct": units_to_deduct,
+        }
+        return await self.post_json(f"{_DEMO_CLOSE_POSITIONS}/{bare_pid}", body)
+
+    async def cancel_market_open(self, order_id: str) -> Mapping[str, object]:
+        """Demo cancel of a market open order by broker orderId (Q10 proven
+        for the market-open kind by live capture; other kinds unproven)."""
+        return await self.delete_json(f"{_DEMO_CANCEL_OPEN}/{order_id}")
 
 
 def _ro_connect(db_path: Path) -> sqlite3.Connection | None:
@@ -311,18 +454,39 @@ def unprotected_rows(
             if lot.stop_loss is None and lot.take_profit is None:
                 continue
             live = by_pid.get(lot.position_id)
-
-            def _matches(want: float | None, got: float | None) -> bool:
-                return want is None or (
-                    got is not None and math.isclose(want, got, rel_tol=0, abs_tol=1e-9)
-                )
-
             if live is None or not (
-                _matches(lot.stop_loss, live.stop_loss)
-                and _matches(lot.take_profit, live.take_profit)
+                _level_attached(lot.stop_loss, live.stop_loss)
+                and _level_attached(lot.take_profit, live.take_profit)
             ):
                 rows.append(_unprotected_row(lot.symbol, lot.position_id, lot.qty))
     return tuple(rows)
+
+
+def _level_attached(want: float | None, got: float | None) -> bool:
+    """True iff an armed level verifies on the fresh position (exact match)."""
+    return want is None or (
+        got is not None and math.isclose(want, got, rel_tol=0, abs_tol=1e-9)
+    )
+
+
+def _close_ref_price(
+    body: Mapping[str, object], instrument_id: str, is_buy: bool
+) -> float | None:
+    """Modelled close ref price from captured rates: long->bid, short->ask."""
+    rows = _pick(body, "rates", "Rates")
+    if not isinstance(rows, list):
+        return None
+    field = "bid" if is_buy else "ask"
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if canonical_broker_id(_pick(row, "instrumentID", "instrumentId")) != (
+            instrument_id
+        ):
+            continue
+        price = _float(_pick(row, field, field.capitalize()))
+        return price if price is not None and price > 0 else None
+    return None
 
 
 def _unprotected_row(symbol: str, position_id: str, qty: float) -> OrderResult:
@@ -348,9 +512,163 @@ def _unprotected_row(symbol: str, position_id: str, qty: float) -> OrderResult:
     )
 
 
+def _failed(
+    intent: OrderIntent,
+    message: str,
+    outcome: OrderOutcome = OrderOutcome.REJECTED,
+    kind: str = "rejected",
+    filled_qty: float | None = None,
+) -> OrderResult:
+    """A non-fill OrderResult (rejected / divergence / unresolved / unfunded)."""
+    return OrderResult(
+        intent=intent,
+        fill=None,
+        ok=False,
+        message=message,
+        outcome=outcome,
+        error_kind=kind,
+        filled_qty=filled_qty,
+    )
+
+
+def _bare_pid(position_id: str | None) -> str | None:
+    """Strip the ``etoro:`` namespace; ``None`` when absent/malformed."""
+    if not isinstance(position_id, str) or not position_id.startswith("etoro:"):
+        return None
+    return canonical_broker_id(position_id.removeprefix("etoro:"))
+
+
+def _fill(
+    intent: OrderIntent,
+    qty: float,
+    price: float,
+    commission: float,
+    position_id: str,
+    *,
+    position_side: ActionType | None = None,
+) -> FillEvent:
+    """A settled fill event priced at the broker-proven settle price."""
+    return FillEvent(
+        signal=trade_signal(
+            symbol=intent.symbol,
+            action=intent.action,
+            price=price,
+            qty=qty,
+            ts=pd.Timestamp.now(tz="UTC"),
+            reason=intent.reason,
+            position_id=intent.position_id,
+            stop_loss=intent.stop_loss,
+            take_profit=intent.take_profit,
+            position_side=position_side,
+        ),
+        filled_qty=qty,
+        executed_price=price,
+        commission=commission,
+        slippage=0.0,
+        timestamp=pd.Timestamp.now(tz="UTC"),
+    )
+
+
+def _validate_intent(intent: OrderIntent) -> str | None:
+    """Fail-closed intent vetting (spec §B.3/B.9, §E P2); ``None`` = pass."""
+    if intent.protective:
+        return "protective intents refused: etoro SL/TP attach inline at open"
+    if intent.order_type is not OrderType.MKT:
+        return "non-market entries refused (LMT unproven)"
+    if intent.qty <= 0 or intent.ref_price <= 0:
+        return "qty and ref_price must be positive"
+    if intent.action is ActionType.short:
+        return "shorts refused until Q5 proves shortable"
+    if intent.action is ActionType.close:
+        if _bare_pid(intent.position_id) is None:
+            return "close requires an etoro:-namespaced position_id (pid-only)"
+        return None
+    if intent.cash_bound is None or not math.isfinite(intent.cash_bound):
+        return "open without a cash_bound refused (fail-closed)"
+    return None
+
+
+def _open_body(
+    intent: OrderIntent, instrument_id: int, qty: float
+) -> dict[str, object]:
+    """Skill PascalCase by-units body; SL/TP attached iff armed, Lev=1 pinned."""
+    body: dict[str, object] = {
+        "InstrumentID": instrument_id,
+        "IsBuy": intent.action is ActionType.long,
+        "Leverage": 1,
+        "AmountInUnits": qty,
+    }
+    if intent.stop_loss is not None:
+        body["StopLossRate"] = intent.stop_loss
+    if intent.take_profit is not None:
+        body["TakeProfitRate"] = intent.take_profit
+    return body
+
+
+def _parse_open_response(body: Mapping[str, object]) -> tuple[str | None, float]:
+    """(orderID, totalExternalCosts) from a captured open response body."""
+    row = _pick(body, "orderForOpen", "OrderForOpen")
+    if not isinstance(row, Mapping):
+        return None, 0.0
+    oid = canonical_broker_id(_pick(row, "orderID", "orderId"))
+    costs = _float(_pick(row, "totalExternalCosts", "TotalExternalCosts")) or 0.0
+    return oid, costs
+
+
+def _scale_opens(
+    opens: tuple[OrderIntent, ...], config: LiveConfig
+) -> tuple[dict[int, OrderIntent], tuple[OrderResult, ...]]:
+    """Shared cohort scale via ``cohort_cash_scale``; lone opens unscaled.
+
+    Returns ({id(original): scaled intent}, dropped-result rows). Scaled
+    quantities floor to 4dp (the pure backtest rule); a scale-to-zero open
+    is UNFUNDED, never sent at 0. Opens disagreeing on cash_bound are all
+    refused (as dropped rows). Requested notional and the commission
+    reserve come from probe fills through ``execute_signal`` (ibkr parity).
+    """
+    if len(opens) <= 1:
+        return {id(i): i for i in opens}, ()
+    bounds = {i.cash_bound for i in opens}
+    if len(bounds) != 1 or None in bounds:
+        msg = "cohort opens disagree on cash_bound; cannot prove a shared budget"
+        return {}, tuple(_failed(i, msg) for i in opens)
+    (bound,) = bounds
+    assert bound is not None
+    params = exec_params_of(config)
+    fills = tuple(
+        execute_signal(
+            intent_to_signal(i, _PROBE_TS, None),
+            ref_candle(i.ref_price, i.symbol, _PROBE_TS),
+            params,
+        )
+        for i in opens
+    )
+    commission = sum(f.commission for f in fills)
+    requested = sum(f.signal.qty * f.executed_price for f in fills)
+    scale = cohort_cash_scale(requested, bound - commission)
+    if scale is None:
+        return {id(i): i for i in opens}, ()
+    kept: dict[int, OrderIntent] = {}
+    dropped: list[OrderResult] = []
+    for intent in opens:
+        qty = math.floor(intent.qty * scale * 1e4) / 1e4
+        if qty <= _FLAT_QTY_EPS:
+            dropped.append(
+                _failed(
+                    intent,
+                    f"cohort scale x{scale:.4f} floors {intent.symbol} to zero",
+                    OrderOutcome.UNFUNDED,
+                    "unfunded",
+                )
+            )
+        else:
+            kept[id(intent)] = replace(intent, qty=qty)
+    return kept, tuple(dropped)
+
+
 @dataclass(frozen=True)
 class EtoroAdapter:
-    """Sim-shape read adapter: portfolio GET book, resolver, attest. No POSTs."""
+    """Sim-shape adapter: portfolio GET book, resolver, attest, demo placement."""
 
     scope: str
     config: LiveConfig
@@ -389,24 +707,10 @@ class EtoroAdapter:
                 )
             )
         as_of = pd.Timestamp.now(tz="UTC")
-        grouped: dict[str, list[Position]] = {}
-        for pos in positions:
-            grouped.setdefault(pos.ticker, []).append(
-                Position(
-                    symbol=pos.ticker,
-                    qty=pos.units,
-                    entry_price=pos.open_rate,
-                    entry_time=as_of,
-                    stop_loss=pos.stop_loss,
-                    take_profit=pos.take_profit,
-                    last_price=pos.open_rate,
-                    type=ActionType.long if pos.is_buy else ActionType.short,
-                    position_id=pos.position_id,
-                )
-            )
+        # P2 re-enable: grouped Position mapping here once Q3 captured-nonflat proves positions[].
         book = PortfolioState(
             cash=cash,
-            positions={sym: tuple(items) for sym, items in grouped.items()},
+            positions={},
             trades=(),
             equity_curve=(),
             initial_capital=(
@@ -475,21 +779,343 @@ class EtoroAdapter:
         parsed = fetched.value[0] if isinstance(fetched, Ok) else None
         return Ok(unprotected_rows(book, parsed))
 
+    async def _fetch_full(
+        self,
+    ) -> Result[
+        tuple[tuple[ParsedPosition, ...], float, tuple[ParsedQueuedOrder, ...]],
+        FeedError,
+    ]:
+        """One fresh portfolio read: positions + credit + queued opens."""
+        try:
+            body = await self.client.portfolio()
+            positions, cash = parse_portfolio(body, _reverse_map(self.data_db_path))
+            return Ok((positions, cash, parse_queued_orders(body)))
+        except EtoroError as exc:
+            return Err(feed_error(exc.kind, exc.message))
+
     async def place(
         self, book: PortfolioState, intent: OrderIntent
     ) -> Result[OrderResult, FeedError]:
-        """P1: placement is not wired (P2) — refused, no POST path exists."""
-        return Err(feed_error("rejected", "etoro placement not wired (P2)"))
+        """Route ONE order as a cohort of one (lone open fills or rejects)."""
+        placed = await self.place_cohort(book, (intent,))
+        if isinstance(placed, Err):
+            return Err(cast("FeedError", placed.error))
+        return Ok(placed.value[0])
 
     async def place_cohort(
         self, book: PortfolioState, intents: tuple[OrderIntent, ...]
     ) -> Result[tuple[OrderResult, ...], FeedError]:
-        """P1: placement is not wired (P2) — refused, no POST path exists."""
-        return Err(feed_error("rejected", "etoro placement not wired (P2)"))
+        """Guarded demo placement: closes first (pid-only), then scaled opens.
+
+        Guards (spec §B.9): dry-run refuses at the edge; ONE fresh portfolio
+        read gates the whole batch (Err => Err, zero POSTs); a failed close
+        drops every open it funded; an ambiguous POST settles by ONE re-read
+        to PLACED/UNRESOLVED and is never re-POSTed this cycle. Live opens
+        additionally fail closed at the resolver while Q5 stays unproven
+        (real metadata carries no tradability fields — see module docstring).
+        """
+        if self.dry_run:
+            return Err(feed_error("rejected", "etoro dry-run: refusing placement"))
+        if not intents:
+            return Ok(())
+        fetched = await self._fetch_full()
+        if isinstance(fetched, Err):
+            return Err(cast("FeedError", fetched.error))
+        positions, _cash, queued = fetched.value
+        valid: list[OrderIntent] = []
+        results: dict[int, OrderResult] = {}
+        for intent in intents:
+            reason = _validate_intent(intent)
+            if reason is None:
+                valid.append(intent)
+            else:
+                results[id(intent)] = _failed(intent, reason)
+        opens = tuple(i for i in valid if i.action is not ActionType.close)
+        scaled_by_id, dropped = _scale_opens(opens, self.config)
+        for row in dropped:
+            results[id(row.intent)] = row
+        closes = [i for i in valid if i.action is ActionType.close]
+        close_failed = False
+        closed_tickers: set[str] = set()
+        for intent in closes:
+            row = await self._place_close(book, intent, positions)
+            results[id(intent)] = row
+            if row.ok:
+                closed_tickers.add(intent.symbol)
+            else:
+                close_failed = True
+        for original in opens:
+            intent = scaled_by_id.get(id(original))
+            if intent is None:
+                continue  # dropped/refused row already recorded
+            if close_failed:
+                results[id(original)] = _failed(
+                    intent,
+                    "dropped open: a funding close leg did not fill this cycle",
+                )
+                continue
+            results[id(original)] = await self._place_open(
+                book, intent, positions, queued, closed_tickers
+            )
+        return Ok(tuple(results[id(i)] for i in intents))
+
+    async def _place_open(
+        self,
+        book: PortfolioState,
+        intent: OrderIntent,
+        positions: tuple[ParsedPosition, ...],
+        queued: tuple[ParsedQueuedOrder, ...],
+        closed_tickers: set[str],
+    ) -> OrderResult:
+        """One guarded open: resolver+reverify, cash/divergence/duplicate, POST, settle."""
+        resolved = await self.resolve_ticker(intent.symbol)
+        if isinstance(resolved, Err):
+            err = cast("FeedError", resolved.error)
+            return _failed(intent, err.message, OrderOutcome.REJECTED, err.kind)
+        instrument_id = resolved.value
+        assert intent.cash_bound is not None
+        if intent.qty * intent.ref_price > intent.cash_bound + 1e-9:
+            return _failed(intent, "open notional exceeds its cash_bound")
+        if intent.symbol not in closed_tickers:
+            broker_net = sum(
+                (p.units if p.is_buy else -p.units)
+                for p in positions
+                if p.ticker == intent.symbol
+            )
+            book_net = sum(
+                (lot.qty if lot.type is ActionType.long else -lot.qty)
+                for lot in book.positions.get(intent.symbol, ())
+            )
+            if abs(broker_net - book_net) > 1e-9:
+                return _failed(
+                    intent,
+                    f"open guard divergence {intent.symbol}: broker net "
+                    f"{broker_net} vs book {book_net}",
+                    OrderOutcome.DIVERGENCE,
+                    "divergence",
+                )
+        # ordersForOpen-only until Q3: other portfolio order arrays stay unparsed.
+        if any(
+            q.instrument_id == instrument_id
+            and q.is_buy is (intent.action is ActionType.long)
+            for q in queued
+        ):
+            return _failed(
+                intent,
+                "duplicate blocked: queued ordersForOpen same instrument+side",
+                OrderOutcome.UNRESOLVED,
+                "unresolved",
+            )
+        pre_pids = {p.position_id for p in positions}
+        try:
+            iid_int = int(instrument_id)
+        except ValueError:
+            return _failed(intent, f"non-canonical instrument id {instrument_id}")
+        try:
+            body = await self.client.open_by_units(
+                _open_body(intent, iid_int, intent.qty)
+            )
+        except EtoroError as exc:
+            if exc.kind in _AMBIGUOUS_KINDS:
+                return await self._settle_open(
+                    intent, instrument_id, pre_pids, None, 0.0
+                )
+            return _failed(intent, exc.message, OrderOutcome.REJECTED, exc.kind)
+        order_id, costs = _parse_open_response(body)
+        return await self._settle_open(intent, instrument_id, pre_pids, order_id, costs)
+
+    async def _settle_open(
+        self,
+        intent: OrderIntent,
+        instrument_id: str,
+        pre_pids: set[str],
+        order_id: str | None,
+        costs: float,
+    ) -> OrderResult:
+        """ONE settle re-read: unique new position => PLACED; else UNRESOLVED."""
+        fetched = await self._fetch_full()
+        if isinstance(fetched, Err):
+            return _failed(
+                intent,
+                "open ambiguous and settle re-read failed; unresolved",
+                OrderOutcome.UNRESOLVED,
+                "unresolved",
+            )
+        positions, _cash, queued = fetched.value
+        is_buy = intent.action is ActionType.long
+        # Partial adoption (units <= sent): an external lot same instrument+side
+        # opened between pre-read and settle is indistinguishable (residual).
+        fresh = [
+            p
+            for p in positions
+            if p.position_id not in pre_pids
+            and p.instrument_id == instrument_id
+            and p.is_buy is is_buy
+            and p.units <= intent.qty + 1e-9
+        ]
+        if len(fresh) == 1:
+            pos = fresh[0]
+            queued_cost = next(
+                (q.total_external_costs for q in queued if q.order_id == order_id),
+                costs,
+            )
+            fill = _fill(intent, pos.units, pos.open_rate, queued_cost, pos.position_id)
+            armed = intent.stop_loss is not None or intent.take_profit is not None
+            if armed and not (
+                _level_attached(intent.stop_loss, pos.stop_loss)
+                and _level_attached(intent.take_profit, pos.take_profit)
+            ):
+                return OrderResult(
+                    intent=intent,
+                    fill=fill,
+                    ok=False,
+                    message=(
+                        f"placed {intent.symbol} units={pos.units} but armed "
+                        "SL/TP not attached on settle read; unprotected"
+                    ),
+                    position_id=pos.position_id,
+                    outcome=OrderOutcome.UNPROTECTED,
+                    error_kind="unprotected",
+                    filled_qty=pos.units,
+                )
+            return OrderResult(
+                intent=intent,
+                fill=fill,
+                ok=True,
+                message=f"placed {intent.symbol} units={pos.units}",
+                position_id=pos.position_id,
+                filled_qty=pos.units,
+            )
+        if order_id is not None and any(q.order_id == order_id for q in queued):
+            msg = "open queued in ordersForOpen (market closed?); unresolved, no retry"
+        else:
+            msg = "open ambiguous: no unique settle match; unresolved, no retry"
+        return _failed(intent, msg, OrderOutcome.UNRESOLVED, "unresolved")
+
+    async def _place_close(
+        self,
+        book: PortfolioState,
+        intent: OrderIntent,
+        positions: tuple[ParsedPosition, ...],
+    ) -> OrderResult:
+        """Close by pid only: resolver independence is structural (no lookup)."""
+        bare = _bare_pid(intent.position_id)
+        assert intent.position_id is not None and bare is not None
+        lot = next(
+            (
+                item
+                for item in book.positions.get(intent.symbol, ())
+                if item.position_id == intent.position_id
+            ),
+            None,
+        )
+        if lot is None:
+            return _failed(intent, "close refused: lot not owned by this book")
+        live = next((p for p in positions if p.position_id == intent.position_id), None)
+        if live is None:
+            return _failed(intent, "close refused: pid not in fresh portfolio")
+        if intent.qty > lot.qty + 1e-9 or intent.qty > live.units + 1e-9:
+            return _failed(intent, "close refused: qty exceeds lot/live units")
+        full = intent.qty >= lot.qty - _FLAT_QTY_EPS
+        deduct = None if full else intent.qty
+        try:
+            iid_int = int(live.instrument_id)
+        except ValueError:
+            return _failed(intent, f"non-canonical instrument id {live.instrument_id}")
+        try:
+            await self.client.close_position(bare, iid_int, deduct)
+        except EtoroError as exc:
+            if exc.kind in _AMBIGUOUS_KINDS:
+                return await self._settle_close(intent, lot, live)
+            return _failed(intent, exc.message, OrderOutcome.REJECTED, exc.kind)
+        return await self._settle_close(intent, lot, live)
+
+    async def _settle_close(
+        self, intent: OrderIntent, lot: Position, live: ParsedPosition
+    ) -> OrderResult:
+        """ONE settle re-read: pid gone/reduced => PLACED at modelled ref; else UNRESOLVED."""
+        assert intent.position_id is not None
+        fetched = await self._fetch_full()
+        if isinstance(fetched, Err):
+            return _failed(
+                intent,
+                "close ambiguous and settle re-read failed; unresolved",
+                OrderOutcome.UNRESOLVED,
+                "unresolved",
+            )
+        positions, _cash, _queued = fetched.value
+        now = next((p for p in positions if p.position_id == intent.position_id), None)
+        if now is None:
+            filled = live.units
+        else:
+            filled = live.units - now.units
+        if filled <= _FLAT_QTY_EPS:
+            return _failed(
+                intent,
+                "close ambiguous: pid unchanged on settle read; unresolved",
+                OrderOutcome.UNRESOLVED,
+                "unresolved",
+            )
+        # Modelled (not executed) ref price from captured rates bid/ask; never
+        # the entry openRate. Missing/unusable rate => UNRESOLVED, no fill.
+        try:
+            ref_price = _close_ref_price(
+                await self.client.rates(), live.instrument_id, live.is_buy
+            )
+        except EtoroError:
+            ref_price = None
+        if ref_price is None:
+            return _failed(
+                intent,
+                "close confirmed but modelled ref_price unavailable; unresolved",
+                OrderOutcome.UNRESOLVED,
+                "unresolved",
+            )
+        fill = _fill(
+            intent,
+            filled,
+            ref_price,
+            0.0,
+            intent.position_id,
+            position_side=lot.type,
+        )
+        return OrderResult(
+            intent=intent,
+            fill=fill,
+            ok=True,
+            message=f"closed {intent.position_id} units={filled} (modelled ref_price)",
+            position_id=intent.position_id,
+            filled_qty=filled,
+        )
 
     async def cancel_order(self, order_id: str) -> Result[None, FeedError]:
-        """P1: cancel is deferred (P3) — refused, no DELETE path exists."""
-        return Err(feed_error("rejected", "etoro cancel not wired (P3)"))
+        """Cancel a market open order by broker orderId (demo DELETE, Q10).
+
+        Confirmed by re-read: the queued row must be gone. CLI cancel stays
+        refused for etoro scopes (P3) — this is the internal adapter path.
+        """
+        if self.dry_run:
+            return Err(feed_error("rejected", "etoro dry-run: refusing cancel"))
+        bare = canonical_broker_id(order_id.removeprefix("etoro:"))
+        if bare is None:
+            return Err(feed_error("rejected", f"malformed order id {order_id!r}"))
+        ambiguous = ""
+        try:
+            await self.client.cancel_market_open(bare)
+        except EtoroError as exc:
+            ambiguous = f" (DELETE {exc.kind}: {exc.message})"
+        fetched = await self._fetch_full()
+        if isinstance(fetched, Err):
+            err = cast("FeedError", fetched.error)
+            return Err(feed_error("unresolved", err.message + ambiguous))
+        _positions, _cash, queued = fetched.value
+        if any(q.order_id == bare for q in queued):
+            return Err(
+                feed_error(
+                    "unresolved", f"cancel {bare} not confirmed on re-read{ambiguous}"
+                )
+            )
+        return Ok(None)
 
     async def close(self) -> Result[None, FeedError]:
         """No persistent client to release (one AsyncClient per GET)."""
@@ -510,8 +1136,8 @@ def build_etoro_adapter(
     """Wire the etoro adapter for one cycle (keyword-only client injection).
 
     ``--allow-oth`` has no eToro meaning: it is ignored with a warning, so a
-    config shipping ``allow_oth=true`` still runs. ``dry_run`` needs no
-    placement guard here because P1 has no placement path at all.
+    config shipping ``allow_oth=true`` still runs. ``dry_run`` refuses
+    placement at the adapter edge (``place_cohort``/``cancel_order``).
     """
     if allow_oth:
         log("etoro: --allow-oth ignored (no eToro meaning)")

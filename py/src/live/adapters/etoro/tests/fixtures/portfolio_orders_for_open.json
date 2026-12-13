@@ -1,0 +1,43 @@
+{
+  "status": 200,
+  "body": {
+    "clientPortfolio": {
+      "positions": [],
+      "mirrors": [],
+      "credit": 129895.04,
+      "orders": [],
+      "stockOrders": [],
+      "entryOrders": [],
+      "exitOrders": [],
+      "ordersForOpen": [
+        {
+          "instrumentID": 3000,
+          "amount": 705.36,
+          "amountInUnits": 1.0,
+          "isBuy": true,
+          "leverage": 1,
+          "stopLossRate": 0.0,
+          "takeProfitRate": 0.0,
+          "isTslEnabled": false,
+          "isDiscounted": false,
+          "mirrorID": 0,
+          "frozenAmount": 706.42,
+          "totalExternalCosts": 1.06,
+          "isNoTakeProfit": true,
+          "isNoStopLoss": false,
+          "lotCount": 1.0,
+          "openPositionActionType": 0,
+          "orderID": 400000001,
+          "orderType": 18,
+          "statusID": 11,
+          "CID": 0,
+          "openDateTime": "2026-12-13T20:26:12.71Z",
+          "lastUpdate": "2026-12-13T20:26:12.71Z"
+        }
+      ],
+      "ordersForClose": [],
+      "ordersForCloseMultiple": [],
+      "bonusCredit": 0.0
+    }
+  }
+}

@@ -31,3 +31,46 @@ before saving; the spec §E grep over this directory returns 0 hits.
 
 Q1/Q2 (idempotency, open-POST response) were not exercised: P0 here was
 read-only by instruction, so real-money placement stays blocked (spec §A).
+
+## P2 capture (2026-12-13, demo /demo/ endpoints only, Sunday)
+
+Attempts (minimal, adaptive): GET portfolio/search(SPY,QQQ,SPMO)/rates/
+instruments (incl. `fields=` hunt for quoteCurrency/isTradable/
+supportsByUnits/minUnits — none returned), exchanges, instrument-by-id
+(404 RouteNotFound) — all 200 except the last. Then POST by-units SPY
+AmountInUnits=0.01 (Leverage=1) → 200 `orderForOpen{...}` (below), settle
+read flat, order vanished (below minimum or closed-market drop —
+unresolved which). POST by-units SPY AmountInUnits=1 → 200, settle read
+shows it QUEUED in `ordersForOpen[]` (statusID 11, amount/frozenAmount/
+totalExternalCosts computed) — market closed (rates dated 2026-12-11
+Friday close; 2026-12-13 is a Sunday). DELETE market-open-orders/{id} for
+both orderIDs → 200 `{token}`; re-read after ~5s: both gone, final
+portfolio flat. No position ever opened, so no close/dedupe probe ran.
+Account/user ids, tokens and orderIDs below are dummy-scrubbed.
+
+- The earliest 0.01u first POST (narrative above) has NO retained artifact — narrative only, unverifiable beyond the claim.
+- `open_by_units_response.json` — POST 200 body: `{orderForOpen:
+  {instrumentID, amount:0.0 (pre-settle), amountInUnits, isBuy, leverage,
+  stopLossRate, takeProfitRate, isTslEnabled, mirrorID,
+  totalExternalCosts, lotCount, orderID, orderType, statusID, CID,
+  openDateTime, lastUpdate}, token}`. Q2 PARTLY proven: orderID present,
+  NO positionId, no price/units-filled — settle-read attribution only.
+- `portfolio_orders_for_open.json` — settle-read portfolio with the queued
+  row in `ordersForOpen[]` (adds isDiscounted/frozenAmount/isNoTakeProfit/
+  isNoStopLoss/lotCount/openPositionActionType vs the POST echo).
+- `cancel_market_open_response.json` — DELETE demo market-open-orders 200
+  body `{token}`. Q10 proven for the market-open kind only (skill+live);
+  limit/market-close DELETE kinds stay unproven.
+
+Verdicts: Q1 unproven (no position opened; dedupe probe not run — fresh
+UUID per POST stands). Q2 proven-partial (above; executed-fill response
+shape unproven). Q3 UNPROVEN (`positions[]` entry semantics still
+skill-documented only; `portfolio_with_positions.json` remains
+hand-built, superseded as truth source by nothing — read_book gate
+stands). Q5 UNPROVEN everywhere hunted (search/instruments/rates/
+exchanges carry no currency/tradable/by-units/minimum fields; resolver
+stays fail-closed, live opens Err-gated). Q6 proven: closed-market
+market-open POST queues in `ordersForOpen[]` (not rejected, not a
+position) and cancels via market-open DELETE. Q9 unproven (no amend
+endpoint in skill or capture). Q10 proven for market-open DELETE only.
+Leftover paper positions: NONE (final GET flat).
