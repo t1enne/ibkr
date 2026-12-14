@@ -592,9 +592,7 @@ def metric_segments(
             revenue=pit.revenue.bind(lambda s=stamp: s),
             operating_income=pit.operating_income.bind(lambda s=stamp: s),
             net_income=pit.net_income.bind(lambda s=stamp: s),
-            operating_cash_flow=pit.operating_cash_flow.bind(
-                lambda s=stamp: s
-            ),
+            operating_cash_flow=pit.operating_cash_flow.bind(lambda s=stamp: s),
             free_cash_flow=pit.free_cash_flow.bind(lambda s=stamp: s),
             assets=pit.assets.bind(lambda s=stamp: s),
         )

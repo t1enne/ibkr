@@ -449,9 +449,7 @@ def _amp_score(p: Params, ctx: StrategyContext, sym: str) -> float:
     if p.risk_topk > 0:
         score *= _dv_topk_score(ctx, p, sym)
     if p.risk_fund != "off" and p.risk_fund_str != 0.0:
-        score *= fund_score(
-            ctx, cast(FundMetric, p.risk_fund), p.risk_fund_str, sym
-        )
+        score *= fund_score(ctx, cast(FundMetric, p.risk_fund), p.risk_fund_str, sym)
     return score
 
 

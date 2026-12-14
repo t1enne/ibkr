@@ -261,8 +261,7 @@ def _refuse_if_bot_live(registry: RegistryPort, scope: str) -> None:
     record = registry.probe(scope)
     if record is not None and record.state == "live":
         raise BotLiveRefusal(
-            f"scope {scope} is live under a bot; "
-            "stop the bot or pass --force-with-bot"
+            f"scope {scope} is live under a bot; stop the bot or pass --force-with-bot"
         )
 
 

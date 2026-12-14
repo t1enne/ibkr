@@ -146,7 +146,9 @@ def on_candle(ctx: StrategyContext):
     # exposed read-only on the filter. Only read when the trail is on, so the
     # OFF path touches no extra state.
     spread_now = float(kf.kf.spread) if ctx.params.chandelier_mult > 0 else 0.0
-    spread_atr = _push_spread(ctx, spread_now) if ctx.params.chandelier_mult > 0 else None
+    spread_atr = (
+        _push_spread(ctx, spread_now) if ctx.params.chandelier_mult > 0 else None
+    )
 
     pos1 = ctx.position(s1)
     pos2 = ctx.position(s2)

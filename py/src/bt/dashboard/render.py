@@ -314,7 +314,10 @@ def _add_legs(
 
 
 def _add_profiles(
-    fig: go.Figure, profiles: list[dict[str, Any]], price: pd.DataFrame, row: int | None = None
+    fig: go.Figure,
+    profiles: list[dict[str, Any]],
+    price: pd.DataFrame,
+    row: int | None = None,
 ) -> None:
     """Anchored volume profiles: a horizontal segment per price bin.
 
@@ -350,9 +353,13 @@ def _add_profiles(
             _add_trace(
                 fig,
                 go.Scatter(
-                    x=xs, y=ys, mode="lines",
+                    x=xs,
+                    y=ys,
+                    mode="lines",
                     line=dict(color=color, width=width),
-                    opacity=opacity, name=label, showlegend=False,
+                    opacity=opacity,
+                    name=label,
+                    showlegend=False,
                 ),
                 row=row,
             )
