@@ -30,7 +30,7 @@ import bisect
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, TypeVar, cast
 
 import pandas as pd
 
@@ -232,7 +232,7 @@ class SeriesPIT:
         return f"SeriesPIT(visible={len(self)}, total={len(self.window)})"
 
 
-class StatementSeries(Generic[Snap]):
+class StatementSeries[Snap]:
     """Attribute-typed series holder for one statement + symbol.
 
     ``StatementSeries[Income].net_income`` is a :class:`SeriesPIT`; attribute

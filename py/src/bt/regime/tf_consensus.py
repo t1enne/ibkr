@@ -10,9 +10,8 @@ divergence.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TypeAlias
 
-TrendLabel: TypeAlias = str | None  # "BULL" / "BEAR" / "RANGE" / None (unresolved)
+type TrendLabel = str | None  # "BULL" / "BEAR" / "RANGE" / None (unresolved)
 
 _MINUTES: dict[str, int] = {"m": 1, "h": 60, "d": 1440, "w": 10080}
 

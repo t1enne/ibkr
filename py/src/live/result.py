@@ -8,21 +8,21 @@ reconcile core never sees an ``except``. ~15 lines, no dependency.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Generic, TypeVar
+from typing import TypeVar
 
 T = TypeVar("T")
 E = TypeVar("E")
 
 
 @dataclass(frozen=True)
-class Ok(Generic[T, E]):
+class Ok[T, E]:
     """Success branch carrying ``value``."""
 
     value: T
 
 
 @dataclass(frozen=True)
-class Err(Generic[T, E]):
+class Err[T, E]:
     """Failure branch carrying ``error``."""
 
     error: E

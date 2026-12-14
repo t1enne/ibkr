@@ -50,6 +50,10 @@ CHUNK_THROTTLE_STATUSES = frozenset({429, 503})
 CHUNK_THROTTLE_ATTEMPTS = 6
 
 
+class CandleFetchError(RuntimeError):
+    """A history window could not be fetched (throttled out or bad response)."""
+
+
 def _refuse_unmapped_series(conid: int, ticker: str) -> None:
     """Refuse a batch whose series key is not bound to *conid* in ``broker_symbol``.
 
@@ -453,7 +457,9 @@ async def _fetch_candles_iterative(
             # the symbol instead of sleeping forever.
             throttled += 1
             if throttled > CHUNK_THROTTLE_ATTEMPTS:
-                raise Exception(f"throttled {throttled}x at status={resp.status_code}")
+                raise CandleFetchError(
+                    f"throttled {throttled}x at status={resp.status_code}"
+                )
             delay = min(delay * 2.0, CHUNK_DELAY_MAX_S)
             _log_warn(
                 f"{ticker} {resp.status_code} throttled to {delay}s, "
@@ -469,7 +475,7 @@ async def _fetch_candles_iterative(
             or not r.data
         ):
             _log_error(f"{ticker} bad response status={resp.status_code}")
-            raise Exception(f"Unexpected response: status={resp.status_code}")
+            raise CandleFetchError(f"Unexpected response: status={resp.status_code}")
 
         # Success — gently decay the delay back toward the base.
         if delay > CHUNK_DELAY_S:

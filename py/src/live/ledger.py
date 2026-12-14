@@ -42,7 +42,7 @@ import math
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, cast
 
 import pandas as pd
 import peewee
@@ -91,7 +91,6 @@ logger = logging.getLogger(__name__)
 #: on two paths share these classes — see :mod:`src.live.models`.
 _MODELS = LIVE_MODELS
 
-_T = TypeVar("_T")
 
 #: Relative/absolute slack when comparing two adoptions of the same conid: an
 #: identical re-plan must be a no-op, a re-sized one must be refused.
@@ -109,7 +108,7 @@ class AdoptConflictError(RuntimeError):
     """
 
 
-def _read(db: SqliteDatabase, query: Callable[[], _T], default: _T) -> _T:
+def _read[T](db: SqliteDatabase, query: Callable[[], T], default: T) -> T:
     """Run *query* under the live model binding; an absent table yields *default*.
 
     An absent table is the never-written (or dry-run) store, whose reads are

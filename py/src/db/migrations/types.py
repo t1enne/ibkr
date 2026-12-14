@@ -9,7 +9,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TypeAlias
 
 from peewee import SqliteDatabase
 
@@ -60,6 +59,6 @@ class Migration:
 
 
 #: An ordered registry. Order is the contract — see ``versions/__init__``.
-Registry: TypeAlias = tuple[Migration, ...]
+type Registry = tuple[Migration, ...]
 
 __all__ = ["IrreversibleMigrationError", "Migration", "MigrationRefused", "Registry"]
