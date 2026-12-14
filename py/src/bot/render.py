@@ -247,8 +247,10 @@ def render_info(
         ("RUNTIME", _with_env(str(paths.runtime), "IBKR_BOT_RUNTIME_DIR", overrides)),
         (
             "DEFAULTS",
-            f"interval {defaults.interval_s}   max_age {defaults.max_age_days}   "
-            f"retries {defaults.retries}   sync {'on' if defaults.sync else 'off'}",
+            (
+                f"interval {defaults.interval_s}   max_age {defaults.max_age_days}   "
+                f"retries {defaults.retries}   sync {'on' if defaults.sync else 'off'}"
+            ),
         ),
         ("LOG", _log_settings(overrides)),
         ("REGISTRY", f"{len(rows)} bots ({summary})" if rows else "empty"),

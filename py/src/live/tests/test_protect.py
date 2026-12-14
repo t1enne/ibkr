@@ -188,7 +188,7 @@ def test_resting_bracket_reads_our_pair_off_the_wire() -> None:
 
 
 def test_resting_bracket_none_when_either_leg_is_missing() -> None:
-    sl, tp = _real_bracket()
+    sl, _tp = _real_bracket()
     assert resting_bracket((sl,), scope_tag=TAG, conid=CONID) is None
 
 

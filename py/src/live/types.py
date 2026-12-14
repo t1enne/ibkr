@@ -16,7 +16,9 @@ from typing import Literal, cast, get_args
 import pandas as pd
 
 from src.bt.state import ActionType, ExecutionParams, PortfolioState
-from src.bt.state import PortfolioView as PortfolioView  # re-exported live vocabulary
+from src.bt.state import (
+    PortfolioView as PortfolioView,  # noqa: PLC0414  # redundant alias marks the re-export
+)
 
 __all__ = [
     "BookRow",

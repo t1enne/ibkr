@@ -147,7 +147,7 @@ def test_gap_stop_through_full_risk_flow():
     tick = _candle(open_=85.0, high=88.0, low=84.0, close=86.0)
     cfg = create_risk_config(stop_loss_pct=0.1, take_profit_pct=0.2)
 
-    new_pos, event = check_position_risk(position, tick, cfg)
+    _new_pos, event = check_position_risk(position, tick, cfg)
     assert isinstance(event, StopLossEvent)
     assert event.position_type == ActionType.long  # direction threaded through
 

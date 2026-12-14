@@ -156,7 +156,7 @@ def whole_quantity(intent: OrderIntent) -> int:
     whole = (
         math.floor(intent.qty)
         if intent.action is ActionType.close
-        else int(round(intent.qty))
+        else round(intent.qty)
     )
     if whole <= 0:
         raise OrderMappingError(

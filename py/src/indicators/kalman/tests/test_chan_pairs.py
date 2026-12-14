@@ -210,7 +210,7 @@ def test_first_bar_zero_prior_and_second_bar_R() -> None:
     assert o2.ready is True
     assert s2.p_beta_beta > 0.0
 
-    s3, o3 = step(s2, ChanPairsConfig(), x3, y3)
+    _s3, o3 = step(s2, ChanPairsConfig(), x3, y3)
     q3 = (
         (s2.p_beta_beta + vw) * x3 * x3
         + 2.0 * s2.p_beta_alpha * x3

@@ -627,8 +627,10 @@ def _render_text(report: CycleReport, scope: str = "") -> str:
     blocks.append([f"cash: {report.portfolio_before.cash:.2f}"])
     blocks.append(
         [
-            f"summary: {len(report.signals)} signals, "
-            f"{len(report.intents)} intents, {len(report.results)} orders"
+            (
+                f"summary: {len(report.signals)} signals, "
+                f"{len(report.intents)} intents, {len(report.results)} orders"
+            )
         ]
     )
     return "\n\n".join("\n".join(block) for block in blocks)

@@ -75,7 +75,7 @@ def test_take_profit_short(risk_config):
         close=78.0,
         volume=1000,
     )
-    new_pos, event = check_position_risk(position, tick, risk_config)
+    _new_pos, event = check_position_risk(position, tick, risk_config)
     assert isinstance(event, TakeProfitEvent)
     assert event.trigger_price == 80.0
 
@@ -100,7 +100,7 @@ def test_no_trigger_when_inside_range(risk_config):
         close=102.0,
         volume=1000,
     )
-    new_pos, event = check_position_risk(position, tick, risk_config)
+    _new_pos, event = check_position_risk(position, tick, risk_config)
     assert event is None
 
 

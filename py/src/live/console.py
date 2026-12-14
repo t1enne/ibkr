@@ -273,7 +273,7 @@ def console_log(message: str) -> None:
         sym = parts[0].replace("close ", "").strip()
         rest = parts[1].strip() if len(parts) > 1 else ""
         cns.close_refused(sym, rest)
-    elif m.startswith("dropped open ") or m.startswith("dropped open "):
+    elif m.startswith(("dropped open ", "dropped open ")):
         parts = m[len("dropped open ") :].split(":", 1)
         sym = parts[0].strip()
         rest = parts[1].strip() if len(parts) > 1 else ""

@@ -29,6 +29,7 @@ from src.bot.logs import follow
 from src.bot.registry import BotRegistry, runtime_dir
 from src.bot.spawn import ready_fd_of, run_config_of
 from src.db.path import resolve_live_db_path
+from typing import Self
 
 BASE_CONFIG = {
     "name": "bot_test",
@@ -139,7 +140,7 @@ class Watcher:
         self.spawner = spawner
         self.thread = threading.Thread(target=spawner.observe_stop, daemon=True)
 
-    def __enter__(self) -> Watcher:
+    def __enter__(self) -> Self:
         self.thread.start()
         return self
 

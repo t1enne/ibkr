@@ -41,6 +41,7 @@ from typing import cast
 import pandas as pd
 
 from src.indicators.macro import DEFAULT_ASSETS_DIR, load_macro_series
+import itertools
 
 #: A cursor: ``pd.Timestamp``-normalizable, or None before the engine advances.
 Cursor = pd.Timestamp | str | date | datetime | None
@@ -107,7 +108,7 @@ def visible_prints(
     those two cases before calling in; passing ``None`` here always means
     "unbound".
     """
-    assert all(a <= b for a, b in zip(dates, dates[1:], strict=False)), (
+    assert all(a <= b for a, b in itertools.pairwise(dates)), (
         "visible_prints needs ascending dates"
     )
     if cursor is None:

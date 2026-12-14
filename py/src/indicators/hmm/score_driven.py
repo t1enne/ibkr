@@ -529,7 +529,7 @@ def _forward_step(
         y,
         theta,
     )
-    mu, sigma, gamma = _unpack(theta)
+    _mu, _sigma, gamma = _unpack(theta)
     alpha = np.array([a0, a1])
     lik = p0 * (alpha_prev @ gamma)[0] + p1 * (alpha_prev @ gamma)[1]
     xi = np.array(
@@ -708,7 +708,7 @@ class ScoreDrivenHMM:
         self.em_obs = int(em_obs)
         #: Rolling window the recursion differentiates: the finite-memory form
         #: of the paper's exponential weights (see ``_recursive_step``).
-        self.window = int(round(self.neff))
+        self.window = round(self.neff)
         assert self.window >= self.em_obs, "the window must cover the EM fit"
         #: Gain ``A`` on the TRANSITION block: the paper's own ``1/N_eff`` (see
         #: ``_recursive_step``). The emission blocks use ``A = 1`` -- the exact
@@ -1096,7 +1096,7 @@ class ScoreDrivenHMM:
             zeros = np.zeros((_N_STATES, _N_STATES))
             return self._observation(alpha, zeros, 0.0)
 
-        alpha, dalpha, score, loglik, xi = _forward_step(
+        alpha, dalpha, _score, loglik, xi = _forward_step(
             self._alpha, self._dalpha, y, self._theta
         )
         # Window bookkeeping: pair this observation with the filtered

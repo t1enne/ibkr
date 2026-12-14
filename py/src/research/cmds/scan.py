@@ -259,8 +259,8 @@ def _summary_block(
         vol_read += "after a vol spike residual next-day drifts positive (spike>uncond)"
     else:
         vol_read += "no spike-vs-unconditional contrast in residual vol response"
-    down = [c for c in regimes if c.regime == "down"][0]
-    up = [c for c in regimes if c.regime == "up"][0]
+    down = next(c for c in regimes if c.regime == "down")
+    up = next(c for c in regimes if c.regime == "up")
     stable = bool(
         down.net_decile_bps is not None
         and up.net_decile_bps is not None

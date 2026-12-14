@@ -165,7 +165,7 @@ def test_momentum_effective_fields_populated() -> None:
     effective sample is strictly smaller than the pooled redundant one."""
     resid = _noise_frame(7, n=6, days=1200)
     cells = momentum_sweep(resid, resid, lookbacks=(5, 21), horizons=(5, 21))
-    c21 = [c for c in cells if c.lookback == 21 and c.horizon == 21][0]
+    c21 = next(c for c in cells if c.lookback == 21 and c.horizon == 21)
     assert c21.n_effective < c21.n_rows
     assert (c21.n_effective >= 30) or (c21.t_effective is None)
     assert c21.n_effective_too_small == (

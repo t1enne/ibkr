@@ -116,7 +116,7 @@ def test_candle_store_htf_hides_forming_bucket() -> None:
 
     # iteration / items / values all honour the same truncation.
     assert len(dict(store.items())[("SPY", "4h")]) == 1
-    assert len(list(store.values())[0]) == 1
+    assert len(next(iter(store.values()))) == 1
 
 
 def test_candle_store_base_interval_unlagged() -> None:
