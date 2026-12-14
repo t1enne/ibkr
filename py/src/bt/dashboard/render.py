@@ -123,8 +123,14 @@ def build_chart(
         xaxis_rangeslider_visible=False,
         hovermode="x unified",
         height=560,
-        margin=dict(l=10, r=10, t=30, b=10),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        margin={"l": 10, "r": 10, "t": 30, "b": 10},
+        legend={
+            "orientation": "h",
+            "yanchor": "bottom",
+            "y": 1.02,
+            "xanchor": "right",
+            "x": 1,
+        },
     )
     return fig
 
@@ -165,8 +171,14 @@ def _build_with_panels(
         xaxis_rangeslider_visible=False,
         hovermode="x unified",
         height=112 * (3 + len(panels)),
-        margin=dict(l=10, r=10, t=30, b=10),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        margin={"l": 10, "r": 10, "t": 30, "b": 10},
+        legend={
+            "orientation": "h",
+            "yanchor": "bottom",
+            "y": 1.02,
+            "xanchor": "right",
+            "x": 1,
+        },
     )
     return fig
 
@@ -259,7 +271,7 @@ def _add_overlays(
                 x=xs,
                 y=ys,
                 mode="markers" if style == "dots" else "lines",
-                marker=dict(size=3) if style == "dots" else None,
+                marker={"size": 3} if style == "dots" else None,
                 name=name,
             )
         _add_trace(fig, trace, row=row)
@@ -286,7 +298,7 @@ def _add_markers(
             y=[float(m["price"]) for m in items],
             mode="text",
             text=[glyph] * len(items),
-            textfont=dict(size=size, color=color),
+            textfont={"size": size, "color": color},
             textposition="middle center",
             name=kind,
         )
@@ -306,7 +318,7 @@ def _add_legs(
             ],
             y=[float(leg["a_price"]), float(leg["b_price"])],
             mode="lines",
-            line=dict(color=color, width=2),
+            line={"color": color, "width": 2},
             name=str(leg.get("kind", "leg")),
             showlegend=False,
         )
@@ -356,7 +368,7 @@ def _add_profiles(
                     x=xs,
                     y=ys,
                     mode="lines",
-                    line=dict(color=color, width=width),
+                    line={"color": color, "width": width},
                     opacity=opacity,
                     name=label,
                     showlegend=False,
@@ -384,7 +396,7 @@ def _add_open_markers(
                 y=sub["entry_price"],
                 mode="text",
                 text=[glyph] * len(sub),
-                textfont=dict(size=17, color=color),
+                textfont={"size": 17, "color": color},
                 textposition="middle center",
                 name=f"open {pos}",
             ),
@@ -411,7 +423,7 @@ def _add_close_markers(
                 y=closed["exit_price"],
                 mode="text",
                 text=[glyph] * len(closed),
-                textfont=dict(size=24, color=color),
+                textfont={"size": 24, "color": color},
                 textposition="top center",
                 name=f"close {pos}",
             ),

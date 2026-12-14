@@ -239,7 +239,7 @@ def run_backtest(
         # reads visibility from this store's cursor, and the base interval
         # picks the intraday vs completed-daily-bar lookahead rule.
         store.attach_macro(macro, config.bars[0])
-    state = merge_bt_state(state, dict(candles=store))
+    state = merge_bt_state(state, {"candles": store})
 
     # Timestamp-grouped drain: candles are buffered by timestamp and the whole
     # bar is flushed through Stages 4-8 together, so Stage 4/6 settle as ONE
@@ -503,7 +503,7 @@ def _execute_cohort(
     pending = dict(state.pending_signals)
     for sym in drained:
         pending.pop(sym, None)
-    state = merge_bt_state(state, dict(portfolio=portfolio, pending_signals=pending))
+    state = merge_bt_state(state, {"portfolio": portfolio, "pending_signals": pending})
     return state, tuple(rejections), tuple(scales)
 
 
@@ -527,7 +527,7 @@ def _mark_bar(state: BacktestState, bar: list[Candle]) -> BacktestState:
     if not changed:
         return state
     return merge_bt_state(
-        state, dict(portfolio=replace(state.portfolio, positions=positions))
+        state, {"portfolio": replace(state.portfolio, positions=positions)}
     )
 
 
@@ -649,7 +649,7 @@ def _flush_bar(
     if stop_updates:
         state = merge_bt_state(
             state,
-            dict(portfolio=apply_stop_updates(state.portfolio, stop_updates)),
+            {"portfolio": apply_stop_updates(state.portfolio, stop_updates)},
         )
     return state
 
@@ -675,7 +675,7 @@ def _drain_stop_updates(
             pending[sym] = kept
     if not drained:
         return (), state
-    return tuple(drained), merge_bt_state(state, dict(pending_signals=pending))
+    return tuple(drained), merge_bt_state(state, {"pending_signals": pending})
 
 
 def _generate_signals(
@@ -717,7 +717,7 @@ def _generate_signals(
         positions = dict(state.portfolio.positions)
         positions[candle.symbol] = marked
         state = merge_bt_state(
-            state, dict(portfolio=replace(state.portfolio, positions=positions))
+            state, {"portfolio": replace(state.portfolio, positions=positions)}
         )
 
     new_signals = strategy_fn(state, candle, resolved_params)
@@ -738,7 +738,7 @@ def _generate_signals(
         existing = pending.get(sym, ())
         pending[sym] = existing + sigs
 
-    return merge_bt_state(state, dict(pending_signals=pending))
+    return merge_bt_state(state, {"pending_signals": pending})
 
 
 def _check_risk(
@@ -763,7 +763,7 @@ def _check_risk(
         fill = exchange.execute_risk_event(event, candle, exec_params)
         portfolio = exchange.apply_fill(portfolio, fill)
 
-    return merge_bt_state(state, dict(portfolio=portfolio, risk_events=risk_events))
+    return merge_bt_state(state, {"portfolio": portfolio, "risk_events": risk_events})
 
 
 def _mark_to_market(
@@ -779,7 +779,9 @@ def _mark_to_market(
     from src.bt.portfolio.pure import mark_to_market_list
 
     portfolio = mark_to_market_list(state.portfolio, candle, eq_buffer)
-    return merge_bt_state(state, dict(portfolio=portfolio, timestamp=candle.timestamp))
+    return merge_bt_state(
+        state, {"portfolio": portfolio, "timestamp": candle.timestamp}
+    )
 
 
 def _append_candle(
@@ -896,11 +898,11 @@ def _finalize(
 
     return merge_bt_state(
         state,
-        dict(
-            portfolio=portfolio,
-            pending_signals={},
-            risk_events=(),
-        ),
+        {
+            "portfolio": portfolio,
+            "pending_signals": {},
+            "risk_events": (),
+        },
     )
 
 

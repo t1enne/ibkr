@@ -35,7 +35,7 @@ def _state(symbols: list[str], closes_by_symbol: dict[str, pd.Series], bar: str 
         start_timestamp=closes_by_symbol[symbols[0]].index[0],
     )
     candles = {(sym, bar): _mk_df(closes_by_symbol[sym]) for sym in symbols}
-    return merge_bt_state(state, dict(candles=candles))
+    return merge_bt_state(state, {"candles": candles})
 
 
 def _rising(n: int = 300, factor: float = 1.0005) -> pd.Series:
