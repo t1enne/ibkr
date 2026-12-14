@@ -67,13 +67,13 @@ class MarketRegimeHMM:
         self.random_state = random_state
         self.bars_per_year = bars_per_year
 
-        self.model: Optional[hmm.GaussianHMM] = None
+        self.model: hmm.GaussianHMM | None = None
         self.fitted = False
         self.last_train_idx = 0
         self.regime_labels = {0: "Low Vol", 1: "Medium Vol", 2: "High Vol"}
 
     def _create_features(
-        self, prices: pd.Series, returns: Optional[pd.Series] = None
+        self, prices: pd.Series, returns: pd.Series | None = None
     ) -> pd.DataFrame:
         """
         Create feature matrix from price series.
@@ -116,7 +116,7 @@ class MarketRegimeHMM:
         return features.dropna()
 
     def fit(
-        self, prices: pd.Series, returns: Optional[pd.Series] = None
+        self, prices: pd.Series, returns: pd.Series | None = None
     ) -> "MarketRegimeHMM":
         """
         Fit HMM model on price data.
@@ -194,9 +194,7 @@ class MarketRegimeHMM:
             i: label_map.get(i, f"Regime {i}") for i in range(self.n_regimes)
         }
 
-    def predict(
-        self, prices: pd.Series, returns: Optional[pd.Series] = None
-    ) -> pd.Series:
+    def predict(self, prices: pd.Series, returns: pd.Series | None = None) -> pd.Series:
         """
         Predict regime for each time point.
 
@@ -233,7 +231,7 @@ class MarketRegimeHMM:
         return regimes_series
 
     def predict_proba(
-        self, prices: pd.Series, returns: Optional[pd.Series] = None
+        self, prices: pd.Series, returns: pd.Series | None = None
     ) -> pd.DataFrame:
         """
         Predict regime probabilities for each time point.
@@ -273,7 +271,7 @@ class MarketRegimeHMM:
         return proba_df
 
     def get_regime_statistics(
-        self, prices: pd.Series, returns: Optional[pd.Series] = None
+        self, prices: pd.Series, returns: pd.Series | None = None
     ) -> RegimeStats:
         """
         Calculate statistics for each detected regime.

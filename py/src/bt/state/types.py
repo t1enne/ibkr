@@ -64,7 +64,7 @@ class Candle:
     low: float
     close: float
     volume: float
-    interval: Optional[str] = None  # e.g., "1h", "4h"
+    interval: str | None = None  # e.g., "1h", "4h"
 
 
 @dataclass(frozen=True)
@@ -75,8 +75,8 @@ class Position:
     qty: float
     entry_price: float
     entry_time: pd.Timestamp
-    stop_loss: Optional[float]
-    take_profit: Optional[float]
+    stop_loss: float | None
+    take_profit: float | None
     last_price: float
     type: ActionType
     position_id: str = ""  # unique identifier, e.g. "SPY_1714003200.0"
@@ -96,8 +96,8 @@ class Trade:
 
     entry_time: pd.Timestamp
     entry_price: float
-    exit_time: Optional[pd.Timestamp]
-    exit_price: Optional[float]
+    exit_time: pd.Timestamp | None
+    exit_price: float | None
     last_price: float
     symbol: str
     position: ActionType
@@ -110,14 +110,14 @@ class Trade:
     #: beside a fill price is naming two different bars in one row; this field
     #: is what such a report should print instead. None on trades built without
     #: a fill (e.g. direct construction in tests).
-    entry_fill_time: Optional[pd.Timestamp] = None
+    entry_fill_time: pd.Timestamp | None = None
     pnl: float = 0.0
     commission: float = 0.0
     slippage: float = 0.0
     spread: float = 0.0
-    reason: Optional[str] = ""
+    reason: str | None = ""
     status: TradeStatus = TradeStatus.open
-    close_reason: Optional[Any] = None
+    close_reason: Any | None = None
     position_id: str = ""  # links back to the Position that generated this trade
 
 
@@ -170,15 +170,15 @@ class TradeSignal:
     timestamp: pd.Timestamp
     price: float
     qty: float = 0.0
-    reason: Optional[Any] = None
-    z_score: Optional[float] = None
-    hedge_beta: Optional[float] = None
+    reason: Any | None = None
+    z_score: float | None = None
+    hedge_beta: float | None = None
     fill_at_next_open: bool = True
-    position_id: Optional[str] = (
+    position_id: str | None = (
         None  # target specific position; None = open new or close by symbol
     )
-    stop_loss: Optional[float] = None  # explicit SL for new positions
-    take_profit: Optional[float] = None  # explicit TP for new positions
+    stop_loss: float | None = None  # explicit SL for new positions
+    take_profit: float | None = None  # explicit TP for new positions
     tag: str = ""  # optional strategy-facing lot label (stored on the Position)
     # For next-open **close** signals that model an intra-bar stop trigger: the
     # level the stop fired at. When it and ``position_side`` are both set,
@@ -186,12 +186,12 @@ class TradeSignal:
     # next open (mirroring ``execute_risk_event`` gap-through math) instead of
     # naively at next open — so a gap through the stop is not understated and a
     # delayed fill never improves on the intended intra-bar stop exit.
-    fill_guard_price: Optional[float] = None
+    fill_guard_price: float | None = None
     # Side of the LOT the fill acts on — the ONE side fact a signal carries. It
     # resolves friction direction for a close (a long closes by selling, a short
     # by buying to cover) AND the guard's gap direction, so there is no second
     # ``is_long`` flag to drift out of sync with it.
-    position_side: Optional[ActionType] = None
+    position_side: ActionType | None = None
 
 
 @dataclass(frozen=True)
@@ -217,7 +217,7 @@ class StopLossEvent:
     reason: str = "sl"
     position_id: str = ""  # links to the Position that triggered
     position_qty: float = 0.0  # absolute qty of the triggering position
-    position_type: Optional[ActionType] = None  # long/short of the triggering position
+    position_type: ActionType | None = None  # long/short of the triggering position
 
 
 @dataclass(frozen=True)
@@ -230,7 +230,7 @@ class TakeProfitEvent:
     reason: str = "tp"
     position_id: str = ""  # links to the Position that triggered
     position_qty: float = 0.0  # absolute qty of the triggering position
-    position_type: Optional[ActionType] = None  # long/short of the triggering position
+    position_type: ActionType | None = None  # long/short of the triggering position
 
 
 RiskEvent = Tuple[StopLossEvent, TakeProfitEvent]
@@ -264,7 +264,7 @@ class BacktestState:
     """Complete state snapshot at any point in time."""
 
     portfolio: PortfolioState
-    timestamp: Optional[pd.Timestamp]
+    timestamp: pd.Timestamp | None
     pending_signals: Dict[str, Tuple[TradeSignal, ...]]  # symbol -> queued signals
     risk_events: Tuple[Any, ...]  # RiskEvent tuple
     candles: CandleStore = field(default_factory=lambda: CandleStore({}))
@@ -309,8 +309,8 @@ class BacktestResults:
     pf: PortfolioResult
     data: CandleStore  # full OHLCV history (cursor at end-of-data post-backtest); also accessible via final_state.candles
     final_state: BacktestState
-    z_scores: Optional[pd.DataFrame] = None
-    regimes: Optional[pd.DataFrame] = None
+    z_scores: pd.DataFrame | None = None
+    regimes: pd.DataFrame | None = None
     benchmark_curves: dict[str, "pd.Series"] = field(default_factory=dict)
     # The config the run was executed with. Loose ``Any`` to avoid a
     # state -> bt.types (StrategyConfig) import edge; consumed post-run by

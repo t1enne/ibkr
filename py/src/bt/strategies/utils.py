@@ -14,7 +14,7 @@ def close(
     tick: Candle,
     position: Position,
     reason: Any,
-    z: Optional[float] = None,
+    z: float | None = None,
 ) -> List[TradeSignal]:
     """Close signal for one lot, carrying the LOT side.
 
@@ -41,10 +41,10 @@ def open(
     tick: Candle,
     dir: ActionType,
     qty: float,
-    reason: Optional[str] = "",
-    hedge: Optional[float] = None,
-    stop_loss: Optional[float] = None,
-    take_profit: Optional[float] = None,
+    reason: str | None = "",
+    hedge: float | None = None,
+    stop_loss: float | None = None,
+    take_profit: float | None = None,
 ) -> List[TradeSignal]:
     return [
         TradeSignal(
@@ -87,7 +87,7 @@ def sl_tp_from_pct(
     stop_loss: float,
     take_profit: float,
     is_long: bool,
-) -> Tuple[Optional[float], Optional[float]]:
+) -> Tuple[float | None, float | None]:
     """Compute absolute per-trade SL/TP prices from percentage params.
 
     ``stop_loss`` / ``take_profit`` are fractional pcts (e.g. 0.05 = 5%). A

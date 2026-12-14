@@ -309,7 +309,7 @@ class SimExchange:
         spread_bps: float,
         slippage_bps: float,
         commission_model: CommissionModel,
-    ) -> Optional[Fill]:
+    ) -> Fill | None:
         """Resolve a *pending* order against a bar; record the executed fill.
 
         Only orders that were submitted and are still pending resolve — a

@@ -130,15 +130,15 @@ def run_backtest(
     candle_gen: Generator[Candle, None, None],
     exchange: FillSurface,
     risk_handler: RiskHandler,
-    initial_state: Optional[BacktestState] = None,
+    initial_state: BacktestState | None = None,
     strategy_mod: Any = None,
-    benchmark_curves: Optional[Mapping[str, pd.Series]] = None,
-    ta: Optional[TaContext] = None,
-    strategy_state: Optional[dict] = None,
+    benchmark_curves: Mapping[str, pd.Series] | None = None,
+    ta: TaContext | None = None,
+    strategy_state: dict | None = None,
     fundamentals: Any = None,
     macro: Any = None,
-    signal_observer: Optional[Callable] = None,
-    htf_intervals: Optional[frozenset[str]] = None,
+    signal_observer: Callable | None = None,
+    htf_intervals: frozenset[str] | None = None,
 ) -> Tuple[BacktestResults, BacktestState]:
     """Run backtest with the given candle generator and handlers.
 
@@ -248,7 +248,7 @@ def run_backtest(
     # construction rather than by memoisation. HTF candles never reach the
     # pipeline; they are stashed in Stage 1 and the bar flush skips them.
     bar: list[Candle] = []
-    bar_ts: Optional[pd.Timestamp] = None
+    bar_ts: pd.Timestamp | None = None
     for candle in candle_gen:
         is_base = not candle.interval or candle.interval == config.bars[0]
         # Flush only on a NEW BASE bar. An HTF-only timestamp (a session-anchored
@@ -538,13 +538,13 @@ def _flush_bar(
     config: StrategyConfig,
     bt: Backtest,
     resolved_params: object,
-    strategy_fn: Optional[Callable],
-    last_symbol: Optional[str],
+    strategy_fn: Callable | None,
+    last_symbol: str | None,
     rows: CandleRows,
     eq_buffer: list,
     rejections: list,
     scales: list,
-    signal_observer: Optional[Callable],
+    signal_observer: Callable | None,
 ) -> BacktestState:
     """Run one timestamp's base candles through Stages 3-8, cohort-atomic.
 
@@ -681,11 +681,11 @@ def _generate_signals(
     state: BacktestState,
     candle: Candle,
     resolved_params: object,
-    strategy_fn: Optional[Callable],
-    last_symbol: Optional[str],
+    strategy_fn: Callable | None,
+    last_symbol: str | None,
     can_trade: bool,
     rows: CandleRows,
-    signal_observer: Optional[Callable] = None,
+    signal_observer: Callable | None = None,
 ) -> BacktestState:
     """Run strategy on last symbol per timestamp, bucket signals by symbol.
 
@@ -1036,12 +1036,12 @@ def run(
     bt: Backtest,
     data: pd.DataFrame,
     strat_mod,
-    benchmark_curves: Optional[Mapping[str, pd.Series]] = None,
-    signal_observer: Optional[Callable] = None,
+    benchmark_curves: Mapping[str, pd.Series] | None = None,
+    signal_observer: Callable | None = None,
     fundamentals: Any = None,
     macro: Any = None,
     *,
-    initial_state: Optional[BacktestState] = None,
+    initial_state: BacktestState | None = None,
     evaluation_clock_check: bool = True,
 ) -> BacktestResults:
     """Convenience function for running backtest with defaults.

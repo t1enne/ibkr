@@ -74,7 +74,7 @@ class CupHandleResult:
     cup_ok: bool
     handle_ok: bool
     entry_ok: bool
-    handle: Optional[Handle]
+    handle: Handle | None
     reason: str
 
 
@@ -229,9 +229,9 @@ VIX_MIN_PRINTS = 60  # fewer visible prints -> the gate cannot be read
 ANNUAL_MIN_DAYS = 300  # span length that marks a full-year fundamental
 
 
-def _lowest_low(swings: Sequence[Swing], start: int, stop: int) -> Optional[Swing]:
+def _lowest_low(swings: Sequence[Swing], start: int, stop: int) -> Swing | None:
     """Lowest pivot low strictly between two swing positions, or ``None``."""
-    lowest: Optional[Swing] = None
+    lowest: Swing | None = None
     for b in range(start, stop):
         swing = swings[b]
         if swing.high:
@@ -289,7 +289,7 @@ def _find_handle(
     cup_depth: float,
     max_handle_bars: int,
     max_handle_drop_pct: float,
-) -> Optional[Handle]:
+) -> Handle | None:
     """Locate the pullback (handle) that coils under the right rim before now.
 
     Measured on raw bars over ``[rim + 2, n - 1)`` -- the current bar is the
@@ -350,7 +350,7 @@ def detect_cup_and_handle(
     highs: pd.Series,
     lows: pd.Series,
     closes: pd.Series,
-    volumes: Optional[pd.Series],
+    volumes: pd.Series | None,
     *,
     swing_lookback: int = 3,
     max_cup_depth_pct: float = 0.40,
@@ -364,7 +364,7 @@ def detect_cup_and_handle(
     # (valid at this exact length). When supplied the O(n) re-fractal scan is
     # skipped; when omitted the detector falls back to a fresh ``_find_swings``
     # so its pure-function contract is unchanged.
-    swings: Optional[Sequence[Swing]] = None,
+    swings: Sequence[Swing] | None = None,
 ) -> CupHandleResult:
     """Detect a cup-and-handle formation ending at (breaking on) the last bar."""
     n = len(highs)
@@ -380,7 +380,7 @@ def detect_cup_and_handle(
     closes_np = closes.to_numpy()
     last_close = float(closes_np[-1])
 
-    best: Optional[Handle] = None
+    best: Handle | None = None
     cup_found = False
 
     lows_np = lows.to_numpy()

@@ -39,7 +39,7 @@ atexit.register(db.close)
 atexit.register(live_db.close)
 
 
-def get_connection(db_path: Optional[str | Path | None] = None) -> sqlite3.Connection:
+def get_connection(db_path: str | Path | None = None) -> sqlite3.Connection:
     """A raw ``sqlite3`` connection to the candle database.
 
     The escape hatch for callers holding only SQL (no ORM models). Prefer the
@@ -50,7 +50,7 @@ def get_connection(db_path: Optional[str | Path | None] = None) -> sqlite3.Conne
 
 
 def get_live_connection(
-    db_path: Optional[str | Path | None] = None,
+    db_path: str | Path | None = None,
 ) -> sqlite3.Connection:
     """A raw ``sqlite3`` connection to the live book (see :func:`get_connection`)."""
     return sqlite3.connect(str(resolve_live_db_path(db_path)))

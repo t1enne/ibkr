@@ -38,7 +38,7 @@ from src.shared.style import Styler
 #: Sink for a fetched chunk of candles (I/O boundary — default writes to the DB).
 type ChunkSink = Callable[[list[CandleDict]], None]
 #: Called once per conid with its gaps still missing, or ``None`` on failure.
-type ItemFn = Callable[[int, Optional[list[tuple[datetime, datetime]]]], None]
+type ItemFn = Callable[[int, list[tuple[datetime, datetime]] | None], None]
 #: Runs one phase under a progress bar; returns the lines it wants printed.
 type PhaseFn[T] = Callable[[ProgressFn], Awaitable[T]]
 
@@ -81,10 +81,10 @@ async def run_phase[T](
 async def _get_candles(
     symbols: list[ISymbol],
     from_date: date,
-    to_date: Optional[date] = None,
+    to_date: date | None = None,
     bar: str = "1h",
-    on_chunk: Optional[ChunkSink] = None,
-    on_item: Optional[ItemFn] = None,
+    on_chunk: ChunkSink | None = None,
+    on_item: ItemFn | None = None,
 ) -> dict[str, list[tuple[datetime, datetime]] | None]:
     """Fetch missing candle data for resolved symbols.
 
@@ -157,11 +157,11 @@ def _report(result: SyncResult, *, file: TextIO | None = None) -> None:
 async def download(
     tickers: list[str],
     from_date: date,
-    to_date: Optional[date] = None,
+    to_date: date | None = None,
     bar: str = "1h",
-    on_progress: Optional[ProgressFn] = None,
-    on_chunk: Optional[ChunkSink] = None,
-    exchange: Optional[str] = None,
+    on_progress: ProgressFn | None = None,
+    on_chunk: ChunkSink | None = None,
+    exchange: str | None = None,
 ) -> SyncResult:
     """Sync historical candle data for the given tickers.
 
@@ -244,9 +244,9 @@ async def download(
 async def run_candles(
     tickers: list[str],
     from_date: date,
-    to_date: Optional[date] = None,
+    to_date: date | None = None,
     bar: str = "1h",
-    exchange: Optional[str] = None,
+    exchange: str | None = None,
 ) -> SyncResult:
     """Candle phase: one ``candles`` bar, then the outcome table.
 
@@ -272,10 +272,10 @@ async def run_candles(
 
 async def run_fundamentals(
     tickers: list[str],
-    from_date: Optional[date] = None,
-    to_date: Optional[date] = None,
+    from_date: date | None = None,
+    to_date: date | None = None,
     refresh: bool = False,
-    cache: Optional[str] = None,
+    cache: str | None = None,
 ) -> int:
     """Fundamentals phase: one ``fundamentals`` bar, then the written-row count.
 
@@ -329,14 +329,14 @@ async def run_fundamentals(
 )
 def dl_cmd(
     symbols: tuple[str, ...],
-    universe: Optional[str],
+    universe: str | None,
     from_date: str,
-    to_date: Optional[str],
+    to_date: str | None,
     bar: str,
-    fundamentals_from: Optional[str],
-    fundamentals_to: Optional[str],
+    fundamentals_from: str | None,
+    fundamentals_to: str | None,
     refresh_fundamentals: bool,
-    fundamentals_cache: Optional[str],
+    fundamentals_cache: str | None,
 ):
     """Download IBKR candles + SEC fundamentals for SYMBOLS or --universe.
 
@@ -368,7 +368,7 @@ def dl_cmd(
     asyncio.run(_run())
 
 
-def _opt_date(value: Optional[str]) -> Optional[date]:
+def _opt_date(value: str | None) -> date | None:
     """Parse an optional ``YYYY-MM-DD`` flag value."""
     return date.fromisoformat(value) if value else None
 

@@ -74,7 +74,7 @@ def resample_ohlcv(
     freq: str,
     *,
     completed_only: bool = True,
-    current_ts: Optional[pd.Timestamp] = None,
+    current_ts: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
     """Resample OHLCV data to a higher timeframe.
 
@@ -121,7 +121,7 @@ def resample_multiindex(
     freq: str,
     *,
     completed_only: bool = True,
-    current_ts: Optional[pd.Timestamp] = None,
+    current_ts: pd.Timestamp | None = None,
     symbol_col: str = "symbol",
     ts_col: str = "timestamp",
 ) -> pd.DataFrame:

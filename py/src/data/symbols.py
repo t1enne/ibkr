@@ -171,7 +171,7 @@ async def resolve_symbols(
     keys = validate_tickers(tickers, exchange)
     semaphore = asyncio.Semaphore(1)
 
-    async def bounded(key: str) -> Optional[ISymbol]:
+    async def bounded(key: str) -> ISymbol | None:
         async with semaphore:
             try:
                 return await _get_symbol_for_key(key, exchange)

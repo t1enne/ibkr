@@ -38,9 +38,9 @@ class PeriodDrawdown:
 
 @dataclass
 class DrawdownPeriod:
-    peak_date: Optional[pd.Timestamp]
+    peak_date: pd.Timestamp | None
     valley_date: pd.Timestamp
-    recovery_date: Optional[pd.Timestamp]
+    recovery_date: pd.Timestamp | None
     duration: int
     net_drawdown_pct: float
 
@@ -162,12 +162,12 @@ def drawdown_periods(
     dates = list(drawdown.index)
     values = drawdown.values
 
-    peak_idx: Optional[pd.Timestamp] = None
-    valley_idx: Optional[int] = None
+    peak_idx: pd.Timestamp | None = None
+    valley_idx: int | None = None
     in_drawdown = False
 
     def _close_episode(
-        recovery: Optional[pd.Timestamp],
+        recovery: pd.Timestamp | None,
     ) -> None:
         nonlocal peak_idx, valley_idx, in_drawdown
         if peak_idx is None or valley_idx is None:
@@ -741,7 +741,7 @@ def _render_trades_section(
 
 def get_backtest_results_analysis(
     result: PortfolioResult,
-    metrics: Optional[PerformanceMetrics] = None,
+    metrics: PerformanceMetrics | None = None,
     title: str = "Backtest Results",
     benchmark_curves: dict[str, pd.Series] | None = None,
     include_trades: bool = True,

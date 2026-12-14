@@ -71,7 +71,7 @@ class OrderRequest:
     qty: float
     order_type: OrderType
     order_ref: str
-    limit_price: Optional[float] = None
+    limit_price: float | None = None
     tif: TimeInForce = TimeInForce.DAY
     tag: str = ""
 
@@ -104,7 +104,7 @@ class Fill:
     commission: float = 0.0
     spread: float = 0.0
     slippage: float = 0.0
-    timestamp: Optional[pd.Timestamp] = None
+    timestamp: pd.Timestamp | None = None
 
 
 @dataclass(frozen=True)

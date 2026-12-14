@@ -25,10 +25,10 @@ __all__ = ["get_connection", "query_candles"]
 
 def query_candles(
     symbol: str,
-    start_ts: Optional[pd.Timestamp] = None,
-    end_ts: Optional[pd.Timestamp] = None,
+    start_ts: pd.Timestamp | None = None,
+    end_ts: pd.Timestamp | None = None,
     bar: str = "1h",
-    db_path: Optional[str | None] = None,
+    db_path: str | None = None,
 ) -> pd.DataFrame:
     """Load OHLCV candles for a symbol from the local database.
 

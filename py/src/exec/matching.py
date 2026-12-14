@@ -34,7 +34,7 @@ def match_price(
     open_: float,
     high: float,
     low: float,
-) -> Optional[float]:
+) -> float | None:
     """Base fill price for one bar, or ``None`` when the bar does not fill it.
 
     MKT is unconditional (the bar's open is the fill). LMT requires the bar's
@@ -53,7 +53,7 @@ def match_price(
     return None
 
 
-def match_bar(order: OrderRequest, bars: pd.DataFrame) -> Optional[Fill]:
+def match_bar(order: OrderRequest, bars: pd.DataFrame) -> Fill | None:
     """Fill ``order`` against the first bar of ``bars``, or ``None`` if unfilled.
 
     Caller contract: ``bars`` is the FILL bar — the bar the order trades against

@@ -42,7 +42,7 @@ LIVE_DB_PATH = Path(
 )
 
 
-def resolve_db_path(override: Optional[str | Path] = None) -> Path:
+def resolve_db_path(override: str | Path | None = None) -> Path:
     """The candle/research sqlite path: *override*, else ``DEFAULT_DB_PATH``.
 
     ``DEFAULT_DB_PATH`` is read at import, so an env override set afterwards
@@ -51,6 +51,6 @@ def resolve_db_path(override: Optional[str | Path] = None) -> Path:
     return Path(override) if override is not None else DEFAULT_DB_PATH
 
 
-def resolve_live_db_path(override: Optional[str | Path] = None) -> Path:
+def resolve_live_db_path(override: str | Path | None = None) -> Path:
     """The live book sqlite path: *override*, else ``LIVE_DB_PATH``."""
     return Path(override) if override is not None else LIVE_DB_PATH

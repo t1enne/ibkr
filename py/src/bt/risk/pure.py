@@ -55,7 +55,7 @@ def check_risk(
 
 def check_position_risk(
     position: Position, tick: Candle, config: RiskConfig
-) -> Tuple[Position, Optional[Union[StopLossEvent, TakeProfitEvent]]]:
+) -> Tuple[Position, Union[StopLossEvent, TakeProfitEvent] | None]:
     """Check single position for SL/TP triggers.
 
     SL/TP levels are strategy-owned (set per-trade on ``TradeSignal`` and stored

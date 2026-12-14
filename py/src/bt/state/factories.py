@@ -41,7 +41,7 @@ def create_initial_backtest_state(
     symbols: List[str],
     initial_capital: float,
     start_timestamp: pd.Timestamp,
-    rolling_window_size: Optional[int] = None,
+    rolling_window_size: int | None = None,
 ) -> BacktestState:
     """Create initial backtest state."""
     return BacktestState(

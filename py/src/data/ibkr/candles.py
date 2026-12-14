@@ -179,8 +179,8 @@ def _today_utc() -> date:
 def calculate_gaps(
     requested_from: datetime,
     requested_to: datetime,
-    oldest_existing: Optional[int],
-    newest_existing: Optional[int],
+    oldest_existing: int | None,
+    newest_existing: int | None,
     market: str | None = None,
 ) -> list[tuple[datetime, datetime]]:
     """Calculate gaps between requested date range and existing data.
@@ -357,7 +357,7 @@ def _merge_and_sort_gaps(
     return merged
 
 
-def get_existing_range_sync(ticker: str) -> tuple[Optional[int], Optional[int]]:
+def get_existing_range_sync(ticker: str) -> tuple[int | None, int | None]:
     """Returns (oldest_timestamp, newest_timestamp) for ticker, or (None, None) if empty.
 
     Synchronous — use get_existing_range() from async contexts to avoid blocking the event loop.
@@ -376,7 +376,7 @@ def get_existing_range_sync(ticker: str) -> tuple[Optional[int], Optional[int]]:
     return result.oldest, result.newest
 
 
-async def get_existing_range(ticker: str) -> tuple[Optional[int], Optional[int]]:
+async def get_existing_range(ticker: str) -> tuple[int | None, int | None]:
     """Async wrapper around get_existing_range_sync to avoid blocking the event loop."""
     return await asyncio.to_thread(get_existing_range_sync, ticker)
 
@@ -387,7 +387,7 @@ async def _fetch_candles_iterative(
     bar: str,
     from_datetime: datetime,
     to_datetime: datetime,
-    on_chunk: Optional[Callable[[list[CandleDict]], None]] = None,
+    on_chunk: Callable[[list[CandleDict]], None] | None = None,
 ) -> list[CandleDict]:
     """Iteratively fetch candles from IBKR API for a given datetime range.
 
@@ -519,12 +519,12 @@ async def _fetch_candles_iterative(
 async def candles(
     conid: int,
     from_datetime: datetime,
-    to_datetime: Optional[datetime] = None,
+    to_datetime: datetime | None = None,
     bar: str = "1h",
     force_fetch: bool = False,
-    ticker: Optional[str] = None,
-    on_chunk: Optional[Callable[[list[CandleDict]], None]] = None,
-    market: Optional[str] = None,
+    ticker: str | None = None,
+    on_chunk: Callable[[list[CandleDict]], None] | None = None,
+    market: str | None = None,
 ) -> list[tuple[datetime, datetime]]:
     """Fetch candles from IBKR API with rate limiting and retry support.
 
@@ -637,13 +637,12 @@ def gap_range(
 async def candles_batch(
     conids: list[int],
     from_datetime: datetime,
-    to_datetime: Optional[datetime] = None,
+    to_datetime: datetime | None = None,
     max_concurrent: int = 1,
     bar: str = "1h",
-    on_chunk: Optional[Callable[[list[CandleDict]], None]] = None,
-    on_item: Optional[
-        Callable[[int, Optional[list[tuple[datetime, datetime]]]], None]
-    ] = None,
+    on_chunk: Callable[[list[CandleDict]], None] | None = None,
+    on_item: Callable[[int, list[tuple[datetime, datetime]] | None], None]
+    | None = None,
 ) -> dict[int, list[tuple[datetime, datetime]] | None]:
     """Fetch candles for multiple conids with rate limiting and batching.
 

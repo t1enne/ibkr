@@ -29,8 +29,8 @@ from src.data.types import FetchPlan, ISymbol, PreviewResult
 async def preview(
     tickers: list[str],
     from_date: date,
-    to_date: Optional[date] = None,
-    exchange: Optional[str] = None,
+    to_date: date | None = None,
+    exchange: str | None = None,
 ) -> PreviewResult:
     """Dry-run: show what gaps exist without making any API fetch calls.
 
@@ -92,9 +92,9 @@ async def preview(
 @click.option("--to", "-t", "to_date", help="End date (YYYY-MM-DD)")
 def preview_cmd(
     symbols: tuple[str, ...],
-    universe: Optional[str],
+    universe: str | None,
     from_date: str,
-    to_date: Optional[str],
+    to_date: str | None,
 ):
     """Preview what gaps exist without downloading.
 

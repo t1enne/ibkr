@@ -82,7 +82,7 @@ class ISymbol:
     ticker: str
     market: str
     currency: str
-    name: Optional[str] = None
+    name: str | None = None
 
 
 @dataclass
@@ -136,10 +136,10 @@ class UniverseConf:
     """
 
     symbols: list[str]
-    from_date: Optional[date] = None
-    to_date: Optional[date] = None
+    from_date: date | None = None
+    to_date: date | None = None
     bar: str = "1h"
-    exchange: Optional[str] = None
+    exchange: str | None = None
 
 
 @dataclass(frozen=True)
@@ -147,7 +147,7 @@ class SymbolRequest:
     """A tickers-to-load request: the symbols plus the venue they live on."""
 
     tickers: tuple[str, ...]
-    exchange: Optional[str] = None
+    exchange: str | None = None
 
 
 # ── Results ──────────────────────────────────────────────────────
@@ -184,7 +184,7 @@ class SymbolOutcome:
     ticker: str
     conid: int
     gaps: tuple[tuple[datetime, datetime], ...] = ()
-    error: Optional[str] = None
+    error: str | None = None
 
     @property
     def ok(self) -> bool:

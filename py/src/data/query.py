@@ -21,9 +21,9 @@ from src.data._shared import print_recap, resolve_symbol_list
 @click.option("--bar", default="1h", help="Bar size (1h, 1d, etc.)")
 def query_cmd(
     symbols: tuple[str, ...],
-    universe: Optional[str],
-    from_date: Optional[str],
-    to_date: Optional[str],
+    universe: str | None,
+    from_date: str | None,
+    to_date: str | None,
     bar: str,
 ):
     """Query OHLCV candles for SYMBOL from the local database.

@@ -68,7 +68,7 @@ class ScaleRecord:
 def describe_open_rejection(
     portfolio: PortfolioState,
     fill: FillEvent,
-) -> Optional[FillRejection]:
+) -> FillRejection | None:
     """Report a fill that would spend cash the account does not have.
 
     Pure and side-effect-free — it only *describes* the rejection; the engine
@@ -317,7 +317,7 @@ def estimate_open_commission(
     )
 
 
-def cohort_cash_scale(requested: float, budget: float) -> Optional[float]:
+def cohort_cash_scale(requested: float, budget: float) -> float | None:
     """The ONE shared pre-execution cash scale for a multi-open cohort.
 
     ``requested`` is the cohort's friction-adjusted notional and ``budget`` the
@@ -340,7 +340,7 @@ def cohort_cash_scale(requested: float, budget: float) -> Optional[float]:
 
 def _scale_opens(
     portfolio: PortfolioState, opens: tuple[FillEvent, ...], model: CommissionModel
-) -> tuple[tuple[FillEvent, ...], Optional[ScaleRecord]]:
+) -> tuple[tuple[FillEvent, ...], ScaleRecord | None]:
     """Divide a cohort's opens by one shared, pre-execution cash scale.
 
     Returns ``opens`` unchanged and ``None`` for a lone open (or none) — the
@@ -525,8 +525,8 @@ def _close_position(portfolio: PortfolioState, fill: FillEvent) -> PortfolioStat
         return portfolio
 
     # Find target position by position_id
-    target_idx: Optional[int] = None
-    target: Optional[Position] = None
+    target_idx: int | None = None
+    target: Position | None = None
     for i, pos in enumerate(positions_tuple):
         if pos.position_id == pid:
             target_idx = i
@@ -631,8 +631,8 @@ def _rebalance_position(
         )
 
     # Find target position by position_id
-    target_idx: Optional[int] = None
-    target: Optional[Position] = None
+    target_idx: int | None = None
+    target: Position | None = None
     for i, pos in enumerate(positions_tuple):
         if pos.position_id == pid:
             target_idx = i
@@ -948,9 +948,9 @@ def get_symbol_positions(
 
 def resolve_lot(
     positions: TupleT[Position, ...],
-    lot: Optional[str] = None,
+    lot: str | None = None,
     tag: str = "",
-) -> Optional[Position]:
+) -> Position | None:
     """Resolve a specific lot from a symbol's position tuple.
 
     Matching precedence:
@@ -988,7 +988,7 @@ def net_quantity(portfolio: PortfolioState, symbol: str) -> float:
     return total
 
 
-def avg_entry(portfolio: PortfolioState, symbol: str) -> Optional[float]:
+def avg_entry(portfolio: PortfolioState, symbol: str) -> float | None:
     """Quantity-weighted average entry price across ``symbol``'s lots.
 
     ``Position.qty`` is stored as a positive magnitude for both sides, so the

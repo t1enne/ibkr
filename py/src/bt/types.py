@@ -31,8 +31,8 @@ class ZScoreState:
 
 
 class RegimeState:
-    labels: List[Optional[int]]
-    probs: List[Optional[List[float]]]
+    labels: List[int | None]
+    probs: List[List[float] | None]
     timestamps: List[pd.Timestamp]
 
 
@@ -74,7 +74,7 @@ class StrategyConfig:
     # Position sizing + stop-loss/take-profit live here (strategy-owned,
     # per-trade). They are NOT config-level fields.
     strategy_params: dict
-    rolling_window_size: Optional[int] = None
+    rolling_window_size: int | None = None
     benchmark_symbols: list[str] = field(default_factory=lambda: ["SPY"])
     # Research control: when False, a multi-open cohort that exceeds available
     # cash is NOT uniformly scaled — fills settle sequentially and the
@@ -94,7 +94,7 @@ class StrategyConfig:
     #: Stable strategy identity that survives a config edit (plan rev 4.1 §4):
     #: the per-scope book key AND the cOID prefix a strategy uses to recognise
     #: its own fills on a shared account. Defaults to ``name`` when unset.
-    scope: Optional[str] = None
+    scope: str | None = None
 
     def __post_init__(self) -> None:
         if not self.scope:

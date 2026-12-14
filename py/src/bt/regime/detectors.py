@@ -186,9 +186,7 @@ def create_hmm_vol_detector(
 # ---------------------------------------------------------------------------
 
 
-def current_trend_label(
-    regime_series: pd.Series, idx: int = -1
-) -> Optional[TrendRegime]:
+def current_trend_label(regime_series: pd.Series, idx: int = -1) -> TrendRegime | None:
     """Extract the current trend label from a trend regime series."""
     if len(regime_series) == 0:
         return None
@@ -198,7 +196,7 @@ def current_trend_label(
     return TREND_INT_TO_LABEL.get(int(val))
 
 
-def current_vol_label(regime_series: pd.Series, idx: int = -1) -> Optional[VolRegime]:
+def current_vol_label(regime_series: pd.Series, idx: int = -1) -> VolRegime | None:
     """Extract the current vol label from a vol regime series."""
     if len(regime_series) == 0:
         return None

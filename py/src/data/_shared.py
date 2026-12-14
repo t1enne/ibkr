@@ -99,7 +99,7 @@ def recap(df: pd.DataFrame, label: str, market: str | None = None) -> str:
 def print_recap(
     symbols: tuple[str, ...],
     from_date: str,
-    to_date: Optional[str],
+    to_date: str | None,
     bar: str = "1h",
 ) -> None:
     """Query each symbol from DB and print its recap to stderr.
@@ -149,7 +149,7 @@ def read_ohlcv_stdin() -> pd.DataFrame:
 
 
 def resolve_symbol_list(
-    symbols: tuple[str, ...], universe: Optional[str]
+    symbols: tuple[str, ...], universe: str | None
 ) -> SymbolRequest:
     """Resolve CLI symbol args to the tickers to load and their venue.
 
@@ -184,7 +184,7 @@ def _ticker_arg(raw: str) -> str:
 def display_preview(
     result: PreviewResult,
     from_date: str,
-    to_date: Optional[str],
+    to_date: str | None,
 ) -> None:
     """Display a PreviewResult to stderr — shared by preview and dl commands."""
     click.echo(

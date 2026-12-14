@@ -27,8 +27,8 @@ from src.research.cmds.scan import run_scan
 def research_cmd(
     universe: str,
     bench: str,
-    from_date: Optional[str],
-    to_date: Optional[str],
+    from_date: str | None,
+    to_date: str | None,
 ) -> None:
     """Scan a universe of stocks against a benchmark for strategy-buildable stats.
 

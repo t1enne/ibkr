@@ -23,7 +23,7 @@ from src.exec.types import Fill, OrderRequest
 class _PureMatcher:
     """Binds the frictionless module-level matcher to the ``Exchange`` port."""
 
-    def match_bar(self, order: OrderRequest, bars: pd.DataFrame) -> Optional[Fill]:
+    def match_bar(self, order: OrderRequest, bars: pd.DataFrame) -> Fill | None:
         return pure_match_bar(order, bars)
 
 
