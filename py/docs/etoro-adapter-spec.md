@@ -114,7 +114,42 @@ Design rules (all adopted from audit):
    (`etoro:` prefix strip at client edge); resolver/search failure blocks opens
    and flip's open-leg only, NEVER exits;** (d) duplicate block: any portfolio order
    same instrument+side(+rate) ⇒ block, unattributed match ⇒ `UNRESOLVED`,
-   never adopt; (e) missing `cash_bound` ⇒ refuse open.
+   never adopt; (e) missing `cash_bound` ⇒ refuse open; (f) **price sanity**
+   (docs/etoro-btc-tape-diagnosis.md §5c): after (e), before the POST, fetch
+   the live rates for the resolved instrument and reject the open when
+   `|intent.ref_price - mid| / mid` exceeds `0.05` for session-traded
+   instruments or `0.10` for 24/7 crypto-class ones. The class signal is
+   `instrumentTypeID == 10`, observed in **operator-captured demo data held
+   outside this tree** (a BTC row); no fixture in this repo proves that id, so
+   the 10% band is an operator-observed heuristic, not a capture. There is NO
+   `priceSource` discriminator — `MTUM` ships `instrumentTypeID` 6 *with*
+   `priceSource "eToro"`, so that pairing does not hold. Unknown, absent or
+   non-numeric type ⇒ strict `0.05`; a stringified `"10"` is still coerced to
+   10. Ref basis
+   is `intent.ref_price` itself — the DB `candle` close `signals._ref_price`
+   read and the sizer used, i.e. the intent's own price basis, so no new
+   intent field exists. No usable quote (missing row, non-finite/non-positive
+   or crossed bid/ask, failed rates read) ⇒ reject, NEVER place blind; a
+   non-finite `ref_price` (NaN/±inf — which passes every comparison gate,
+   since `nan > tol` is False) is rejected the same way. The
+   rejection is `REJECTED` (exit 0), not `UNRESOLVED`: a wrong-price intent is
+   known-bad, so it must not burn the settle poll or surface a phantom exit 3.
+   **Operator note — a persistent collision is silent.** `REJECTED` is not in
+   `_UNSAFE_OUTCOMES` (`src/live/report.py`), so a tape that keeps disagreeing
+   with the live mid (e.g. the `symbol_ticker_unique` same-ticker trap in §F)
+   produces the SAME exit-0 rejection every cycle: no alarm, no exit 3, the
+   instrument simply never opens. Watch for a `rejected` row repeating on one
+   symbol across cycles — that is a broken tape, not cash exhaustion.
+   Pins (9 names / 12 cases): `test_price_guard_matching_mid_posts`,
+   `test_price_guard_wrong_instrument_rejects_zero_posts` (the 20.47-vs-47958
+   BTC/ETF case), `test_price_guard_missing_rate_rejects_zero_posts`,
+   `test_price_guard_rates_read_failure_rejects_zero_posts`,
+   `test_price_guard_session_boundary_pinned` (4.98% posts / 5.02% refuses),
+   `test_price_guard_crypto_boundary_pinned` (7.5% posts at 10% / 10.09%
+   refuses), `test_price_guard_crossed_or_zero_quote_rejects_zero_posts`,
+   `test_price_guard_unknown_type_strict_boundary_pinned` (absent type ⇒ 5%,
+   stringified `"10"` ⇒ 10%), `test_price_guard_nan_ref_price_rejects_zero_posts`
+   — all in `src/live/adapters/etoro/tests/test_etoro_placement.py`.
 10. **Dry-run double guard:** pipeline suppresses + adapter built with
     `dry_run=True` refuses placement internally. Zero POSTs, zero rows, no lease.
 11. No new `FeedKind`/`OrderOutcome`: reuse `unresolved/divergence/unfunded/
@@ -663,7 +698,11 @@ Verify: `uv run pytest src/live/tests/test_cli.py src/live/tests/test_pf.py -q`,
 | Q9 | SL/TP amend endpoint? (none documented) | **Attach-only** (2026-12-13 probes): TP attaches exact, long SL min-distance clamp ~10% decoded (P2 −15% preserved exact ⇒ clamp, not default); amend/ratchet still none — P3 ratchet decision. Code never auto-clamps; armed mismatch stays UNPROTECTED |
 | Q10 | Cancel kind ambiguity (`market-open` vs `limit` vs `market-close` DELETE) | **Unchanged**: market-open DELETE proven only; limit/market-close kinds unproven. P3 cancel CLI |
 
-Top risks: (1) no idempotency — duplicate POST net is pre-read +
+Top risks: (0) price-blind sizing — CLOSED 2026-12-14 by the pre-POST
+price-sanity guard (§B.9(f)): a tape that only shares a *label* with the
+broker instrument can no longer reach a POST (was: BTC sized off the ETF's
+close, 99.96% off, stopped only by eToro's own credit check). Still open on
+the IBKR adapter (not audited). (1) no idempotency — duplicate POST net is pre-read +
 fingerprint block + `UNRESOLVED` only; timed-out POST that landed may
 double-fire next cycle if settle read races replication. (2) Fill
 attribution if Q2/Q3 unfavourable (no `positionID` in response / netted

@@ -186,3 +186,35 @@ GET-only settle poll (~12s) replaces the single re-read. Armed reliance
 stays gated: clamp decoded for longs only; code does NOT auto-clamp
 requests, armed mismatch stays UNPROTECTED. Final GET flat, no leftover
 positions, no queued orders.
+
+## SPY equity capture (2026-12-14, demo /demo/ only, market open)
+
+Read-only GETs plus ONE demo open POST, all under `/demo/`. Purpose: the
+first executed *equity* fill (the earlier executed captures were BTC), giving
+a real equity lot body at a session price.
+
+- `open_equity_executed_response.json` — POST by-units `SPY` `AmountInUnits=1.0`,
+  `Leverage=1`, no SL/TP args → 200 `{orderForOpen{...}, token}`; same
+  shape as the BTC executed echo (orderID present, NO positionId, NO
+  filled price/units, statusID 1, orderType 18).
+- `portfolio_equity_executed.json` — the matching settle-read: ONE SPY lot,
+  `units 1.0`, `openRate 708.9`, `amount 708.9`, `instrumentID 3000`,
+  `leverage 1`, unarmed (`takeProfitRate 0.0`; `stopLossRate 0.0001` is
+  **as-captured**, not scrubbed — only CIDs/tokens/orderIDs/positionIDs are
+  scrubbed, rate fields are left verbatim, and 0.0001 is the same
+  sentinel-class value the BTC probes showed, lot-varying).
+  `portfolio_equity_executed.json` is therefore the **1.0-unit capture at
+  708.90**. The separate SPY smoke run filled **0.0427 units at 708.73** —
+  a different event (cohort-scaled by the live sizer), also real. Neither
+  file contradicts the other: same instrument, same session, different
+  sizes. Do not "correct" one to match the other.
+- Neither fixture is asserted by a test yet: they are provenance for the
+  executed-equity echo shape (spec §B.9(f) / resolver capture gate). The
+  `instrumentTypeID == 10` crypto signal is NOT backed by anything in this
+  tree — that row came from operator-side captures not committed here.
+
+Verdicts: an executed equity fill reproduces the BTC shapes (`units` positive
+for a buy, per-trade lot, no netting). Q3 mapping stays gated on the SL
+sentinel question above; Q5 metadata gate unchanged. Leftover state is not
+asserted here — the captured body is one lot as read at that moment, and no
+close for it is retained.

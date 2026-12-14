@@ -270,10 +270,25 @@ trading crypto — and **4 never**.
 
 ## 8. Residual risks / follow-ups
 
+0. **The §5(c) guard is IMPLEMENTED** (2026-12-14, `_place_open` +
+   `_price_sanity`/`_mid_price`; spec §B.9(f); 9 pins / 12 cases in
+   `tests/test_etoro_placement.py`). Tolerances: 5% session, 10% for
+   `instrumentTypeID` 10. Residual: that id is an **operator-observed** signal
+   from demo captures held outside this tree — no repo fixture proves it, and
+   `priceSource` is not a discriminator (`MTUM` is type 6 *with*
+   `priceSource "eToro"`). The class signal is a type id, not a proven "24/7"
+   field — an unproven/absent/non-numeric type defaults to the strict 5%.
+   Second residual: `REJECTED` is not an unsafe outcome, so a persistent tape
+   collision re-yields an identical exit-0 rejection every cycle with no
+   alarm (spec §B.9(f) operator note).
+
 1. `candle` has no granularity column; the spec's "closed 1h bar" (§B.15) is an assumption
    the schema does not enforce — the BTC series is mixed 1h/30m.
+
 2. `symbol_ticker_unique` makes a same-ticker collision unresolvable in favour of the
-   research instrument; any future broker with a colliding ticker hits the same trap.
+   research instrument; any future broker with a colliding ticker hits the same trap
+   (and the §B.9(f) price guard will silently reject every cycle — see item 0).
+
 3. The IBKR adapter's own price guard was not audited; only the eToro path was traced.
 4. Whether eToro lists `IBIT`/`GBTC` under those exact tickers is unverified — option 1
    requires a P0 capture to prove it before use.

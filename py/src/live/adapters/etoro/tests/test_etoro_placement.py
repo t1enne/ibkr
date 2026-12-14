@@ -701,3 +701,181 @@ async def test_cancel_ambiguous_delete_reread_confirms(
         assert isinstance(result, Ok)
     else:
         assert isinstance(result, Err) and result.error.kind == "unresolved"
+
+
+# --- Pre-POST price-sanity guard (docs/etoro-btc-tape-diagnosis.md §5c) --------
+# The sizing price is the DB close the engine read; if it disagrees with the
+# live broker mid the intent sizes a different underlying (the BTC/ETF case:
+# 20.47 vs 47958 = 99.96% off). Each test pins POST count, not just the row.
+
+
+async def test_price_guard_matching_mid_posts(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """DB close 500 vs live mid 510.5 (2.06% off) => POST happens."""
+    broker = MovingBroker()  # rates 3000 = 510/511 => mid 510.5
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (_open(),))
+    assert isinstance(result, Ok)
+    assert result.value[0].ok
+    assert len([p for p in _posts(router) if p.method == "POST"]) == 1
+
+
+async def test_price_guard_wrong_instrument_rejects_zero_posts(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """BTC/ETF case: sizing price 20.47 vs mid 47958.3 => REJECTED, 0 POSTs."""
+    broker = MovingBroker()
+    broker.rates_by_id = {3000: (47958.0, 47958.6)}
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(
+        _book(), (_open(qty=0.01, price=20.47),)
+    )
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert not row.ok and row.outcome is OrderOutcome.REJECTED
+    assert row.error_kind == "rejected"
+    assert "20.47" in row.message and "47958.3" in row.message
+    assert "0.9996" in row.message  # the ratio, reported not just implied
+    assert [p for p in _posts(router) if p.method == "POST"] == []
+
+
+async def test_price_guard_missing_rate_rejects_zero_posts(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """No quote for the instrument => refuse, never place blind."""
+    broker = MovingBroker()
+    broker.rates_by_id = {}
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (_open(),))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert not row.ok and row.outcome is OrderOutcome.REJECTED
+    assert "no usable broker rate" in row.message
+    assert [p for p in _posts(router) if p.method == "POST"] == []
+
+
+async def test_price_guard_rates_read_failure_rejects_zero_posts(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """A failed rates read is not a pass: zero POSTs."""
+    broker = MovingBroker()
+    broker.install(router)
+    router.get(f"{BASE}/market-data/instruments/rates").mock(return_value=Response(500))
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (_open(),))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert not row.ok and row.outcome is OrderOutcome.REJECTED
+    assert "rates read failed" in row.message
+    assert [p for p in _posts(router) if p.method == "POST"] == []
+
+
+@pytest.mark.parametrize(
+    ("ref_price", "posts"),
+    [(524.9, 1), (525.1, 0)],
+    ids=["inside-5pct", "outside-5pct"],
+)
+async def test_price_guard_session_boundary_pinned(
+    tmp_path: Path, data_db: Path, router: RecordingRouter, ref_price: float, posts: int
+) -> None:
+    """mid 500 (bid=ask=500): 4.98% passes, 5.02% refuses — 5% session line."""
+    broker = MovingBroker()
+    broker.rates_by_id = {3000: (500.0, 500.0)}
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(
+        _book(), (_open(qty=1.0, price=ref_price, bound=100_000.0),)
+    )
+    assert isinstance(result, Ok)
+    assert len([p for p in _posts(router) if p.method == "POST"]) == posts
+    assert result.value[0].ok is bool(posts)
+
+
+@pytest.mark.parametrize(
+    ("ref_price", "posts"),
+    ([(549.0, 1), (562.0, 0)]),
+    ids=["inside-10pct", "outside-10pct"],
+)
+async def test_price_guard_crypto_boundary_pinned(
+    tmp_path: Path, data_db: Path, router: RecordingRouter, ref_price: float, posts: int
+) -> None:
+    """instrumentTypeID 10 (crypto-class, 24/7) gets the 10% line, not 5%."""
+    broker = MovingBroker()  # 3006 rates 510/511 => mid 510.5
+    broker.types_by_id[3006] = 10
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(
+        _book(), (_open(symbol="QQQ", qty=1.0, price=ref_price),)
+    )
+    assert isinstance(result, Ok)
+    assert len([p for p in _posts(router) if p.method == "POST"]) == posts
+    assert result.value[0].ok is bool(posts)
+
+
+@pytest.mark.parametrize(
+    ("bid", "ask"),
+    [(500.0, 499.0), (0.0, 500.0)],
+    ids=["crossed", "zero-bid"],
+)
+async def test_price_guard_crossed_or_zero_quote_rejects_zero_posts(
+    tmp_path: Path, data_db: Path, router: RecordingRouter, bid: float, ask: float
+) -> None:
+    """An inverted or non-positive quote is unusable, not a pass: 0 POSTs."""
+    broker = MovingBroker()
+    broker.rates_by_id = {3000: (bid, ask)}
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (_open(),))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert not row.ok and row.outcome is OrderOutcome.REJECTED
+    assert "no usable broker rate" in row.message
+    assert [p for p in _posts(router) if p.method == "POST"] == []
+
+
+@pytest.mark.parametrize(
+    ("type_id", "posts"),
+    [(None, 0), ("10", 1)],
+    ids=["absent-type-strict-5pct", "stringified-10-gets-10pct"],
+)
+async def test_price_guard_unknown_type_strict_boundary_pinned(
+    tmp_path: Path,
+    data_db: Path,
+    router: RecordingRouter,
+    type_id: int | str | None,
+    posts: int,
+) -> None:
+    """7.5% off mid negotiates the band: an absent type stays strict (5%,
+    refuses) while a stringified "10" still earns the 10% crypto band."""
+    broker = MovingBroker()  # 3006 rates 510/511 => mid 510.5
+    broker.types_by_id[3006] = type_id
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(
+        _book(), (_open(symbol="QQQ", qty=1.0, price=549.0),)
+    )
+    assert isinstance(result, Ok)
+    assert len([p for p in _posts(router) if p.method == "POST"]) == posts
+    assert result.value[0].ok is bool(posts)
+
+
+async def test_price_guard_nan_ref_price_rejects_zero_posts(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """A NaN ref price passes every compare gate (`nan > tol` is False); it
+    must still be refused, never sized into an order."""
+    broker = MovingBroker()
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(
+        _book(), (_open(qty=1.0, price=float("nan")),)
+    )
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert not row.ok and row.outcome is OrderOutcome.REJECTED
+    assert "non-finite price" in row.message
+    assert [p for p in _posts(router) if p.method == "POST"] == []

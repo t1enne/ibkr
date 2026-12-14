@@ -143,6 +143,10 @@ class MovingBroker:
         self.open_price = 500.0
         self.attach_rates = True
         self.delete_mode = "ok"
+        #: instrumentID -> instrumentTypeID the fake instruments read serves.
+        #: ``None`` omits the field ("unknown type" case); a str pins the
+        #: stringified-id path. The price guard (spec §B.9(f)) reads it.
+        self.types_by_id: dict[int, int | str | None] = {3000: 6, 3006: 6}
         self.rates_by_id: dict[int, tuple[float, float]] = {
             3000: (510.0, 511.0),
             3006: (510.0, 511.0),
@@ -280,6 +284,13 @@ class MovingBroker:
                     "instrumentDisplayName": t,
                     "quoteCurrency": "USD",
                     "supportsByUnits": True,
+                    # Absent (not null) when unmapped-to-None: the real wire
+                    # shape drops unknown fields entirely.
+                    **(
+                        {}
+                        if self.types_by_id.get(int(i), 6) is None
+                        else {"instrumentTypeID": self.types_by_id.get(int(i), 6)}
+                    ),
                 }
                 for t, i in ids.items()
                 if str(i) == wanted

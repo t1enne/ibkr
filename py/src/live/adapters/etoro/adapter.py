@@ -68,6 +68,18 @@ _FLAT_QTY_EPS = 1e-9
 #: Bounded GET-only settle poll (spec §B.8): reads at 0, 0.5, 1.5, 3.5, 6.5,
 #: 9.5, 12s — capture lag evidence ~6-10s. Tests monkeypatch this tuple.
 _SETTLE_DELAYS_S = (0.5, 1.0, 2.0, 3.0, 3.0, 2.5)
+#: Pre-POST price-sanity tolerance (docs/etoro-btc-tape-diagnosis.md §5c):
+#: the DB close the engine sized off must sit within this relative distance
+#: of the live broker mid, else the intent is a wrong-instrument sizing.
+_PRICE_TOL_SESSION = 0.05
+_PRICE_TOL_24_7 = 0.10
+#: Crypto-class instrument types (24/7 quote, wider gap tolerance).
+#: Type 10 comes from operator-captured demo metadata collected OUTSIDE this
+#: tree (a BTC row); no fixture here proves that id, so treat the 10% band as
+#: an observed heuristic, not a capture. `priceSource` is NOT a discriminator:
+#: MTUM is type 6 with `priceSource "eToro"`, so the pairing does not hold.
+#: An unproven/absent/non-numeric type keeps the strict session tolerance.
+_CRYPTO_TYPE_IDS = frozenset({10})
 
 
 async def _sleep(seconds: float) -> None:
@@ -101,6 +113,24 @@ def _float(value: object) -> float | None:
         return None
     number = float(value)
     return number if math.isfinite(number) else None
+
+
+def _type_id(raw: object) -> int | None:
+    """``instrumentTypeID`` as an int, stringified ids included.
+
+    A ``"10"`` must not silently read as unknown: the fallback is the STRICT
+    5% band, so dropping a stringified type would refuse legitimate crypto
+    opens. Anything not numeric (``None``, a dict, ``"crypto"``) is unknown.
+    """
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.isdigit():
+            return int(stripped)
+    return None
 
 
 @dataclass(frozen=True)
@@ -511,23 +541,86 @@ def _attached_ok(
     )
 
 
+def _rate_row(
+    body: Mapping[str, object], instrument_id: str
+) -> Mapping[str, object] | None:
+    """The rates row for *instrument_id* in a captured rates body, else ``None``."""
+    rows = _pick(body, "rates", "Rates")
+    if not isinstance(rows, list):
+        return None
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        if canonical_broker_id(_pick(row, "instrumentID", "instrumentId")) == (
+            instrument_id
+        ):
+            return row
+    return None
+
+
 def _close_ref_price(
     body: Mapping[str, object], instrument_id: str, is_buy: bool
 ) -> float | None:
     """Modelled close ref price from captured rates: long->bid, short->ask."""
-    rows = _pick(body, "rates", "Rates")
-    if not isinstance(rows, list):
+    row = _rate_row(body, instrument_id)
+    if row is None:
         return None
     field = "bid" if is_buy else "ask"
-    for row in rows:
-        if not isinstance(row, Mapping):
-            continue
-        if canonical_broker_id(_pick(row, "instrumentID", "instrumentId")) != (
-            instrument_id
-        ):
-            continue
-        price = _float(_pick(row, field, field.capitalize()))
-        return price if price is not None and price > 0 else None
+    price = _float(_pick(row, field, field.capitalize()))
+    return price if price is not None and price > 0 else None
+
+
+def _mid_price(body: Mapping[str, object], instrument_id: str) -> float | None:
+    """Live mid from a rates body; ``None`` when the quote is unusable."""
+    row = _rate_row(body, instrument_id)
+    if row is None:
+        return None
+    bid = _float(_pick(row, "bid", "Bid"))
+    ask = _float(_pick(row, "ask", "Ask"))
+    if bid is None or ask is None:
+        return None
+    # _float already dropped non-finite values; only positivity/order remain.
+    if bid <= 0 or ask <= 0 or bid > ask:
+        return None
+    return (bid + ask) / 2
+
+
+def _price_sanity(
+    intent: OrderIntent, mid: float | None, instrument_type: int | None
+) -> str | None:
+    """Pre-POST price consistency: sizing price vs live broker mid; ``None``=pass.
+
+    Ref basis is ``intent.ref_price``: the DB ``candle`` close that
+    ``signals._ref_price`` read and the sizer used (no separate field is
+    needed — the intent already carries its own price basis). Fail-closed:
+    no usable quote means refuse, never place blind.
+    """
+    tol = (
+        _PRICE_TOL_24_7
+        if instrument_type is not None and instrument_type in _CRYPTO_TYPE_IDS
+        else _PRICE_TOL_SESSION
+    )
+    if mid is None:
+        return (
+            f"price guard {intent.symbol}: no usable broker rate for sizing "
+            f"price {intent.ref_price} — refusing blind"
+        )
+    # NaN/inf must be caught here, not by the tolerance compare: every
+    # `nan > tol` / `nan <= 0` test is False, so a non-finite ref would sail
+    # through every other gate and size a nonsense order. The ref side is the
+    # reachable one (DB `candle.close`); the mid side guards a bid+ask sum
+    # that overflows to inf.
+    if not (math.isfinite(intent.ref_price) and math.isfinite(mid)):
+        return (
+            f"price guard {intent.symbol}: non-finite price (sizing "
+            f"{intent.ref_price}, mid {mid}) — refusing"
+        )
+    dev = abs(intent.ref_price - mid) / mid
+    if dev > tol:
+        return (
+            f"price guard {intent.symbol}: sizing price {intent.ref_price} vs "
+            f"broker mid {mid} off by {dev:.4f} > {tol:.2f}"
+        )
     return None
 
 
@@ -739,6 +832,9 @@ class EtoroAdapter:
     data_db_path: Path
     owns_book: bool = True
     _cache: dict[str, str] = field(default_factory=dict)
+    #: instrumentID -> instrumentTypeID memo, filled by the resolver. Survives
+    #: the whole adapter (built per cycle), not just one placement call.
+    _types: dict[str, int | None] = field(default_factory=dict)
 
     async def _fetch_positions(
         self,
@@ -848,6 +944,8 @@ class EtoroAdapter:
             return Err(
                 feed_error("rejected", f"etoro verification failed for {key}", key)
             )
+        raw_type = _pick(row, "instrumentTypeID", "instrumentTypeId")
+        self._types[candidate] = _type_id(raw_type)
         self._cache[key] = candidate
         return Ok(candidate)
 
@@ -961,6 +1059,31 @@ class EtoroAdapter:
         assert intent.cash_bound is not None
         if intent.qty * intent.ref_price > intent.cash_bound + 1e-9:
             return _failed(intent, "open notional exceeds its cash_bound")
+        # Price-sanity guard (docs/etoro-btc-tape-diagnosis.md §5c): the BTC/ETF
+        # collision sized a $128k by-units order off a 2350x-wrong close and only
+        # the broker stopped it. Compare the intent's own price basis to the live
+        # mid BEFORE the POST; a failed read is not a pass (never place blind).
+        # Cost: one full rates GET per OPEN intent (the body carries every
+        # instrument's row, so N opens re-fetch the same tape N times). Accepted
+        # for MVP: batches are a handful of opens, and caching a quote would let
+        # the guard compare against a stale mid. Behaviour left as-is.
+        try:
+            rates_body = await self.client.rates()
+        except EtoroError as exc:
+            return _failed(
+                intent,
+                f"price guard {intent.symbol}: rates read failed ({exc.message}) "
+                "— refusing blind",
+                OrderOutcome.REJECTED,
+                "rejected",
+            )
+        price_reason = _price_sanity(
+            intent,
+            _mid_price(rates_body, instrument_id),
+            self._types.get(instrument_id),
+        )
+        if price_reason is not None:
+            return _failed(intent, price_reason)
         if intent.symbol not in closed_tickers:
             broker_net = sum(
                 (p.units if p.is_buy else -p.units)
