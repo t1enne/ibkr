@@ -17,6 +17,7 @@ import httpx
 import pytest
 import respx
 
+from src.bt.state import ActionType
 from src.exec.types import OrderType
 from src.live.adapters.ibkr.tests.conftest import (
     BASE,
@@ -39,7 +40,6 @@ from src.live.adapters.ibkr.tests.conftest import (
 from src.live.identity import OrderOutcome, intent_key, order_ref
 from src.live.report import _UNSAFE_OUTCOMES
 from src.live.types import OrderIntent
-from src.bt.state import ActionType
 
 OPEN_ORDERS = f"{BASE}iserver/account/orders"
 POSITIONS = f"{BASE}portfolio/DU452563/positions/0"

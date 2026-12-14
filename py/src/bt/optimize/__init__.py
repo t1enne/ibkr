@@ -33,8 +33,8 @@ from src.bt.report_metrics import (
     metric_labels,
 )
 from src.bt.split import TestFold
-from src.bt.sweep import build_config, _flat_overrides, grid_combos
-from src.bt.types import StrategyConfig, PortfolioResult
+from src.bt.sweep import _flat_overrides, build_config, grid_combos
+from src.bt.types import PortfolioResult, StrategyConfig
 from src.bt.window import run_window, window_has_data
 
 
@@ -168,8 +168,8 @@ def run_optimize(
         )
 
     from src.bt import warmup_load_start
-    from src.bt.engine.backtest import Backtest
     from src.bt.data_feed import DEFAULT_MAX_GAP, load_candles
+    from src.bt.engine.backtest import Backtest
     from src.bt.parallel import run_in_processes
 
     effective_max_gap = DEFAULT_MAX_GAP if max_gap is None else max_gap

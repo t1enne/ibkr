@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.bt.engine.candle_store import CandleStore, CandleRows
+from src.bt.engine.candle_store import CandleRows, CandleStore
 
 
 def _ts(s: str) -> pd.Timestamp:

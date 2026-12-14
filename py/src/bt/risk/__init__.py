@@ -5,22 +5,21 @@ All functions are immutable - they return new state rather than mutating input.
 """
 
 # State types
-from src.bt.state import (
-    StopLossEvent,
-    TakeProfitEvent,
-    RiskConfig,
-    create_risk_config,
-)
+# Injectable engine seam
+from src.bt.risk.handlers import RiskHandler, default_risk_handler
 
 # Pure functions
 from src.bt.risk.pure import (
-    check_risk,
     check_position_risk,
+    check_risk,
     update_trailing_stop,
 )
-
-# Injectable engine seam
-from src.bt.risk.handlers import RiskHandler, default_risk_handler
+from src.bt.state import (
+    RiskConfig,
+    StopLossEvent,
+    TakeProfitEvent,
+    create_risk_config,
+)
 
 # For backward compatibility - these are deprecated
 # Use the functional versions above instead

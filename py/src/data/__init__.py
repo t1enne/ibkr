@@ -15,24 +15,22 @@ existing callers, delegating to ``download``.
 """
 
 from src.data.cli import data_group
-
+from src.data.db import get_connection, query_candles
 from src.data.dl import download
 from src.data.preview import preview
+from src.data.resample import resample_multiindex, resample_ohlcv
 from src.data.symbols import load_universe_config, resolve_symbols
-
 from src.data.types import (
-    SymbolSchema,
-    ISymbol,
-    CandleSchema,
     CandleDict,
+    CandleSchema,
     FetchPlan,
-    SyncResult,
+    ISymbol,
     PreviewResult,
-    UniverseConf,
     ProgressFn,
+    SymbolSchema,
+    SyncResult,
+    UniverseConf,
 )
-from src.data.db import query_candles, get_connection
-from src.data.resample import resample_ohlcv, resample_multiindex
 
 # Backward-compatible alias — the download path now lives in the `dl` module.
 sync_data = download

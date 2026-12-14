@@ -33,9 +33,9 @@ from typing import cast
 import numpy as np
 import pandas as pd
 
+from src.bt.state import BacktestState
 from src.indicators.kalman.online import PairsKalmanOnline
 from src.indicators.kalman.types import PairsKalmanConfig
-from src.bt.state import BacktestState
 
 
 @dataclass(frozen=True)

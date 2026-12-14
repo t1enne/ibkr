@@ -29,14 +29,14 @@ from click.testing import CliRunner
 
 from src.bot.cli import StartOutcome, bot_group, load_scope, start_one
 from src.bot.registry import BotRegistry
-from src.bot.targets import BotTarget
-from src.db.path import resolve_live_db_path
 from src.bot.spawn import (
     READY_TIMEOUT_S,
     ready_fd_of,
     run_config_of,
     wait_ready,
 )
+from src.bot.targets import BotTarget
+from src.db.path import resolve_live_db_path
 
 BASE_CONFIG = {
     "name": "bot_test",

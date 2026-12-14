@@ -16,8 +16,8 @@ from typing import cast
 import pandas as pd
 import pytest
 
+from src.bt.engine.candle_store import CandleRows, CandleStore
 from src.bt.state import BacktestState, Candle
-from src.bt.engine.candle_store import CandleStore, CandleRows
 from src.bt.strategies.dsl import StrategyContext
 from src.bt.strategies.macro_context import Macro, is_daily_or_larger
 from src.bt.strategies.ta_context import TaContext

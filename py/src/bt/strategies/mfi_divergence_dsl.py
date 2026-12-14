@@ -48,7 +48,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from src.bt.strategies.dsl import strategy, StrategyContext
+from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.ta_context import OhlcvView
 from src.bt.strategies.types import StrategyParams
 from src.bt.strategies.utils import gross_gate

@@ -17,8 +17,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from src.indicators.kalman.strategy import OnlineLevel
 from src.indicators.kalman.pure import run_filter
+from src.indicators.kalman.strategy import OnlineLevel
 from src.indicators.kalman.types import KalmanConfig
 
 # The shipped strategy settings (kalman_mr_regime_dsl's strategy_params).

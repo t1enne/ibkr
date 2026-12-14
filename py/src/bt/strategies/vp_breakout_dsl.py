@@ -29,13 +29,13 @@ from typing import Literal, Mapping
 
 import numpy as np
 
-from src.bt.state.types import ActionType, Position
-from src.indicators.volume_profile.strategy import OnlineVP
 from src.bt.size.pure import risk_sized_qty
-from src.bt.strategies.dsl import strategy, StrategyContext
+from src.bt.state.types import ActionType, Position
+from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.series import SeriesView
 from src.bt.strategies.types import StrategyParams
 from src.bt.strategies.utils import gross_exposure, gross_gate
+from src.indicators.volume_profile.strategy import OnlineVP
 
 STRATEGY_TYPE = "vp_breakout_dsl"
 

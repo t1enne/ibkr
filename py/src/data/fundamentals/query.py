@@ -23,6 +23,7 @@ import pandas as pd
 from peewee import SqliteDatabase
 
 from src.data.fundamentals.schema import (
+    _SNAPSHOT_BY_STATEMENT,
     BalanceSheet,
     CashFlow,
     Form,
@@ -32,7 +33,6 @@ from src.data.fundamentals.schema import (
     Statement,
     StatementSnapshot,
     _default_conn,
-    _SNAPSHOT_BY_STATEMENT,
     _using,
     field_names,
     statement_of,

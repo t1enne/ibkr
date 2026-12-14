@@ -9,10 +9,9 @@ from __future__ import annotations
 from typing import cast
 
 import pandas as pd
-
-from src.bt.state import ActionType, PortfolioState, Position
 import pytest
 
+from src.bt.state import ActionType, PortfolioState, Position
 from src.live.divergence import (
     Divergence,
     book_from_executions,

@@ -17,9 +17,9 @@ from src.data.fundamentals.query import (
 )
 from src.data.fundamentals.schema import (
     Form,
-    Statement,
     FundamentalRow,
     Income,
+    Statement,
 )
 from src.utils import parse_timestamp
 

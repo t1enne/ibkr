@@ -3,7 +3,7 @@
 import pandas as pd
 
 from src.bt.metrics import calculate_portfolio_result
-from src.bt.output import render_result_json, _metric_pairs
+from src.bt.output import _metric_pairs, render_result_json
 from src.bt.state import PortfolioResult
 
 

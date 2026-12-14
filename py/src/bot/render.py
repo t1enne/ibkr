@@ -19,7 +19,6 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.bt.table import Col, Table, render
 from src.bot.logschema import (
     DEFAULT_LOG_KEEP,
     DEFAULT_LOG_LEVEL,
@@ -32,6 +31,7 @@ from src.bot.plan import BotPlan
 from src.bot.stop import StopOutcome
 from src.bot.targets import name_of
 from src.bot.types import BotRecord
+from src.bt.table import Col, Table, render
 from src.shared.style import PLAIN, Styler
 
 #: Table column separator, in one place for the tables and the field blocks.

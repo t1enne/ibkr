@@ -18,8 +18,8 @@ else is pure.
 """
 
 from __future__ import annotations
-import asyncio
 
+import asyncio
 import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
@@ -28,10 +28,8 @@ from typing import cast
 import pandas as pd
 
 from src.bt.cmds._shared import _json_default
-from src.shared.style import PLAIN, Role, Styler
 from src.bt.table import Col, Table, render
 from src.data.ibkr.client import IbkrClient
-from src.live.identity import ref_is_ours
 from src.live.adapters.ibkr.mapping import (
     IbkrPosition,
     num,
@@ -46,11 +44,12 @@ from src.live.adapters.ibkr.stable_positions import (
     WaitFn,
     read_stable_positions,
 )
-from src.live.identity import WorkingOrder
 from src.live.adapters.sim.store import SimBookStore
 from src.live.divergence import book_from_executions
+from src.live.identity import WorkingOrder, ref_is_ours
 from src.live.ledger import ExecutionRecord, SqliteLedger, StrategyAudit
 from src.live.result import Err, Result
+from src.shared.style import PLAIN, Role, Styler
 
 #: The side label a signed quantity reduces to; the broker side and the store
 #: side both use it so a long/short lot compares directly.

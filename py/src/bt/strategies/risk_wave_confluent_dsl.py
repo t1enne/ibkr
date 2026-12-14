@@ -28,7 +28,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from src.bt.strategies._risk_wave_common import closes_for_legs, composite_smooth
-from src.bt.strategies.dsl import strategy, StrategyContext
+from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.types import StrategyParams
 from src.indicators.adaptive_entropy import AdaptiveEntropyConfig, OnlineAdaptiveEntropy
 from src.indicators.adaptive_entropy.validate import NonFiniteBarError

@@ -24,7 +24,8 @@ from typing import Optional, TextIO
 
 import click
 
-from src.bt.table import Col, Table, render as render_table
+from src.bt.table import Col, Table
+from src.bt.table import render as render_table
 from src.data._shared import resolve_symbol_list
 from src.data.fundamentals.dl import download as download_fundamentals
 from src.data.ibkr.candles import candles_batch, gap_range

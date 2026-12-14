@@ -18,6 +18,7 @@ baseline no longer creates the table, so there is nothing to lose.
 from __future__ import annotations
 
 import os
+
 import peewee
 
 from src.db.migrations.types import MigrationRefused

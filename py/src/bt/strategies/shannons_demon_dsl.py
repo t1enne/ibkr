@@ -27,7 +27,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from src.bt.strategies.dsl import strategy, StrategyContext
+from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.types import StrategyParams
 
 STRATEGY_TYPE = "shannons_demon_dsl"

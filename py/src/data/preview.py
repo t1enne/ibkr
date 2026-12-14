@@ -21,8 +21,7 @@ from src.data.ibkr.candles import (
     get_existing_range,
 )
 from src.data.symbols import resolve_symbols
-from src.data.types import ISymbol, FetchPlan, PreviewResult
-
+from src.data.types import FetchPlan, ISymbol, PreviewResult
 
 # ── Preview orchestration ──────────────────────────────────────
 

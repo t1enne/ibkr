@@ -16,7 +16,7 @@ from typing import cast
 import numpy as np
 import pandas as pd
 
-from src.bt.engine.candle_store import CandleStore, CandleRows
+from src.bt.engine.candle_store import CandleRows, CandleStore
 from src.bt.engine.utils import build_htf_feeds
 from src.bt.strategies.ta_context import TaContext
 

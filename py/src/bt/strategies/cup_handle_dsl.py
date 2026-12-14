@@ -33,12 +33,11 @@ from typing import Optional
 
 import numpy as np
 import pandas as pd
-import src.indicators.ta as ta
 
-from src.bt.strategies.dsl import strategy, StrategyContext
+import src.indicators.ta as ta
+from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.fundamentals_context import SeriesPIT
 from src.bt.strategies.types import StrategyParams
-
 
 STRATEGY_TYPE = "cup_handle_dsl"
 

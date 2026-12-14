@@ -38,9 +38,9 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 
-from src.indicators.kalman.strategy import OnlinePairs
-from src.bt.strategies.dsl import strategy, StrategyContext
+from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.types import StrategyParams
+from src.indicators.kalman.strategy import OnlinePairs
 
 STRATEGY_TYPE = "kalman_pairs_dsl"
 

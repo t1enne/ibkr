@@ -5,16 +5,16 @@ This module provides HMM-based regime detection for financial time series,
 designed to identify low, medium, and high volatility regimes.
 """
 
-from src.indicators.hmm.types import RegimeStats
-
 import pickle
+import warnings
 from pathlib import Path
 from typing import Optional
-import warnings
 
 import numpy as np
 import pandas as pd
 from hmmlearn import hmm
+
+from src.indicators.hmm.types import RegimeStats
 
 
 class MarketRegimeHMM:
@@ -146,8 +146,8 @@ class MarketRegimeHMM:
         )
 
         # Fit model (suppress hmmlearn Cython stderr convergence noise)
-        import sys
         import io
+        import sys
 
         old_stderr = sys.stderr
         sys.stderr = io.StringIO()

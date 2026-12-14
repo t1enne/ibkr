@@ -1,14 +1,13 @@
-from typing import List, Optional, Any, Tuple
 from collections.abc import Mapping
+from typing import Any, List, Optional, Tuple
 
+from src.bt.size.pure import SizingParams, compute_qty
 from src.bt.state import (
-    TradeSignal,
     ActionType,
     Candle,
     Position,
+    TradeSignal,
 )
-
-from src.bt.size.pure import SizingParams, compute_qty
 
 
 def close(

@@ -5,28 +5,27 @@ All functions are immutable - they return new state rather than mutating input.
 """
 
 # State types
-from src.bt.state import (
-    PortfolioState,
-    Position,
-    Trade,
-    EquityPoint,
-    ActionType,
-    TradeStatus,
-    TradeExitReason,
-    create_initial_portfolio,
-)
-
 # Pure functions
 from src.bt.portfolio.pure import (
     apply_fill,
-    next_position_id,
-    update_prices,
-    mark_to_market_list,
     calculate_equity,
     calculate_positions_value,
-    iter_positions,
     count_positions,
     get_symbol_positions,
+    iter_positions,
+    mark_to_market_list,
+    next_position_id,
+    update_prices,
+)
+from src.bt.state import (
+    ActionType,
+    EquityPoint,
+    PortfolioState,
+    Position,
+    Trade,
+    TradeExitReason,
+    TradeStatus,
+    create_initial_portfolio,
 )
 
 # For backward compatibility - these are deprecated

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -35,7 +35,6 @@ from src.live.adapters.ibkr.orders import (
     status_to_fill,
     validate_order,
 )
-from src.live.pure import intent_to_signal, ref_candle
 from src.live.identity import (
     WorkingOrder,
     intent_key,
@@ -43,6 +42,7 @@ from src.live.identity import (
     ref_is_ours,
     ref_prefix,
 )
+from src.live.pure import intent_to_signal, ref_candle
 from src.live.types import OrderIntent
 
 CYCLE_TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03T14:30:00Z"))

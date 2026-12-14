@@ -1,15 +1,15 @@
 """Pure risk management functions."""
 
-from typing import Tuple, Optional, Union
+from typing import Optional, Tuple, Union
 
 from src.bt.state.types import (
+    ActionType,
+    Candle,
     PortfolioState,
     Position,
-    Candle,
+    RiskConfig,
     StopLossEvent,
     TakeProfitEvent,
-    RiskConfig,
-    ActionType,
 )
 
 

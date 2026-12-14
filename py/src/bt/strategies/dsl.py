@@ -43,9 +43,9 @@ from __future__ import annotations
 import math
 import sys
 from types import FunctionType, MappingProxyType
-from typing import Any, Callable, Literal, TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, Callable, Literal, cast
 
-from src.bt.state import ActionType, TradeSignal, BacktestState, Candle, Position
+from src.bt.state import ActionType, BacktestState, Candle, Position, TradeSignal
 from src.bt.strategies.fundamentals_context import Fundamentals
 from src.bt.strategies.macro_context import Macro
 from src.bt.strategies.series import SeriesView

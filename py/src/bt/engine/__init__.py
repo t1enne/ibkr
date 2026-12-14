@@ -3,8 +3,8 @@ from src.bt.engine.backtest import (  # noqa: F401
     Backtest,
     build_benchmark_curves,
     candle_generator,
-    run_backtest,
     run,
+    run_backtest,
 )
 from src.bt.exchange import (  # noqa: F401
     SimExchange,

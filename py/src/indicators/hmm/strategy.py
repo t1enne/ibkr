@@ -26,8 +26,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from src.indicators.hmm.online import MarketRegimeHMMOnline
 from src.bt.state import BacktestState
+from src.indicators.hmm.online import MarketRegimeHMMOnline
 
 
 @dataclass(frozen=True)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 
+from src.bt.engine.utils import merge_bt_state
 from src.bt.regime.gates import (
     TrendGate,
     above_sma,
@@ -12,7 +13,6 @@ from src.bt.regime.gates import (
     weekly_above_sma,
 )
 from src.bt.state import create_initial_backtest_state
-from src.bt.engine.utils import merge_bt_state
 
 
 def _mk_df(closes: pd.Series) -> pd.DataFrame:

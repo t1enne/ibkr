@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import pandas as pd
-from src.utils import parse_timestamp
 
+import src.bt.optimize as _impl
 from src.bt.optimize import (
     run_optimize,
 )
-import src.bt.optimize as _impl
 from src.bt.split import TestFold
 from src.bt.state import PortfolioResult
 from src.bt.types import StrategyConfig
+from src.utils import parse_timestamp
 
 
 def _cfg() -> StrategyConfig:

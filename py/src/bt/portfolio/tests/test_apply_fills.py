@@ -25,7 +25,6 @@ from src.bt.state import (
     create_initial_portfolio,
 )
 
-
 #: Flat commission model the scale-reserve tests exercise.
 _MODEL = FixedCommission(0.5)
 

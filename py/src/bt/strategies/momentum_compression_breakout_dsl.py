@@ -34,18 +34,17 @@ one APP trade is 30.6% of the forgone P&L, ten are 77.5%.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 import numpy as np
 
 from src.bt.size.pure import equity_of, risk_sized_qty
-from src.bt.strategies.dsl import strategy, StrategyContext
+from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.series import SeriesView
 from src.bt.strategies.types import StrategyParams
 from src.indicators.adaptive_entropy.online import OnlineAdaptiveEntropy
 from src.indicators.adaptive_entropy.types import AdaptiveEntropyConfig
-
 
 STRATEGY_TYPE = "momentum_compression_breakout_dsl"
 

@@ -1,7 +1,7 @@
 """Tests for execution handler — critical path: long entry pays spread."""
 
-from src.bt.execution import execute_signal, create_execution_params
-from src.bt.state import TradeSignal, Candle, ActionType
+from src.bt.execution import create_execution_params, execute_signal
+from src.bt.state import ActionType, Candle, TradeSignal
 from src.utils import get_ts
 
 

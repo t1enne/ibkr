@@ -1,19 +1,20 @@
 """Tests for risk checks — stop loss, take profit, trailing stop."""
 
 import pytest
+
 from src.bt.risk import (
-    check_risk,
     check_position_risk,
-    update_trailing_stop,
+    check_risk,
     create_risk_config,
+    update_trailing_stop,
 )
 from src.bt.state import (
-    Position,
-    Candle,
     ActionType,
+    Candle,
+    Position,
+    RiskConfig,
     StopLossEvent,
     TakeProfitEvent,
-    RiskConfig,
 )
 from src.utils import get_ts
 
@@ -342,7 +343,7 @@ def test_trailing_sl_disabled_when_not_configured():
 
 
 def test_no_risk_on_different_symbol(risk_config):
-    from src.bt.state import PortfolioState, EquityPoint
+    from src.bt.state import EquityPoint, PortfolioState
 
     position = Position(
         symbol="GOOGL",
@@ -385,7 +386,7 @@ def test_no_risk_on_different_symbol(risk_config):
 
 def test_check_risk_persists_strategy_sl_tp_levels():
     """Strategy-set SL/TP levels on the Position persist through check_risk."""
-    from src.bt.state import PortfolioState, EquityPoint
+    from src.bt.state import EquityPoint, PortfolioState
 
     config = RiskConfig(stop_loss_pct=0.0, take_profit_pct=0.0, trailing_stop=False)
     position = Position(
@@ -431,7 +432,7 @@ def test_check_risk_persists_strategy_sl_tp_levels():
 
 def test_check_risk_trails_auto_sl():
     """Trailing stop is persisted across calls via the returned portfolio."""
-    from src.bt.state import PortfolioState, EquityPoint
+    from src.bt.state import EquityPoint, PortfolioState
 
     config = RiskConfig(stop_loss_pct=0.1, take_profit_pct=0.5, trailing_stop=True)
     position = Position(

@@ -15,10 +15,10 @@ import pytest
 
 from src.bt.state import BacktestState, Candle, create_initial_portfolio
 from src.bt.strategies._fund_amp import (
-    _Window,
     _ends_a_lag_before,
     _same_period,
     _ttm_ratio,
+    _Window,
     fund_mult,
     fund_score,
     pct_rank,

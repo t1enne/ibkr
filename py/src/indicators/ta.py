@@ -20,8 +20,9 @@ Usage from strategy:
 """
 
 from typing import Tuple
-import pandas as pd
+
 import numpy as np
+import pandas as pd
 
 
 def ema(data: pd.Series, span: int) -> pd.Series:

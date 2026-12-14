@@ -33,15 +33,6 @@ the stateless ``sma_trend``/``weekly_above_sma`` gates computed from
 ``state.candles``.
 """
 
-from src.bt.regime.types import (
-    RegimeDetector,
-    TREND_INT_TO_LABEL,
-    TREND_LABEL_TO_INT,
-    VOL_INT_TO_LABEL,
-    VOL_LABEL_TO_INT,
-    TrendRegime,
-    VolRegime,
-)
 from src.bt.regime.detectors import (
     create_hmm_vol_detector,
     create_sma_detector,
@@ -51,10 +42,19 @@ from src.bt.regime.detectors import (
 )
 from src.bt.regime.gates import (
     TrendGate,
-    sma_trend,
     above_sma,
     series_above_sma,
+    sma_trend,
     weekly_above_sma,
+)
+from src.bt.regime.types import (
+    TREND_INT_TO_LABEL,
+    TREND_LABEL_TO_INT,
+    VOL_INT_TO_LABEL,
+    VOL_LABEL_TO_INT,
+    RegimeDetector,
+    TrendRegime,
+    VolRegime,
 )
 
 __all__ = [

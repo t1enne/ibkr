@@ -27,7 +27,7 @@ from typing import cast
 import numpy as np
 
 from src.bt.size.pure import risk_sized_qty
-from src.bt.strategies.dsl import strategy, StrategyContext
+from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.series import SeriesView
 from src.bt.strategies.types import StrategyParams
 

@@ -5,8 +5,9 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from src.indicators.kalman.pure import run_pairs_kalman, _warm_start_ols
 from src.indicators.kalman.online import PairsKalmanOnline
+from src.indicators.kalman.pure import _warm_start_ols, run_pairs_kalman
+
 # ── _warm_start_ols ─────────────────────────────────────────────
 
 

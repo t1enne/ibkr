@@ -10,8 +10,8 @@ All state is immutable (frozen dataclasses) to enable:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Tuple, Dict, Optional, Any, Protocol
 from enum import Enum
+from typing import Any, Dict, Optional, Protocol, Tuple
 
 import pandas as pd
 

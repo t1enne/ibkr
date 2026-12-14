@@ -62,7 +62,6 @@ from typing import cast
 import numpy as np
 
 from src.bt.size.pure import risk_sized_qty
-from src.indicators.macro._shared import load_daily
 from src.bt.state import ActionType
 from src.bt.strategies._fund_amp import FundKind, FundMetric, fund_score, pct_rank
 from src.bt.strategies.dsl import StrategyContext, strategy
@@ -75,6 +74,7 @@ from src.bt.strategies.types import (
     ms,
     sparse,
 )
+from src.indicators.macro._shared import load_daily
 
 STRATEGY_TYPE = "vwatr_div_dsl"
 _STATE_KEY = "vwatr_div_state"

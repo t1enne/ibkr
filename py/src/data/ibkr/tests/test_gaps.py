@@ -12,7 +12,7 @@ from datetime import date, datetime, timezone
 
 import pytest
 
-from src.data.ibkr.candles import calculate_gaps, _merge_and_sort_gaps
+from src.data.ibkr.candles import _merge_and_sort_gaps, calculate_gaps
 
 _candles = importlib.import_module("src.data.ibkr.candles")
 

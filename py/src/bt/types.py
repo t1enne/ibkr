@@ -1,23 +1,24 @@
 from dataclasses import dataclass, field
 from typing import Dict, List, Literal, Optional, Protocol, Tuple, Union
+
 import pandas as pd
 
 from src.bt.state import (  # noqa: F401
+    ActionType,
+    BacktestResults,
+    BacktestState,
     Candle,
-    TradeSignal,
+    CommissionModel,
+    ExecutionParams,
     FillEvent,
+    PortfolioResult,
+    PortfolioState,
+    RiskConfig,
     StopLossEvent,
     TakeProfitEvent,
-    ExecutionParams,
-    BacktestState,
-    PortfolioState,
-    PortfolioResult,
-    BacktestResults,
-    ActionType,
-    TradeStatus,
     TradeExitReason,
-    RiskConfig,
-    CommissionModel,
+    TradeSignal,
+    TradeStatus,
     build_commission_model,
 )
 

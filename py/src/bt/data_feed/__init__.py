@@ -14,18 +14,19 @@ Usage:
         process(candle)
 """
 
-import numpy as np
-import pandas as pd
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pandas import Timestamp
 from typing import List, cast
 
+import numpy as np
+import pandas as pd
+from pandas import Timestamp
+
 from src.bt.state import Candle
-from src.utils import get_local_candles
 from src.data import sync_data
 from src.data.symbols import market_for_ticker
 from src.data.xcal import is_non_trading_day
+from src.utils import get_local_candles
 
 # Maximum tolerated discontinuity between consecutive bars of a symbol.
 # Any gap strictly greater than this is treated as missing/corrupt data and

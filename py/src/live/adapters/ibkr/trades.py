@@ -38,8 +38,8 @@ import math
 from dataclasses import replace
 
 from src.exec.types import OrderSide
-from src.live.types import BookRow, Execution, StrategyBook, is_ours
 from src.live.types import FLAT_QTY_EPS as _EPS
+from src.live.types import BookRow, Execution, StrategyBook, is_ours
 
 
 def _signed(execution: Execution) -> float:

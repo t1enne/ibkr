@@ -24,13 +24,12 @@ import pandas as pd
 from filterpy.kalman import KalmanFilter as _KF
 
 from src.indicators.kalman.types import (
-    KalmanConfig,
     FilterResult,
+    KalmanConfig,
     KalmanStats,
     PairsKalmanConfig,
     PairsKalmanResult,
 )
-
 
 # ---------------------------------------------------------------------------
 # core filter

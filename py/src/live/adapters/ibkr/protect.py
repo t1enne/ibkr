@@ -32,13 +32,12 @@ from typing import Protocol, cast
 
 import pandas as pd
 
-from src.data.ibkr.client import IbkrClient, IbkrError
 from src.bt.state import ActionType
+from src.data.ibkr.client import IbkrClient, IbkrError
 from src.exec.refs import scope_tag
 from src.exec.types import OrderSide, OrderType
 from src.live.adapters.ibkr.orders import build_ticket, classify_reply
 from src.live.identity import OrderOutcome, WorkingOrder
-from src.live.pure import OrderResult
 from src.live.protect import (
     ProtectionTarget,
     bracket_children,
@@ -49,6 +48,7 @@ from src.live.protect import (
     unprotected_results,
     unprotected_targets,
 )
+from src.live.pure import OrderResult
 from src.live.result import Err, Ok, Result
 from src.live.types import FeedError, OrderIntent, feed_error
 

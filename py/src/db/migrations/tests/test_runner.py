@@ -93,7 +93,8 @@ def test_a_fresh_live_baseline_creates_every_target_table(
     ``create_tables(LIVE_MODELS)``. Asserted on the TABLE SET the baseline creates,
     because a missing table would make the ledger read the book as flat.
     """
-    from src.db.migrations.versions.live_0001_baseline import NAME, up as live_up
+    from src.db.migrations.versions.live_0001_baseline import NAME
+    from src.db.migrations.versions.live_0001_baseline import up as live_up
 
     baseline = (Migration(name=NAME, up=live_up),)
     assert run_pending(db, baseline) == (NAME,)

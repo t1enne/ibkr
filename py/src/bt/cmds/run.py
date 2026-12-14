@@ -95,13 +95,16 @@ def run(
       plot  — one JSON document of metrics, per-symbol candle bars, and
               trades, sized for candlestick dashboards.
     """
-    from src.bt import load_strategy, run_backtest_results
-    from src.bt import get_backtest_results_analysis
+    from src.bt import (
+        get_backtest_results_analysis,
+        load_strategy,
+        run_backtest_results,
+    )
     from src.bt.dashboard import launch_dashboard
     from src.bt.output import (
+        render_plot_json,
         render_result_json,
         render_result_jsonl,
-        render_plot_json,
     )
 
     config = load_strategy(strategy_file)

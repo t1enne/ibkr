@@ -55,8 +55,8 @@ from src.bt.portfolio.pure import (
 from src.bt.state import ActionType, ExecutionParams, FillEvent
 from src.exec.types import Fill, OrderSide, OrderState, OrderType
 from src.live.adapters.ibkr.mapping import canonical_order_id, num, opt_str
-from src.live.pure import intent_to_signal, ref_candle
 from src.live.identity import WorkingOrder
+from src.live.pure import intent_to_signal, ref_candle
 from src.live.types import OrderIntent
 
 #: Deterministic timestamp for the synthetic cohort-sizing probes. Only the

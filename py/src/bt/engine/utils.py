@@ -1,8 +1,10 @@
-from src.bt.state import Candle, BacktestState
 from typing import Generator, Mapping, Sequence, cast
-from src.data.resample import resample_multiindex
-import pandas as pd
+
 import numpy as np
+import pandas as pd
+
+from src.bt.state import BacktestState, Candle
+from src.data.resample import resample_multiindex
 
 
 def _df_to_multiindex(df: pd.DataFrame) -> pd.DataFrame:

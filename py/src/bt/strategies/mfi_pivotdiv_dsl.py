@@ -55,7 +55,7 @@ from src.bt.strategies.divergence_geometry import (
     Side,
     evaluate_from_pivots,
 )
-from src.bt.strategies.dsl import strategy, StrategyContext
+from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.types import StrategyParams
 
 STRATEGY_TYPE = "mfi_pivotdiv_dsl"

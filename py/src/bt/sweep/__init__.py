@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 import pandas as pd
 
-from src.bt.types import StrategyConfig, PortfolioResult
+from src.bt.types import PortfolioResult, StrategyConfig
 
 
 @dataclass(frozen=True)
@@ -128,10 +128,9 @@ def _sweep_worker(task: tuple[tuple[str, ...], str, dict[str, Any]]) -> SweepRes
     initializer) so the shared feed is pickled once per worker, not per combo.
     """
     from src.bt.engine.backtest import Backtest, run
+    from src.bt.parallel import WORKER_STATE
     from src.bt.strategies import init_strat
     from src.bt.window import window_df
-
-    from src.bt.parallel import WORKER_STATE
 
     symbols, bar, patch = task
     cfg = WORKER_STATE["cfg"]

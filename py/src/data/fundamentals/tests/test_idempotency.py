@@ -18,15 +18,14 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
-
 from peewee import SqliteDatabase
 
 from src.data.fundamentals.schema import (
+    NATURAL_KEY_COLUMNS,
+    NATURAL_KEY_INDEX,
     Form,
     FundamentalRow,
     FundamentalSchema,
-    NATURAL_KEY_INDEX,
-    NATURAL_KEY_COLUMNS,
     _using,
     bootstrap,
     insert_fundamentals,

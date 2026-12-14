@@ -20,7 +20,7 @@ from dataclasses import replace
 
 import pandas as pd
 
-from src.bt.types import StrategyConfig, PortfolioResult
+from src.bt.types import PortfolioResult, StrategyConfig
 
 
 def window_df(

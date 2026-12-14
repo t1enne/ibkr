@@ -19,10 +19,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from typing import Literal, Mapping, Any
+from typing import Any, Literal, Mapping
 
-from src.bt.state.types import PortfolioView, TradeSignal, Candle
 from src.bt.portfolio.pure import calculate_positions_value
+from src.bt.state.types import Candle, PortfolioView, TradeSignal
 
 #: Allowed capital bases for size-based sizing.
 SizingMode = Literal["equity", "cash", "fixed"]

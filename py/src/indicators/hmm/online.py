@@ -17,12 +17,11 @@ Usage (strategy-owned; via :class:`src.indicators.hmm.strategy.OnlineRegime`):
 
 from __future__ import annotations
 
+import warnings
 from collections import deque
 
 import numpy as np
 import pandas as pd
-import warnings
-
 from hmmlearn import hmm
 
 from src.indicators.hmm.hmm import rank_states_by_vol
@@ -218,8 +217,8 @@ class MarketRegimeHMMOnline:
 
     def _refit(self) -> None:
         """Fit HMM on current rolling window and build vol-ranked remap."""
-        import sys
         import io
+        import sys
 
         features = self._compute_features()
         if len(features) < 50:

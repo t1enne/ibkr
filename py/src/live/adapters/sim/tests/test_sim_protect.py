@@ -26,7 +26,6 @@ from src.bt.state import ActionType, PortfolioState
 from src.data.db import get_connection
 from src.exec.refs import scope_tag
 from src.exec.types import OrderType
-from src.live.pipeline import run_cycle
 from src.live.adapters.sim.adapter import (
     SimAdapter,
     build_account_book,
@@ -39,8 +38,9 @@ from src.live.adapters.sim.protect import (
 )
 from src.live.adapters.sim.store import SimBook, SimBookStore, synthetic_conid
 from src.live.identity import OrderOutcome
-from src.live.protect import kind_of
 from src.live.ledger import SqliteLedger
+from src.live.pipeline import run_cycle
+from src.live.protect import kind_of
 from src.live.pure import OrderResult
 from src.live.result import Err, Ok
 from src.live.tests.ledgers import live_ledger

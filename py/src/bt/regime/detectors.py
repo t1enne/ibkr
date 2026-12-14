@@ -20,14 +20,13 @@ import numpy as np
 import pandas as pd
 
 from src.bt.regime.types import (
-    RegimeDetector,
     TREND_INT_TO_LABEL,
     TREND_LABEL_TO_INT,
     VOL_INT_TO_LABEL,
+    RegimeDetector,
     TrendRegime,
     VolRegime,
 )
-
 
 # ============================================================================
 # Trend detectors — classify market direction

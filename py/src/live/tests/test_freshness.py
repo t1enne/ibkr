@@ -17,7 +17,6 @@ import pytest
 
 from src.data.db import get_connection
 from src.live.freshness import StaleDataError, assert_data_fresh
-
 from src.live.tests.test_engine import make_candle_db
 
 NOW = cast("pd.Timestamp", pd.Timestamp("2024-06-03T15:00:00Z"))

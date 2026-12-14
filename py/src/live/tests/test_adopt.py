@@ -37,17 +37,18 @@ from click.testing import CliRunner, Result
 from src.bot.liveness import bot_lock_path
 from src.bot.registry import BotRegistry, write_pid_row
 from src.live import cli as live_cli
-from src.live.adopt import AdoptRow, ConidOwner, Side, plan_adoption
 from src.live.adapters.ibkr.mapping import IbkrPosition
 from src.live.adapters.ibkr.stable_positions import (
     ExpectedLot,
     StableSnapshot,
     UnstableSnapshot,
 )
+from src.live.adopt import AdoptRow, ConidOwner, Side, plan_adoption
 from src.live.cli import _config_scope
-from src.live.ledger import AdoptConflictError, SqliteLedger
 from src.live.lease import CycleInProgressError
-from src.live.result import Ok, Result as Outcome
+from src.live.ledger import AdoptConflictError, SqliteLedger
+from src.live.result import Ok
+from src.live.result import Result as Outcome
 from src.live.tests.ledgers import live_ledger
 
 #: Reads a trusted snapshot costs at minimum: two must agree before it is trusted.

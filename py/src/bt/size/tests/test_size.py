@@ -1,7 +1,7 @@
 """Tests for the pure position-sizing layer."""
 
 from src.bt.size.pure import SizingParams, compute_qty, risk_sized_qty, sized_signal
-from src.bt.state import TradeSignal, ActionType, Candle
+from src.bt.state import ActionType, Candle, TradeSignal
 from src.utils import get_ts
 
 

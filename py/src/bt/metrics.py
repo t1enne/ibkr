@@ -1,12 +1,13 @@
 from dataclasses import dataclass
-import pandas as pd
-import numpy as np
 from typing import Any, List, Literal, Optional, cast
+
+import numpy as np
+import pandas as pd
 from scipy import stats
 
-from src.bt.types import PortfolioResult, ActionType
 from src.bt.state import Trade
 from src.bt.table import Col, Table, render
+from src.bt.types import ActionType, PortfolioResult
 
 
 @dataclass

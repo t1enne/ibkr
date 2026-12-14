@@ -16,13 +16,13 @@ from __future__ import annotations
 
 import re
 
+from ib_rest_api_client.api.trading_contracts import get_iserver_secdef_search
 from ib_rest_api_client.models import (
     ErrorOnlyResponse,
     SecdefSearchResponseItem,
 )
-from ib_rest_api_client.api.trading_contracts import get_iserver_secdef_search
-from src.data.ibkr.client import default_client
 
+from src.data.ibkr.client import default_client
 
 US_EXCHANGES: frozenset[str] = frozenset(
     {

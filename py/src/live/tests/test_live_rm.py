@@ -27,9 +27,9 @@ from src.bot.liveness import bot_lock_path
 from src.bot.registry import BotRegistry, write_pid_row
 from src.live import cli as live_cli
 from src.live.ledger import SqliteLedger
-from src.live.types import Execution, OrderSide, StrategyBook
 from src.live.pf import scope_holds_positions
 from src.live.tests.ledgers import live_ledger
+from src.live.types import Execution, OrderSide, StrategyBook
 
 _TS: pd.Timestamp = cast(pd.Timestamp, pd.Timestamp("2024-06-03T15:00:00Z"))
 _OPEN_SCOPE = "ibkr_open_aaaa1111"

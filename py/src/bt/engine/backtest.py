@@ -40,17 +40,14 @@ Usage:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-from src.bt.engine.candle_store import CandleStore, CandleRows
-from src.bt.engine.utils import build_htf_feeds, candle_generator, merge_bt_state
-
 from dataclasses import dataclass, field, replace
-from typing import Generator, Tuple, Optional, Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Generator, Mapping, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
+from src.bt.engine.candle_store import CandleRows, CandleStore
+from src.bt.engine.utils import build_htf_feeds, candle_generator, merge_bt_state
 from src.bt.metrics import calculate_portfolio_result
 from src.bt.strategies import resolve_params
 from src.bt.strategies.ta_context import TaContext
@@ -59,35 +56,35 @@ from src.bt.warmup import parse_warmup_bars
 if TYPE_CHECKING:
     from src.bt.types import StrategyConfig
 
-from src.bt.state import (
-    ActionType,
-    BacktestState,
-    Candle,
-    EquityPoint,
-    TradeSignal,
-    FillEvent,
-    ExecutionParams,
-    PortfolioState,
-    RiskConfig,
-    create_initial_backtest_state,
-    create_execution_params,
-    create_risk_config,
-    TradeExitReason,
-)
-from src.bt.size.pure import SizingParams, equity_of, sized_signal
+from src.bt.exchange.ports import FillSurface
 from src.bt.portfolio.pure import (
     FillRejection,
     ScaleRecord,
     apply_stop_updates,
 )
-from src.bt.exchange.ports import FillSurface
+from src.bt.risk.handlers import RiskHandler
+from src.bt.size.pure import SizingParams, equity_of, sized_signal
+from src.bt.state import (
+    ActionType,
+    BacktestState,
+    Candle,
+    EquityPoint,
+    ExecutionParams,
+    FillEvent,
+    PortfolioState,
+    RiskConfig,
+    TradeExitReason,
+    TradeSignal,
+    create_execution_params,
+    create_initial_backtest_state,
+    create_risk_config,
+)
 from src.bt.types import (
-    StrategyConfig,
-    EngineWindow,
     BacktestResults,
+    EngineWindow,
+    StrategyConfig,
     commission_model_from_config,
 )
-from src.bt.risk.handlers import RiskHandler
 from src.utils import parse_timestamp
 
 

@@ -1,26 +1,25 @@
 """BT module — backtesting engine."""
 
-from src.bt.cli import bt_group
+import asyncio
+import json
 
-from src.bt.strategies import init_strat
-from src.bt.engine.backtest import Backtest, candle_generator, run_backtest, run
+import pandas as pd
+
+from src.bt.cli import bt_group
+from src.bt.engine.backtest import Backtest, candle_generator, run, run_backtest
 from src.bt.exchange import (  # noqa: F401
     SimExchange,
     default_exchange,
     execute_risk_event,
     execute_signal,
 )
+from src.bt.metrics import build_symbol_attribution, get_backtest_results_analysis
 from src.bt.risk.handlers import (  # noqa: F401
     RiskHandler,
     default_risk_handler,
 )
-from src.bt.metrics import get_backtest_results_analysis, build_symbol_attribution
-from src.bt.types import StrategyConfig, PortfolioResult
-
-import json
-import asyncio
-
-import pandas as pd
+from src.bt.strategies import init_strat
+from src.bt.types import PortfolioResult, StrategyConfig
 
 
 def load_strategy(path: str) -> StrategyConfig:

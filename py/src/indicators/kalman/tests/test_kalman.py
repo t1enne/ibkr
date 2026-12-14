@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from src.indicators.kalman.pure import run_filter, compute_stats
+from src.indicators.kalman.pure import compute_stats, run_filter
 from src.indicators.kalman.types import KalmanConfig
 
 

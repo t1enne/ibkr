@@ -4,7 +4,8 @@ from dataclasses import dataclass, replace
 from typing import cast
 
 import pandas as pd
-from src.bt.engine.backtest import Backtest, run_backtest, candle_generator, run
+
+from src.bt.engine.backtest import Backtest, candle_generator, run, run_backtest
 from src.bt.exchange import default_exchange
 from src.bt.risk.handlers import default_risk_handler
 from src.bt.state import (
@@ -13,8 +14,8 @@ from src.bt.state import (
     Position,
     create_initial_backtest_state,
 )
-from src.bt.types import StrategyConfig
 from src.bt.strategies.dsl import StrategyContext, strategy
+from src.bt.types import StrategyConfig
 
 
 @dataclass

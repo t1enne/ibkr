@@ -36,8 +36,6 @@ from src.exec.types import OrderSide, OrderType
 from src.live.adapters.ibkr.orders import parse_working_order
 from src.live.adapters.sim.store import SimBook, synthetic_conid
 from src.live.identity import OrderOutcome, WorkingOrder
-from src.live.pure import OrderResult, ref_candle, trade_signal
-from src.live.pure_plan import _cash_delta
 from src.live.protect import (
     ProtectionTarget,
     child_ref,
@@ -47,6 +45,8 @@ from src.live.protect import (
     unprotected_results,
     unprotected_targets,
 )
+from src.live.pure import OrderResult, ref_candle, trade_signal
+from src.live.pure_plan import _cash_delta
 from src.live.types import OrderIntent
 
 #: The flat-net epsilon for the breach check (mirrors the close guard's).

@@ -7,24 +7,25 @@ positions dict: Dict[str, Tuple[Position, ...]] — symbol → tuple of Position
 Multiple positions per symbol are supported (e.g. partial entries, net rebalancing).
 """
 
-from dataclasses import dataclass, replace
-from typing import Callable, Dict, Optional, Tuple as TupleT
-
 import math
+from dataclasses import dataclass, replace
+from typing import Callable, Dict, Optional
+from typing import Tuple as TupleT
+
 import pandas as pd
 
 from src.bt.state.types import (
+    ActionType,
+    CommissionModel,
+    EquityPoint,
+    FillEvent,
+    FixedCommission,
     PortfolioState,
     Position,
     Trade,
-    TradeSignal,
-    FillEvent,
-    EquityPoint,
-    ActionType,
-    TradeStatus,
     TradeExitReason,
-    CommissionModel,
-    FixedCommission,
+    TradeSignal,
+    TradeStatus,
 )
 from src.exec.friction import commission_for_fill
 

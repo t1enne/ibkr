@@ -13,7 +13,7 @@ from __future__ import annotations
 import glob
 import importlib
 import os
-from typing import Protocol, TYPE_CHECKING, cast, Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Protocol, cast
 
 if TYPE_CHECKING:
     from src.bt.strategies.types import PlotSpec, StrategyParams

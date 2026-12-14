@@ -5,8 +5,8 @@ Provides bt-agnostic resampling with lookahead protection.
 
 import re
 from typing import Any, Optional, cast
-import pandas as pd
 
+import pandas as pd
 
 OHLCV_COLS: list[str] = ["open", "high", "low", "close", "volume"]
 

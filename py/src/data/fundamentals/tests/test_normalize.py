@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pandas as pd
 
-
 from src.data.fundamentals.normalize import TAG_MAP, sec_payload_to_rows
 from src.data.fundamentals.schema import FundamentalRow
 from src.utils import parse_timestamp

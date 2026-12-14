@@ -6,12 +6,12 @@ When the bar opens beyond the trigger in the adverse/favorable direction, the
 real fill is the open. These tests lock in that behavior.
 """
 
-from src.bt.execution import execute_risk_event, create_execution_params
+from src.bt.execution import create_execution_params, execute_risk_event
 from src.bt.state import (
+    ActionType,
     Candle,
     StopLossEvent,
     TakeProfitEvent,
-    ActionType,
 )
 from src.utils import get_ts
 

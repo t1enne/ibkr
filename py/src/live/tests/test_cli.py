@@ -18,21 +18,22 @@ from typing import cast
 
 import pandas as pd
 import pytest
-from click.testing import CliRunner, Result as CliResult
+from click.testing import CliRunner
+from click.testing import Result as CliResult
 
 from src.bt.state import ActionType, PortfolioState
 from src.exec.refs import scope_tag
-from src.live.pure import OrderResult
 from src.live.cli import (
     _config_scope,
     live_group,
     load_strat_config,
 )
 from src.live.divergence import Divergence
-from src.live.report import CycleReport
 from src.live.freshness import assert_data_fresh
 from src.live.identity import OrderOutcome
 from src.live.options import LiveOptions, effective_max_age
+from src.live.pure import OrderResult
+from src.live.report import CycleReport
 from src.live.tests.ledgers import live_ledger
 from src.live.tests.test_engine import make_candle_db
 from src.live.types import (

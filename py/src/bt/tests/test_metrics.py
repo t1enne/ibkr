@@ -15,8 +15,7 @@ from src.bt.metrics import (
     trade_count,
     win_rate,
 )
-from src.bt.state import Trade, TradeStatus
-from src.bt.state import PortfolioResult
+from src.bt.state import PortfolioResult, Trade, TradeStatus
 from src.bt.types import ActionType
 from src.utils import parse_timestamp
 

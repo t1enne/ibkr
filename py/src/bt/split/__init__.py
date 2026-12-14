@@ -16,7 +16,7 @@ from typing import Callable, Mapping
 
 import pandas as pd
 
-from src.bt.types import StrategyConfig, PortfolioResult
+from src.bt.types import PortfolioResult, StrategyConfig
 from src.bt.window import run_window, window_has_data
 from src.utils import parse_timestamp
 

@@ -58,12 +58,12 @@ from typing import Literal, cast
 
 import numpy as np
 
-from src.indicators.kalman.strategy import OnlineLevel
 from src.bt.size.pure import risk_sized_qty
 from src.bt.state import ActionType
-from src.bt.strategies.dsl import strategy, StrategyContext
+from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.series import SeriesView
 from src.bt.strategies.types import StrategyParams
+from src.indicators.kalman.strategy import OnlineLevel
 
 STRATEGY_TYPE = "kalman_mr_regime_dsl"
 

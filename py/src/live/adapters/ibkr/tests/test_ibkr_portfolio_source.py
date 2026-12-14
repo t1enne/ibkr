@@ -9,7 +9,6 @@ from typing import cast
 import httpx
 import pandas as pd
 import pytest
-
 import respx
 
 from src.data.ibkr.client import IbkrClient
@@ -24,8 +23,8 @@ from src.live.adapters.ibkr.trades import BookRow, Execution, StrategyBook, reco
 from src.live.divergence import book_from_executions, guard_divergence
 from src.live.ledger import SqliteLedger
 from src.live.result import Ok
-from src.live.types import PortfolioSnapshot
 from src.live.tests.ledgers import live_ledger
+from src.live.types import PortfolioSnapshot
 
 BASE = "https://localhost:5000/v1/api/"
 SCOPE = "momentum"

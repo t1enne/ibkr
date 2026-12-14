@@ -1,14 +1,14 @@
 """Critical execution issues: both legs execute, sizing, SL/TP from config."""
 
-from src.bt.state import (
-    TradeSignal,
-    ActionType,
-    create_initial_portfolio,
-    create_execution_params,
-    Candle,
-)
-from src.bt.portfolio.pure import apply_fill
 from src.bt.execution.pure import execute_signal
+from src.bt.portfolio.pure import apply_fill
+from src.bt.state import (
+    ActionType,
+    Candle,
+    TradeSignal,
+    create_execution_params,
+    create_initial_portfolio,
+)
 from src.utils import get_ts
 
 

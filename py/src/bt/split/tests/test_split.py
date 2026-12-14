@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
+
 import src.bt.split as split_mod
 import src.bt.window as window_mod
-
 from src.bt.split import (
     anchor_split,
 )
@@ -43,7 +43,7 @@ def _fake_result(sharpe: float) -> PortfolioResult:
     import pandas as pd
 
     eq = pd.Series([1000.0, 1100.0])
-    from src.bt.state import Trade, TradeStatus, ActionType
+    from src.bt.state import ActionType, Trade, TradeStatus
 
     win = Trade(
         entry_time=parse_timestamp("2020-01-02"),
