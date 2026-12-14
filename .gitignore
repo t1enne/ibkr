@@ -17,6 +17,9 @@ node_modules
 gateway
 ibkr.db
 ibkr.db-*
+# migration backups (hundreds of MB; never commit, keep until the operator drops them)
+ibkr.pre-*.db
+ibkr.pre-*.db-*
 # The durable live book. Position state, not source — never commit it.
 live.db
 live.db-*
