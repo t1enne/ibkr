@@ -54,7 +54,7 @@ import json
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import matplotlib
 
@@ -142,7 +142,8 @@ def spy_closes(start: pd.Timestamp, end: pd.Timestamp) -> pd.Series:
     )
     series = pd.Series(
         block["close"].to_numpy(dtype=float),
-        index=pd.DatetimeIndex(block.index).normalize(),
+        # pandas stubs omit DatetimeIndex.normalize
+        index=pd.DatetimeIndex(block.index).normalize(),  # ty: ignore[missing-attribute]
     )
     assert series.index.is_monotonic_increasing, "SPY closes not sorted"
     return series
@@ -184,7 +185,7 @@ def market_grid(spy: pd.Series, vix: pd.Series) -> pd.DataFrame:
     """
     grid = pd.DataFrame(index=spy.index)
     grid["spy_close"] = spy.to_numpy(dtype=float)
-    grid["vix"] = align(vix, spy.index)
+    grid["vix"] = align(vix, cast("pd.DatetimeIndex", spy.index))
     assert len(grid) == len(spy), "grid lost dates"
     assert np.isfinite(grid["spy_close"]).all(), "NaN SPY close on the grid"
     return grid
@@ -311,7 +312,7 @@ def bar_states(frame: pd.DataFrame, trades: pd.DataFrame) -> pd.DataFrame:
     states = pd.DataFrame(index=index)
     states["util"] = frame["utilization"].to_numpy()
     states["flat"] = states["util"].to_numpy() <= FLAT_EPS
-    states["n_open"] = open_counts(index, trades)
+    states["n_open"] = open_counts(cast("pd.DatetimeIndex", index), trades)
     counts = trades.groupby("signal").size()
     states["entries"] = counts.reindex(index).fillna(0.0).to_numpy().astype(float)
     states["start"] = flat_start_mask(states["flat"].to_numpy())
@@ -588,7 +589,7 @@ def split_report(
     """Inside vs outside a mask, overall and split at :data:`IS_END`."""
     pnl = trades["pnl"].to_numpy()
     in_sample = np.asarray(pd.DatetimeIndex(trades["signal"]) <= IS_END)
-    out = {
+    out: dict[str, Any] = {
         "rule": label,
         "feature": feature,
         "threshold": threshold,
@@ -1323,7 +1324,7 @@ def panel_records(panel: pd.DataFrame) -> list[dict[str, Any]]:
     """Panel as JSON records with an ISO date and 6-decimal values."""
     out = []
     for ts, row in panel.iterrows():
-        record = {"date": ts.isoformat()[:10]}
+        record = {"date": cast("pd.Timestamp", ts).isoformat()[:10]}
         record.update(
             {
                 name: round(float(row[name]), 6) if np.isfinite(row[name]) else None
@@ -1481,7 +1482,9 @@ def main() -> None:
     # 500 calendar days of pre-window history so a 200d average is populated on
     # the window's FIRST bar instead of throwing those bars away.
     spy = spy_closes(frame.index[0] - pd.Timedelta(days=500), frame.index[-1])
-    panel = build_panel(frame.index, market_grid(spy, vix), vix)
+    panel = build_panel(
+        cast("pd.DatetimeIndex", frame.index), market_grid(spy, vix), vix
+    )
 
     paths = {"md": args.md, "json": args.json, "png": args.png}
     payload = build_payload(

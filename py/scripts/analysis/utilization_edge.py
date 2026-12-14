@@ -41,7 +41,7 @@ import json
 import math
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -149,7 +149,7 @@ def yearly_stats(trades: pd.DataFrame) -> list[dict[str, Any]]:
     rows = []
     for year, group in trades.groupby("year", sort=True):
         stats_out = pnl_stats(group["pnl"].to_numpy(), group["holding_days"].to_numpy())
-        rows.append({"year": int(year), **stats_out})
+        rows.append({"year": cast("int", year), **stats_out})
     return rows
 
 
@@ -185,7 +185,7 @@ def util_buckets(frame: pd.DataFrame) -> list[dict[str, Any]]:
         ("> 0.95", util > 0.95),
     ]
     total = len(util)
-    out = [
+    out: list[dict[str, Any]] = [
         {"bucket": label, "bars": int(mask.sum()), "pct": float(mask.mean() * 100.0)}
         for label, mask in edges
     ]
@@ -249,7 +249,8 @@ def cross_sectional_vol(
         candles = store.get((symbol, "1d"))
         if candles is None:
             continue
-        idx = int(candles.index.searchsorted(ts, side="right")) - 1
+        # pandas stub rejects a Timestamp scalar here
+        idx = int(candles.index.searchsorted(ts, "right")) - 1  # ty: ignore[no-matching-overload]
         if idx < window:
             continue
         closes = candles["close"].to_numpy()[: idx + 1][-(window + 1) :]
@@ -270,7 +271,7 @@ def candidate_symbols(store: CandleStore, ts: pd.Timestamp, min_bars: int) -> in
     count = 0
     for key in store:
         candles = store[key]
-        if int(candles.index.searchsorted(ts, side="right")) >= min_bars:
+        if int(candles.index.searchsorted(ts, "right")) >= min_bars:  # ty: ignore[no-matching-overload]
             count += 1
     return count
 
@@ -296,7 +297,8 @@ def burst_features(
     equity = frame["equity"]
     util = frame["utilization"]
     rows = []
-    for pos, burst in bursts.iterrows():
+    for raw_pos, burst in bursts.iterrows():
+        pos = cast("int", raw_pos)
         start = burst["start"]
         held = held_symbols(trades, start)
         prior_util = (

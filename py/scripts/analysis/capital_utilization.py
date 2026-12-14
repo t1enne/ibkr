@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import matplotlib
 
@@ -98,7 +98,14 @@ def summarize(frame: pd.DataFrame) -> dict[str, float]:
 
 def yearly_means(frame: pd.DataFrame) -> pd.Series:
     """Mean utilization per calendar year, chronological."""
-    by_year = frame["utilization"].groupby(frame.index.year).mean()
+    # pandas stubs omit ``Index.year``
+    by_year = (
+        frame["utilization"]
+        .groupby(
+            frame.index.year  # ty: ignore[missing-attribute]
+        )
+        .mean()
+    )
     assert by_year.index.is_monotonic_increasing, "year groupby not sorted"
     return by_year
 
@@ -132,7 +139,8 @@ def plot(frame: pd.DataFrame, summary: dict[str, float], out: Path) -> None:
     ax_util.legend(loc="upper left", fontsize=8, ncol=4)
     ax_util.grid(alpha=0.25)
     year_block = "\n".join(
-        f"{int(year)}  {value:.3f}" for year, value in yearly_means(frame).items()
+        f"{cast('int', year)}  {value:.3f}"
+        for year, value in yearly_means(frame).items()
     )
     ax_util.text(
         0.995,
@@ -179,7 +187,7 @@ def report(frame: pd.DataFrame, summary: dict[str, float], metric: float) -> Non
     print(f"pct_flat_util_le_1e-6={summary['pct_flat']:.2f}")
     print("year,mean_utilization")
     for year, value in yearly_means(frame).items():
-        print(f"{int(year)},{value:.4f}")
+        print(f"{cast('int', year)},{value:.4f}")
 
 
 def main() -> None:
