@@ -8,6 +8,12 @@ from the command output rather than a second query.
 
 Fetching and persistence are separate concerns here: ``download`` returns the
 counts (pure-ish, HTTP + DB edges only), the caller renders them.
+
+A broker-qualified series key (``BTC@etoro``) is never submitted to SEC: EDGAR's
+CIK is issuer-level and keyed by the bare ticker, so folding to the base could
+paste a same-named issuer's financials onto another broker's tape. Qualified keys
+are skipped with an explicit reason in the summary; IFRS-only filers are reported
+as ``Unsupported (IFRS-only)`` because ``ifrs-full`` is a documented gap.
 """
 
 from __future__ import annotations
@@ -22,10 +28,11 @@ from pathlib import Path
 import click
 import pandas as pd
 
-from src.data.fundamentals.normalize import sec_payload_to_rows
+from src.data.fundamentals.normalize import is_ifrs_only, sec_payload_to_rows
 from src.data.fundamentals.schema import FundamentalRow, bootstrap, insert_fundamentals
 from src.data.fundamentals.sec_client import download_fundamentals
 from src.data.symbols import market_for_ticker
+from src.data.ticker import SEP, parse
 from src.data.venue import is_bare_venue, venue_of
 
 
@@ -56,7 +63,13 @@ def is_sec_listed(symbol: str, market: str | None = None) -> bool:
     The venue comes from the ``symbol`` row when one is stored (the authority on
     where a series lists) and from the key's own suffix otherwise; a bare key with
     no venue is the US path, which every legacy symbol is.
+
+    A broker-qualified key (``BTC@etoro``) is never SEC-listed: SEC's CIK is
+    issuer-level and keyed by the bare ticker, so submitting it would either miss
+    or paste a same-named issuer's financials onto another broker's tape.
     """
+    if SEP in symbol:
+        return False
     if market is not None:
         return is_bare_venue(market)
     return venue_of(symbol) is None
@@ -75,20 +88,29 @@ def _stored_market(symbol: str) -> str | None:
         return None
 
 
-def _sec_listed_symbols(symbols: list[str]) -> tuple[list[str], list[str]]:
-    """Partition *symbols* into (what SEC may know, what it cannot) — one order.
+def _sec_listed_symbols(
+    symbols: list[str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Partition *symbols* into (SEC-asked, non-US, qualified) — one order.
 
     Returned in input order so the progress bar, the recap and the skip summary
-    all list a universe the way the operator wrote it.
+    all list a universe the way the operator wrote it. Every key is canonicalised
+    through the ticker grammar (bare base upper-cased, qualifier verbatim) so a
+    lowercase ``aapl`` reaches SEC as ``AAPL`` while ``BTC@etoro`` is never
+    submitted at all.
     """
     asked: list[str] = []
     foreign: list[str] = []
+    qualified: list[str] = []
     for symbol in symbols:
-        if is_sec_listed(symbol, _stored_market(symbol)):
-            asked.append(symbol)
+        ticker = parse(symbol)
+        if ticker.broker is not None:
+            qualified.append(ticker.text)
+        elif is_sec_listed(ticker.text, _stored_market(ticker.text)):
+            asked.append(ticker.text)
         else:
-            foreign.append(symbol.upper())
-    return asked, foreign
+            foreign.append(ticker.text)
+    return asked, foreign, qualified
 
 
 def _window(
@@ -131,7 +153,11 @@ async def download(
     download the issuers that exist. A NON-US series is never submitted: SEC
     cannot have a CIK for it, so it is skipped by venue (see
     :func:`is_sec_listed`) and named once in the summary instead of appearing as
-    a phantom "Not found".
+    a phantom "Not found". A broker-qualified series (``BTC@etoro``) is skipped
+    for a different reason: SEC CIKs are issuer-level and keyed by the bare
+    ticker, so folding to the base would paste a same-named issuer's financials
+    onto another broker's tape; it is fenced before :func:`download_fundamentals`
+    and named in its own summary bucket.
 
     Only the rows actually written are reported, and symbols that produced no new
     rows are skipped at the DB, so the recap matches what a read would find.
@@ -142,7 +168,7 @@ async def download(
     """
     bootstrap()
 
-    asked, foreign = _sec_listed_symbols(symbols)
+    asked, foreign, qualified = _sec_listed_symbols(symbols)
     payloads = await download_fundamentals(asked, cache=cache, refresh=refresh)
     tallies: dict[str, list[str]] = {status: [] for status in _STATUSES}
 
@@ -150,8 +176,9 @@ async def download(
         """Persist every payload, calling ``advance(i, ticker)`` per symbol."""
         recaps: list[DownloadRecap] = []
         for i, symbol in enumerate(asked, 1):
+            canonical = parse(symbol).text
             recap, status = _persist(
-                symbol.upper(), payloads.get(symbol.upper()), from_date, to_date
+                canonical, payloads.get(canonical), from_date, to_date
             )
             tallies[status].append(recap.symbol)
             recaps.append(recap)
@@ -163,18 +190,25 @@ async def download(
     ) as pb:
         recaps = _rows(lambda _done, _ticker: pb.update(1))
 
-    _report(tallies, foreign)
+    _report(tallies, foreign, qualified)
     return tuple(recaps)
 
 
 #: Every outcome a symbol's persist can have, in report order.
-_STATUSES: tuple[str, ...] = ("updated", "unchanged", "not_found", "failed")
+_STATUSES: tuple[str, ...] = (
+    "updated",
+    "unchanged",
+    "unsupported",
+    "not_found",
+    "failed",
+)
 
 #: The summary labels, so the tally keys and the printed words cannot drift.
 _LABELS: Mapping[str, str] = MappingProxyType(
     {
         "updated": "Updated",
         "unchanged": "Unchanged",
+        "unsupported": "Unsupported (IFRS-only)",
         "not_found": "Not found",
         "failed": "Failed",
     }
@@ -199,7 +233,11 @@ def _persist(
     try:
         rows = _window(sec_payload_to_rows(ticker, payload), from_date, to_date)
         written = insert_fundamentals(rows)
-        status = "updated" if written else ("unchanged" if rows else "not_found")
+        if not rows and is_ifrs_only(payload):
+            # IFRS-only filers (AZN, NU, NVO, STNE) are a documented gap, not a miss.
+            status = "unsupported"
+        else:
+            status = "updated" if written else ("unchanged" if rows else "not_found")
         return (
             DownloadRecap(
                 symbol=ticker,
@@ -214,18 +252,30 @@ def _persist(
         return DownloadRecap(ticker, 0, 0, None, None), "failed"
 
 
-def _report(tallies: Mapping[str, list[str]], foreign: list[str]) -> None:
+def _report(
+    tallies: Mapping[str, list[str]],
+    foreign: list[str],
+    qualified: list[str],
+) -> None:
     """Print final summary line to stderr.
 
     ``Unchanged`` and ``Not found`` are different answers: the first holds
     symbols whose facts are already stored (a re-run wrote nothing because
     nothing was new), the second holds symbols SEC has no data for at all.
-    ``Skipped`` holds the non-US series never submitted — SEC registers US
-    listings only, so their absence is the source's scope, not a miss.
+    ``Unsupported (IFRS-only)`` holds filers whose facts are under ``ifrs-full``,
+    which this ingest does not read — a documented gap, not a missing filing.
+    ``Skipped (not US-listed)`` holds non-US series never submitted — SEC
+    registers US listings only, so their absence is the source's scope, not a
+    miss. ``Skipped (qualified ticker)`` holds broker-qualified keys never
+    submitted because SEC identity is issuer-level (bare ticker) only.
     """
     parts: list[str] = []
     if foreign:
         parts.append(f"Skipped (not US-listed): {len(foreign)}")
+    if qualified:
+        parts.append(
+            f"Skipped (qualified ticker): {len(qualified)} ({', '.join(qualified)})"
+        )
     for status in _STATUSES:
         names = tallies[status]
         if not names:

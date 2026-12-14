@@ -42,10 +42,13 @@ def test_the_partition_keeps_input_order_and_names_the_skipped(monkeypatch):
         dl_mod, "_stored_market", lambda symbol: {"ENI": "BVME"}.get(symbol)
     )
 
-    asked, skipped = dl_mod._sec_listed_symbols(["AAPL", "eni.mi", "ENI", "MSFT"])
+    asked, skipped, qualified = dl_mod._sec_listed_symbols(
+        ["AAPL", "eni.mi", "ENI", "MSFT"]
+    )
 
     assert asked == ["AAPL", "MSFT"]
     assert skipped == ["ENI.MI", "ENI"]
+    assert qualified == []
 
 
 def test_an_unreadable_symbol_table_is_no_venue(monkeypatch):

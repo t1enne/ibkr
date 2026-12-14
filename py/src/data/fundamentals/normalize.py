@@ -17,6 +17,7 @@ from typing import Any
 import pandas as pd
 
 from src.data.fundamentals.schema import Form, FundamentalRow, Statement
+from src.data.ticker import normalise
 from src.timestamps import parse_timestamp
 
 # ---------------------------------------------------------------------------
@@ -152,8 +153,18 @@ def _finite(raw: object) -> float | None:
 
 
 def _namespace_of(tag: str) -> str:
-    """The ``payload["facts"]`` namespace that owns ``tag``."""
+    """The ``payload["facts"]`` namespace that owns ``tag``.
+
+    ``ifrs-full`` is unsupported: IFRS-only filers (AZN, NU, NVO, STNE) read as
+    zero rows — a documented gap reported as unsupported, not as a miss.
+    """
     return "dei" if tag in _DEI_TAGS else "us-gaap"
+
+
+def is_ifrs_only(payload: dict[str, Any]) -> bool:
+    """True when *payload* reports ``ifrs-full`` facts and no ``us-gaap`` ones."""
+    facts = payload.get("facts")
+    return isinstance(facts, dict) and "ifrs-full" in facts and "us-gaap" not in facts
 
 
 def _facts_for_tag(
@@ -273,7 +284,7 @@ def sec_payload_to_rows(ticker: str, payload: dict[str, Any]) -> list[Fundamenta
     Returns rows in tag-map order (stable, and independent of payload key order
     for the statement/field pairs we read).
     """
-    symbol = ticker.upper()
+    symbol = normalise(ticker)
     rows: list[FundamentalRow] = []
     for (statement, field), tags in TAG_MAP.items():
         rows.extend(_first_tag_rows(symbol, payload, tags, statement, field))
@@ -360,4 +371,4 @@ def is_annual(form: Form) -> bool:
     return form in _ANNUAL_FORMS
 
 
-__all__ = ["TAG_MAP", "sec_payload_to_rows", "is_annual"]
+__all__ = ["TAG_MAP", "sec_payload_to_rows", "is_annual", "is_ifrs_only"]

@@ -21,6 +21,7 @@ from typing import Literal, Sequence
 import pandas as pd
 from peewee import SqliteDatabase
 
+from src.data.ticker import normalise
 from src.db.models.fundamentals import (
     NATURAL_KEY_COLUMNS,
     NATURAL_KEY_DDL,
@@ -211,7 +212,7 @@ def _to_ms(ts: pd.Timestamp) -> int:
 
 def _to_row(year: FundamentalRow) -> dict:
     return {
-        "ticker": year.ticker.upper(),
+        "ticker": normalise(year.ticker),
         "statement": year.statement,
         "field": year.field,
         "value": year.value,

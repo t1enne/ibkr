@@ -37,6 +37,7 @@ from src.data.fundamentals.schema import (
     field_names,
     statement_of,
 )
+from src.data.ticker import normalise
 from src.timestamps import parse_timestamp
 
 if TYPE_CHECKING:
@@ -52,18 +53,22 @@ def load_stated(
 
     A single indexed read of the whole symbol (a few hundred rows even for a
     long history) — series are assembled in memory once per run rather than
-    queried per access in the hot loop. Ticker is matched uppercase, as stored
-    (the ``candle.ticker`` convention). An unmigrated DB (no ``fundamental``
-    table yet) reads as "no fundamentals" rather than raising into the
-    backtest preamble.
+    queried per access in the hot loop. The key is canonicalised by the ticker
+    grammar: a bare key folds to its upper-case base as stored, while a
+    qualified key (``BTC@etoro``) resolves only to its EXACT stored key — never
+    folded to the bare base, so a same-named issuer's fundamentals cannot leak
+    onto another broker's tape. A qualified ticker with no stored rows reads as
+    "no fundamentals". An unmigrated DB (no ``fundamental`` table yet) reads as
+    "no fundamentals" rather than raising into the backtest preamble.
     """
+    key = normalise(symbol)
     conn = db_conn if db_conn is not None else _default_conn()
     with _using(conn):
         if not conn.table_exists(FundamentalSchema):
             return ()
         query = (
             FundamentalSchema.select()
-            .where(FundamentalSchema.ticker == symbol.upper())
+            .where(FundamentalSchema.ticker == key)
             .order_by(FundamentalSchema.filed)
         )
         return tuple(_to_row(record) for record in query)
@@ -243,7 +248,7 @@ def snapshot_to_rows(
     )
     return [
         FundamentalRow(
-            ticker=ticker.upper(),
+            ticker=normalise(ticker),
             statement=statement,
             field=name,
             value=float(value),

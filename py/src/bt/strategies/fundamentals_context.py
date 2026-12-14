@@ -48,6 +48,7 @@ from src.data.fundamentals.schema import (
     StatementSnapshot,
     field_names,
 )
+from src.data.ticker import normalise
 
 Snap = TypeVar("Snap", Income, BalanceSheet, CashFlow)
 
@@ -311,7 +312,9 @@ class Fundamentals:
     Symbols are explicit at every call (``income("AAPL")``), consistent with
     ``ctx.ta.<indicator>(sym)``: fundamentals are per-issuer data, so an implicit
     "current symbol" would silently serve the wrong company in a multi-symbol
-    strategy.
+    strategy. A broker-qualified symbol (``BTC@etoro``) resolves only to its
+    exact canonical key, never folded to the bare base — a qualified tape with
+    no stored fundamentals simply reads as empty.
     """
 
     __slots__ = ("_rows", "_cursor", "_cache", "_names", "_loader", "_bar_view")
@@ -324,7 +327,7 @@ class Fundamentals:
         loader: Callable[[str], Sequence[FundamentalRow]] | None = None,
     ) -> None:
         self._rows: dict[str, tuple[FundamentalRow, ...]] = {
-            sym.upper(): tuple(rows) for sym, rows in (rows_by_symbol or {}).items()
+            normalise(sym): tuple(rows) for sym, rows in (rows_by_symbol or {}).items()
         }
         self._cursor = cursor
         self._cache: dict[tuple[Statement, str, str], SeriesPIT] = {}
@@ -332,7 +335,7 @@ class Fundamentals:
         # symbol's rows on first read. Rows are memoised in `_rows`, so a symbol
         # is queried at most once per run -- a run that never reads fundamentals
         # never touches the DB.
-        self._names: tuple[str, ...] = tuple(s.upper() for s in (names or ()))
+        self._names: tuple[str, ...] = tuple(normalise(s) for s in (names or ()))
         self._loader = loader
         self._bar_view: MetricReader | None = None
 
@@ -365,7 +368,7 @@ class Fundamentals:
 
     def _rows_for(self, symbol: str) -> tuple[FundamentalRow, ...]:
         """Rows for ``symbol``, loading and sorting them on first read."""
-        sym = symbol.upper()
+        sym = normalise(symbol)
         rows = self._rows.get(sym)
         if rows is None:
             if self._loader is None:
@@ -474,7 +477,7 @@ class Fundamentals:
         appears here while the curve keeps the as-first-stated value. Rows filed
         after the cursor are excluded, so ``latest`` leaks nothing either.
         """
-        sym = symbol.upper()
+        sym = normalise(symbol)
         visible = [r for r in self._rows_for(sym) if self._filed_by(r)]
         if not visible:
             return None
@@ -496,7 +499,7 @@ class Fundamentals:
         return row.filed <= pd.Timestamp(cursor)
 
     def _statement_series(self, statement: Statement, symbol: str) -> StatementSeries:
-        sym = symbol.upper()
+        sym = normalise(symbol)
         rows = self._rows_for(sym)
         series = {
             name: self._series(statement, sym, name) for name in _field_names(statement)
