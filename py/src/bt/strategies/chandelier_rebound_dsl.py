@@ -357,9 +357,12 @@ def _update_arm(
     if _cross_over(ma_fast, ma_slow) or _cross_under(ma_fast, ma_slow):
         armed.discard(sym)
     close_cur = closes[-1]
-    if close_cur < ma_slow[-1] and ma_fast[-1] > ma_slow[-1]:
-        if _z_score(closes, params.z_len, close_cur) < params.z_threshold:
-            armed.add(sym)
+    if (
+        close_cur < ma_slow[-1]
+        and ma_fast[-1] > ma_slow[-1]
+        and _z_score(closes, params.z_len, close_cur) < params.z_threshold
+    ):
+        armed.add(sym)
 
 
 def _admitted_trigger(

@@ -228,14 +228,16 @@ def calculate_gaps(
     existing_to = timestamp_to_datetime(existing_to_ts)
 
     # 1. Backward gap: strictly before the oldest existing candle
-    if requested_from < existing_from:
-        if not _is_all_non_trading(requested_from, existing_from, market):
-            gaps.append((requested_from, existing_from))
+    if requested_from < existing_from and not _is_all_non_trading(
+        requested_from, existing_from, market
+    ):
+        gaps.append((requested_from, existing_from))
 
     # 2. Forward gap: strictly after the newest existing candle
-    if existing_to < requested_to:
-        if not _is_all_non_trading(existing_to, requested_to, market):
-            gaps.append((existing_to, requested_to))
+    if existing_to < requested_to and not _is_all_non_trading(
+        existing_to, requested_to, market
+    ):
+        gaps.append((existing_to, requested_to))
 
     return gaps
 

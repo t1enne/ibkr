@@ -448,9 +448,12 @@ def detect_cup_and_handle(
     if float(closes_np[-2]) > best.breakout_level:
         return CupHandleResult(True, True, False, best, "already above the rim")
 
-    if volume_confirm_breakout and volumes is not None:
-        if not _volume_picks_up(volumes, best.cup_left_idx, n):
-            return CupHandleResult(True, True, False, best, "no volume confirmation")
+    if (
+        volume_confirm_breakout
+        and volumes is not None
+        and not _volume_picks_up(volumes, best.cup_left_idx, n)
+    ):
+        return CupHandleResult(True, True, False, best, "no volume confirmation")
 
     return CupHandleResult(True, True, True, best, "breakout")
 

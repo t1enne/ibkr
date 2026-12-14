@@ -458,9 +458,12 @@ def _divergence(
     thrust, flow_lead, prior_ext = halves
     if not (thrust > 0.0 and flow_lead > p.div_min_gap):
         return False
-    if p.div_min_price_ext > 0 and prior_ext > 0:
-        if thrust / abs(prior_ext) < p.div_min_price_ext:
-            return False
+    if (
+        p.div_min_price_ext > 0
+        and prior_ext > 0
+        and thrust / abs(prior_ext) < p.div_min_price_ext
+    ):
+        return False
     return True
 
 
