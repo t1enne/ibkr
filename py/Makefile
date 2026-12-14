@@ -2,13 +2,15 @@ MAKEFLAGS += --no-print-directory --silent
 
 SRC_DIRS := src/bt src/bot src/data src/exec src/indicators src/live src/research src/db src/shared
 SRC      := $(SRC_DIRS) 
-.PHONY: help lint format check test run exec
+.PHONY: help lint format check test test-fast test-db run exec
 
 help:
 	@echo "Usage:"
 	@echo "  make run  <cli-args>  — Run the CLI"
 	@echo "  make check            — Lint + format + typecheck + tests"
-	@echo "  make test             — Run all tests (fast + db + slow)"
+	@echo "  make test             — Run all non-db tests (fast + slow)"
+	@echo "  make test-fast        — Run not-slow, not-db tests"
+	@echo "  make test-db          — Run db tests only (never alongside other tests)"
 	@echo "  make lint             — Ruff check"
 	@echo "  make format           — Ruff format"
 	@echo "  make typecheck        — Ty check"
@@ -36,7 +38,12 @@ typecheck:
 	uv run ty check $(SRC)
 
 test:
-	uv run pytest $(SRC_DIRS) tests -v -m 'slow or not slow'
+	uv run pytest $(SRC_DIRS) tests -v -m 'not db'
+
+# db tests share a process-global peewee binding, so they must never interleave
+# with other tests. Keep them in their own target, selected by marker alone.
+test-db:
+	uv run pytest $(SRC_DIRS) tests --no-header -q -m db
 
 test-fast:
 	uv run pytest $(SRC_DIRS) tests --no-header -q -m 'not slow and not db'
