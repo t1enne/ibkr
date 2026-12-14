@@ -79,16 +79,16 @@ class TaContext:
     """
 
     __slots__ = (
-        "_complete",
-        "_cache",
-        "_symbols",
-        "_store",
         "_base_interval",
+        "_cache",
+        "_complete",
         "_compute_count",
-        "_timestamps",
-        "_fundamentals",
         "_fund_pits",
         "_fund_segments",
+        "_fundamentals",
+        "_store",
+        "_symbols",
+        "_timestamps",
     )
 
     def __init__(
@@ -741,7 +741,7 @@ def _safe_div_np(num: np.ndarray, den: np.ndarray) -> np.ndarray:
     return out
 
 
-__all__ = ["TaContext", "OhlcvView", "init_ta"]
+__all__ = ["OhlcvView", "TaContext", "init_ta"]
 
 
 def init_ta(

@@ -335,10 +335,10 @@ __all__ = [
     "SeriesSymbols",
     "canonical_order_id",
     "executions_in_keys",
+    "num",
+    "opt_str",
     "parse_executions",
     "parse_positions",
     "parse_summary",
     "series_symbols",
-    "num",
-    "opt_str",
 ]

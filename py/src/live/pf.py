@@ -1199,9 +1199,9 @@ __all__ = [
     "StoreSide",
     "expected_lots",
     "position_rows",
-    "scope_stats",
     "read_ibkr_broker",
     "read_sim_broker",
     "read_store",
     "render_pf",
+    "scope_stats",
 ]

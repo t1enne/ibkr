@@ -374,7 +374,7 @@ def optimize_report_to_json(
 
 __all__ = [
     "OptimizeResult",
-    "run_optimize",
-    "render_optimize_report",
     "optimize_report_to_json",
+    "render_optimize_report",
+    "run_optimize",
 ]

@@ -59,14 +59,14 @@ class CandleStore(Mapping[tuple[str, str], "DataFrame"]):
     """
 
     __slots__ = (
-        "_rows",
         "_cursor",
-        "_ta",
-        "_strategy_state",
         "_fundamentals",
+        "_htf_intervals",
         "_macro",
         "_phase",
-        "_htf_intervals",
+        "_rows",
+        "_strategy_state",
+        "_ta",
     )
 
     def __init__(

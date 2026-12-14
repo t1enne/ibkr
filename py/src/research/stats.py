@@ -461,11 +461,11 @@ def _catalyst_side(
 
 
 __all__ = [
-    "residual_returns",
-    "residual_dispersion",
-    "momentum_sweep",
-    "vol_clustering",
     "bench_regimes",
-    "regime_stats",
     "catalyst_intraday",
+    "momentum_sweep",
+    "regime_stats",
+    "residual_dispersion",
+    "residual_returns",
+    "vol_clustering",
 ]

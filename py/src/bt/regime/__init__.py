@@ -57,7 +57,7 @@ from src.bt.regime.types import (
     VolRegime,
 )
 
-__all__ = [
+__all__ = [  # noqa: RUF022  # grouped by kind, comments mark sections
     # Types
     "RegimeDetector",
     "TrendRegime",

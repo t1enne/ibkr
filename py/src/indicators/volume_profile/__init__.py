@@ -28,9 +28,9 @@ from src.indicators.volume_profile.strategy import OnlineVP
 from src.indicators.volume_profile.types import VolumeProfile, VolumeProfileSnapshot
 
 __all__ = [
-    "volume_profile",
-    "VolumeProfile",
-    "OnlineVolumeProfile",
-    "VolumeProfileSnapshot",
     "OnlineVP",
+    "OnlineVolumeProfile",
+    "VolumeProfile",
+    "VolumeProfileSnapshot",
+    "volume_profile",
 ]

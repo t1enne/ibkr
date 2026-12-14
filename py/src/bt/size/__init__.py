@@ -10,10 +10,10 @@ from src.bt.size.pure import (
 )
 
 __all__ = [
+    "SizingMode",
     "SizingParams",
     "compute_qty",
-    "risk_sized_qty",
     "equity_of",
+    "risk_sized_qty",
     "sized_signal",
-    "SizingMode",
 ]

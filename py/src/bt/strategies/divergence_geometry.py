@@ -151,7 +151,7 @@ class PivotScanner:
     so the cache resets itself.
     """
 
-    __slots__ = ("_pivot_bars", "_high", "_seen", "_prices", "_pivots")
+    __slots__ = ("_high", "_pivot_bars", "_pivots", "_prices", "_seen")
 
     def __init__(self, pivot_bars: int, high: bool) -> None:
         self._pivot_bars = pivot_bars

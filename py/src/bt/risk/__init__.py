@@ -27,7 +27,7 @@ RiskManager = None  # Removed - use pure functions
 RiskManagerProps = None  # Removed - use RiskConfig
 RiskEvent = None  # Removed - use tuple of events
 
-__all__ = [
+__all__ = [  # noqa: RUF022  # grouped by kind, comments mark sections
     # State types
     "StopLossEvent",
     "TakeProfitEvent",

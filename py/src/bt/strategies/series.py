@@ -36,7 +36,7 @@ class SeriesView:
     request beyond the visible range is clamped to it.
     """
 
-    __slots__ = ("_values", "_lengther")
+    __slots__ = ("_lengther", "_values")
 
     def __init__(self, values: np.ndarray, lengther: Lengther) -> None:
         # Keep the full array — never mutated after construction.
@@ -115,4 +115,4 @@ class SeriesView:
         return cur - prev
 
 
-__all__ = ["SeriesView", "Lengther"]
+__all__ = ["Lengther", "SeriesView"]

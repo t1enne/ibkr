@@ -108,10 +108,10 @@ def ensure_natural_key_index(db_conn: SqliteDatabase) -> int:
 
 __all__ = [
     "FUNDAMENTAL_MODELS",
-    "FundamentalSchema",
     "NATURAL_KEY_COLUMNS",
     "NATURAL_KEY_DDL",
     "NATURAL_KEY_INDEX",
+    "FundamentalSchema",
     "collapse_duplicate_keys",
     "ensure_natural_key_index",
 ]

@@ -111,18 +111,18 @@ class StrategyContext:
     """
 
     __slots__ = (
-        "_state",
         "_candle",
-        "_ta",
         "_fundamentals",
+        "_interval",
         "_macro",
         "_params",
-        "_symbols",
-        "_interval",
-        "_signals",
-        "_shared",
-        "_readonly",
         "_phase",
+        "_readonly",
+        "_shared",
+        "_signals",
+        "_state",
+        "_symbols",
+        "_ta",
     )
 
     def __init__(
@@ -854,10 +854,10 @@ class _StrategyAdapter:
     """
 
     __slots__ = (
+        "__name__",
         "ctx_fn",
         "params_cls",
         "stateful",
-        "__name__",
     )
 
     def __init__(
@@ -1048,12 +1048,12 @@ def _cross(a, b, over: bool) -> bool:
 
 
 __all__ = [
-    "strategy",
-    "StrategyContext",
-    "WarmupTradeError",
-    "SeriesView",
-    "OhlcvView",
-    "TaContext",
     "Fundamentals",
+    "OhlcvView",
+    "SeriesView",
+    "StrategyContext",
+    "TaContext",
+    "WarmupTradeError",
+    "strategy",
     "symbols_from",
 ]

@@ -204,10 +204,10 @@ def _parse_interval_hours(bar: str) -> float:
 
 
 __all__ = [
-    "WarmupParseError",
-    "WarmupSpan",
     "TRADING_DAYS_PER_WEEK",
     "TRADING_HOURS_PER_DAY",
+    "WarmupParseError",
+    "WarmupSpan",
     "bars_per_trading_day",
     "parse_warmup",
     "parse_warmup_bars",

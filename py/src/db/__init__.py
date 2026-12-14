@@ -35,11 +35,11 @@ from src.db.path import (
 
 __all__ = [
     "CANDLE_MODELS",
-    "CandleSchema",
     "DATA_MODELS",
     "DEFAULT_DB_PATH",
-    "FundamentalSchema",
     "LIVE_DB_PATH",
+    "CandleSchema",
+    "FundamentalSchema",
     "SymbolSchema",
     "db",
     "get_connection",

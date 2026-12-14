@@ -442,12 +442,12 @@ def split_report_to_dict(report: SplitReport) -> dict:
 
 
 __all__ = [
-    "TestFold",
     "FoldMetrics",
     "SplitReport",
+    "TestFold",
     "anchor_split",
-    "walk_forward_folds",
-    "run_split",
     "render_split_report",
+    "run_split",
     "split_report_to_dict",
+    "walk_forward_folds",
 ]

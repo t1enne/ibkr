@@ -134,7 +134,7 @@ class MacroSeries:
     earlier bar cannot serve a stale or future window.
     """
 
-    __slots__ = ("_name", "_dates", "_values", "_cursor", "_interval")
+    __slots__ = ("_cursor", "_dates", "_interval", "_name", "_values")
 
     def __init__(
         self,
@@ -258,7 +258,7 @@ class Macro:
     stem raises on plain attribute access by design.
     """
 
-    __slots__ = ("_dir", "_cursor", "_interval", "_cache", "_stems")
+    __slots__ = ("_cache", "_cursor", "_dir", "_interval", "_stems")
 
     def __init__(
         self,

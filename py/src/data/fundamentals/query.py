@@ -267,14 +267,14 @@ def snapshot_to_rows(
 SNAPSHOTS: dict[Statement, type] = dict(_SNAPSHOT_BY_STATEMENT)
 
 __all__ = [
-    "load_stated",
+    "SNAPSHOTS",
+    "BalanceSheet",
+    "CashFlow",
+    "Income",
     "as_first_stated",
     "build_series",
+    "load_stated",
     "rows_to_snapshot",
     "snapshot_to_rows",
     "statement_of_rows",
-    "SNAPSHOTS",
-    "Income",
-    "BalanceSheet",
-    "CashFlow",
 ]

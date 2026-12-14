@@ -31,15 +31,15 @@ from src.indicators.kalman.types import (
 )
 
 __all__ = [
-    "run_filter",
-    "compute_stats",
-    "run_pairs_kalman",
-    "PairsKalmanOnline",
-    "OnlinePairs",
-    "OnlinePairsResult",
+    "FilterResult",
     "KalmanConfig",
     "KalmanStats",
-    "FilterResult",
+    "OnlinePairs",
+    "OnlinePairsResult",
     "PairsKalmanConfig",
+    "PairsKalmanOnline",
     "PairsKalmanResult",
+    "compute_stats",
+    "run_filter",
+    "run_pairs_kalman",
 ]

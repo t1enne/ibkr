@@ -371,4 +371,4 @@ def is_annual(form: Form) -> bool:
     return form in _ANNUAL_FORMS
 
 
-__all__ = ["TAG_MAP", "sec_payload_to_rows", "is_annual", "is_ifrs_only"]
+__all__ = ["TAG_MAP", "is_annual", "is_ifrs_only", "sec_payload_to_rows"]

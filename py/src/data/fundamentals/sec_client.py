@@ -208,8 +208,8 @@ async def download_fundamentals(
 
 
 __all__ = [
-    "cik_for_ticker",
-    "fetch_companyfacts",
-    "download_fundamentals",
     "cache_dir",
+    "cik_for_ticker",
+    "download_fundamentals",
+    "fetch_companyfacts",
 ]

@@ -308,9 +308,9 @@ def sweep_report_to_json(results: list[SweepResult]) -> dict:
 
 __all__ = [
     "SweepResult",
-    "grid_combos",
     "build_config",
-    "run_sweep",
+    "grid_combos",
     "render_sweep_report",
+    "run_sweep",
     "sweep_report_to_json",
 ]

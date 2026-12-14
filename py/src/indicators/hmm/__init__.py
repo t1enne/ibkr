@@ -19,8 +19,8 @@ from src.indicators.hmm.types import RegimeStats
 __all__ = [
     "MarketRegimeHMM",
     "MarketRegimeHMMOnline",
-    "RegimeStats",
-    "create_regime_features",
     "OnlineRegime",
     "OnlineRegimeResult",
+    "RegimeStats",
+    "create_regime_features",
 ]

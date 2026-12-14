@@ -242,7 +242,7 @@ class StatementSeries(Generic[Snap]):
     unknown name raises ``AttributeError`` (typos fail loudly, unlike a dict).
     """
 
-    __slots__ = ("_statement", "_symbol", "_rows", "_series")
+    __slots__ = ("_rows", "_series", "_statement", "_symbol")
 
     def __init__(
         self,
@@ -318,7 +318,7 @@ class Fundamentals:
     no stored fundamentals simply reads as empty.
     """
 
-    __slots__ = ("_rows", "_cursor", "_cache", "_names", "_loader", "_bar_view")
+    __slots__ = ("_bar_view", "_cache", "_cursor", "_loader", "_names", "_rows")
 
     def __init__(
         self,
@@ -545,8 +545,8 @@ def load_fundamentals(symbols: Sequence[str]) -> Fundamentals:
 
 __all__ = [
     "Fundamentals",
-    "StatementSeries",
     "SeriesPIT",
+    "StatementSeries",
     "init_fundamentals",
     "load_fundamentals",
 ]

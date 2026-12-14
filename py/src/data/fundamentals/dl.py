@@ -324,4 +324,4 @@ def report(
         echo(_recap_line(recap))
 
 
-__all__ = ["download", "is_sec_listed", "DownloadRecap", "report"]
+__all__ = ["DownloadRecap", "download", "is_sec_listed", "report"]

@@ -33,7 +33,7 @@ from src.bt.state import (
 Portfolio = None  # Removed - use PortfolioState with pure functions
 PortfolioProps = None  # Removed - use factory functions
 
-__all__ = [
+__all__ = [  # noqa: RUF022  # grouped by kind, comments mark sections
     # State types
     "PortfolioState",
     "Position",

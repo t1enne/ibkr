@@ -135,8 +135,8 @@ def wait_ready(read_fd: int, timeout_s: float = READY_TIMEOUT_S) -> bool:
 
 
 __all__ = [
-    "PopenSpawner",
     "READY_TIMEOUT_S",
+    "PopenSpawner",
     "adapter_flag_of",
     "child_argv",
     "ready_fd_of",

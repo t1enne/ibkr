@@ -276,10 +276,10 @@ def render_result_jsonl(
 
 
 __all__ = [
-    "trade_json",
-    "equity_points",
     "benchmark_json",
+    "equity_points",
+    "render_plot_json",
     "render_result_json",
     "render_result_jsonl",
-    "render_plot_json",
+    "trade_json",
 ]

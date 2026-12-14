@@ -17,7 +17,7 @@ from src.bt.state import (
     create_execution_params,
 )
 
-__all__ = [
+__all__ = [  # noqa: RUF022  # grouped by kind, comments mark sections
     # State types
     "ExecutionParams",
     # Factories

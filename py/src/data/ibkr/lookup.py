@@ -141,4 +141,4 @@ async def lookup(
     return (await search_contracts(ticker, exchange))[0]
 
 
-__all__ = ["lookup", "search_contracts", "listing_exchange", "select_listings"]
+__all__ = ["listing_exchange", "lookup", "search_contracts", "select_listings"]

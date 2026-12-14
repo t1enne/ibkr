@@ -33,7 +33,7 @@ from src.bt.state.types import (
     TradeStatus,
 )
 
-__all__ = [
+__all__ = [  # noqa: RUF022  # grouped by kind, comments mark sections
     # Types
     "Candle",
     "Position",

@@ -331,4 +331,4 @@ def at_cursor(
     return None if pd.isna(val) else float(val)
 
 
-__all__ = ["init_macro_indicator", "deflated_log_prices", "load_macro_series"]
+__all__ = ["deflated_log_prices", "init_macro_indicator", "load_macro_series"]

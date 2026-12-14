@@ -277,19 +277,19 @@ def _insert_batch(batch: list[dict]) -> int:
 
 
 __all__ = [
-    "Statement",
-    "Form",
-    "Income",
+    "NATURAL_KEY_COLUMNS",
+    "NATURAL_KEY_DDL",
+    "NATURAL_KEY_INDEX",
     "BalanceSheet",
     "CashFlow",
-    "StatementSnapshot",
+    "Form",
     "FundamentalRow",
     "FundamentalSchema",
-    "statement_of",
-    "field_names",
-    "NATURAL_KEY_COLUMNS",
-    "NATURAL_KEY_INDEX",
-    "NATURAL_KEY_DDL",
+    "Income",
+    "Statement",
+    "StatementSnapshot",
     "bootstrap",
+    "field_names",
     "insert_fundamentals",
+    "statement_of",
 ]

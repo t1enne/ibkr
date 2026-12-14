@@ -85,11 +85,11 @@ def metric_dict(pf: PortfolioResult) -> dict[str, float | int]:
 
 
 __all__ = [
-    "MetricSpec",
     "CANONICAL_METRICS",
-    "metric_value",
-    "metric_labels",
+    "MetricSpec",
     "metric_cells",
     "metric_cells_from_dict",
     "metric_dict",
+    "metric_labels",
+    "metric_value",
 ]

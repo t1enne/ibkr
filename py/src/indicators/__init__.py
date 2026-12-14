@@ -48,7 +48,7 @@ from src.indicators.volume_profile import (
     volume_profile,
 )
 
-__all__ = [
+__all__ = [  # noqa: RUF022  # grouped by kind, comments mark sections
     # TA
     "ema",
     "sma",

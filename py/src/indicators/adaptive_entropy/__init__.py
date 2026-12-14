@@ -9,9 +9,9 @@ from src.indicators.adaptive_entropy.types import (
 from src.indicators.adaptive_entropy.validate import NonFiniteBarError
 
 __all__ = [
-    "adaptive_entropy",
-    "OnlineAdaptiveEntropy",
     "AdaptiveEntropyConfig",
     "AdaptiveEntropyResult",
     "NonFiniteBarError",
+    "OnlineAdaptiveEntropy",
+    "adaptive_entropy",
 ]

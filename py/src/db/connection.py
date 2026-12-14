@@ -55,4 +55,4 @@ def get_live_connection(
     return sqlite3.connect(str(resolve_live_db_path(db_path)))
 
 
-__all__ = ["db", "live_db", "get_connection", "get_live_connection"]
+__all__ = ["db", "get_connection", "get_live_connection", "live_db"]
