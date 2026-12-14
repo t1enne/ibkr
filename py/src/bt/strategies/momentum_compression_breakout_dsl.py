@@ -347,12 +347,10 @@ def _regime_allows_entry(ctx: StrategyContext) -> bool:
         return False
     if res.trend < params.regime_trend_min:
         return False
-    if (
+    return not (
         params.regime_min_strength > 0.0
         and res.trend_strength < params.regime_min_strength
-    ):
-        return False
-    return True
+    )
 
 
 # ---------------------------------------------------------------------------

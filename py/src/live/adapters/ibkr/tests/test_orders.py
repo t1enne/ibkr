@@ -529,7 +529,7 @@ def test_ref_is_ours_attributes_only_this_scope_s_pure_ref() -> None:
     # A different key (same scope) shares the scope segment but not the token.
     other = intent_key(SCOPE, _intent("MSFT"))
     assert ref_is_ours(SCOPE, ref)
-    assert not ref.rsplit("-", 1)[-1] == order_ref(other).rsplit("-", 1)[-1]
+    assert ref.rsplit("-", 1)[-1] != order_ref(other).rsplit("-", 1)[-1]
     # A foreign scope's ref is not ours even with the same token shape.
     foreign = order_ref(intent_key("other_scope", _intent("AAPL")))
     assert not ref_is_ours(SCOPE, foreign)

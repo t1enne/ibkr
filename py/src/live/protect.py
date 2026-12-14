@@ -454,11 +454,11 @@ def _tightens_or_arms(signal: TradeSignal, lot: Position) -> bool:
     is_long = lot.type is ActionType.long
     if _changes_leg(lot.stop_loss, signal.stop_loss, tighter=max if is_long else min):
         return True
-    if _changes_leg(
-        lot.take_profit, signal.take_profit, tighter=min if is_long else max
-    ):
-        return True
-    return False
+    return bool(
+        _changes_leg(
+            lot.take_profit, signal.take_profit, tighter=min if is_long else max
+        )
+    )
 
 
 def _changes_leg(

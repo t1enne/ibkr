@@ -149,9 +149,7 @@ def _plot_spec_enabled(no_plot_spec: bool) -> bool:
     Off via ``--no-plot-spec`` or ``IBKR_PLOT_SPEC=0`` (belt-and-braces for
     non-interactive callers that must not pay for, or emit, plot geometry).
     """
-    if no_plot_spec or os.environ.get("IBKR_PLOT_SPEC") == "0":
-        return False
-    return True
+    return not (no_plot_spec or os.environ.get("IBKR_PLOT_SPEC") == "0")
 
 
 def register(group: click.Group) -> None:

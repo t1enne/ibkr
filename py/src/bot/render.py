@@ -312,9 +312,7 @@ def _selected(text: str, since: pd.Timestamp | None, minimum: str | None) -> boo
         return True  # an unparseable legacy line is never guessed at
     if since is not None and parsed.at < since:
         return False
-    if minimum is not None and _rank(parsed.level) < _rank(minimum):
-        return False
-    return True
+    return not (minimum is not None and _rank(parsed.level) < _rank(minimum))
 
 
 def _rank(level: str) -> int:

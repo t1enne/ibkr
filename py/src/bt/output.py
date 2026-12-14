@@ -126,7 +126,7 @@ def _frame_interval(results: Any, symbol: str, entry_ts: Any) -> str | None:
     """
     data = results.data
     frames: list[tuple[str, pd.DataFrame]] = [
-        (iv, data[(sym, iv)]) for (sym, iv) in data.keys() if sym == symbol
+        (iv, data[(sym, iv)]) for (sym, iv) in data if sym == symbol
     ]
     if not frames:
         return None
@@ -151,7 +151,7 @@ def render_plot_json(
     (or ``plot=False``) get a payload byte-identical to before this feature.
     """
     symbols: dict[str, list[dict[str, Any]]] = {}
-    for sym, iv in results.data.keys():
+    for sym, iv in results.data:
         df = results.data[(sym, iv)]
         symbols.setdefault(sym, []).append(
             {

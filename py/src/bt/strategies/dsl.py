@@ -1009,7 +1009,7 @@ def symbols_from(state: BacktestState) -> tuple[str, ...]:
     """
     seen: set[str] = set()
     result: list[str] = []
-    for k in state.candles.keys():
+    for k in state.candles:
         sym = k[0]
         if sym not in seen:
             seen.add(sym)
