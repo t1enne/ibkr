@@ -130,7 +130,7 @@ def _fmt_momentum(cell: MomentumCell) -> str:
     )
 
 
-def _n_int(v: float | int | None) -> str:
+def _n_int(v: float | None) -> str:
     return "n/a" if v is None else f"{int(v):,}"
 
 

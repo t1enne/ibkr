@@ -8,7 +8,7 @@ date — otherwise the suite passes or fails depending on when it is run.
 from __future__ import annotations
 
 import importlib
-from datetime import UTC, date, datetime, timezone
+from datetime import UTC, date, datetime
 
 import pytest
 

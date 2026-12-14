@@ -172,8 +172,7 @@ def walk_forward_folds(
         boundaries: list[pd.Timestamp] = []
         for _ in range(n_folds):
             cursor = (cursor + oos_length).normalize()
-            if cursor >= end:
-                cursor = end  # clamp — never walk past trading_end
+            cursor = min(end, cursor)  # clamp — never walk past trading_end
             boundaries.append(cursor)
             if cursor == end:
                 break

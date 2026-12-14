@@ -861,7 +861,7 @@ def _safe_frame(frame: Callable[[], str]) -> str:
 
 def _noop() -> None:
     """A teardown that owns nothing (a store-only or sim watch has no session)."""
-    return None
+    return
 
 
 live_group.add_command(live_pf)

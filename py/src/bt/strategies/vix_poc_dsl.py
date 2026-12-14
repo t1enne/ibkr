@@ -361,9 +361,14 @@ def _advance_arm(state: _State, z: float | None, in_band: bool, p: Params) -> _S
             armed, age = 1, 0
         elif z >= p.arm_z and armed >= 0:
             armed, age = -1, 0
-    if armed > 0 and z is not None and z >= 0.0:
-        armed, age = 0, 0
-    elif armed < 0 and z is not None and z <= 0.0:
+    if (
+        armed > 0
+        and z is not None
+        and z >= 0.0
+        or armed < 0
+        and z is not None
+        and z <= 0.0
+    ):
         armed, age = 0, 0
     if armed != 0:
         age += 1

@@ -287,7 +287,7 @@ def _exit_reason(
     sma_f_prev = ctx.ta.sma(sym, params.ma_fast)[-2]
     if o.low.last() <= entry_price - stop_dist:
         return ("[stop] ATR stop hit", entry_price - stop_dist)
-    if close < sma_f and sma_f < sma_f_prev:
+    if close < sma_f < sma_f_prev:
         return ("[trend] close below sloping-down 10 SMA", None)
     return None
 

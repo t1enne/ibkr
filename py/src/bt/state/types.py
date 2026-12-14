@@ -20,7 +20,7 @@ from src.bt.engine.candle_store import CandleStore
 # Commission models and the friction result are part of the shared order core:
 # they are defined there so ``src/exec`` never imports the bt package. Re-exported
 # here (identity preserved) because the state/portfolio layer speaks these shapes.
-from src.exec.types import (
+from src.exec.types import (  # noqa: F401
     CommissionModel,
     FixedCommission,
     FrictionResult,

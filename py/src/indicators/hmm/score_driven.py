@@ -958,8 +958,8 @@ class ScoreDrivenHMM:
             # variant fires on the sigma block in the crisis, where ``G_sigma^2``
             # exceeds the sigma information by construction, and it halved the
             # crisis ``sd_hi`` response (224.3 -> 209.2 bp, ``dev_est4`` §5).
-            w_emit0 = pred0 if pred0 >= a0 else a0
-            w_emit1 = pred1 if pred1 >= a1 else a1
+            w_emit0 = max(pred0, a0)
+            w_emit1 = max(pred1, a1)
             assert 0.0 <= pred0 <= w_emit0 <= 1.0
             assert 0.0 <= pred1 <= w_emit1 <= 1.0
             info[0, 0] += weight * w_emit0 * inv_var[0]

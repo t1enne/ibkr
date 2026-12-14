@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 from datetime import datetime
-from typing import Literal, TypeVar, cast
+from typing import Literal, Self, TypeVar, cast
 
 import pandas as pd
 
@@ -46,7 +46,7 @@ class StrategyParams:
     """
 
     @classmethod
-    def from_dict(cls: type[T], d: dict) -> T:
+    def from_dict(cls, d: dict) -> Self:
         """Extract declared fields from a raw dict, filling defaults for missing keys.
 
         Extra keys in the dict (e.g., engine-injected 'symbols', 'rolling_window_size')

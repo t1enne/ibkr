@@ -325,7 +325,7 @@ def _earlier(
         return current
     if current is None:
         return candidate
-    return candidate if candidate < current else current
+    return min(current, candidate)
 
 
 #: The zero fold a lot's first fill starts from (empty notional basis, no time).

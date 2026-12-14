@@ -23,8 +23,7 @@ def commission_for_fill(model: CommissionModel, qty: float, price: float) -> flo
     if isinstance(model, FixedCommission):
         return model.amount
     charge = abs(qty) * model.per_share
-    if charge < model.min_per_fill:
-        charge = model.min_per_fill
+    charge = max(charge, model.min_per_fill)
     if model.max_pct_of_value is not None:
         cap = abs(qty) * price * model.max_pct_of_value / 100.0
         charge = min(charge, cap)

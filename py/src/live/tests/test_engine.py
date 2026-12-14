@@ -274,19 +274,18 @@ async def test_run_cycle_refuses_when_a_cycle_lease_is_held(tmp_path: Path) -> N
     make_candle_db(db, "AAPL", TS)
     ledger = live_ledger(tmp_path / "l.sqlite")
 
-    with ledger.cycle_lease("S1"):
-        with pytest.raises(CycleInProgressError):
-            await run_cycle(
-                CFG,
-                adapter=FakeAdapter(book()),
-                ledger=ledger,
-                strategy_id="S1",
-                scope="S1",
-                config_path="x.json",
-                now=TS,
-                db_path=db,
-                signal_source=_source_fn(LONG_10),
-            )
+    with ledger.cycle_lease("S1"), pytest.raises(CycleInProgressError):
+        await run_cycle(
+            CFG,
+            adapter=FakeAdapter(book()),
+            ledger=ledger,
+            strategy_id="S1",
+            scope="S1",
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            signal_source=_source_fn(LONG_10),
+        )
 
 
 @pytest.mark.asyncio
@@ -545,19 +544,18 @@ async def test_a_second_cycle_on_the_same_scope_is_refused(tmp_path: Path) -> No
     make_candle_db(db, "AAPL", TS)
     ledger = live_ledger(tmp_path / "l.sqlite")
 
-    with ledger.cycle_lease("sim_a_1"):
-        with pytest.raises(CycleInProgressError):
-            await run_cycle(
-                CFG,
-                _sim_adapter(ledger, "sim_a_1", SimBookStore(tmp_path / "s.json")),
-                ledger=ledger,
-                strategy_id="S1",
-                scope="sim_a_1",
-                config_path="x.json",
-                now=TS,
-                db_path=db,
-                signal_source=_source_fn(LONG_10),
-            )
+    with ledger.cycle_lease("sim_a_1"), pytest.raises(CycleInProgressError):
+        await run_cycle(
+            CFG,
+            _sim_adapter(ledger, "sim_a_1", SimBookStore(tmp_path / "s.json")),
+            ledger=ledger,
+            strategy_id="S1",
+            scope="sim_a_1",
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            signal_source=_source_fn(LONG_10),
+        )
 
 
 @pytest.mark.asyncio

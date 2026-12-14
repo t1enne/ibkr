@@ -54,7 +54,7 @@ def _discover() -> dict[str, _StrategyModule]:
         if not (hasattr(mod, "on_candle") and hasattr(mod, "STRATEGY_TYPE")):
             continue
 
-        strategy_type: str = getattr(mod, "STRATEGY_TYPE")
+        strategy_type: str = mod.STRATEGY_TYPE
         if strategy_type in registry:
             existing = registry[strategy_type]
             raise ImportError(

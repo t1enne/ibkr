@@ -208,8 +208,7 @@ class PairsKalmanOnline:
             Initial t_stat for the last observation in the window.
         """
         window = int(self._halflife)
-        if window < 3:
-            window = 3
+        window = max(window, 3)
 
         alpha0, beta0, P0 = _warm_start_ols(log_p1_arr, log_p2_arr, window)
         self._alpha = alpha0

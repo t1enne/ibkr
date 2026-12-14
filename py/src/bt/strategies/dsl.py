@@ -44,16 +44,13 @@ import math
 import sys
 from collections.abc import Callable
 from types import FunctionType, MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import Any, Literal, cast
 
 from src.bt.state import ActionType, BacktestState, Candle, Position, TradeSignal
 from src.bt.strategies.fundamentals_context import Fundamentals
 from src.bt.strategies.macro_context import Macro
 from src.bt.strategies.series import SeriesView
 from src.bt.strategies.ta_context import OhlcvView, TaContext
-
-if TYPE_CHECKING:
-    pass
 
 #: Headroom a :meth:`StrategyContext.resize` BUY leaves inside cash. The engine
 #: cash-guards only ``long``/``short`` opens, so a net-delta add has to size
@@ -879,7 +876,7 @@ class _StrategyAdapter:
         callers that invoke ``reset_global()`` between windows keep working
         without racing on shared state.
         """
-        return None
+        return
 
     def __call__(
         self,
@@ -992,11 +989,11 @@ def strategy(stateful: bool = False):
             if strategy_type is None:
                 strategy_type = getattr(fn, "STRATEGY_TYPE", None)
             if strategy_type is not None:
-                setattr(module, "STRATEGY_TYPE", strategy_type)
+                module.STRATEGY_TYPE = strategy_type
             # reset_global is a no-op back-compat shim. State is per-run (minted
             # fresh by the engine per window), so cross-window bleed is already
             # impossible without any module-level clear.
-            setattr(module, "reset_global", adapter.reset)
+            module.reset_global = adapter.reset
         return adapter
 
     return decorate

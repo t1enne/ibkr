@@ -118,10 +118,9 @@ def test_cash_of_raises_on_a_shape_drifted_table(tmp_path: Path) -> None:
 def test_cycle_lease_refuses_a_second_holder(tmp_path: Path) -> None:
     # A cron overlap / racing human run must REFUSE, not both place off one book.
     path = tmp_path / "l.sqlite"
-    with SqliteLedger(path).cycle_lease():
-        with pytest.raises(CycleInProgressError):
-            with SqliteLedger(path).cycle_lease():
-                pass
+    with SqliteLedger(path).cycle_lease(), pytest.raises(CycleInProgressError):
+        with SqliteLedger(path).cycle_lease():
+            pass
 
 
 def test_cycle_lease_releases_on_exit(tmp_path: Path) -> None:

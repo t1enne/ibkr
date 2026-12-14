@@ -1,7 +1,5 @@
 """Pure risk management functions."""
 
-from typing import Union
-
 from src.bt.state.types import (
     ActionType,
     Candle,
@@ -55,7 +53,7 @@ def check_risk(
 
 def check_position_risk(
     position: Position, tick: Candle, config: RiskConfig
-) -> tuple[Position, Union[StopLossEvent, TakeProfitEvent] | None]:
+) -> tuple[Position, StopLossEvent | TakeProfitEvent | None]:
     """Check single position for SL/TP triggers.
 
     SL/TP levels are strategy-owned (set per-trade on ``TradeSignal`` and stored

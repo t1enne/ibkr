@@ -3,7 +3,7 @@ from typing import Literal, Protocol, Union
 
 import pandas as pd
 
-from src.bt.state import (
+from src.bt.state import (  # noqa: F401
     ActionType,
     BacktestResults,
     BacktestState,

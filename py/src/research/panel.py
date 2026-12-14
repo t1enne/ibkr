@@ -97,9 +97,7 @@ def load_daily_panel(
     for ticker in members:
         df = _daily(ticker)
         if not df.empty:
-            spans[ticker] = MemberSpan(
-                ticker, df.index.min(), df.index.max(), len(df)
-            )
+            spans[ticker] = MemberSpan(ticker, df.index.min(), df.index.max(), len(df))
     kept, dropped = select_full_history(spans)
     if not kept:
         raise ValueError(f"no full-history members with daily data (bench={bench})")
@@ -145,12 +143,10 @@ def _narrow_window(
     """Narrow the panel to an optional user date range (inclusive bounds)."""
     if from_date:
         cand = _as_ts(from_date)
-        if cand > lo:
-            lo = cand
+        lo = max(lo, cand)
     if to_date:
         cand = _as_ts(to_date)
-        if cand < hi:
-            hi = cand
+        hi = min(hi, cand)
     return lo, hi
 
 

@@ -15,7 +15,7 @@ re-exports so existing imports keep working. An unmapped market falls back to
 from __future__ import annotations
 
 from datetime import datetime
-from functools import cache, lru_cache
+from functools import cache
 from typing import TYPE_CHECKING
 
 from src.data.venue import DEFAULT_CALENDAR, MARKET_CALENDARS, calendar_code

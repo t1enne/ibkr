@@ -676,9 +676,8 @@ class SqliteLedger(MetadataStore, BookStore, CashStore):
     @contextmanager
     def _write(self) -> Iterator[None]:
         """A write: models bound to this ledger's db, then atomic."""
-        with self._database.bind_ctx(_MODELS):
-            with self._database.atomic():
-                yield
+        with self._database.bind_ctx(_MODELS), self._database.atomic():
+            yield
 
     def cycle_lease(self, scope: str = "") -> AbstractContextManager[None]:
         """Exclusive cross-process lease for ONE scope's cycle on this DB.

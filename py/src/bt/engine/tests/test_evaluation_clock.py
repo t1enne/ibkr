@@ -32,7 +32,7 @@ class _FixtureMod:
 def _noop_on_candle(ctx: StrategyContext):
     """Runs to completion without emitting — the guard, not the strategy, is
     under test."""
-    return None
+    return
 
 
 def _cfg(symbols: list[str], trading_start: str = "2025-01-03") -> StrategyConfig:
