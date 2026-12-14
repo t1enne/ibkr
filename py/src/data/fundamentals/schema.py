@@ -16,7 +16,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
-from typing import Literal, Sequence
+from typing import Literal
+from collections.abc import Sequence
 
 import pandas as pd
 from peewee import SqliteDatabase

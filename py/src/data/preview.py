@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime
-from typing import Optional
 
 import click
 

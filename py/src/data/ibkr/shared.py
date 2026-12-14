@@ -23,7 +23,7 @@ symbol can never exist with its contract id missing.
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, Dict
+from typing import Any
 
 from src.data.ibkr.client import IbkrError, default_client
 from src.data.ticker import normalise
@@ -45,7 +45,7 @@ def _today() -> str:
     return datetime.now(UTC).date().isoformat()
 
 
-async def fetch_contract_info(conid: int) -> Dict[str, Any]:
+async def fetch_contract_info(conid: int) -> dict[str, Any]:
     ep = f"iserver/contract/{conid}/info"
     try:
         return await default_client().get(ep)

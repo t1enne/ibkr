@@ -208,7 +208,7 @@ class Params(StrategyParams):
         )
 
     @classmethod
-    def from_dict(cls, d: Mapping[str, object]) -> "Params":
+    def from_dict(cls, d: Mapping[str, object]) -> Params:
         """Reject a config still carrying a param this module stopped reading."""
         stale = sorted(k for k in _REMOVED_PARAMS if k in d)
         assert not stale, (

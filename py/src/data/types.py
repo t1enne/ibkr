@@ -21,7 +21,7 @@ existing ``from src.data.types import SymbolSchema, db`` keeps working unchanged
 
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Optional, Protocol, TypedDict
+from typing import Protocol, TypedDict
 
 from src.db.connection import db
 from src.db.models.candles import CandleSchema, SymbolSchema

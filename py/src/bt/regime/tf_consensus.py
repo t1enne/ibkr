@@ -9,7 +9,8 @@ divergence.
 
 from __future__ import annotations
 
-from typing import Sequence, TypeAlias
+from typing import TypeAlias
+from collections.abc import Sequence
 
 TrendLabel: TypeAlias = str | None  # "BULL" / "BEAR" / "RANGE" / None (unresolved)
 

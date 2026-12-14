@@ -24,7 +24,8 @@ Example from a DSL strategy::
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Iterable, Mapping
+from typing import TYPE_CHECKING
+from collections.abc import Callable, Iterable, Mapping
 
 import numpy as np
 import pandas as pd
@@ -122,7 +123,7 @@ class TaContext:
         symbols: Iterable[str],
         base_interval: str,
         htf_feeds: Mapping[str, pd.DataFrame] | None = None,
-    ) -> "TaContext":
+    ) -> TaContext:
         """Build a TaContext from a MultiIndex-column OHLCV DataFrame.
 
         Extracts per-symbol numpy arrays once (a cheap copy of the base arrays,
@@ -152,11 +153,11 @@ class TaContext:
                 timestamps[(sym, freq)] = stamps
         return cls(complete, syms, base_interval, timestamps)
 
-    def bind(self, store: "CandleStore") -> None:
+    def bind(self, store: CandleStore) -> None:
         """Bind the engine's CandleStore to share its cursor."""
         self._store = store
 
-    def bind_fundamentals(self, store: "Fundamentals") -> None:
+    def bind_fundamentals(self, store: Fundamentals) -> None:
         """Bind the per-run fundamentals store (idempotent; clears fund caches).
 
         Mirrors :meth:`bind` for the candle cursor: the DSL adapter binds the
@@ -520,7 +521,7 @@ class TaContext:
         arr = self._compute(key, lambda: self._fundamental_array(sym, metric, interval))
         return self._view(sym, arr, interval)
 
-    def _require_fundamentals(self) -> "Fundamentals":
+    def _require_fundamentals(self) -> Fundamentals:
         """The bound fundamentals store, or a loud error naming the fix."""
         if self._fundamentals is None:
             raise RuntimeError(
@@ -530,7 +531,7 @@ class TaContext:
             )
         return self._fundamentals
 
-    def _fund_pit_for(self, sym: str) -> "_FundPIT":
+    def _fund_pit_for(self, sym: str) -> _FundPIT:
         """``sym``'s PIT series off the bound store, cached per bind."""
         from src.bt.strategies._fund_amp import fund_pit
 
@@ -748,7 +749,7 @@ def init_ta(
     symbols: Iterable[str],
     base_interval: str,
     htf_feeds: Mapping[str, pd.DataFrame] | None = None,
-    fundamentals: "Fundamentals | None" = None,
+    fundamentals: Fundamentals | None = None,
 ) -> TaContext:
     """Convenience factory: build a TaContext from the base OHLCV feed.
 

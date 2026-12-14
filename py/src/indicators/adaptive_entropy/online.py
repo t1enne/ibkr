@@ -15,7 +15,6 @@ numerically matches the batch function bar-for-bar.
 from __future__ import annotations
 
 from collections import deque
-from typing import Deque
 
 import numpy as np
 
@@ -41,7 +40,7 @@ class OnlineAdaptiveEntropy:
         self._w = cfg.lookback
 
         # Rolling log-return window (for Shannon entropy).
-        self._returns: Deque[float] = deque()
+        self._returns: deque[float] = deque()
 
         # Wilder RMA ATR is a running scalar.
         self._atr: float | None = None

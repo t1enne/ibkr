@@ -54,7 +54,7 @@ class Params(StrategyParams):
     min_trade_shares: float = 1e-6
 
     @classmethod
-    def from_dict(cls, d: dict) -> "Params":
+    def from_dict(cls, d: dict) -> Params:
         d = dict(d)
         if "target_weights" in d and isinstance(d["target_weights"], list):
             d["target_weights"] = tuple(d["target_weights"])

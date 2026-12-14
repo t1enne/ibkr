@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Optional
 
 #: Overrides the data file (candles/research). Tests set this.
 _DB_PATH_ENV = "IBKR_DB_PATH"

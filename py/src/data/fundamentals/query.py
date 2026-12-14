@@ -131,7 +131,7 @@ def build_series(
     rows: Sequence[FundamentalRow],
     statement: Statement,
     field: str,
-) -> "SeriesPIT":
+) -> SeriesPIT:
     """Cursor-free as-first-stated series for one statement field, periods ascending.
 
     The dedupe happens here (not in the store) so ``rows`` may hold every filing:

@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Final, Literal, Mapping
+from typing import Final, Literal
+from collections.abc import Mapping
 
 #: What a piece of text IS, not what colour it should be. A caller names a role
 #: so the palette can move without touching every call site.

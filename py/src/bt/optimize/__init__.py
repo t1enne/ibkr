@@ -22,7 +22,8 @@ from `sweep.py`. Mirrors the repo's `pure.py` convention.
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 import pandas as pd
 

@@ -10,7 +10,6 @@ fills through the adapter-shaped matcher.
 from __future__ import annotations
 
 import inspect
-from typing import Optional
 
 import pandas as pd
 

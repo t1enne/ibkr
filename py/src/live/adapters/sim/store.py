@@ -17,7 +17,8 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Mapping, cast
+from typing import cast
+from collections.abc import Mapping
 
 from src.db.path import resolve_live_db_path
 from src.live.types import synthetic_conid

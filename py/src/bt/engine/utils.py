@@ -1,4 +1,5 @@
-from typing import Generator, Mapping, Sequence, cast
+from typing import cast
+from collections.abc import Generator, Mapping, Sequence
 
 import numpy as np
 import pandas as pd

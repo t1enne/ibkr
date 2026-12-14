@@ -164,7 +164,7 @@ class _BracketMocks:
         return httpx.Response(200, json={"orders": []})
 
     @classmethod
-    def wire(cls) -> "_BracketMocks":
+    def wire(cls) -> _BracketMocks:
         m = cls()
         respx.post(SUBMIT).mock(side_effect=m.submit)
         respx.get(STATUS).mock(return_value=httpx.Response(200, json=filled_status()))

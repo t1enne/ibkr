@@ -12,7 +12,7 @@ Mirrors the repo's `pure.py` convention.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Mapping
+from collections.abc import Callable, Mapping
 
 import pandas as pd
 

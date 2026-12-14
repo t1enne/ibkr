@@ -1,6 +1,7 @@
 import asyncio
 from datetime import date, datetime, timedelta, timezone
-from typing import Callable, Optional, cast
+from typing import cast
+from collections.abc import Callable
 
 from ib_rest_api_client.api.trading_market_data import get_iserver_marketdata_history
 from ib_rest_api_client.models import (

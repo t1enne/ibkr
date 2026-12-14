@@ -163,7 +163,7 @@ def screen(
         click.echo(line)
 
 
-def _render_text(run: "ScreenRun", *, trades: bool) -> list[str]:
+def _render_text(run: ScreenRun, *, trades: bool) -> list[str]:
     """ScreenRun -> the text output's lines (pure; no ``click.echo`` inside).
 
     Fixed order: the held table (only when the window ended holding), the
@@ -204,7 +204,7 @@ def _table_lines(columns: list[str], rows: list[dict[str, str]]) -> list[str]:
     return render_from_dicts(columns, rows, align="<")
 
 
-def _ticket_row(r: "ScreenRow") -> dict[str, str]:
+def _ticket_row(r: ScreenRow) -> dict[str, str]:
     """One screen row -> the signal's executable fields (blank on non-signal)."""
     # Posture-stale on purpose: ``date`` shows the LAST posture-setting bar
     # (where the signal actually fired), not newest tape, so retained reason

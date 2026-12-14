@@ -1,7 +1,5 @@
 """Factory functions for creating initial states."""
 
-from typing import List, Optional
-
 import pandas as pd
 
 from src.bt.engine.candle_store import CandleStore
@@ -38,7 +36,7 @@ def create_initial_portfolio(
 
 
 def create_initial_backtest_state(
-    symbols: List[str],
+    symbols: list[str],
     initial_capital: float,
     start_timestamp: pd.Timestamp,
     rolling_window_size: int | None = None,

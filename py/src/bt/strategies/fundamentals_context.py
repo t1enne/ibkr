@@ -30,7 +30,8 @@ import bisect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Generic, Mapping, TypeVar, cast
+from typing import TYPE_CHECKING, Generic, TypeVar, cast
+from collections.abc import Mapping
 
 import pandas as pd
 
@@ -109,7 +110,7 @@ class SeriesPIT:
             object.__setattr__(self, "filed", tuple(r.filed for r in self.window))
         object.__setattr__(self, "_filed_sorted", tuple(sorted(self.filed)))
 
-    def bind(self, cursor: Callable[[], Cursor]) -> "SeriesPIT":
+    def bind(self, cursor: Callable[[], Cursor]) -> SeriesPIT:
         """Return a copy reading visibility from ``cursor`` (engine wiring).
 
         A copy, not a mutation: the cursor-free series built at load time stays
@@ -344,7 +345,7 @@ class Fundamentals:
         cls,
         rows_by_symbol: Mapping[str, Sequence[FundamentalRow]],
         cursor: Callable[[], Cursor] | None = None,
-    ) -> "Fundamentals":
+    ) -> Fundamentals:
         """Mint the store from raw rows, oldest-filing-first per symbol.
 
         **All** filings are kept (sorted by ``filed``), never pre-deduped: the
@@ -399,7 +400,7 @@ class Fundamentals:
 
     def _metric(
         self, symbol: str, metric: str, interval: str | None = None
-    ) -> "SeriesView":
+    ) -> SeriesView:
         """Bar-aligned raw ``metric`` for ``symbol`` via the bound reader."""
         if self._bar_view is None:
             raise RuntimeError(
@@ -409,47 +410,47 @@ class Fundamentals:
             )
         return self._bar_view(metric, symbol, interval)
 
-    def revyoy(self, symbol: str, interval: str | None = None) -> "SeriesView":
+    def revyoy(self, symbol: str, interval: str | None = None) -> SeriesView:
         """Revenue year-on-year growth, filings visible at each bar."""
         return self._metric(symbol, "revyoy", interval)
 
-    def opmarg(self, symbol: str, interval: str | None = None) -> "SeriesView":
+    def opmarg(self, symbol: str, interval: str | None = None) -> SeriesView:
         """TTM operating margin, filings visible at each bar."""
         return self._metric(symbol, "opmarg", interval)
 
-    def netmargin(self, symbol: str, interval: str | None = None) -> "SeriesView":
+    def netmargin(self, symbol: str, interval: str | None = None) -> SeriesView:
         """TTM net margin, filings visible at each bar."""
         return self._metric(symbol, "netmargin", interval)
 
-    def revaccel(self, symbol: str, interval: str | None = None) -> "SeriesView":
+    def revaccel(self, symbol: str, interval: str | None = None) -> SeriesView:
         """Revenue-growth acceleration, filings visible at each bar."""
         return self._metric(symbol, "revaccel", interval)
 
-    def opmargd(self, symbol: str, interval: str | None = None) -> "SeriesView":
+    def opmargd(self, symbol: str, interval: str | None = None) -> SeriesView:
         """Operating-margin change, filings visible at each bar."""
         return self._metric(symbol, "opmargd", interval)
 
-    def roa(self, symbol: str, interval: str | None = None) -> "SeriesView":
+    def roa(self, symbol: str, interval: str | None = None) -> SeriesView:
         """Return on assets, filings visible at each bar."""
         return self._metric(symbol, "roa", interval)
 
-    def accruals(self, symbol: str, interval: str | None = None) -> "SeriesView":
+    def accruals(self, symbol: str, interval: str | None = None) -> SeriesView:
         """Accruals ratio, filings visible at each bar."""
         return self._metric(symbol, "accruals", interval)
 
-    def fcfmargin(self, symbol: str, interval: str | None = None) -> "SeriesView":
+    def fcfmargin(self, symbol: str, interval: str | None = None) -> SeriesView:
         """TTM free-cash-flow margin, filings visible at each bar."""
         return self._metric(symbol, "fcfmargin", interval)
 
-    def netmarg_roc(self, symbol: str, interval: str | None = None) -> "SeriesView":
+    def netmarg_roc(self, symbol: str, interval: str | None = None) -> SeriesView:
         """Net-margin rate of change, filings visible at each bar."""
         return self._metric(symbol, "netmarg_roc", interval)
 
-    def fcfmarg_roc(self, symbol: str, interval: str | None = None) -> "SeriesView":
+    def fcfmarg_roc(self, symbol: str, interval: str | None = None) -> SeriesView:
         """FCF-margin rate of change, filings visible at each bar."""
         return self._metric(symbol, "fcfmarg_roc", interval)
 
-    def roa_roc(self, symbol: str, interval: str | None = None) -> "SeriesView":
+    def roa_roc(self, symbol: str, interval: str | None = None) -> SeriesView:
         """ROA rate of change, filings visible at each bar."""
         return self._metric(symbol, "roa_roc", interval)
 

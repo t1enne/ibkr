@@ -17,7 +17,7 @@ logarithmic at worst), and slicing a numpy array is a view, not a copy.
 
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
 import numpy as np
 

@@ -43,7 +43,8 @@ from __future__ import annotations
 import math
 import sys
 from types import FunctionType, MappingProxyType
-from typing import TYPE_CHECKING, Any, Callable, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
+from collections.abc import Callable
 
 from src.bt.state import ActionType, BacktestState, Candle, Position, TradeSignal
 from src.bt.strategies.fundamentals_context import Fundamentals
@@ -165,7 +166,7 @@ class StrategyContext:
         symbol: str,
         interval: str,
         params: Any,
-    ) -> "StrategyContext":
+    ) -> StrategyContext:
         """Read-only context for a post-run ``plot(ctx, params)`` call.
 
         The cursor sits at the end of the feed, so ``ctx.ta`` series are the full
@@ -251,7 +252,7 @@ class StrategyContext:
     # -- public read-only accessors ------------------------------------------
 
     @property
-    def state(self) -> "BacktestState":
+    def state(self) -> BacktestState:
         return self._state
 
     @property
@@ -274,7 +275,7 @@ class StrategyContext:
         return cast("Literal['warmup', 'trade']", self._phase)
 
     @property
-    def candle(self) -> "Candle":
+    def candle(self) -> Candle:
         return self._candle
 
     @property
@@ -339,7 +340,7 @@ class StrategyContext:
         """Current close for ``sym`` (cursor-safe O(1))."""
         return self._ta.close(sym, self._interval)[-1]
 
-    def position(self, sym: str) -> "Position | None":
+    def position(self, sym: str) -> Position | None:
         """In-position? Returns the newest open :class:`Position` for ``sym``.
 
         For multi-lot bookkeeping use :meth:`quantity`, :meth:`position_ids`
@@ -882,8 +883,8 @@ class _StrategyAdapter:
 
     def __call__(
         self,
-        state: "BacktestState",
-        candle: "Candle",
+        state: BacktestState,
+        candle: Candle,
         params: Any,
     ) -> list[TradeSignal]:
         ta = getattr(state.candles, "ta", None)
@@ -1001,7 +1002,7 @@ def strategy(stateful: bool = False):
     return decorate
 
 
-def symbols_from(state: "BacktestState") -> tuple[str, ...]:
+def symbols_from(state: BacktestState) -> tuple[str, ...]:
     """Symbols present in the candle store's accumulator (deduped, ordered).
 
     Dedups by symbol across every interval key (base + any HTF), preserving the

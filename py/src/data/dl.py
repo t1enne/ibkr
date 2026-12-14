@@ -20,7 +20,7 @@ import asyncio
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime
-from typing import Optional, TextIO
+from typing import TextIO
 
 import click
 

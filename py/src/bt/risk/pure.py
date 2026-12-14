@@ -1,6 +1,6 @@
 """Pure risk management functions."""
 
-from typing import Optional, Tuple, Union
+from typing import Union
 
 from src.bt.state.types import (
     ActionType,
@@ -15,7 +15,7 @@ from src.bt.state.types import (
 
 def check_risk(
     portfolio: PortfolioState, tick: Candle, config: RiskConfig
-) -> Tuple[Tuple, PortfolioState]:
+) -> tuple[tuple, PortfolioState]:
     """Check positions for SL/TP triggers and update trailing stops.
 
     Returns (risk_events, updated_portfolio). The updated portfolio
@@ -55,7 +55,7 @@ def check_risk(
 
 def check_position_risk(
     position: Position, tick: Candle, config: RiskConfig
-) -> Tuple[Position, Union[StopLossEvent, TakeProfitEvent] | None]:
+) -> tuple[Position, Union[StopLossEvent, TakeProfitEvent] | None]:
     """Check single position for SL/TP triggers.
 
     SL/TP levels are strategy-owned (set per-trade on ``TradeSignal`` and stored

@@ -4,7 +4,7 @@ Provides bt-agnostic resampling with lookahead protection.
 """
 
 import re
-from typing import Any, Optional, cast
+from typing import Any, cast
 
 import pandas as pd
 

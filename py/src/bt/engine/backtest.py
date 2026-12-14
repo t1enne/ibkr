@@ -41,7 +41,8 @@ Usage:
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Callable, Generator, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any
+from collections.abc import Callable, Generator, Mapping
 
 import numpy as np
 import pandas as pd
@@ -139,7 +140,7 @@ def run_backtest(
     macro: Any = None,
     signal_observer: Callable | None = None,
     htf_intervals: frozenset[str] | None = None,
-) -> Tuple[BacktestResults, BacktestState]:
+) -> tuple[BacktestResults, BacktestState]:
     """Run backtest with the given candle generator and handlers.
 
     This is a pure function - given the same inputs, it always returns
@@ -786,7 +787,7 @@ def _append_candle(
     state: BacktestState,
     candle: Candle,
     base_interval: str,
-) -> Tuple[CandleRows, BacktestState]:
+) -> tuple[CandleRows, BacktestState]:
     """Stash candle row into numpy column arrays keyed by (symbol, interval).
 
     All candles — base and HTF — land in the same accumulator.

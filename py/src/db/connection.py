@@ -18,7 +18,6 @@ from __future__ import annotations
 import atexit
 import sqlite3
 from pathlib import Path
-from typing import Optional
 
 from peewee import SqliteDatabase
 

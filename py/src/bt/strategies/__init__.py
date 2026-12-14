@@ -13,7 +13,8 @@ from __future__ import annotations
 import glob
 import importlib
 import os
-from typing import TYPE_CHECKING, Any, Callable, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
+from collections.abc import Callable
 
 if TYPE_CHECKING:
     from src.bt.strategies.types import PlotSpec, StrategyParams
@@ -103,7 +104,7 @@ def resolve_params(
     return params_cls.from_dict(params)
 
 
-def plot_fn_for(strat_name: str) -> Callable[..., "PlotSpec"] | None:
+def plot_fn_for(strat_name: str) -> Callable[..., PlotSpec] | None:
     """The strategy's optional module-level ``plot`` callable, or ``None``.
 
     Read off the module (not the adapter): a module defines ``plot`` *after* its

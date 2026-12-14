@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, Optional, Protocol, Tuple
+from typing import Any, Protocol
 
 import pandas as pd
 
@@ -136,9 +136,9 @@ class PortfolioState:
     """Immutable portfolio state."""
 
     cash: float
-    positions: Dict[str, Tuple[Position, ...]]  # Symbol -> tuple of Positions
-    trades: Tuple[Trade, ...]
-    equity_curve: Tuple[EquityPoint, ...]
+    positions: dict[str, tuple[Position, ...]]  # Symbol -> tuple of Positions
+    trades: tuple[Trade, ...]
+    equity_curve: tuple[EquityPoint, ...]
     initial_capital: float
 
 
@@ -155,7 +155,7 @@ class PortfolioView(Protocol):
     def cash(self) -> float: ...
 
     @property
-    def positions(self) -> Dict[str, Tuple[Position, ...]]: ...  # symbol -> LOTs
+    def positions(self) -> dict[str, tuple[Position, ...]]: ...  # symbol -> LOTs
 
     @property
     def initial_capital(self) -> float: ...
@@ -233,7 +233,7 @@ class TakeProfitEvent:
     position_type: ActionType | None = None  # long/short of the triggering position
 
 
-RiskEvent = Tuple[StopLossEvent, TakeProfitEvent]
+RiskEvent = tuple[StopLossEvent, TakeProfitEvent]
 
 
 @dataclass(frozen=True)
@@ -265,8 +265,8 @@ class BacktestState:
 
     portfolio: PortfolioState
     timestamp: pd.Timestamp | None
-    pending_signals: Dict[str, Tuple[TradeSignal, ...]]  # symbol -> queued signals
-    risk_events: Tuple[Any, ...]  # RiskEvent tuple
+    pending_signals: dict[str, tuple[TradeSignal, ...]]  # symbol -> queued signals
+    risk_events: tuple[Any, ...]  # RiskEvent tuple
     candles: CandleStore = field(default_factory=lambda: CandleStore({}))
 
 
@@ -276,7 +276,7 @@ class PortfolioResult:
 
     total_return: float
     sharpe_ratio: float
-    trades: Tuple[Trade, ...]
+    trades: tuple[Trade, ...]
     equity_curve: pd.Series
     annual_return: float = 0.0
     annual_volatility: float = 0.0
@@ -311,7 +311,7 @@ class BacktestResults:
     final_state: BacktestState
     z_scores: pd.DataFrame | None = None
     regimes: pd.DataFrame | None = None
-    benchmark_curves: dict[str, "pd.Series"] = field(default_factory=dict)
+    benchmark_curves: dict[str, pd.Series] = field(default_factory=dict)
     # The config the run was executed with. Loose ``Any`` to avoid a
     # state -> bt.types (StrategyConfig) import edge; consumed post-run by
     # ``output.render_plot_json`` to resolve the strategy's plot fn + params.

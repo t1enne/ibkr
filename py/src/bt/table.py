@@ -2,7 +2,8 @@
 
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Final, Mapping, Sequence
+from typing import Final
+from collections.abc import Mapping, Sequence
 
 from src.shared.style import PLAIN, Role, Styler
 

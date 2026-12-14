@@ -19,8 +19,6 @@ Usage from strategy:
         atr_14 = atr(bars["high"], bars["low"], bars["close"], 14)
 """
 
-from typing import Tuple
-
 import numpy as np
 import pandas as pd
 
@@ -95,7 +93,7 @@ def atr(
 
 def bollinger_bands(
     data: pd.Series, window: int = 20, num_std: float = 2.0
-) -> Tuple[pd.Series, pd.Series, pd.Series]:
+) -> tuple[pd.Series, pd.Series, pd.Series]:
     """Calculate Bollinger Bands.
 
     Args:

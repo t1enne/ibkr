@@ -25,7 +25,6 @@ adapter's friction, reusing the same adverse rule as the signal path.
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Optional
 
 import pandas as pd
 

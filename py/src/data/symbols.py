@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from typing import Optional
 
 from src.data.ibkr import get_contract_info, lookup
 from src.data.ibkr.lookup import listing_exchange

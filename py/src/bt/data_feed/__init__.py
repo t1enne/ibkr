@@ -68,7 +68,7 @@ def _trading_days_between(
 
 def detect_gaps(
     df: pd.DataFrame,
-    symbols: List[str],
+    symbols: list[str],
     max_gap: pd.Timedelta = DEFAULT_MAX_GAP,
     markets: Mapping[str, str] | None = None,
 ) -> dict[str, tuple[GapBreak, ...]]:
@@ -137,7 +137,7 @@ class DataIntegrityError(Exception):
     """Raised when a symbol's candle series contains a gap > the limit."""
 
 
-def _markets_for(symbols: List[str]) -> dict[str, str]:
+def _markets_for(symbols: list[str]) -> dict[str, str]:
     """The stored venue of each symbol, read ONCE here at the load boundary.
 
     Resolving at the boundary (not inside :func:`detect_gaps`) keeps the
@@ -154,7 +154,7 @@ def _markets_for(symbols: List[str]) -> dict[str, str]:
 
 
 def load_candles(
-    symbols: List[str],
+    symbols: list[str],
     start: pd.Timestamp,
     end: pd.Timestamp,
     bar: str,
@@ -215,7 +215,7 @@ def load_candles(
 
 def candles_from_dataframe(
     df: pd.DataFrame,
-    symbols: List[str],
+    symbols: list[str],
 ):
     """Pure async generator - yields Candles (OHLCV bars) from a DataFrame.
 
@@ -256,7 +256,7 @@ def candles_from_dataframe(
 
 
 def sync_and_load(
-    symbols: List[str],
+    symbols: list[str],
     start: pd.Timestamp,
     end: pd.Timestamp,
     bar: str,

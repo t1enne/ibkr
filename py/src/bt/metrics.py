@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Any, List, Literal, Optional, cast
+from typing import Any, Literal, cast
 
 import numpy as np
 import pandas as pd
@@ -140,7 +140,7 @@ def max_drawdown(equity_curve: pd.Series) -> float:
 
 def drawdown_periods(
     equity_curve: pd.Series, min_drawdown: float = 0.05
-) -> List[DrawdownPeriod]:
+) -> list[DrawdownPeriod]:
     """Episodes where the curve sits below a prior peak by more than ``min_drawdown``.
 
     An episode opens on the first bar whose drawdown exceeds the threshold and
@@ -158,7 +158,7 @@ def drawdown_periods(
     rolling_max = equity_curve.cummax()
     drawdown = (equity_curve - rolling_max) / rolling_max
 
-    periods: List[DrawdownPeriod] = []
+    periods: list[DrawdownPeriod] = []
     dates = list(drawdown.index)
     values = drawdown.values
 
@@ -221,7 +221,7 @@ def period_drawdowns(
     equity_curve: pd.Series,
     period: Literal["day", "month"],
     top: int = 3,
-) -> List[PeriodDrawdown]:
+) -> list[PeriodDrawdown]:
     """Deepest within-period peak-to-trough drawdowns, worst first.
 
     The running maximum is reset at every period boundary, so a period is
@@ -237,7 +237,7 @@ def period_drawdowns(
         return []
     code = "D" if period == "day" else "M"
     keys = equity_curve.index.to_period(code)
-    out: List[PeriodDrawdown] = []
+    out: list[PeriodDrawdown] = []
     for key, group in equity_curve.groupby(keys):
         values = group.to_numpy(dtype=float)
         drawdown = values / np.maximum.accumulate(values) - 1.0

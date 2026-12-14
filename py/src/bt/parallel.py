@@ -58,7 +58,8 @@ shared inputs from ``WORKER_STATE``.
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from typing import Any, Callable
+from typing import Any
+from collections.abc import Callable
 
 # Per-worker shared cache. Populated once per worker by ``pool_init``; read by
 # module-level worker functions. Keeps shared feeds/config off the task queue

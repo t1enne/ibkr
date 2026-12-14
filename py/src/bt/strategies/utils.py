@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from typing import Any, List, Optional, Tuple
+from typing import Any
 
 from src.bt.size.pure import SizingParams, compute_qty
 from src.bt.state import (
@@ -15,7 +15,7 @@ def close(
     position: Position,
     reason: Any,
     z: float | None = None,
-) -> List[TradeSignal]:
+) -> list[TradeSignal]:
     """Close signal for one lot, carrying the LOT side.
 
     ``position_side`` is what resolves friction direction for a close (a long
@@ -45,7 +45,7 @@ def open(
     hedge: float | None = None,
     stop_loss: float | None = None,
     take_profit: float | None = None,
-) -> List[TradeSignal]:
+) -> list[TradeSignal]:
     return [
         TradeSignal(
             action=dir,
@@ -87,7 +87,7 @@ def sl_tp_from_pct(
     stop_loss: float,
     take_profit: float,
     is_long: bool,
-) -> Tuple[float | None, float | None]:
+) -> tuple[float | None, float | None]:
     """Compute absolute per-trade SL/TP prices from percentage params.
 
     ``stop_loss`` / ``take_profit`` are fractional pcts (e.g. 0.05 = 5%). A
@@ -110,7 +110,7 @@ def sl_tp_from_pct(
 
 def gross_exposure(
     base_equity: float,
-    positions: Mapping[str, Tuple[Position, ...]],
+    positions: Mapping[str, tuple[Position, ...]],
 ) -> float:
     """Aggregate |gross notional| across all open lots / ``base_equity``.
 
@@ -134,7 +134,7 @@ def gross_exposure(
 
 def gross_gate(
     equity: float,
-    positions: Mapping[str, Tuple[Position, ...]],
+    positions: Mapping[str, tuple[Position, ...]],
     cap: float,
     candidate_fraction: float,
 ) -> bool:

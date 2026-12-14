@@ -19,7 +19,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from typing import Any, Literal, Mapping
+from typing import Any, Literal
+from collections.abc import Mapping
 
 from src.bt.portfolio.pure import calculate_positions_value
 from src.bt.state.types import Candle, PortfolioView, TradeSignal
@@ -51,7 +52,7 @@ class SizingParams:
     max_symbol_allocation: float = 1.0
 
     @classmethod
-    def from_dict(cls, raw: Mapping[str, Any]) -> "SizingParams":
+    def from_dict(cls, raw: Mapping[str, Any]) -> SizingParams:
         """Build from a config dict, coercing to valid values and defaults."""
         mode = raw.get("sizing_mode", "equity")
         if mode not in ("equity", "cash", "fixed"):

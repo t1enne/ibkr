@@ -8,7 +8,6 @@ designed to identify low, medium, and high volatility regimes.
 import pickle
 import warnings
 from pathlib import Path
-from typing import Optional
 
 import numpy as np
 import pandas as pd
@@ -117,7 +116,7 @@ class MarketRegimeHMM:
 
     def fit(
         self, prices: pd.Series, returns: pd.Series | None = None
-    ) -> "MarketRegimeHMM":
+    ) -> MarketRegimeHMM:
         """
         Fit HMM model on price data.
 

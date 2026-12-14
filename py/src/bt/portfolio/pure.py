@@ -9,8 +9,7 @@ Multiple positions per symbol are supported (e.g. partial entries, net rebalanci
 
 import math
 from dataclasses import dataclass, replace
-from typing import Callable, Dict, Optional
-from typing import Tuple as TupleT
+from collections.abc import Callable
 
 import pandas as pd
 
@@ -212,7 +211,7 @@ def apply_fills(
     fills: tuple[FillEvent, ...],
     scale_cohorts: bool = True,
     commission_model: CommissionModel = FixedCommission(0.5),
-) -> tuple[PortfolioState, TupleT[FillRejection, ...], TupleT[ScaleRecord, ...]]:
+) -> tuple[PortfolioState, tuple[FillRejection, ...], tuple[ScaleRecord, ...]]:
     """Apply a whole timestamp cohort of fills atomically. Pure.
 
     One call settles every fill that executes at the SAME phase of the same bar
@@ -901,7 +900,7 @@ def mark_to_market_list(
     )
 
 
-def calculate_positions_value(positions: Dict[str, TupleT[Position, ...]]) -> float:
+def calculate_positions_value(positions: dict[str, tuple[Position, ...]]) -> float:
     """Calculate total value of all positions across all symbols."""
     value = 0.0
     for positions_tuple in positions.values():
@@ -926,7 +925,7 @@ def calculate_equity(portfolio: PortfolioState) -> float:
 
 def iter_positions(
     portfolio: PortfolioState,
-) -> Dict[str, TupleT[Position, ...]]:
+) -> dict[str, tuple[Position, ...]]:
     """Return positions dict directly — iterate via .items(), .values(), .keys().
 
     Each value is Tuple[Position, ...].
@@ -941,13 +940,13 @@ def count_positions(portfolio: PortfolioState) -> int:
 
 def get_symbol_positions(
     portfolio: PortfolioState, symbol: str
-) -> TupleT[Position, ...]:
+) -> tuple[Position, ...]:
     """Return all positions for a symbol. Empty tuple if none."""
     return portfolio.positions.get(symbol, ())
 
 
 def resolve_lot(
-    positions: TupleT[Position, ...],
+    positions: tuple[Position, ...],
     lot: str | None = None,
     tag: str = "",
 ) -> Position | None:

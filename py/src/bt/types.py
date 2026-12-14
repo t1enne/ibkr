@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional, Protocol, Tuple, Union
+from typing import Literal, Protocol, Union
 
 import pandas as pd
 
@@ -24,16 +24,16 @@ from src.bt.state import (  # noqa: F401
 
 
 class ZScoreState:
-    scores: List[float]
-    timestamps: List[pd.Timestamp]
-    scores_synced: List[float]
-    timestamps_synced: List[pd.Timestamp]
+    scores: list[float]
+    timestamps: list[pd.Timestamp]
+    scores_synced: list[float]
+    timestamps_synced: list[pd.Timestamp]
 
 
 class RegimeState:
-    labels: List[int | None]
-    probs: List[List[float] | None]
-    timestamps: List[pd.Timestamp]
+    labels: list[int | None]
+    probs: list[list[float] | None]
+    timestamps: list[pd.Timestamp]
 
 
 @dataclass(frozen=True)
@@ -136,7 +136,7 @@ class PositionSizerFn(Protocol):
         self,
         portfolio: PortfolioState,
         fill: FillEvent,
-        sizing_params: Dict[str, float],
+        sizing_params: dict[str, float],
     ) -> PortfolioState: ...
 
 
@@ -148,7 +148,7 @@ class RiskCheckFn(Protocol):
         portfolio: PortfolioState,
         tick: Candle,
         config: RiskConfig,
-    ) -> Tuple[Tuple[RiskEvent, ...], PortfolioState]: ...
+    ) -> tuple[tuple[RiskEvent, ...], PortfolioState]: ...
 
 
 class DataLoaderFn(Protocol):
@@ -156,7 +156,7 @@ class DataLoaderFn(Protocol):
 
     def __call__(
         self,
-        symbols: List[str],
+        symbols: list[str],
         start: pd.Timestamp,
         end: pd.Timestamp,
         bar: str,

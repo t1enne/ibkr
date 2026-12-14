@@ -22,7 +22,8 @@ a screen can report what the strategy still held when its window ended.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal, Mapping, TypedDict, cast
+from typing import TYPE_CHECKING, Literal, TypedDict, cast
+from collections.abc import Mapping
 
 from src.bt.warmup import parse_warmup
 
