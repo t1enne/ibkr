@@ -14,9 +14,9 @@ pass ``default=_json_default`` only as a safety net.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Iterable
 from dataclasses import asdict
 from typing import Any
-from collections.abc import Callable, Iterable
 
 import pandas as pd
 

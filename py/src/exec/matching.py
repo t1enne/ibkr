@@ -21,7 +21,6 @@ carry-over across bars is a later concern.
 
 from __future__ import annotations
 
-
 import pandas as pd
 
 from src.exec.types import Fill, OrderRequest, OrderSide, OrderType

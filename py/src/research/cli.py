@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-
 import click
 
 from src.research.cmds.scan import run_scan

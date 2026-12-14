@@ -8,8 +8,8 @@ Multiple positions per symbol are supported (e.g. partial entries, net rebalanci
 """
 
 import math
-from dataclasses import dataclass, replace
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 
 import pandas as pd
 

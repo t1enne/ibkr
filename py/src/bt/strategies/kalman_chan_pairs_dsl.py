@@ -68,9 +68,9 @@ defaults are the reference's (absolute prices, ``Ve = 1e-3`` absolute).
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
-from collections.abc import Sequence
 
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.types import StrategyParams

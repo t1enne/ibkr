@@ -18,9 +18,9 @@ outputs, no side effects, immutable inputs.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal
-from collections.abc import Mapping
 
 from src.bt.portfolio.pure import calculate_positions_value
 from src.bt.state.types import Candle, PortfolioView, TradeSignal

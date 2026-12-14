@@ -11,8 +11,8 @@ exhaustion — see AGENTS.md "Fills").
 
 from __future__ import annotations
 
-from typing import NamedTuple
 from collections.abc import Callable, Mapping
+from typing import NamedTuple
 
 from src.bt.metrics import trade_count, win_rate
 from src.bt.types import PortfolioResult

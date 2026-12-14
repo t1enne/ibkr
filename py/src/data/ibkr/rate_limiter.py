@@ -1,8 +1,8 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import wraps
 from typing import ParamSpec, TypeVar
-from collections.abc import Awaitable, Callable
 
 from src.shared.runtime_log import retry as _log_retry
 from src.shared.runtime_log import success as _log_success

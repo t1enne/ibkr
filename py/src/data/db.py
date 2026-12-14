@@ -8,7 +8,6 @@ instead of ``os.getcwd()``-dependent.
 
 from __future__ import annotations
 
-
 import pandas as pd
 
 from src.data.ticker import normalise

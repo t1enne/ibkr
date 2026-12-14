@@ -42,9 +42,9 @@ from __future__ import annotations
 
 import math
 import sys
+from collections.abc import Callable
 from types import FunctionType, MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, cast
-from collections.abc import Callable
 
 from src.bt.state import ActionType, BacktestState, Candle, Position, TradeSignal
 from src.bt.strategies.fundamentals_context import Fundamentals

@@ -15,11 +15,11 @@ Pure grid/expand logic lives here (test-friendly); engine wiring is
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, fields
 from itertools import product
 from typing import Any
-from collections.abc import Callable
 
 import pandas as pd
 

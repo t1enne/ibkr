@@ -14,10 +14,10 @@ a valid snapshot (partial XBRL coverage is the norm, not an error).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
 from typing import Literal
-from collections.abc import Sequence
 
 import pandas as pd
 from peewee import SqliteDatabase

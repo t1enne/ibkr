@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-
 import click
 
 from src.data._shared import print_recap, resolve_symbol_list

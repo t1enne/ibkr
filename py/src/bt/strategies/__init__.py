@@ -13,8 +13,8 @@ from __future__ import annotations
 import glob
 import importlib
 import os
-from typing import TYPE_CHECKING, Any, Protocol, cast
 from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 if TYPE_CHECKING:
     from src.bt.strategies.types import PlotSpec, StrategyParams

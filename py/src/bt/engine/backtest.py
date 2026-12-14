@@ -40,9 +40,9 @@ Usage:
 
 from __future__ import annotations
 
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
-from collections.abc import Callable, Generator, Mapping
 
 import numpy as np
 import pandas as pd

@@ -27,11 +27,10 @@ is strategy logic and lives in the strategy (e.g. ``_fund_amp.fund_score``).
 from __future__ import annotations
 
 import bisect
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Generic, TypeVar, cast
-from collections.abc import Mapping
 
 import pandas as pd
 

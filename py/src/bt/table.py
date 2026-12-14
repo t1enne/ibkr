@@ -1,9 +1,9 @@
 """Minimal declarative table formatting. No dependencies. Pure functions."""
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final
-from collections.abc import Mapping, Sequence
 
 from src.shared.style import PLAIN, Role, Styler
 

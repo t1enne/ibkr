@@ -23,9 +23,9 @@ Example from a DSL strategy::
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
-from collections.abc import Callable, Iterable, Mapping
 
 import numpy as np
 import pandas as pd

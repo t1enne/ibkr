@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
-from collections.abc import Mapping
 
 from src.db.path import resolve_live_db_path
 from src.live.types import synthetic_conid
