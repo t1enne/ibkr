@@ -63,7 +63,7 @@ import numpy as np
 
 from src.bt.size.pure import risk_sized_qty
 from src.bt.state import ActionType
-from src.bt.strategies._fund_amp import FundKind, FundMetric, fund_score, pct_rank
+from src.bt.strategies._fund_amp import FundKind, fund_score, pct_rank
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.types import (
     Marker,
@@ -449,7 +449,7 @@ def _amp_score(p: Params, ctx: StrategyContext, sym: str) -> float:
     if p.risk_topk > 0:
         score *= _dv_topk_score(ctx, p, sym)
     if p.risk_fund != "off" and p.risk_fund_str != 0.0:
-        score *= fund_score(ctx, cast(FundMetric, p.risk_fund), p.risk_fund_str, sym)
+        score *= fund_score(ctx, p.risk_fund, p.risk_fund_str, sym)
     return score
 
 

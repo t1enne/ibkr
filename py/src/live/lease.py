@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import fcntl
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -45,7 +45,7 @@ def lease_path(db: str | Path, scope_tag: str) -> str:
 
 
 @contextmanager
-def file_lease(db: str | Path, scope_tag: str) -> Iterator[None]:
+def file_lease(db: str | Path, scope_tag: str) -> Generator[None]:
     """Exclusive, non-blocking advisory lock for *scope_tag* on database *db*.
 
     Refuses (raises) rather than blocking: a queued cycle would place a decision

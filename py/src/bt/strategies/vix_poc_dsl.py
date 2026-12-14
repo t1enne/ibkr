@@ -81,6 +81,7 @@ from dataclasses import dataclass, replace
 from typing import Literal, cast
 
 import numpy as np
+import pandas as pd
 
 from src.bt.state import ActionType, Position
 from src.bt.strategies._fund_amp import FundMetric, fund_score
@@ -931,7 +932,7 @@ def on_candle(ctx: StrategyContext) -> None:
         _process(ctx, p, sym, snap)
 
 
-def _replay_profiles(df: object, p: Params) -> list[VolumeProfileSnapshot]:
+def _replay_profiles(df: pd.DataFrame, p: Params) -> list[VolumeProfileSnapshot]:
     """Per-bar snapshots exactly as ``OnlineVP.observe`` fed them live.
 
     One ``OnlineVolumeProfile`` with the strategy's construction, fed only
@@ -942,11 +943,11 @@ def _replay_profiles(df: object, p: Params) -> list[VolumeProfileSnapshot]:
     prof = OnlineVolumeProfile(
         num_bins=_VP_BINS, window=p.vp_window, warmup_bars=p.vp_window
     )
-    lows = df["low"].to_numpy(dtype=float)  # type: ignore[attr-defined]
-    highs = df["high"].to_numpy(dtype=float)  # type: ignore[attr-defined]
-    vols = df["volume"].to_numpy(dtype=float)  # type: ignore[attr-defined]
+    lows = df["low"].to_numpy(dtype=float)
+    highs = df["high"].to_numpy(dtype=float)
+    vols = df["volume"].to_numpy(dtype=float)
     snaps: list[VolumeProfileSnapshot] = []
-    for i in range(len(df)):  # type: ignore[arg-type]
+    for i in range(len(df)):
         if i:
             snaps.append(
                 prof.observe(
@@ -955,13 +956,15 @@ def _replay_profiles(df: object, p: Params) -> list[VolumeProfileSnapshot]:
             )
         else:
             snaps.append(prof.snapshot())
-    assert len(snaps) == len(df)  # type: ignore[arg-type]
+    assert len(snaps) == len(df)
     return snaps
 
 
-def _sparse_ts(df: object, values: list[float | None]) -> tuple[tuple[int, float], ...]:
+def _sparse_ts(
+    df: pd.DataFrame, values: list[float | None]
+) -> tuple[tuple[int, float], ...]:
     """Bar values -> ``((ms_epoch, value), ...)`` with ``None`` rows dropped."""
-    index = df.index  # type: ignore[attr-defined]
+    index = df.index
     assert len(index) == len(values)
     out: list[tuple[int, float]] = []
     for ts, val in zip(index, values):
@@ -971,10 +974,10 @@ def _sparse_ts(df: object, values: list[float | None]) -> tuple[tuple[int, float
 
 
 def _z_series(
-    df: object, snaps: list[VolumeProfileSnapshot], p: Params
+    df: pd.DataFrame, snaps: list[VolumeProfileSnapshot], p: Params
 ) -> tuple[tuple[int, float], ...]:
     """Smoothed distance z per bar, mirroring ``_process`` exactly."""
-    closes = df["close"].to_numpy(dtype=float)  # type: ignore[attr-defined]
+    closes = df["close"].to_numpy(dtype=float)
     dists: list[float] = []
     raw: tuple[float, ...] = ()
     zs: list[float | None] = []
@@ -991,10 +994,10 @@ def _z_series(
 
 
 def _entry_profiles(
-    ctx: StrategyContext, df: object, snaps: list[VolumeProfileSnapshot], sym: str
+    ctx: StrategyContext, df: pd.DataFrame, snaps: list[VolumeProfileSnapshot], sym: str
 ) -> tuple[tuple[Profile, ...], tuple[Marker, ...]]:
     """Anchored profile + POC marker at each entry bar for ``sym``."""
-    by_ts = {ms(ts): snap for ts, snap in zip(df.index, snaps)}  # type: ignore[attr-defined]
+    by_ts = {ms(ts): snap for ts, snap in zip(df.index, snaps)}
     profiles: list[Profile] = []
     markers: list[Marker] = []
     for trade in ctx.state.portfolio.trades:

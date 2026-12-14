@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pandas as pd
@@ -34,7 +34,7 @@ from src.bt.strategies.series import SeriesView
 
 if TYPE_CHECKING:
     from src.bt.engine.candle_store import CandleStore
-    from src.bt.strategies._fund_amp import _FundPIT
+    from src.bt.strategies._fund_amp import FundMetric, _FundPIT
     from src.bt.strategies.fundamentals_context import Fundamentals
 
 _FIELDS = ("open", "high", "low", "close", "volume")
@@ -542,7 +542,7 @@ class TaContext:
         return hit
 
     def _segments_for(
-        self, sym: str, kind: str
+        self, sym: str, kind: FundMetric
     ) -> tuple[tuple[pd.Timestamp, ...], tuple[float | None, ...]]:
         """``kind``'s filing-step segments for ``sym``, cached per bind."""
         from src.bt.strategies._fund_amp import metric_segments
@@ -550,7 +550,7 @@ class TaContext:
         key = (sym, kind)
         hit = self._fund_segments.get(key)
         if hit is None:
-            hit = metric_segments(self._fund_pit_for(sym), kind)  # type: ignore[arg-type]
+            hit = metric_segments(self._fund_pit_for(sym), kind)
             self._fund_segments[key] = hit
         return hit
 
@@ -566,7 +566,7 @@ class TaContext:
         return stamps
 
     def _fundamental_array(
-        self, sym: str, metric: str, interval: str | None
+        self, sym: str, metric: FundMetric, interval: str | None
     ) -> np.ndarray:
         """Per-bar metric: last segment filed at/before each bar, else NaN."""
         from src.bt.strategies._fund_amp import metric_at
@@ -576,7 +576,9 @@ class TaContext:
         stamps = self._bar_stamps(sym, interval)
         segments = self._segments_for(sym, metric)
         for i in range(min(n, len(stamps))):
-            value = metric_at(segments, pd.Timestamp(stamps[i]))
+            stamp = pd.Timestamp(stamps[i])
+            # stamps come from the bar datetime axis; NaT cannot occur here
+            value = metric_at(segments, cast("pd.Timestamp", stamp))
             out[i] = np.nan if value is None else value
         return out
 

@@ -989,11 +989,13 @@ def strategy(stateful: bool = False):
             if strategy_type is None:
                 strategy_type = getattr(fn, "STRATEGY_TYPE", None)
             if strategy_type is not None:
-                module.STRATEGY_TYPE = strategy_type
+                setattr(  # noqa: B010  # dynamic module attr; ty cannot model ModuleType extras
+                    module, "STRATEGY_TYPE", strategy_type
+                )
             # reset_global is a no-op back-compat shim. State is per-run (minted
             # fresh by the engine per window), so cross-window bleed is already
             # impossible without any module-level clear.
-            module.reset_global = adapter.reset
+            setattr(module, "reset_global", adapter.reset)  # noqa: B010  # dynamic module attr
         return adapter
 
     return decorate

@@ -47,7 +47,7 @@ class LiveStrategy(_Base):
     last_cycle_at = IntegerField(null=True)
     updated_at = IntegerField(null=False, default=0)
 
-    class Meta:
+    class Meta:  # ty: ignore[incompatible-attribute-override]  # peewee Meta options class
         table_name = "live_strategy"
 
 
@@ -72,7 +72,7 @@ class LiveExecution(_Base):
     cash_delta = FloatField()
     ts = IntegerField()
 
-    class Meta:
+    class Meta:  # ty: ignore[incompatible-attribute-override]  # peewee Meta options class
         table_name = "live_execution"
         primary_key = CompositeKey("scope", "execution_id")
 

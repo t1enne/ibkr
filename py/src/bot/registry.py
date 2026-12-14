@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -271,13 +271,13 @@ class BotRegistry:
         return found
 
     @contextmanager
-    def claim(self, scope: str) -> Iterator[None]:
+    def claim(self, scope: str) -> Generator[None]:
         """Hold the short-lived spawning claim (raises mid-flight starts)."""
         with spawn_claim(self.db, scope, cast("Flock", self.flock)):
             yield
 
     @contextmanager
-    def hold_lifetime(self, scope: str) -> Iterator[None]:
+    def hold_lifetime(self, scope: str) -> Generator[None]:
         """Hold the scope lock for the bot's life (raises if a bot already does)."""
         with lifetime_lock(self.db, scope, cast("Flock", self.flock)):
             yield

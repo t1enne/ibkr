@@ -45,7 +45,7 @@ def with_retry(
         @wraps(func)
         async def wrapper(*args: P.args, **kwargs: P.kwargs) -> T:
             last_exception: BaseException | None = None
-            name = func.__name__  # ty: ignore[unresolved-attribute]
+            name = func.__name__  # ty: ignore[missing-attribute]
             for attempt in range(config.max_retries + 1):
                 try:
                     result = await func(*args, **kwargs)

@@ -7,6 +7,7 @@ from ib_rest_api_client.api.trading_market_data import get_iserver_marketdata_hi
 from ib_rest_api_client.models import (
     GetIserverMarketdataHistoryDirection,
     IserverHistoryBidAskResponse,
+    SingleHistoricalBarBidAsk,
 )
 from peewee import fn
 
@@ -481,7 +482,9 @@ async def _fetch_candles_iterative(
         if delay > CHUNK_DELAY_S:
             delay = max(CHUNK_DELAY_S, delay / 2.0)
 
-        sorted_data = sorted(r.data, key=lambda x: x.t)
+        # the guard above rejected an empty payload; ``data`` is a list here
+        bars = cast("list[SingleHistoricalBarBidAsk]", r.data)
+        sorted_data = sorted(bars, key=lambda x: cast("int", x.t))
         if not sorted_data or not sorted_data[0].t:
             _log_info(f"{ticker}: no more data")
             break

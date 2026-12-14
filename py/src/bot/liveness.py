@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import fcntl
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Protocol
@@ -129,7 +129,7 @@ def acquire_lifetime_fd(
 @contextmanager
 def lifetime_lock(
     db: str | Path, scope: str, flock: Flock = _DEFAULT_FLOCK
-) -> Iterator[None]:
+) -> Generator[None]:
     """Context-managed lifetime claim: the scope lock is held until exit."""
     fd = acquire_lifetime_fd(db, scope, flock)
     try:
@@ -142,7 +142,7 @@ def lifetime_lock(
 @contextmanager
 def spawn_claim(
     db: str | Path, scope: str, flock: Flock = _DEFAULT_FLOCK
-) -> Iterator[None]:
+) -> Generator[None]:
     """The short-lived spawning claim around probe-and-spawn (§4.1).
 
     Raises :class:`BotStartInProgressError` while another ``start`` is

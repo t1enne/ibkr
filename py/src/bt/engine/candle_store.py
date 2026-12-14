@@ -356,7 +356,7 @@ class CandleStore(Mapping[tuple[str, str], "DataFrame"]):
             raise KeyError(key)
         return self._build_df(key)
 
-    def get(self, key: object, default: object = None) -> DataFrame | None:  # ty: ignore[invalid-method-override]
+    def get(self, key: object, default: object = None) -> DataFrame | None:  # ty: ignore[incompatible-method-override]
         if not isinstance(key, tuple) or key not in self._rows:
             return cast("DataFrame | None", default)
         return self._build_df(cast("tuple[str, str]", key))

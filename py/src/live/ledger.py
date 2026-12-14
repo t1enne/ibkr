@@ -39,7 +39,7 @@ import hashlib
 import json
 import logging
 import math
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -673,7 +673,7 @@ class SqliteLedger(MetadataStore, BookStore, CashStore):
         return str(self._database.database)
 
     @contextmanager
-    def _write(self) -> Iterator[None]:
+    def _write(self) -> Generator[None]:
         """A write: models bound to this ledger's db, then atomic."""
         with self._database.bind_ctx(_MODELS), self._database.atomic():
             yield
