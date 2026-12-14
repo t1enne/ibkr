@@ -212,11 +212,9 @@ def live_run(
     try:
         # The merge is INSIDE the guard: a typo in ``[live] adapter`` is a config
         # error and must map to exit 1, not a traceback on a cron line.
-        options = merge_live_options(
-            adapter,
-            allow_oth,
-            read_live_config(),
-            LiveOptions(),
+        options = _live_options(
+            adapter=adapter,
+            allow_oth=allow_oth,
             max_age=max_age,
             dry_run=dry_run,
             fmt=fmt,
@@ -958,8 +956,39 @@ def _rm_refusal(
 live_group.add_command(live_rm)
 
 
+def _live_options(
+    *,
+    adapter: str | None = None,
+    allow_oth: bool | None = None,
+    max_age: int | None = None,
+    dry_run: bool | None = None,
+    fmt: str | None = None,
+) -> LiveOptions:
+    """One command's resolved options: CLI flag > ``[live]`` file > code default.
+
+    The ONE seam every live command resolves through, so no command can invent a
+    second default or silently ignore a file setting. ``flatten``/``close`` once
+    built a bare ``LiveOptions`` here: ``[live] max_age`` never reached them, the
+    gate fell back to the bar-derived 1-day default, and a stale tape then blocked
+    a close forever — the one direction an operator must always be able to take.
+    """
+    return merge_live_options(
+        adapter,
+        allow_oth,
+        read_live_config(),
+        LiveOptions(),
+        max_age=max_age,
+        dry_run=dry_run,
+        fmt=fmt,
+    )
+
+
 def _manual_close(
-    config_path: str, scope: str, symbol: str | None, dry_run: bool
+    config_path: str,
+    scope: str,
+    symbol: str | None,
+    dry_run: bool | None,
+    max_age: int | None,
 ) -> None:
     """Run one cycle whose signals are synthetic closes for *scope*'s lots.
 
@@ -996,9 +1025,14 @@ def _manual_close(
         return manual_close_signals(book, ledger.owned_ids(scope), symbol=symbol)
 
     try:
+        # The scope's adapter WINS over ``[live] adapter``: the scope names the
+        # backend this book lives in, so it is passed in the flag position. Every
+        # other knob resolves exactly as a strategy cycle's does.
         code = run_once(
             config_path,
-            options=LiveOptions(adapter=parts.adapter, dry_run=dry_run),
+            options=_live_options(
+                adapter=parts.adapter, max_age=max_age, dry_run=dry_run
+            ),
             registry=BotRegistry(resolve_live_db_path()),
             accept_intent_change=True,
             signal_source=source,
@@ -1021,19 +1055,59 @@ def _manual_close(
 @click.argument("config_path", type=click.Path(exists=True, dir_okay=False))
 @click.option("--scope", required=True, help="The scope whose lots to close.")
 @click.option("--symbol", required=True, help="Symbol whose owned lots to close.")
-@click.option("--dry-run", is_flag=True, help="Reconcile + report; place nothing.")
-def live_close(config_path: str, scope: str, symbol: str, dry_run: bool) -> None:
+@click.option(
+    "--dry-run",
+    "dry_run",
+    flag_value=True,
+    default=None,
+    help="Reconcile + report; place nothing. Unset: `[live] dry_run`, then false.",
+)
+@click.option(
+    "--max-age",
+    "-a",
+    type=int,
+    default=None,
+    help=(
+        "Staleness gate in days. Unset: `[live] max_age`, then bar-derived — the "
+        "same resolution `live run` uses. An old tape must not block a CLOSE."
+    ),
+)
+def live_close(
+    config_path: str,
+    scope: str,
+    symbol: str,
+    dry_run: bool | None,
+    max_age: int | None,
+) -> None:
     """Close every lot *scope* owns in *symbol*, through the normal cycle."""
-    _manual_close(config_path, scope, symbol, dry_run)
+    _manual_close(config_path, scope, symbol, dry_run, max_age)
 
 
 @click.command("flatten")
 @click.argument("config_path", type=click.Path(exists=True, dir_okay=False))
 @click.option("--scope", required=True, help="The scope to flatten.")
-@click.option("--dry-run", is_flag=True, help="Reconcile + report; place nothing.")
-def live_flatten(config_path: str, scope: str, dry_run: bool) -> None:
+@click.option(
+    "--dry-run",
+    "dry_run",
+    flag_value=True,
+    default=None,
+    help="Reconcile + report; place nothing. Unset: `[live] dry_run`, then false.",
+)
+@click.option(
+    "--max-age",
+    "-a",
+    type=int,
+    default=None,
+    help=(
+        "Staleness gate in days. Unset: `[live] max_age`, then bar-derived — the "
+        "same resolution `live run` uses. An old tape must not block a CLOSE."
+    ),
+)
+def live_flatten(
+    config_path: str, scope: str, dry_run: bool | None, max_age: int | None
+) -> None:
     """Close every lot *scope* owns, all symbols, through the normal cycle."""
-    _manual_close(config_path, scope, None, dry_run)
+    _manual_close(config_path, scope, None, dry_run, max_age)
 
 
 live_group.add_command(live_close)

@@ -30,8 +30,11 @@ from src.live.cli import (
 )
 from src.live.divergence import Divergence
 from src.live.report import CycleReport
+from src.live.freshness import assert_data_fresh
 from src.live.identity import OrderOutcome
+from src.live.options import LiveOptions, effective_max_age
 from src.live.tests.ledgers import live_ledger
+from src.live.tests.test_engine import make_candle_db
 from src.live.types import (
     FeedError,
     LiveConfig,
@@ -665,6 +668,113 @@ def test_live_format_comes_from_the_file(
     # The report is followed by the run's log line, so parse the document only.
     document = out.output[: out.output.index("\n}") + 2]
     assert json.loads(document)["scope"]
+
+
+# --- manual close resolves the SAME freshness gate as a cycle ----------------
+
+#: Frozen clock for the gate below. The tape it is compared against is OLDER
+#: than the bar-derived gate of a daily config (2 days) and YOUNGER than a
+#: ``[live] max_age`` of 7 — so the two resolutions disagree, loudly.
+GATE_NOW = cast("pd.Timestamp", pd.Timestamp("2024-06-03T15:00:00Z"))
+STALE_TAPE = cast("pd.Timestamp", GATE_NOW - pd.Timedelta(days=3))
+
+
+def _manual_close_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: str, *extra: str
+) -> tuple[CliResult, dict[str, object]]:
+    """Run ``live flatten`` against a 3-day-old tape; report the gate it used.
+
+    Only the cycle BODY is scripted (the seam this module already fakes): the
+    options reach it through the production merge, and the fake turns them into
+    a verdict with the PRODUCTION gate — :func:`effective_max_age` on the real
+    strategy config, then :func:`assert_data_fresh` on a real stale candle book.
+    So exit 0-vs-1 here is decided by the command's own resolution, not by the
+    fake.
+    """
+    seen: dict[str, object] = {}
+    path = write_config(tmp_path)
+    stale = tmp_path / "candles.sqlite"
+    make_candle_db(stale, "AAPL", STALE_TAPE)
+
+    class FakeLedger:
+        def owned_ids(self, scope: str) -> frozenset[str]:
+            return frozenset()
+
+    def fake_run_once(config_path: str, *, options: LiveOptions, **_kw: object) -> int:
+        cfg = load_strat_config(config_path)
+        kept = effective_max_age(cfg, options)
+        seen["max_age_days"] = kept
+        assert_data_fresh(cfg.symbols, kept, GATE_NOW, stale)
+        return 0
+
+    config = tmp_path / "config.toml"
+    config.write_text(settings)
+    monkeypatch.setattr("src.config.CONFIG_PATH", config)
+    monkeypatch.setattr("src.live.cli.SqliteLedger", lambda *a, **k: FakeLedger())
+    monkeypatch.setattr("src.live.cli.run_once", fake_run_once)
+    out = CliRunner().invoke(
+        live_group, ["flatten", path, "--scope", _config_scope(path, "sim"), *extra]
+    )
+    return out, seen
+
+
+@pytest.mark.db
+def test_live_flatten_reads_the_staleness_gate_from_the_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``[live] max_age`` reaches a CLOSE, exactly as it reaches a cycle.
+
+    Regression: ``flatten``/``close`` built a bare ``LiveOptions``, so the file's
+    ``max_age`` never arrived, the gate fell back to the bar-derived 2 days, and a
+    3-day-old tape refused every close. A book that cannot be closed is the one
+    state an operator must never be locked into.
+    """
+    out, seen = _manual_close_gate(tmp_path, monkeypatch, "[live]\nmax_age = 7\n")
+
+    assert out.exit_code == 0, out.output
+    assert seen["max_age_days"] == 7
+
+
+@pytest.mark.db
+def test_live_flatten_refuses_a_tape_staler_than_its_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same path still REFUSES when the configured gate is tighter than the
+    tape: honouring the file must not degrade into ignoring the gate."""
+    out, _ = _manual_close_gate(tmp_path, monkeypatch, "[live]\nmax_age = 2\n")
+
+    assert out.exit_code == 1, out.output
+    assert "old (> 2d)" in out.output
+
+
+@pytest.mark.db
+def test_a_max_age_flag_beats_the_file_for_a_manual_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Precedence is one level, the same as ``live run``: flag > file > derived."""
+    out, seen = _manual_close_gate(
+        tmp_path, monkeypatch, "[live]\nmax_age = 2\n", "--max-age", "7"
+    )
+
+    assert out.exit_code == 0, out.output
+    assert seen["max_age_days"] == 7
+
+
+@pytest.mark.db
+def test_a_manual_close_and_a_cycle_resolve_the_same_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One resolution, two entry points: the SAME file yields the SAME days.
+
+    This is the bug in one assertion — a second resolution is how they diverged.
+    """
+    settings = "[live]\nmax_age = 7\n"
+    run, cycle_seen = _invoke_with_settings(tmp_path, monkeypatch, settings)
+
+    assert run.exit_code == 0, run.output
+
+    _, close_seen = _manual_close_gate(tmp_path, monkeypatch, settings)
+    assert close_seen["max_age_days"] == cycle_seen["max_age_days"]
 
 
 # --- venue wiring (P5) ------------------------------------------------------
