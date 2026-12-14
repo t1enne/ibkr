@@ -4,7 +4,7 @@ Only functions with >= 1 consumer remain. Visualization, live-trading, and ORM h
 were moved to their respective modules or deleted.
 """
 
-from typing import Any, Dict, List, Optional, cast
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -34,8 +34,8 @@ _DEFAULT_END = pd.Timestamp("2099-01-01")
 
 def get_local_candles(
     symbol: str,
-    start_date: Optional[pd.Timestamp] = None,
-    end_date: Optional[pd.Timestamp] = None,
+    start_date: pd.Timestamp | None = None,
+    end_date: pd.Timestamp | None = None,
     bar: str = "1h",
 ) -> pd.DataFrame:
     con = get_connection()
@@ -79,7 +79,7 @@ def get_local_candles(
 
 
 def calculate_zscore_spread(
-    s1: pd.Series, s2: pd.Series, rolling_window: Optional[int] = None
+    s1: pd.Series, s2: pd.Series, rolling_window: int | None = None
 ):
     """Calculate z-score normalized spread between two price series."""
     if s1.empty or s2.empty or len(s1) != len(s2):
@@ -103,11 +103,11 @@ def symmetric_cointegration_p(price1, price2):
     return float((p1 + p2) / 2)
 
 
-def pick(d: Dict[str, Any], keys: List[str]):
+def pick(d: dict[str, Any], keys: list[str]):
     return {k: v for k, v in d.items() if k in keys}
 
 
-def omit(d: Dict[str, Any], keys: List[str]):
+def omit(d: dict[str, Any], keys: list[str]):
     return {k: v for k, v in d.items() if k not in keys}
 
 

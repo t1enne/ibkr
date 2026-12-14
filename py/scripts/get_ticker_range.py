@@ -4,7 +4,7 @@ from datetime import datetime
 
 sys.path.insert(0, "src")
 
-from src.data.types import db, CandleSchema
+from src.data.types import CandleSchema, db
 
 
 def get_contiguous_ranges(ticker: str):
@@ -14,7 +14,7 @@ def get_contiguous_ranges(ticker: str):
         .order_by(CandleSchema.timestamp)
         .distinct()
     )
-    timestamps = sorted(set(row.timestamp for row in query))
+    timestamps = sorted({row.timestamp for row in query})
 
     if not timestamps:
         return []

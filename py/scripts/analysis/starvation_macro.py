@@ -51,9 +51,10 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any
 
 import matplotlib
 
@@ -477,9 +478,10 @@ def start_conditions(states: pd.DataFrame, panel: pd.DataFrame) -> list[dict[str
     ]
     for feature in FEATURES:
         ids, labels, _ = bucketize(panel[feature])
+        top = len(labels) - 1
         conditions.append((f"{feature} in bottom quintile", lambda p, i=ids: i == 0))
         conditions.append(
-            (f"{feature} in top quintile", lambda p, i=ids: i == len(labels) - 1)
+            (f"{feature} in top quintile", lambda p, i=ids, n=top: i == n)
         )
     rows = []
     for label, mask_fn in conditions:
@@ -875,10 +877,12 @@ def _taska_md(payload: dict[str, Any]) -> str:
                     ["Features", _fmt(len(FEATURES))],
                 ],
             ),
-            "No lookahead: a feature at bar `t` reads only prints dated at or before "
-            "`t` (`align` forward-fills the VIX/SPY series onto the signal grid). "
-            "`vix_pct250` is the shipped gate's own number — `gate_pct_rank` is a "
-            "line-for-line transcription of `_fred_band_score` + `_percentile_rank`.",
+            (
+                "No lookahead: a feature at bar `t` reads only prints dated at or before "
+                "`t` (`align` forward-fills the VIX/SPY series onto the signal grid). "
+                "`vix_pct250` is the shipped gate's own number — `gate_pct_rank` is a "
+                "line-for-line transcription of `_fred_band_score` + `_percentile_rank`."
+            ),
             _table(
                 ["Feature", "Mean", "Median", "p05", "p95", "Bars"],
                 rows,
@@ -939,17 +943,19 @@ def _leadlag_md(payload: dict[str, Any]) -> str:
     return "\n\n".join(
         [
             "### Lead-lag: forward flatness and episode-start hazard",
-            "Lift is percentage points over the unconditional rate. `flat at t+h` is a "
-            "weak test — episodes average ~26 bars, so a persistent regime feature lifts "
-            "every horizon by construction. `any flat START in t+1..t+5` is the forward "
-            "test that matters: it asks whether the feature rises BEFORE the book empties."
-            "\n\n"
-            f"Strongest CONCURRENT lift (flat at t+1): `{lead['coincide']['feature']}` "
-            f"{_fmt(lead['coincide']['lift_pp'], 1)} pp. Strongest LEAD (episode start in "
-            f"t+1..t+{HAZARD_BARS}): `{lead['lead']['feature']}` "
-            f"{_fmt(lead['lead']['lift_pp'], 1)} pp — {_fmt(ratio, 1)}x smaller, on a "
-            f"base rate of {_fmt(lead['hazard_base_pct'], 1)}% per 5 bars. Everything "
-            "else COINCIDES with starvation rather than leading it.",
+            (
+                "Lift is percentage points over the unconditional rate. `flat at t+h` is a "
+                "weak test — episodes average ~26 bars, so a persistent regime feature lifts "
+                "every horizon by construction. `any flat START in t+1..t+5` is the forward "
+                "test that matters: it asks whether the feature rises BEFORE the book empties."
+                "\n\n"
+                f"Strongest CONCURRENT lift (flat at t+1): `{lead['coincide']['feature']}` "
+                f"{_fmt(lead['coincide']['lift_pp'], 1)} pp. Strongest LEAD (episode start in "
+                f"t+1..t+{HAZARD_BARS}): `{lead['lead']['feature']}` "
+                f"{_fmt(lead['lead']['lift_pp'], 1)} pp — {_fmt(ratio, 1)}x smaller, on a "
+                f"base rate of {_fmt(lead['hazard_base_pct'], 1)}% per 5 bars. Everything "
+                "else COINCIDES with starvation rather than leading it."
+            ),
             _table(
                 [
                     "Target",
@@ -989,8 +995,8 @@ def _episode_tables_md(payload: dict[str, Any]) -> str:
             for ep in payload["episodes"]
         ],
     )
-    return "\n\n".join(
-        ["### Episodes and the conditions they start under", conditions, values]
+    return (
+        f"### Episodes and the conditions they start under\n\n{conditions}\n\n{values}"
     )
 
 
@@ -999,8 +1005,10 @@ def _taskc_md(payload: dict[str, Any]) -> str:
     parts = [
         "## Task C — does relaxation pay only inside that state?",
         _runs_table_md(payload["runs"]),
-        "Buckets use the BAR-LEVEL quintile edges from Task A, so each bucket means "
-        "the same macro state as in the bar tables above.",
+        (
+            "Buckets use the BAR-LEVEL quintile edges from Task A, so each bucket means "
+            "the same macro state as in the bar tables above."
+        ),
         "### Marginal trades by entry-bar feature",
         _marginal_tables_md(payload["marginal_buckets"]),
         "### Two-bin rules, in-sample vs out-of-sample",
@@ -1098,8 +1106,10 @@ def _taskd_md(payload: dict[str, Any]) -> str:
     """Task D section: overlap with the shipped low-vol size gate."""
     parts = [
         "## Task D — reconciliation with the shipped VIX gate",
-        "_fred_band_score already multiplies SIZE by 0.80 when "
-        f"`vix_pct250 < {RS_BAND_LO}`. Same variable, opposite direction._",
+        (
+            "_fred_band_score already multiplies SIZE by 0.80 when "
+            f"`vix_pct250 < {RS_BAND_LO}`. Same variable, opposite direction._"
+        ),
         _table(
             ["Measure", "Bars / trades", "Share"],
             _overlap_rows_md(payload["vix_gate_overlap"]),
@@ -1178,8 +1188,10 @@ def _headline_split_md(payload: dict[str, Any]) -> str:
     return "\n\n".join(
         [
             "### The headline bucket, re-tested IS vs OOS",
-            "It was picked as the MAX expectancy of 70 buckets (14 features x 5), so "
-            "the headline number is selection-biased upward; this split is the discount.",
+            (
+                "It was picked as the MAX expectancy of 70 buckets (14 features x 5), so "
+                "the headline number is selection-biased upward; this split is the discount."
+            ),
             _rule_table_md(split),
         ]
     )
@@ -1190,8 +1202,10 @@ def render_markdown(payload: dict[str, Any]) -> str:
     return "\n\n".join(
         [
             "# Signal starvation vs exogenous macro state",
-            f"Config `{payload['config']}`. Panel saved in `{payload['json_path']}`, "
-            f"figure in `{payload['png_path']}`.",
+            (
+                f"Config `{payload['config']}`. Panel saved in `{payload['json_path']}`, "
+                f"figure in `{payload['png_path']}`."
+            ),
             _taska_md(payload),
             _taskb_md(payload),
             _taskc_md(payload),
@@ -1295,8 +1309,8 @@ def _survivor_verdict(payload: dict[str, Any]) -> str:
 def run_summary(trades: pd.DataFrame, states: pd.DataFrame) -> dict[str, Any]:
     """Headline counts for one run."""
     return {
-        "bars": int(len(states)),
-        "trades": int(len(trades)),
+        "bars": len(states),
+        "trades": len(trades),
         "net_pnl": float(trades["pnl"].sum()),
         "mean_util": float(states["util"].mean()),
         "flat_bars": int(states["flat"].sum()),
@@ -1344,7 +1358,7 @@ def build_payload(
             "relaxed": {
                 **run_summary(relaxed, relax_states),
                 "matched": int((relaxed["kind"] == "baseline-matched").sum()),
-                "marginal": int(len(marginal)),
+                "marginal": len(marginal),
                 "marginal_net_pnl": float(marginal["pnl"].sum()),
             },
         },

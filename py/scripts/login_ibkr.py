@@ -16,7 +16,7 @@ from pathlib import Path
 _proj_root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_proj_root))
 
-from src.data.ibkr.login import load_env, main  # noqa: E402
+from src.data.ibkr.login import load_env, main
 
 if __name__ == "__main__":
     load_env()

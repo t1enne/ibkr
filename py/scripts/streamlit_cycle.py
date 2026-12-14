@@ -20,7 +20,6 @@ summary table.
 """
 
 from __future__ import annotations
-from src.data import resample_ohlcv
 
 import sys
 from collections.abc import Mapping, Sequence
@@ -34,10 +33,12 @@ import plotly.graph_objects as go
 import streamlit as st
 from streamlit.delta_generator import DeltaGenerator
 
+from src.data import resample_ohlcv
+
 _proj_root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_proj_root))
 
-from src.utils import get_local_candles  # noqa: E402  (after repo-root shim)
+from src.utils import get_local_candles
 
 # ── Page config ────────────────────────────────────────────────
 
@@ -743,7 +744,7 @@ def _risk_wave_figure(wave: pd.DataFrame, current_phase: RiskPhase) -> go.Figure
             x=wave.index,
             y=wave["smooth"],
             mode="lines",
-            line=dict(color="#2e4a7d", width=2.4),
+            line={"color": "#2e4a7d", "width": 2.4},
             hovertemplate="%{x|%Y-%m-%d}: %{y:+.2f}<extra></extra>",
         )
     )
@@ -769,20 +770,20 @@ def _risk_wave_figure(wave: pd.DataFrame, current_phase: RiskPhase) -> go.Figure
         zone = "no reading (insufficient data)"
         accent = "#5b6472"
     fig.update_layout(
-        title=dict(
-            text=(
+        title={
+            "text": (
                 "Composite Risk Wave"
                 f"<br><sup>current {zone} · smoother = EWMA of per-leg trailing-126d z</sup>"
             ),
-            x=0.01,
-            font=dict(size=14, color=accent),
-        ),
+            "x": 0.01,
+            "font": {"size": 14, "color": accent},
+        },
         xaxis_title=None,
         yaxis_title="composite z",
         template="plotly_white",
         hovermode="x unified",
         height=260,
-        margin=dict(l=10, r=10, t=52, b=10),
+        margin={"l": 10, "r": 10, "t": 52, "b": 10},
         showlegend=False,
     )
     fig.update_xaxes(showgrid=False)
@@ -839,26 +840,26 @@ def _macro_figure(kpi: MacroKpi, frame: pd.DataFrame) -> go.Figure:
             y=frame["value"],
             mode="lines+markers",
             name=kpi.title,
-            line=dict(color="#5a6b86", width=2),
-            marker=dict(color="#2e4a7d", size=4),
+            line={"color": "#5a6b86", "width": 2},
+            marker={"color": "#2e4a7d", "size": 4},
             hovertemplate="%{x|%Y-%m}: %{y:.2f}<extra></extra>",
         )
     )
     fig.update_layout(
-        title=dict(
-            text=(
+        title={
+            "text": (
                 f"{kpi.title}<br>"
                 f"<sup>current: {kpi.value:.2f}{kpi.unit} · as of {kpi.as_of}</sup>"
             ),
-            x=0.01,
-            font=dict(size=12),
-        ),
+            "x": 0.01,
+            "font": {"size": 12},
+        },
         xaxis_title=None,
         yaxis_title=None,
         template="plotly_white",
         hovermode="x unified",
         height=210,
-        margin=dict(l=10, r=10, t=46, b=10),
+        margin={"l": 10, "r": 10, "t": 46, "b": 10},
         showlegend=False,
     )
     fig.update_xaxes(showgrid=False)
@@ -955,7 +956,7 @@ def _add_band_fill(
                 y=stats["upper"].tolist() + stats["lower"].tolist()[::-1],
                 fill="toself",
                 fillcolor="rgba(128, 128, 128, 0.15)",
-                line=dict(color="rgba(255,255,255,0)"),
+                line={"color": "rgba(255,255,255,0)"},
                 hoverinfo="skip",
                 showlegend=False,
             )
@@ -974,7 +975,7 @@ def _add_ratio_trace(
             y=ratio,
             mode="lines",
             name=label,
-            line=dict(color="royalblue", width=1.5),
+            line={"color": "royalblue", "width": 1.5},
         )
     )
 
@@ -990,7 +991,7 @@ def _add_mean_trace(
             y=stats["sma"],
             mode="lines",
             name=f"SMA({rolling_window})",
-            line=dict(color="darkorange", width=1.2, dash="dash"),
+            line={"color": "darkorange", "width": 1.2, "dash": "dash"},
         )
     )
 
@@ -1004,20 +1005,20 @@ def _set_ratio_layout(
 ) -> None:
     """Apply the chart title, template, and axis styling for a ratio plot."""
     fig.update_layout(
-        title=dict(
-            text=(
+        title={
+            "text": (
                 f"{label}<br>"
                 f"<sup>current: {current:.4f} | z≈{z_score:+.1f} "
                 f"| sma: {sma_val:.4f}</sup>"
             ),
-            x=0.01,
-        ),
+            "x": 0.01,
+        },
         xaxis_title=None,
         template="plotly_white",
         hovermode="x unified",
         height=350,
-        margin=dict(l=20, r=20, t=50, b=20),
-        legend=dict(orientation="h", yanchor="top", y=-0.12),
+        margin={"l": 20, "r": 20, "t": 50, "b": 20},
+        legend={"orientation": "h", "yanchor": "top", "y": -0.12},
     )
     fig.update_xaxes(showgrid=False)
     fig.update_yaxes(showgrid=True, gridcolor="rgba(0,0,0,0.06)")

@@ -229,7 +229,7 @@ class Fmt:
     @staticmethod
     def plain_val(val: object) -> str:
         """White string value padded to ``_META_W`` chars (for non-float metadata)."""
-        return f"{Style.WHITE}{str(val):<{_META_W}}{Style.RESET}"
+        return f"{Style.WHITE}{val!s:<{_META_W}}{Style.RESET}"
 
     # ── Structural helpers ─────────────────────────────────────
 

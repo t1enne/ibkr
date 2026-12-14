@@ -39,8 +39,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -129,7 +130,9 @@ def pnl_stats(pnl: np.ndarray, holding: np.ndarray | None = None) -> dict[str, A
         "net_pnl": float(pnl.sum()),
         "win_rate": float(wins.size / pnl.size * 100.0),
         "profit_factor": (
-            float(wins.sum() / abs(losses.sum())) if float(losses.sum()) != 0.0 else None
+            float(wins.sum() / abs(losses.sum()))
+            if float(losses.sum()) != 0.0
+            else None
         ),
         "expectancy": float(pnl.mean()),
         "avg_win": float(wins.mean()) if wins.size else None,
@@ -161,7 +164,7 @@ def symbol_concentration(trades: pd.DataFrame) -> dict[str, Any]:
     by_pnl = agg.sort_values("pnl", ascending=False).head(5)
     by_count = agg.sort_values(["trades", "pnl"], ascending=False).head(5)
     return {
-        "symbols_traded": int(len(agg)),
+        "symbols_traded": len(agg),
         "net_pnl": net,
         "top5_by_pnl": by_pnl.to_dict("records"),
         "top5_by_trades": by_count.to_dict("records"),
@@ -265,7 +268,7 @@ def held_symbols(trades: pd.DataFrame, ts: pd.Timestamp) -> list[str]:
 def candidate_symbols(store: CandleStore, ts: pd.Timestamp, min_bars: int) -> int:
     """Proxy for the selector's candidate pool: symbols with ``min_bars`` bars."""
     count = 0
-    for key in store.keys():
+    for key in store:
         candles = store[key]
         if int(candles.index.searchsorted(ts, side="right")) >= min_bars:
             count += 1
@@ -297,7 +300,9 @@ def burst_features(
         start = burst["start"]
         held = held_symbols(trades, start)
         prior_util = (
-            float(util.loc[:start].iloc[:-1].tail(VOL_WINDOW).mean()) if pos > 0 else math.nan
+            float(util.loc[:start].iloc[:-1].tail(VOL_WINDOW).mean())
+            if pos > 0
+            else math.nan
         )
         prev_end = bursts["end"].iloc[pos - 1] if pos > 0 else pd.NaT
         rows.append(
@@ -332,10 +337,15 @@ def correlations(
     out: dict[str, dict[str, Any]] = {}
     for feature in features:
         clean = frame[[feature, target]].replace([np.inf, -np.inf], np.nan).dropna()
-        n = int(len(clean))
+        n = len(clean)
         if n < 3:
-            out[feature] = {"n": n, "pearson": None, "pearson_p": None,
-                            "spearman": None, "spearman_p": None}
+            out[feature] = {
+                "n": n,
+                "pearson": None,
+                "pearson_p": None,
+                "spearman": None,
+                "spearman_p": None,
+            }
             continue
         pearson = stats.pearsonr(clean[feature], clean[target])
         spearman = stats.spearmanr(clean[feature], clean[target])
@@ -353,8 +363,13 @@ def return_summary(frame: pd.DataFrame, target: str) -> dict[str, Any]:
     """Mean / median / hit rate of a return column, plus mean peak utilization."""
     ret = frame[target].to_numpy(dtype=float)
     if ret.size == 0:
-        return {"n": 0, "mean": None, "median": None, "hit_rate": None,
-                "mean_peak_util": None}
+        return {
+            "n": 0,
+            "mean": None,
+            "median": None,
+            "hit_rate": None,
+            "mean_peak_util": None,
+        }
     out: dict[str, Any] = {
         "n": int(ret.size),
         "mean": float(ret.mean()),
@@ -370,9 +385,11 @@ def median_split(
     frame: pd.DataFrame, feature: str, target: str = "return_pct"
 ) -> dict[str, Any]:
     """Split bursts at the feature median: calm (below) vs volatile (above)."""
-    clean = frame[[feature, target, "peak_util"]].replace(
-        [np.inf, -np.inf], np.nan
-    ).dropna(subset=[feature])
+    clean = (
+        frame[[feature, target, "peak_util"]]
+        .replace([np.inf, -np.inf], np.nan)
+        .dropna(subset=[feature])
+    )
     median = float(clean[feature].median())
     calm = clean[clean[feature] <= median]
     volatile = clean[clean[feature] > median]
@@ -413,6 +430,7 @@ def report_tail(path: Path, marker: str) -> str:
     idx = text.find(marker)
     return (text[idx:] if idx >= 0 else text).rstrip()
 
+
 def _fmt(value: Any, digits: int = 2) -> str:
     """Format a number for a markdown cell; ``None``/NaN become an em dash."""
     if value is None:
@@ -447,20 +465,36 @@ def _q1_md(payload: dict[str, Any]) -> str:
         ["Net PnL ($)", _fmt(overall["net_pnl"])],
     ]
     year_rows = [
-        [row["year"], row["trades"], f"{_fmt(row['win_rate'])}%",
-         _fmt(row["profit_factor"]), _fmt(row["expectancy"]), _fmt(row["net_pnl"]),
-         _fmt(row["avg_holding_days"], 1)]
+        [
+            row["year"],
+            row["trades"],
+            f"{_fmt(row['win_rate'])}%",
+            _fmt(row["profit_factor"]),
+            _fmt(row["expectancy"]),
+            _fmt(row["net_pnl"]),
+            _fmt(row["avg_holding_days"], 1),
+        ]
         for row in payload["q1"]["per_year"]
     ]
     return "\n\n".join(
         [
             "## Q1 — trade outcome",
-            "Win is `pnl > 0` on `Trade.pnl`, already net of commission, spread "
-            "and slippage. Holding time = exit bar minus entry FILL bar.",
+            (
+                "Win is `pnl > 0` on `Trade.pnl`, already net of commission, spread "
+                "and slippage. Holding time = exit bar minus entry FILL bar."
+            ),
             _table(["Metric", "Value"], rows),
             "### Per calendar year (realization year = exit year)\n\n"
             + _table(
-                ["Year", "Trades", "Win%", "PF", "Expectancy $", "Net PnL $", "Avg hold d"],
+                [
+                    "Year",
+                    "Trades",
+                    "Win%",
+                    "PF",
+                    "Expectancy $",
+                    "Net PnL $",
+                    "Avg hold d",
+                ],
                 year_rows,
             ),
             _q1_symbols_md(payload),
@@ -482,9 +516,11 @@ def _q1_symbols_md(payload: dict[str, Any]) -> str:
     return "\n\n".join(
         [
             "### Per-symbol concentration",
-            f"{symbols['symbols_traded']} symbols traded. Top 5 by net PnL supply "
-            f"**{_fmt(symbols['top5_pnl_share_of_net_pct'])}%** of net PnL; top 5 by "
-            f"trade count carry **{_fmt(symbols['top5_trade_share_pct'])}%** of trades.",
+            (
+                f"{symbols['symbols_traded']} symbols traded. Top 5 by net PnL supply "
+                f"**{_fmt(symbols['top5_pnl_share_of_net_pct'])}%** of net PnL; top 5 by "
+                f"trade count carry **{_fmt(symbols['top5_trade_share_pct'])}%** of trades."
+            ),
             _table(["Top 5 by PnL", "Net PnL $", "Trades"], pnl_rows),
             _table(["Top 5 by trade count", "Trades", "Net PnL $"], count_rows),
             "### Verbatim `bt run` final metrics block\n\n```\n"
@@ -501,9 +537,15 @@ def _q2_md(payload: dict[str, Any]) -> str:
         for row in payload["q2"]["utilization_buckets"]
     ]
     burst_rows = [
-        [str(row["start"])[:10], str(row["end"])[:10], _fmt(row["bars"]),
-         f"{_fmt(row['peak_util'] * 100, 1)}%", f"{_fmt(row['mean_util'] * 100, 1)}%",
-         _fmt(row["return_pct"]), _fmt(row["held_symbols"])]
+        [
+            str(row["start"])[:10],
+            str(row["end"])[:10],
+            _fmt(row["bars"]),
+            f"{_fmt(row['peak_util'] * 100, 1)}%",
+            f"{_fmt(row['mean_util'] * 100, 1)}%",
+            _fmt(row["return_pct"]),
+            _fmt(row["held_symbols"]),
+        ]
         for row in payload["q2"]["bursts"]
     ]
     return "\n\n".join(
@@ -516,8 +558,15 @@ def _q2_md(payload: dict[str, Any]) -> str:
             "fill. `Symbols held at start` is the count on the first fill bar, so it "
             "grows through the burst.\n\n"
             + _table(
-                ["Start", "End", "Bars", "Peak util", "Mean util", "Return %",
-                 "Symbols held at start"],
+                [
+                    "Start",
+                    "End",
+                    "Bars",
+                    "Peak util",
+                    "Mean util",
+                    "Return %",
+                    "Symbols held at start",
+                ],
                 burst_rows,
             ),
             _q2_cause_md(payload),
@@ -532,12 +581,22 @@ def _q2_cause_md(payload: dict[str, Any]) -> str:
         ["Flat bars", _fmt(cause["flat_bars"])],
         ["Flat bars with cash fraction = 1.0", _fmt(cause["flat_bars_cash_full"])],
         ["Flat episodes", _fmt(cause["flat_episodes"])],
-        ["Mean / median / max flat episode (bars)",
-         f"{_fmt(cause['mean_flat_bars'], 1)} / {_fmt(cause['median_flat_bars'], 1)} / "
-         f"{_fmt(cause['max_flat_bars'])}"],
+        [
+            "Mean / median / max flat episode (bars)",
+            (
+                f"{_fmt(cause['mean_flat_bars'], 1)} / {_fmt(cause['median_flat_bars'], 1)} / "
+                f"{_fmt(cause['max_flat_bars'])}"
+            ),
+        ],
         ["Invested bars", _fmt(cause["invested_bars"])],
-        ["Invested bars at util >= 0.95", _fmt(cause["invested_bars_with_util_ge_095"])],
-        ["Invested bars with cash fraction <= 0.05", _fmt(cause["invested_bars_low_cash"])],
+        [
+            "Invested bars at util >= 0.95",
+            _fmt(cause["invested_bars_with_util_ge_095"]),
+        ],
+        [
+            "Invested bars with cash fraction <= 0.05",
+            _fmt(cause["invested_bars_low_cash"]),
+        ],
         ["Peak utilization", f"{_fmt(cause['peak_util'] * 100, 1)}%"],
         ["Scaled trades", _fmt(cause["scaled_trades"])],
         ["Rejected trades", _fmt(cause["rejected_trades"])],
@@ -568,16 +627,29 @@ def _q2_cause_md(payload: dict[str, Any]) -> str:
 def _split_table(split: dict[str, Any]) -> str:
     """Markdown table for one median split of burst returns."""
     rows = [
-        [name, _fmt(bucket["n"]), _fmt(bucket["mean"]), _fmt(bucket["median"]),
-         f"{_fmt(bucket['hit_rate'])}%", f"{_fmt(bucket['mean_peak_util'] * 100, 1)}%"]
-        for name, bucket in (("calm (<= median)", split["calm"]), ("> median", split["volatile"]))
-    ]
-    return (
-        f"**{split['feature']}** (median {_fmt(split['median'], 4)})\n\n"
-        + _table(
-            ["Bucket", "Bursts", "Mean return %", "Median return %", "Hit rate", "Mean peak util"],
-            rows,
+        [
+            name,
+            _fmt(bucket["n"]),
+            _fmt(bucket["mean"]),
+            _fmt(bucket["median"]),
+            f"{_fmt(bucket['hit_rate'])}%",
+            f"{_fmt(bucket['mean_peak_util'] * 100, 1)}%",
+        ]
+        for name, bucket in (
+            ("calm (<= median)", split["calm"]),
+            ("> median", split["volatile"]),
         )
+    ]
+    return f"**{split['feature']}** (median {_fmt(split['median'], 4)})\n\n" + _table(
+        [
+            "Bucket",
+            "Bursts",
+            "Mean return %",
+            "Median return %",
+            "Hit rate",
+            "Mean peak util",
+        ],
+        rows,
     )
 
 
@@ -591,12 +663,14 @@ def _q3_md(payload: dict[str, Any]) -> str:
             "### (a) Sizing sensitivity — `bt sweep`, report quoted verbatim\n\n```\n"
             + sweep
             + "\n```",
-            "### (b) Volatility conditioning at burst start\n\n"
-            "Trailing 20-bar realized vol of portfolio equity and of the held "
-            "symbols' closes (equal-weighted), both read on the burst's first bar. "
-            "Caveat: portfolio equity barely moves while flat, so `vol_equity` at a "
-            "burst start is near zero by construction and mostly measures recent "
-            "holding activity; `vol_held_xs` is the market-condition feature.",
+            (
+                "### (b) Volatility conditioning at burst start\n\n"
+                "Trailing 20-bar realized vol of portfolio equity and of the held "
+                "symbols' closes (equal-weighted), both read on the burst's first bar. "
+                "Caveat: portfolio equity barely moves while flat, so `vol_equity` at a "
+                "burst start is near zero by construction and mostly measures recent "
+                "holding activity; `vol_held_xs` is the market-condition feature."
+            ),
             _split_table(q3["vol_conditioning"]["vol_equity"]),
             _split_table(q3["vol_conditioning"]["vol_held_xs"]),
             _vol_corr_note(q3["prediction"]),
@@ -608,8 +682,12 @@ def _q3_md(payload: dict[str, Any]) -> str:
 def _vol_corr_note(prediction: dict[str, dict[str, Any]]) -> str:
     """Correlation of each volatility feature against the burst return."""
     rows = [
-        [feature, _fmt(prediction[feature]["pearson"], 3),
-         _fmt(prediction[feature]["pearson_p"], 3), _fmt(prediction[feature]["n"])]
+        [
+            feature,
+            _fmt(prediction[feature]["pearson"], 3),
+            _fmt(prediction[feature]["pearson_p"], 3),
+            _fmt(prediction[feature]["n"]),
+        ]
         for feature in ("vol_equity", "vol_held_xs")
     ]
     return _table(["Vol feature", "Pearson r vs burst return", "p", "n"], rows)
@@ -620,16 +698,27 @@ def _q3_tail_md(payload: dict[str, Any]) -> str:
     q3 = payload["q3"]
     terciles = q3["trade_vol_terciles"]
     trade_rows = [
-        [name, _fmt(bucket["trades"]), _fmt(bucket["expectancy"]),
-         f"{_fmt(bucket['win_rate'])}%", _fmt(bucket["profit_factor"])]
+        [
+            name,
+            _fmt(bucket["trades"]),
+            _fmt(bucket["expectancy"]),
+            f"{_fmt(bucket['win_rate'])}%",
+            _fmt(bucket["profit_factor"]),
+        ]
         for name, bucket in (
             ("bottom tercile (calm entry)", terciles["bottom_tercile"]),
             ("top tercile (volatile entry)", terciles["top_tercile"]),
         )
     ]
     corr_rows = [
-        [feature, _fmt(row["n"]), _fmt(row["pearson"], 3), _fmt(row["pearson_p"], 3),
-         _fmt(row["spearman"], 3), _fmt(row["spearman_p"], 3)]
+        [
+            feature,
+            _fmt(row["n"]),
+            _fmt(row["pearson"], 3),
+            _fmt(row["pearson_p"], 3),
+            _fmt(row["spearman"], 3),
+            _fmt(row["spearman_p"], 3),
+        ]
         for feature, row in q3["prediction"].items()
     ]
     dist = q3["burst_return_distribution"]
@@ -639,10 +728,14 @@ def _q3_tail_md(payload: dict[str, Any]) -> str:
             f"tercile cuts {_fmt(terciles['tercile_cuts'][0], 4)} / "
             f"{_fmt(terciles['tercile_cuts'][1], 4)} "
             f"(n with vol = {terciles['n_with_vol']}):\n\n"
-            + _table(["Entry regime", "Trades", "Mean pnl $", "Win%", "PF"], trade_rows),
-            "### (c) Burst-return distribution and predictability\n\n"
-            f"{dist['n']} bursts: mean {_fmt(dist['mean'])}%, median "
-            f"{_fmt(dist['median'])}%, hit rate {_fmt(dist['hit_rate'])}%.",
+            + _table(
+                ["Entry regime", "Trades", "Mean pnl $", "Win%", "PF"], trade_rows
+            ),
+            (
+                "### (c) Burst-return distribution and predictability\n\n"
+                f"{dist['n']} bursts: mean {_fmt(dist['mean'])}%, median "
+                f"{_fmt(dist['median'])}%, hit rate {_fmt(dist['hit_rate'])}%."
+            ),
             _table(
                 ["Feature at burst start", "n", "Pearson r", "p", "Spearman r", "p"],
                 corr_rows,
@@ -721,24 +814,32 @@ def build_payload(
     util = frame["utilization"].to_numpy()
     prediction = correlations(
         features,
-        ["vol_equity", "vol_held_xs", "trailing_util", "days_since_last",
-         "candidate_symbols", "held_symbols"],
+        [
+            "vol_equity",
+            "vol_held_xs",
+            "trailing_util",
+            "days_since_last",
+            "candidate_symbols",
+            "held_symbols",
+        ],
         "return_pct",
     )
     return {
         "config": str(config),
         "run": {
-            "bars": int(len(frame)),
+            "bars": len(frame),
             "mean_utilization": float(util.mean()),
             "pct_flat": float((util <= FLAT_EPS).mean() * 100.0),
             "peak_utilization": float(util.max()),
-            "total_trades": int(len(trades)),
+            "total_trades": len(trades),
             "scaled_trades": int(results.pf.scaled_trades),
             "rejected_trades": int(results.pf.rejected_trades),
             "reported_capital_utilization": float(results.pf.capital_utilization),
         },
         "q1": {
-            "overall": pnl_stats(trades["pnl"].to_numpy(), trades["holding_days"].to_numpy()),
+            "overall": pnl_stats(
+                trades["pnl"].to_numpy(), trades["holding_days"].to_numpy()
+            ),
             "per_year": yearly_stats(trades),
             "symbols": symbol_concentration(trades),
         },
@@ -784,16 +885,20 @@ def render_markdown(payload: dict[str, Any]) -> str:
     header = "\n\n".join(
         [
             "# Utilization analysis — `strats/pass/vwatr_sel35_topk5.json`",
-            f"One backtest run ({run['bars']} bars, {run['total_trades']} trades). "
-            f"Mean utilization {_fmt(run['mean_utilization'], 3)}, flat "
-            f"{_fmt(run['pct_flat'])}% of bars, peak "
-            f"{_fmt(run['peak_utilization'] * 100, 1)}%. Scaled trades "
-            f"{run['scaled_trades']}, rejected {run['rejected_trades']} — the run "
-            "IS cash-constrained in bursts, so cross-symbol-permutation "
-            "comparisons are advisory (SKILL.md `Scaled` rule).",
+            (
+                f"One backtest run ({run['bars']} bars, {run['total_trades']} trades). "
+                f"Mean utilization {_fmt(run['mean_utilization'], 3)}, flat "
+                f"{_fmt(run['pct_flat'])}% of bars, peak "
+                f"{_fmt(run['peak_utilization'] * 100, 1)}%. Scaled trades "
+                f"{run['scaled_trades']}, rejected {run['rejected_trades']} — the run "
+                "IS cash-constrained in bursts, so cross-symbol-permutation "
+                "comparisons are advisory (SKILL.md `Scaled` rule)."
+            ),
         ]
     )
-    return "\n\n".join([header, _q1_md(payload), _q2_md(payload), _q3_md(payload)]) + "\n"
+    return (
+        "\n\n".join([header, _q1_md(payload), _q2_md(payload), _q3_md(payload)]) + "\n"
+    )
 
 
 def main() -> None:

@@ -11,7 +11,7 @@ re-exports these so existing importers are untouched.
 
 from __future__ import annotations
 
-from typing import Union, cast
+from typing import cast
 
 import pandas as pd
 
@@ -27,7 +27,7 @@ def to_optional_ts(value: str | None) -> pd.Timestamp | None:
     return ts
 
 
-def parse_timestamp(value: Union[str, pd.Timestamp]) -> pd.Timestamp:
+def parse_timestamp(value: str | pd.Timestamp) -> pd.Timestamp:
     if isinstance(value, pd.Timestamp):
         if pd.isna(value):
             raise ValueError(f"Invalid timestamp: {value}")

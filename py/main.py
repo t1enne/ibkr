@@ -11,8 +11,8 @@ Pipe composition:
 
 import click
 
-from src.bt.cli import bt_group
 from src.bot.cli import bot_group
+from src.bt.cli import bt_group
 from src.data.cli import data_group
 from src.db.cli import db_group
 from src.gw.cli import gw_group

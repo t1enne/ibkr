@@ -39,7 +39,9 @@ def _table(name: str) -> Mapping[str, object]:
         return {}
     table = parsed.get(name, {})
     if not isinstance(table, dict):
-        raise ValueError(f"[{name}] must be a table in {CONFIG_PATH}")
+        raise ValueError(  # noqa: TRY004  # ValueError is the config-validation contract
+            f"[{name}] must be a table in {CONFIG_PATH}"
+        )
     return _cast("Mapping[str, object]", table)
 
 
