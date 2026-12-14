@@ -11,7 +11,7 @@ from __future__ import annotations
 import pandas as pd
 
 from src.data.ticker import normalise
-from src.db.connection import get_connection  # noqa: F401  (re-export)
+from src.db.connection import get_connection
 from src.db.path import DEFAULT_DB_PATH
 
 #: Kept for back-compat with callers that read the private name from here.

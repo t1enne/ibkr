@@ -51,7 +51,7 @@ SCOPE = "sim_t_protect"
 TAG = scope_tag(SCOPE)
 CONID = synthetic_conid("AAPL")
 
-_NO_LOG: Callable[[str], None] = lambda _m: None  # noqa: E731
+_NO_LOG: Callable[[str], None] = lambda _m: None
 
 
 def _config() -> LiveConfig:

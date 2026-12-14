@@ -43,7 +43,7 @@ def set_verbose(enabled: bool) -> None:
     Set by a command that owns the terminal with a progress bar; the caller
     must restore it, so a later command in the same process still logs.
     """
-    global _VERBOSE  # noqa: PLW0603
+    global _VERBOSE
     _VERBOSE = enabled
 
 

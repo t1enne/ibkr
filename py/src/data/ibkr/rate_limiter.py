@@ -16,7 +16,7 @@ _monotonic_sleep = asyncio.sleep
 
 def _set_monotonic_sleep(sleep_fn: Callable[[float], Awaitable[None]]) -> None:
     """Override the sleep implementation (for tests using a mock clock)."""
-    global _monotonic_sleep  # noqa: PLW0603
+    global _monotonic_sleep
     _monotonic_sleep = sleep_fn
 
 

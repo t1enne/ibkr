@@ -6,13 +6,13 @@ module-level functions. This module re-exports them so existing importers — th
 live backtest-parity path and the exec tests — keep working unchanged.
 """
 
-from src.bt.exchange.sim import (  # noqa: F401
+from src.bt.exchange.sim import (
     calculate_adverse_selection,
     execute_risk_event,
     execute_signal,
     is_buy_fill,
 )
-from src.exec.friction import apply_friction, commission_for_fill  # noqa: F401
+from src.exec.friction import apply_friction, commission_for_fill
 
 __all__ = [
     "apply_friction",

@@ -42,7 +42,7 @@ TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03"))
 
 PlaceResult = Result[OrderResult, FeedError]
 
-_NO_LOG: Callable[[str], None] = lambda _m: None  # noqa: E731
+_NO_LOG: Callable[[str], None] = lambda _m: None
 
 
 @pytest.fixture(name="ledger")

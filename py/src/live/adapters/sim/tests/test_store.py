@@ -45,7 +45,7 @@ CFG = LiveConfig(
     warmup="1y",
 )
 
-_NO_LOG: Callable[[str], None] = lambda _m: None  # noqa: E731
+_NO_LOG: Callable[[str], None] = lambda _m: None
 
 
 def _make_candle_db(path: Path, ticker: str | None, ts: pd.Timestamp | None) -> None:

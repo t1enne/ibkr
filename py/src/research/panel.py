@@ -98,7 +98,7 @@ def load_daily_panel(
         df = _daily(ticker)
         if not df.empty:
             spans[ticker] = MemberSpan(
-                ticker, df.index.min(), df.index.max(), int(len(df))
+                ticker, df.index.min(), df.index.max(), len(df)
             )
     kept, dropped = select_full_history(spans)
     if not kept:
@@ -128,7 +128,7 @@ def load_daily_panel(
         members=tuple(sorted(close_frame.columns)),
         bench=bench,
         n_members=len(close_frame.columns),
-        n_common_rows=int(len(close_frame)),
+        n_common_rows=len(close_frame),
         common_start=str(close_frame.index.min().date()),
         common_end=str(close_frame.index.max().date()),
         dropped=dropped,

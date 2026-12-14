@@ -152,7 +152,7 @@ def test_series_binds_the_live_cursor_not_a_snapshot() -> None:
 
 
 def test_series_slice_and_scalar_index_semantics() -> None:
-    cursor = lambda: ts("2024-01-15")  # noqa: E731
+    cursor = lambda: ts("2024-01-15")
     fund = Fundamentals.build({"DEMO": [Q1, Q2, Q3]}, cursor=cursor)
     ni = fund.income("DEMO").net_income
     assert ni[-1] == 30.0
@@ -170,7 +170,7 @@ def test_series_slice_and_scalar_index_semantics() -> None:
 
 
 def test_spans_and_forms_describe_the_fiscal_axis() -> None:
-    cursor = lambda: ts("2024-06-01")  # noqa: E731
+    cursor = lambda: ts("2024-06-01")
     fund = Fundamentals.build({"DEMO": [Q1, Q2, Q3, Q1_RESTATED]}, cursor=cursor)
     series = fund.income("DEMO").net_income
     assert series.spans()[:2] == (
@@ -260,7 +260,7 @@ def test_latest_is_cursor_bounded() -> None:
 
 
 def test_latest_is_per_statement_and_none_when_uncovered() -> None:
-    cursor = lambda: ts("2024-06-01")  # noqa: E731
+    cursor = lambda: ts("2024-06-01")
     fund = Fundamentals.build({"DEMO": [Q1]}, cursor=cursor)
     assert fund.latest("DEMO", "balance") is None
     assert fund.latest("NOPE", "income") is None
