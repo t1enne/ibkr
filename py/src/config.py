@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast as _cast
 
-
 #: Overrides the settings file. Tests set this.
 _CONFIG_PATH_ENV = "IBKR_CONFIG_PATH"
 

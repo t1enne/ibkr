@@ -74,7 +74,7 @@ def candle_generator(
     df: pd.DataFrame,
     config,
     htf_feeds: Mapping[str, pd.DataFrame] | None = None,
-) -> Generator[Candle, None, None]:
+) -> Generator[Candle]:
     """Create a generator that yields Candles (OHLCV bars) from a DataFrame.
 
     This is a pure function - given the same inputs, it always yields

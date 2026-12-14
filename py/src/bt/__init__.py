@@ -23,7 +23,7 @@ from src.bt.types import PortfolioResult, StrategyConfig
 
 
 def load_strategy(path: str) -> StrategyConfig:
-    with open(path, "r") as f:
+    with open(path) as f:
         data = json.load(f)
     return StrategyConfig(**data)
 

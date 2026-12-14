@@ -5,15 +5,11 @@ were moved to their respective modules or deleted.
 """
 
 from typing import Any, Dict, List, Optional, cast
-import pandas as pd
+
 import numpy as np
+import pandas as pd
 
 from src.data.resample import resample_ohlcv
-
-# ``src.db`` is a leaf package (path/connection/models import nothing from
-# ``src.*``), so the connection helper can be imported at module level — the
-# lazy-import hop that used to dodge the ``src.data`` initializer cycle is gone.
-from src.db.connection import get_connection
 
 # Only the BASE of a series key is folded, and the qualifier is preserved exactly
 # (``btc@ibkr`` -> ``BTC@ibkr``). ``UPPER(?)`` in the query below cannot express
@@ -21,12 +17,16 @@ from src.db.connection import get_connection
 # backtest on a broker-qualified tape silently read zero bars.
 from src.data.ticker import qualify, split
 
+# ``src.db`` is a leaf package (path/connection/models import nothing from
+# ``src.*``), so the connection helper can be imported at module level — the
+# lazy-import hop that used to dodge the ``src.data`` initializer cycle is gone.
+from src.db.connection import get_connection
+
 # ``to_optional_ts``/``parse_timestamp`` moved to the ``src.timestamps`` leaf so
 # ``src.data._shared`` can import them without reaching back into ``src.utils``
 # (which imports ``src.data.resample`` and closed an import cycle). Re-exported
 # here so every existing ``from src.utils import ...`` keeps working.
 from src.timestamps import parse_timestamp, to_optional_ts  # noqa: F401
-
 
 _DEFAULT_START = pd.Timestamp("2020-01-01")
 _DEFAULT_END = pd.Timestamp("2099-01-01")

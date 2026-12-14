@@ -8,7 +8,7 @@ date — otherwise the suite passes or fails depending on when it is run.
 from __future__ import annotations
 
 import importlib
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime, timezone
 
 import pytest
 
@@ -58,7 +58,7 @@ class TestCalculateGaps:
         today(date(2026, 6, 7))
         jun5_fri_19 = datetime(2026, 6, 5, 19, 0)
         jun7_sun_10 = datetime(2026, 6, 7, 10, 0)
-        newest_ts = int(jun5_fri_19.replace(tzinfo=timezone.utc).timestamp() * 1000)
+        newest_ts = int(jun5_fri_19.replace(tzinfo=UTC).timestamp() * 1000)
         gaps = calculate_gaps(datetime(2026, 1, 1), jun7_sun_10, _JAN1, newest_ts)
         assert len(gaps) == 0
 
@@ -67,7 +67,7 @@ class TestCalculateGaps:
         today(date(2026, 6, 9))
         for hour, minute in ((15, 30), (16, 0), (19, 0)):
             newest = datetime(2026, 6, 8, hour, minute)
-            ts = int(newest.replace(tzinfo=timezone.utc).timestamp() * 1000)
+            ts = int(newest.replace(tzinfo=UTC).timestamp() * 1000)
             assert (
                 calculate_gaps(datetime(2026, 1, 1), datetime(2026, 6, 9), _JAN1, ts)
                 == []

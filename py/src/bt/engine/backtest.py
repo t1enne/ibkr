@@ -128,7 +128,7 @@ class Backtest:
 
 def run_backtest(
     bt: Backtest,
-    candle_gen: Generator[Candle, None, None],
+    candle_gen: Generator[Candle],
     exchange: FillSurface,
     risk_handler: RiskHandler,
     initial_state: BacktestState | None = None,

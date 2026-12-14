@@ -24,7 +24,7 @@ from src.bt.dashboard.render import (
 
 
 def load_payload(path: str) -> dict[str, Any]:
-    with open(path, "r", encoding="utf-8") as fh:
+    with open(path, encoding="utf-8") as fh:
         return json.load(fh)
 
 

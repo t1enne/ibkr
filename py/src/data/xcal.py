@@ -15,7 +15,7 @@ re-exports so existing imports keep working. An unmapped market falls back to
 from __future__ import annotations
 
 from datetime import datetime
-from functools import lru_cache
+from functools import cache, lru_cache
 from typing import TYPE_CHECKING
 
 from src.data.venue import DEFAULT_CALENDAR, MARKET_CALENDARS, calendar_code
@@ -32,7 +32,7 @@ __all__ = [
 ]
 
 
-@lru_cache(maxsize=None)
+@cache
 def get_xcal(market: str | None = None) -> ExchangeCalendar:
     """Return the cached calendar for *market*, loading it on first call.
 

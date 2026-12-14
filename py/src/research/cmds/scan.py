@@ -116,7 +116,7 @@ def _pf(v: float | None, nd: int = 3) -> str:
 def _fmt_momentum(cell: MomentumCell) -> str:
     caveat = "  <n<30 low confidence>" if (cell.n_rows and cell.n_rows < 30) else ""
     if cell.n_effective_too_small:
-        eff = "t_eff<n30 n_eff={cidx}".format(cidx=_n_int(cell.n_effective))
+        eff = f"t_eff<n30 n_eff={_n_int(cell.n_effective)}"
     else:
         eff = f"t_eff={_pf(cell.t_effective)} (n_eff={_n_int(cell.n_effective)})"
     return (

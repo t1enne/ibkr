@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import Callable
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import cast
 
 from ib_rest_api_client.api.trading_market_data import get_iserver_marketdata_history
@@ -103,7 +103,7 @@ def date_to_timestamp(d: date) -> int:
 
 def timestamp_to_datetime(ts: int) -> datetime:
     """Convert ms epoch timestamp (UTC) to naive UTC datetime."""
-    return datetime.fromtimestamp(ts / 1000, tz=timezone.utc).replace(tzinfo=None)
+    return datetime.fromtimestamp(ts / 1000, tz=UTC).replace(tzinfo=None)
 
 
 def _stored_market(ticker: str) -> str | None:
@@ -174,7 +174,7 @@ def _today_utc() -> date:
     judged in UTC too; a local date runs a day ahead east of Greenwich. A seam,
     so a test can pin the forward-edge clock.
     """
-    return datetime.now(timezone.utc).date()
+    return datetime.now(UTC).date()
 
 
 def calculate_gaps(

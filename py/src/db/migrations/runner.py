@@ -16,7 +16,7 @@ the one state an operator could not reason about.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 
 import peewee
 
@@ -122,7 +122,7 @@ def status(
 
 def _now() -> str:
     """ISO-8601 UTC timestamp for the bookkeeping row."""
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 __all__ = ["MigrationStatus", "pending", "run_down", "run_pending", "status"]

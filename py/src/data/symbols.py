@@ -219,7 +219,7 @@ def load_universe_config(file_path: str) -> UniverseConf:
         UnmappedVenueError: If 'exchange' has no series-key rule
     """
     try:
-        with open(file_path, "r") as f:
+        with open(file_path) as f:
             data = json.load(f)
     except FileNotFoundError:
         raise FileNotFoundError(f"Universe config not found: {file_path}")
