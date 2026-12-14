@@ -187,7 +187,7 @@ def test_unknown_symbol_and_field_are_loud() -> None:
     fund = Fundamentals.build({"DEMO": [Q1]}, cursor=lambda: ts("2024-06-01"))
     assert len(fund.income("NOPE").net_income) == 0
     try:
-        fund.income("DEMO").net_income_typo
+        _ = fund.income("DEMO").net_income_typo
     except AttributeError as exc:
         assert "net_income_typo" in str(exc)
     else:

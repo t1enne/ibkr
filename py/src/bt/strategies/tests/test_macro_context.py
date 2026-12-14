@@ -269,7 +269,7 @@ def test_unknown_stem_names_available_stems_and_fetch_script(tmp_path: Path) -> 
     macro = Macro(source_dir=tmp_path)
 
     with pytest.raises(AttributeError) as exc:
-        macro.dgs10
+        _ = macro.dgs10
     message = str(exc.value)
     assert "dgs10" in message
     assert "vix" in message
@@ -284,7 +284,7 @@ def test_missing_asset_file_names_the_fetch_script(tmp_path: Path) -> None:
     (tmp_path / "vix.csv").unlink()
 
     with pytest.raises(FileNotFoundError, match="fetch_macro_fred"):
-        macro.vix
+        _ = macro.vix
 
 
 def test_ctx_macro_raises_when_store_is_absent() -> None:
@@ -299,4 +299,4 @@ def test_ctx_macro_raises_when_store_is_absent() -> None:
     )
 
     with pytest.raises(RuntimeError, match="ctx.macro"):
-        ctx.macro
+        _ = ctx.macro
