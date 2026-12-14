@@ -173,6 +173,7 @@ def spawner(monkeypatch: pytest.MonkeyPatch) -> StopAwareSpawner:
 # --- restart ----------------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_restart_live_bot_stops_then_respawns_with_new_identity(
     tmp_path: Path, runner: CliRunner, spawner: StopAwareSpawner
 ) -> None:
@@ -198,6 +199,7 @@ def test_restart_live_bot_stops_then_respawns_with_new_identity(
     assert after.started_at > before.started_at
 
 
+@pytest.mark.slow
 def test_restart_still_live_bot_is_never_replaced_and_exits_1(
     tmp_path: Path, runner: CliRunner, spawner: StopAwareSpawner
 ) -> None:
@@ -243,6 +245,7 @@ def test_restart_dead_bot_is_plain_start(
     assert live.pid != dead.pid
 
 
+@pytest.mark.slow
 def test_restart_all_covers_every_row_and_isolates_a_missing_config(
     tmp_path: Path, runner: CliRunner, spawner: StopAwareSpawner
 ) -> None:
@@ -291,6 +294,7 @@ def test_restart_dry_run_spawns_nothing_and_writes_nothing(
     assert not spawner.registry.stop_flag_path(scope).exists()
 
 
+@pytest.mark.slow
 def test_restart_all_after_intent_edit_keeps_filename_scope(
     tmp_path: Path, runner: CliRunner, spawner: StopAwareSpawner
 ) -> None:

@@ -40,7 +40,10 @@ from src.live.result import Err, Ok
 from src.live.tests.ledgers import live_ledger
 from src.live.types import OrderIntent
 
-pytestmark = pytest.mark.asyncio
+#: Whole module marked slow: every case builds a temp ledger + data DB and runs
+#: a full place_cohort plan (~57ms each, 2.6s of `make check`). Same money-path
+#: assertions, still run by `make test` / `pytest -q`.
+pytestmark = [pytest.mark.asyncio, pytest.mark.slow]
 
 SCOPE = "etoro_momo_breadth_div_us"
 

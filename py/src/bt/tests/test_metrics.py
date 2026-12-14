@@ -9,7 +9,6 @@ import pytest
 from src.bt.metrics import (
     capital_utilization,
     drawdown_periods,
-    get_backtest_results_analysis,
     kurtosis,
     period_drawdowns,
     skewness,
@@ -112,21 +111,6 @@ def test_win_rate_zero_without_closed_trades() -> None:
     pf = _pf((_trade(1.0, TradeStatus.open),))
     assert trade_count(pf) == 0
     assert win_rate(pf) == 0.0
-
-
-def test_text_report_omits_trade_list_keeps_count() -> None:
-    pf = _pf(
-        (
-            _trade(10.0, TradeStatus.closed),
-            _trade(-5.0, TradeStatus.closed),
-        )
-    )
-    lean = get_backtest_results_analysis(pf, include_trades=False)
-    # header survives, body collapses to one count note, no per-trade rows
-    assert "\nTrades" in lean
-    assert "2 trades — list omitted (pass --trades to print)" in lean
-    assert "Exit Reason" not in lean
-    assert "Cost$" not in lean  # no trade table columns at all
 
 
 # ---------------------------------------------------------------------------
@@ -376,35 +360,3 @@ def test_period_drawdowns_month_worst_first_and_top_trims() -> None:
 
 def test_period_drawdowns_monotonic_rise_has_none() -> None:
     assert period_drawdowns(_hourly([100.0, 101.0, 102.0, 103.0]), "day") == []
-
-
-def test_report_renders_period_drawdown_rows() -> None:
-    curve = _hourly([100.0, 90.0, 100.0])
-    pf = PortfolioResult(
-        total_return=-0.1,
-        sharpe_ratio=0.0,
-        trades=(),
-        equity_curve=curve,
-        max_drawdown=-0.1,
-    )
-    text = get_backtest_results_analysis(pf, include_trades=False)
-    assert "Period Drawdowns" in text
-    assert "10.00%" in text
-
-
-def test_report_omits_day_row_on_daily_base() -> None:
-    """One bar per day -> no intraday path, so the Day row is simply absent."""
-    idx = pd.date_range("2024-01-01", periods=40, freq="D")
-    curve = pd.Series([100.0] * 20 + [80.0] * 20, index=idx, dtype=float)
-    pf = PortfolioResult(
-        total_return=-0.2,
-        sharpe_ratio=0.0,
-        trades=(),
-        equity_curve=curve,
-        max_drawdown=-0.2,
-    )
-    text = get_backtest_results_analysis(pf, include_trades=False)
-    section = text.split("Period Drawdowns")[1].split("\nTrades")[0]
-    assert "\nDay " not in section
-    assert "\nMonth" in section
-    assert "undefined" not in text

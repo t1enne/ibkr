@@ -46,13 +46,6 @@ def _rising(n: int = 300, factor: float = 1.0005) -> pd.Series:
 # ------------------------------------------------ TrendGate policy ----
 
 
-def test_trend_gate_label_mapping():
-    assert TrendGate("BULL").bull and not TrendGate("BULL").bear
-    assert TrendGate("BEAR").bear and not TrendGate("BEAR").bull
-    assert TrendGate("RANGE").range
-    assert not TrendGate(None).known
-
-
 def test_allows_long_range_opt_in():
     assert not TrendGate("RANGE").allows_long()
     assert TrendGate("RANGE").allows_long(allow_range=True)

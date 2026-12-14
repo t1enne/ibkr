@@ -26,9 +26,14 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from src.indicators.hmm.hmm import rank_states_by_vol
 from src.indicators.hmm.online import MarketRegimeHMMOnline
+
+#: hmmlearn fits are the "no HMM computation in `make check`" rule (AGENTS §2
+#: Performance): ~0.2s of Baum-Welch fits. Still run by `make test`/`pytest -q`.
+pytestmark = pytest.mark.slow
 
 VOL_WINDOW = 5
 MOMENTUM_WINDOW = 3

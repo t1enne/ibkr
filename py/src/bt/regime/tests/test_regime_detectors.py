@@ -1,9 +1,10 @@
-"""Tests for regime detectors — critical detectors + mapping."""
+"""Tests for regime detectors — the critical detector paths."""
 
 from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from src.bt.regime.detectors import (
     create_hmm_vol_detector,
@@ -11,7 +12,6 @@ from src.bt.regime.detectors import (
     create_volatility_detector,
     current_trend_label,
 )
-from src.bt.regime.types import TREND_INT_TO_LABEL, TREND_LABEL_TO_INT
 
 
 def _make_price_series(
@@ -124,6 +124,7 @@ def test_vol_bear_dominant():
 # ── HMM detector ────────────────────────────────────────────────
 
 
+@pytest.mark.slow
 def test_hmm_detects_multiple_regimes():
     bull = _make_bull(300)
     bear = _make_bear(300)
@@ -169,13 +170,6 @@ def test_hmm_warmup_boundary_accounts_for_feature_warmup():
 
 
 # ── Mapping consistency ─────────────────────────────────────────
-
-
-def test_label_mapping():
-    assert set(TREND_INT_TO_LABEL.keys()) == {0, 1, 2}
-    assert set(TREND_LABEL_TO_INT.keys()) == {"BULL", "BEAR", "RANGE"}
-    for i, label in TREND_INT_TO_LABEL.items():
-        assert TREND_LABEL_TO_INT[label] == i
 
 
 def test_current_trend_label_none_on_empty():

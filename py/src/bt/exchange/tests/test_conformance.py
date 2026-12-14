@@ -1,9 +1,10 @@
 """Type-level conformance of the adapters to the shared ports (``ty``-checked).
 
-These are static checks: ``ty`` fails if ``SimExchange`` drifts off the ``Broker``
-or ``FillSurface`` contract, or if the pure matcher stops satisfying ``Exchange``.
-The one runtime assertion pins the deliberate NON-conformance of
-``SimExchange.match_bar`` to ``Exchange`` (it adds required friction args).
+``ty`` owns contract conformance (a drift off ``Broker``/``FillSurface``/
+``Exchange`` is a type error, not a test), so the only assertion left here pins
+the deliberate NON-conformance of ``SimExchange.match_bar`` to ``Exchange``: it
+adds required friction args, and a silent widening would start routing engine
+fills through the adapter-shaped matcher.
 """
 
 from __future__ import annotations
@@ -13,9 +14,9 @@ from typing import Optional
 
 import pandas as pd
 
-from src.bt.exchange import FillSurface, SimExchange
+from src.bt.exchange import SimExchange
 from src.exec.matching import match_bar as pure_match_bar
-from src.exec.ports import Broker, Exchange
+from src.exec.ports import Exchange
 from src.exec.types import Fill, OrderRequest
 
 
@@ -24,18 +25,6 @@ class _PureMatcher:
 
     def match_bar(self, order: OrderRequest, bars: pd.DataFrame) -> Optional[Fill]:
         return pure_match_bar(order, bars)
-
-
-def test_sim_exchange_satisfies_broker_and_fill_surface() -> None:
-    broker: Broker = SimExchange()
-    surface: FillSurface = SimExchange()
-    assert broker is not None
-    assert surface is not None
-
-
-def test_pure_matcher_satisfies_exchange_port() -> None:
-    exchange: Exchange = _PureMatcher()
-    assert exchange is not None
 
 
 def test_sim_match_bar_is_not_the_pure_exchange() -> None:

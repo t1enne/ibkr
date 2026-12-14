@@ -62,6 +62,7 @@ def test_detect_gaps_clean_series():
     assert report == {}
 
 
+@pytest.mark.slow
 def test_detect_gaps_reports_gap_over_threshold():
     # 120h between bars 2 and 3 — above the 96h DEFAULT_MAX_GAP.
     def template(_s: str) -> list[str]:

@@ -14,6 +14,12 @@ the validation:
    reproduces every filtered alpha exactly (no smoothing, no full-sample fit).
 4. :func:`test_no_constant_label_stretch_exceeds_true_spells` -- the pinning
    pathology (one label held for hundreds of bars) must not occur.
+5. :func:`test_synthetic_run_does_not_saturate_the_parameter_box` -- no lean on
+   a structural bound.
+
+Marked ``slow`` (not module-wide): the shared oracle pass plus the GAS-gain
+series are ~40s, while the exact-score/gradient and weight tests are
+milliseconds and pin the estimator's arithmetic -- they stay in ``make check``.
 
 The synthetic run is deterministic (fixed PCG64 seed), so the numbers below are
 reproducible; thresholds carry margin over the measured values.
@@ -154,6 +160,7 @@ def test_exact_score_matches_numeric_gradient() -> None:
     assert np.allclose(analytic, numeric, rtol=1e-5, atol=1e-5), (analytic, numeric)
 
 
+@pytest.mark.slow
 def test_synthetic_oracle_recovers_parameters_and_regimes(_oracle_run) -> None:
     """Known-parameter recovery + filtered flips at the true switch dates."""
     _series, states, alphas, thetas = _oracle_run
@@ -200,6 +207,7 @@ def test_synthetic_oracle_recovers_parameters_and_regimes(_oracle_run) -> None:
     assert float(np.mean(delays_arr <= 20)) >= 0.85, delays_arr
 
 
+@pytest.mark.slow
 def test_prefix_reproduces_filtered_state(_oracle_run) -> None:
     """Causality: feeding a prefix must reproduce alpha_t exactly."""
     series, _states, alphas_full, _thetas = _oracle_run
@@ -213,6 +221,7 @@ def test_prefix_reproduces_filtered_state(_oracle_run) -> None:
     assert np.allclose(alphas_full.sum(axis=1)[EM_OBS:], 1.0)
 
 
+@pytest.mark.slow
 def test_no_constant_label_stretch_exceeds_true_spells(_oracle_run) -> None:
     """No pinned label: the filtered argmax must not hold longer than the data."""
     _series, states, alphas, _thetas = _oracle_run
@@ -231,6 +240,7 @@ def test_no_constant_label_stretch_exceeds_true_spells(_oracle_run) -> None:
     assert float(np.mean((prob_low > 0.01) & (prob_low < 0.99))) >= 0.02
 
 
+@pytest.mark.slow
 def test_synthetic_run_does_not_saturate_the_parameter_box(_oracle_run) -> None:
     """The corrected recursion must not lean on a parameter bound.
 
@@ -356,6 +366,7 @@ def _gain_series() -> tuple[np.ndarray, np.ndarray]:
     return rng.normal(GAIN_MU[states], GAIN_SIGMA[states]), states
 
 
+@pytest.mark.slow
 def test_gas_gain_reaches_a_known_crisis_mean():
     """The recursion's step size is the paper's, measured by how far it travels.
 

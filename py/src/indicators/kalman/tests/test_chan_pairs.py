@@ -73,6 +73,7 @@ def _model_series(
 # ── 1. convergence to the generating beta ───────────────────────
 
 
+@pytest.mark.slow
 def test_beta_converges_to_generating_beta() -> None:
     """The filter's beta must track the beta that generated the series.
 
@@ -139,6 +140,7 @@ def test_vw_to_zero_reduces_to_ols() -> None:
 # ── 3. e and S are correctly standardised ───────────────────────
 
 
+@pytest.mark.slow
 def test_z_is_standard_normal_on_white_noise() -> None:
     """``z = e/S`` must have the normal tail rates when the model is right.
 

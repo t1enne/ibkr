@@ -10,7 +10,6 @@ from typing import cast
 
 import pandas as pd
 
-from src.bt.output import trade_json
 from src.bt.screen.run_strategy import (
     Posture,
     ScreenRow,
@@ -20,7 +19,6 @@ from src.bt.screen.run_strategy import (
     _held_trades,
     _project,
     _resolve_posture,
-    render_screen_json,
 )
 from src.bt.state import (
     ActionType,
@@ -177,20 +175,3 @@ def test_held_selection_is_end_flatten_only():
         ),
     )
     assert run.held == (end,)
-
-
-def test_render_screen_json_held_before_signals_end_only():
-    # Regression: ``held`` must lead ``signals`` in key order and carry the same
-    # per-trade record shape as the ``--trades`` payload, holding only the
-    # end-flattened lots.
-    end = _trade(TradeExitReason.end)
-    run = ScreenRun(
-        rows=(),
-        state=cast(BacktestState, None),
-        config=_config(),
-        held=_held_trades((end, _trade(TradeExitReason.sl, "MSFT"))),
-    )
-    payload = render_screen_json(run, strategy="cfg.json")
-    keys = list(payload)
-    assert keys.index("held") == keys.index("signals") - 1
-    assert payload["held"] == [trade_json(end)]

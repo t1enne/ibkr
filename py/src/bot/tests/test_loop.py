@@ -206,6 +206,7 @@ def test_sync_timeout_never_invokes_cycle_and_exits_1(tmp_path: Path) -> None:
 # --- §5/§6 retry policy ------------------------------------------------------
 
 
+@pytest.mark.slow
 def test_exit_1_retries_up_to_bound_then_exits_1(tmp_path: Path) -> None:
     registry = _registry(tmp_path)
     scope = "sim_bot_loop_deadbeef"
@@ -378,6 +379,7 @@ def test_stop_writes_flag_and_never_signals(
     assert outcome.stopped and not outcome.still_live
 
 
+@pytest.mark.slow
 def test_stop_reports_still_live_on_timeout(tmp_path: Path) -> None:
     registry = _registry(tmp_path)
     scope = "sim_bot_loop_deadbeef"
