@@ -24,6 +24,7 @@ Two accumulation modes:
 
 from __future__ import annotations
 
+import math
 from collections import deque
 
 import numpy as np
@@ -165,7 +166,7 @@ class OnlineVolumeProfile:
         Returns a snapshot with ``ready=False`` until ``warmup_bars`` valid
         candles have accumulated.
         """
-        if low != low or high != high or volume != volume:  # NaN guard
+        if math.isnan(low) or math.isnan(high) or math.isnan(volume):
             self._n += 1
             return self._snapshot()
         if volume <= 0.0 or high < low:

@@ -20,6 +20,7 @@ Usage in a strategy module:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, fields
 from datetime import datetime
 from typing import Literal, Self, TypeVar, cast
@@ -91,7 +92,7 @@ def sparse(s: pd.Series) -> SparseSeries:
     out: list[tuple[int, float]] = []
     for ts, val in s.items():
         fval = float(val)
-        if fval == fval:  # NaN-safe without importing numpy for one check
+        if not math.isnan(fval):
             out.append((ms(cast("pd.Timestamp", ts)), fval))
     return tuple(out)
 

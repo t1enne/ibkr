@@ -17,6 +17,7 @@ logarithmic at worst), and slicing a numpy array is a view, not a copy.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 import numpy as np
@@ -102,7 +103,7 @@ class SeriesView:
     def nz(self, fallback: float = 0.0) -> float:
         """Current bar value, or ``fallback`` when NaN. (Pine ``nz``.)"""
         v = self[-1]
-        return v if v == v else fallback
+        return fallback if math.isnan(v) else v
 
     def change(self, bars: int = 1) -> float:
         """Difference vs ``bars`` bars ago. (Pine ``change``.)"""
@@ -110,7 +111,7 @@ class SeriesView:
         if self._n() <= bars:
             return 0.0
         prev = self[-(bars + 1)]
-        if cur != cur or prev != prev:
+        if math.isnan(cur) or math.isnan(prev):
             return 0.0
         return cur - prev
 

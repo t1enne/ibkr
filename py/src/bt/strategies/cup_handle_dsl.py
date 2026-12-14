@@ -27,6 +27,7 @@ Sizing / exit semantics (DSL convention):
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -103,11 +104,11 @@ def is_bull_market(
         return False
     ma = ta.sma(closes, ma_span)
     last_ma = float(ma.iloc[-1])
-    if last_ma != last_ma or last_ma <= 0:  # NaN guard
+    if math.isnan(last_ma) or last_ma <= 0:
         return False
     if min_slope_frac > 0:
         past_ma = float(ma.iloc[-slope_span - 1])
-        if past_ma != past_ma:  # NaN guard
+        if math.isnan(past_ma):
             return False
         slope = (last_ma - past_ma) / past_ma
         if slope < min_slope_frac:

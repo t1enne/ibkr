@@ -12,6 +12,7 @@ and those must show up as absent series, never as a fabricated 0.0.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pandas as pd
@@ -149,7 +150,7 @@ def _finite(raw: object) -> float | None:
         value = float(raw)
     except TypeError, ValueError:
         return None
-    return value if value == value and abs(value) != float("inf") else None
+    return value if math.isfinite(value) else None
 
 
 def _namespace_of(tag: str) -> str:

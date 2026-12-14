@@ -341,7 +341,7 @@ def _add_profiles(
     if not profiles or len(price) < 2:
         return
     spacing = price.index.to_series().diff().median()
-    if spacing != spacing or spacing <= pd.Timedelta(0):  # NaN or degenerate
+    if pd.isna(spacing) or spacing <= pd.Timedelta(0):  # NaT or degenerate
         spacing = pd.Timedelta(hours=1)
     max_span = spacing * 24
     for prof in profiles:

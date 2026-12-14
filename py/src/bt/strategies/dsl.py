@@ -813,7 +813,7 @@ class StrategyContext:
     # -- Pine built-ins (pure; operate on cursor-truncated views / floats) ------
 
     def nz(self, v: float, fallback: float = 0.0) -> float:
-        return v if v == v else fallback
+        return fallback if math.isnan(v) else v
 
     def cross_over(self, a, b) -> bool:
         return _cross(a, b, over=True)
