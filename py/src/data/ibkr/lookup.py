@@ -114,9 +114,9 @@ async def search_contracts(
             symbol=ticker,
         )
         if isinstance(r, ErrorOnlyResponse):
-            raise ValueError(f"Failed to search contract for {ticker}")
+            raise ValueError(f"Failed to search contract for {ticker}")  # noqa: TRY004  # response-shape refusal, re-raised as-is at the search boundary
         if not isinstance(r, list):
-            raise ValueError(f"Failed to search contract for {ticker}")
+            raise ValueError(f"Failed to search contract for {ticker}")  # noqa: TRY004  # response-shape refusal, re-raised as-is at the search boundary
 
         data = select_listings(r, exchange)
         if not data:

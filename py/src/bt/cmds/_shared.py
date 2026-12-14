@@ -48,7 +48,7 @@ def parse_param_grid(raw: str) -> dict:
     except json.JSONDecodeError as exc:
         raise ValueError(f"param_grid is not valid JSON: {exc}")
     if not isinstance(parsed, dict):
-        raise ValueError("param_grid must be a JSON object.")
+        raise ValueError("param_grid must be a JSON object.")  # noqa: TRY004  # ValueError is the CLI param-validation contract
     return parsed
 
 

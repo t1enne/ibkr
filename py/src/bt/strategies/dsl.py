@@ -173,7 +173,7 @@ class StrategyContext:
         data = results.data
         ta = getattr(data, "ta", None)
         if not isinstance(ta, TaContext):
-            raise RuntimeError(
+            raise RuntimeError(  # noqa: TRY004  # missing prefetch, not a bad argument
                 "plot() requires a prefetched TaContext; run through "
                 "`src.bt.engine.backtest.run` (it builds `ta` from data) so "
                 "results.data.ta is set."
@@ -886,7 +886,7 @@ class _StrategyAdapter:
     ) -> list[TradeSignal]:
         ta = getattr(state.candles, "ta", None)
         if not isinstance(ta, TaContext):
-            raise RuntimeError(
+            raise RuntimeError(  # noqa: TRY004  # missing prefetch, not a bad argument
                 "DSL strategy requires a prefetched TaContext; run through "
                 "`src.bt.engine.backtest.run` (it builds `ta` from data) so "
                 f"state.candles.ta is set for module {self.ctx_fn.__module__}."

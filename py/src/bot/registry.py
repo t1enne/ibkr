@@ -93,7 +93,7 @@ def _row_from_json(text: str) -> PidRecord | None:
         if not isinstance(started_at, pd.Timestamp):
             # A string like "NaT"/"nan" parses to NaT, which is NOT a Timestamp:
             # reject it so a malformed row never reaches ``isoformat()`` downstream.
-            raise ValueError("started_at")
+            raise ValueError("started_at")  # noqa: TRY004  # registry row validation: ValueError is the contract
         return PidRecord(
             scope=_required_str(raw, "scope"),
             pid=_required_int(raw, "pid"),
@@ -108,14 +108,14 @@ def _row_from_json(text: str) -> PidRecord | None:
 def _required_str(raw: dict[str, object], key: str) -> str:
     value = raw.get(key)
     if not isinstance(value, str):
-        raise ValueError(key)
+        raise ValueError(key)  # noqa: TRY004  # registry row validation: ValueError is the contract
     return value
 
 
 def _required_int(raw: dict[str, object], key: str) -> int:
     value = raw.get(key)
     if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(key)
+        raise ValueError(key)  # noqa: TRY004  # registry row validation: ValueError is the contract
     return value
 
 

@@ -747,7 +747,7 @@ def _read_json(path: str) -> dict[str, object]:
     except json.JSONDecodeError as exc:
         raise ValueError(f"{path}: invalid JSON: {exc}") from exc
     if not isinstance(raw, dict):
-        raise ValueError(f"{path}: config must be a JSON object")
+        raise ValueError(f"{path}: config must be a JSON object")  # noqa: TRY004  # ValueError is the config-validation contract; the CLI catches it
     return raw
 
 
@@ -803,7 +803,7 @@ def _float_or(
 ) -> float:
     value = _pick(sources, (key,), default)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{key} must be a number, got {value!r}")
+        raise ValueError(f"{key} must be a number, got {value!r}")  # noqa: TRY004  # ValueError is the config-validation contract; the CLI catches it
     return float(value)
 
 
@@ -832,7 +832,7 @@ def _float_or_none(
     if value is None:
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{key} must be a number or null, got {value!r}")
+        raise ValueError(f"{key} must be a number or null, got {value!r}")  # noqa: TRY004  # ValueError is the config-validation contract; the CLI catches it
     return float(value)
 
 

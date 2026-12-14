@@ -227,7 +227,7 @@ def load_universe_config(file_path: str) -> UniverseConf:
         raise ValueError(f"Invalid JSON in {file_path}: {e}") from e
 
     if not isinstance(data, dict):
-        raise ValueError(
+        raise ValueError(  # noqa: TRY004  # ValueError is the config-validation contract
             f"Invalid universe config: expected a JSON object, "
             f"got {type(data).__name__}"
         )
