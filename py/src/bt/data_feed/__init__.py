@@ -16,7 +16,7 @@ Usage:
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import List, cast
+from typing import cast
 
 import numpy as np
 import pandas as pd

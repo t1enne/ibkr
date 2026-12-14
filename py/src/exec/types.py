@@ -128,6 +128,9 @@ class PerShareCommission:
 
 CommissionModel = FixedCommission | PerShareCommission
 
+# the legacy flat per-fill charge, shared so call sites cannot drift
+DEFAULT_COMMISSION = FixedCommission(0.5)
+
 
 @dataclass(frozen=True)
 class FrictionResult:

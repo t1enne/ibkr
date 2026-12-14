@@ -21,6 +21,7 @@ from src.bt.engine.candle_store import CandleStore
 # they are defined there so ``src/exec`` never imports the bt package. Re-exported
 # here (identity preserved) because the state/portfolio layer speaks these shapes.
 from src.exec.types import (  # noqa: F401
+    DEFAULT_COMMISSION,
     CommissionModel,
     FixedCommission,
     FrictionResult,
@@ -247,7 +248,7 @@ class ExecutionParams:
 
     spread_bps: float = 5.0
     slippage_bps: float = 2.0
-    commission_model: CommissionModel = FixedCommission(0.5)
+    commission_model: CommissionModel = DEFAULT_COMMISSION
 
 
 @dataclass(frozen=True)

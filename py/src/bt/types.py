@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Literal, Protocol, Union
+from typing import Literal, Protocol
 
 import pandas as pd
 
@@ -115,7 +115,7 @@ def commission_model_from_config(cfg: StrategyConfig) -> CommissionModel:
     )
 
 
-RiskEvent = Union[StopLossEvent, TakeProfitEvent]
+RiskEvent = StopLossEvent | TakeProfitEvent
 
 
 class ExecutionFn(Protocol):

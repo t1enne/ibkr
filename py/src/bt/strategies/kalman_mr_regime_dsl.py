@@ -215,9 +215,8 @@ def _regime_ok(ctx: StrategyContext, params: Params) -> bool:
     else:  # "reversion" — the default, fixes the quiet-grind leak
         if not _bench_reverts(ctx, params):
             return False
-    if _bench_vol_percentile(ctx, params) > params.range_vol_cap_percentile:
-        return False  # elevated vol — not a calm range
-    return True
+    # elevated vol — not a calm range
+    return _bench_vol_percentile(ctx, params) <= params.range_vol_cap_percentile
 
 
 def _volume_ok(ctx: StrategyContext, sym: str, params: Params) -> bool:

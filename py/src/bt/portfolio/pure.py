@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 import pandas as pd
 
 from src.bt.state.types import (
+    DEFAULT_COMMISSION,
     ActionType,
     CommissionModel,
     EquityPoint,
@@ -210,7 +211,7 @@ def apply_fills(
     portfolio: PortfolioState,
     fills: tuple[FillEvent, ...],
     scale_cohorts: bool = True,
-    commission_model: CommissionModel = FixedCommission(0.5),
+    commission_model: CommissionModel = DEFAULT_COMMISSION,
 ) -> tuple[PortfolioState, tuple[FillRejection, ...], tuple[ScaleRecord, ...]]:
     """Apply a whole timestamp cohort of fills atomically. Pure.
 

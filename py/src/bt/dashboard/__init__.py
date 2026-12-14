@@ -31,7 +31,7 @@ def app_path() -> str:
 
 def launch_dashboard(payload: dict[str, Any]) -> None:
     """Write ``payload`` to a temp file and serve the Streamlit dashboard."""
-    tmp = tempfile.NamedTemporaryFile(
+    tmp = tempfile.NamedTemporaryFile(  # noqa: SIM115  # closed below; file outlives the block
         "w", suffix=".json", prefix="bt_dash_", delete=False
     )
     with tmp as fh:
