@@ -37,7 +37,7 @@ def closes_for_legs(ctx: Any) -> dict[str, np.ndarray]:
     for sym in need:
         try:
             out[sym] = ctx.ohlcv(sym).close.to_array()
-        except Exception:
+        except Exception:  # noqa: BLE001  # absent symbol history -> empty series
             out[sym] = np.array([], dtype=np.float64)
     return out
 

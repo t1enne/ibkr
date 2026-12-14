@@ -855,7 +855,7 @@ def _safe_frame(frame: Callable[[], str]) -> str:
     """One tick's frame; a per-tick read failure is a typed error line, not a stop."""
     try:
         return frame()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001  # per-tick read failure becomes a typed error line
         return f"error: {exc}"
 
 

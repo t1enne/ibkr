@@ -79,7 +79,7 @@ def _warm_members(
     for sym in book:
         try:
             arr = ctx.ohlcv(sym).close.to_array()
-        except Exception:
+        except Exception:  # noqa: S112, BLE001  # skip symbols with no history
             continue
         if arr.size >= params.min_history_bars:
             warm.append(sym)
@@ -106,7 +106,7 @@ def _deploy_equal_weight(
     for sym in sorted(names):
         try:
             px = ctx.price(sym)
-        except Exception:
+        except Exception:  # noqa: S112, BLE001  # skip symbols with no price
             continue
         if px > 0:
             # ``stop_loss_pct`` is a fractional distance; convert to the
@@ -158,7 +158,7 @@ def on_candle(ctx: StrategyContext):
         # so the fallback `trend = 0` would permanently disable the very gate
         # this block computes (deployment needs `trend == 1`) with no signal.
         raise
-    except Exception:
+    except Exception:  # noqa: BLE001  # trend gate is advisory; unreadable book -> trend 0
         trend = 0
 
     # Deployability: enough warm book members.

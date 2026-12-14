@@ -184,7 +184,7 @@ def _db_broker_id_for_listing(ticker: str, venue: str | None) -> str | None:
         return None
     try:
         return broker_id_for(key)
-    except Exception:
+    except Exception:  # noqa: BLE001  # unmapped broker id -> None
         return None
 
 

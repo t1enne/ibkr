@@ -283,7 +283,7 @@ def _tick(life: _Life) -> tuple[int, _Life]:
     if not life.options.no_sync:
         try:
             life.sync(life.cfg, today=life.today())
-        except Exception as exc:  # sync raise/timeout => exit 1, never a cycle
+        except Exception as exc:  # sync raise/timeout => exit 1, never a cycle  # noqa: BLE001  # any sync failure is transient; journalled not raised
             life.journal.emit("WARN", "sync.fail", {"err": str(exc)})
             return EXIT_TRANSIENT, life
     outcome = life.run_cycle(life.config_path, life.cadence.max_age_days)

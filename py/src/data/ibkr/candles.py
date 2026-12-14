@@ -676,7 +676,7 @@ async def candles_batch(
                 gaps = await candles(
                     c, from_datetime, to_datetime, bar, on_chunk=on_chunk
                 )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001  # log and continue on a per-conid fetch failure
             _log_error(f"failed to fetch conid {c}: {e}")
             gaps = None
         if on_item is not None:

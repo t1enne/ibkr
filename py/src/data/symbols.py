@@ -176,7 +176,7 @@ async def resolve_symbols(
                 return await _get_symbol_for_key(key, exchange)
             except VenueMismatchError:
                 raise
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001  # resolution failure yields an unresolved symbol
                 logger.warning("Error resolving %s: %s", key, e)
                 return None
 

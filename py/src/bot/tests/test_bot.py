@@ -213,7 +213,7 @@ def test_concurrent_double_start_spawns_once(tmp_path: Path) -> None:
         barrier.wait()
         try:
             outcomes.append(start_one(registry, spawner, _target(config), None, False))
-        except BaseException as exc:  # surface thread failures instead of hanging
+        except BaseException as exc:  # surface thread failures instead of hanging  # noqa: BLE001  # surface a thread failure instead of hanging
             errors.append(exc)
 
     threads = [threading.Thread(target=run_start) for _ in range(2)]
@@ -331,7 +331,7 @@ def test_double_start_loser_is_ok_false(tmp_path: Path) -> None:
     def run_start() -> None:
         try:
             outcomes.append(start_one(registry, spawner, _target(config), None, False))
-        except BaseException as exc:  # surface failures instead of hanging
+        except BaseException as exc:  # surface failures instead of hanging  # noqa: BLE001  # surface a thread failure instead of hanging
             errors.append(exc)
 
     winner = threading.Thread(target=run_start)

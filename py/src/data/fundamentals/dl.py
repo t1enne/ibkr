@@ -84,7 +84,7 @@ def _stored_market(symbol: str) -> str | None:
     """
     try:
         return market_for_ticker(symbol)
-    except Exception:
+    except Exception:  # noqa: BLE001  # ticker->market is only a hint
         return None
 
 
@@ -248,7 +248,7 @@ def _persist(
             ),
             status,
         )
-    except Exception:
+    except Exception:  # noqa: BLE001  # per-ticker failure is recorded in the recap
         return DownloadRecap(ticker, 0, 0, None, None), "failed"
 
 

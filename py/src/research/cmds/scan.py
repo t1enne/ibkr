@@ -212,7 +212,7 @@ def _catalyst_scan(
             continue
         try:
             df = query_candles(ticker.upper(), bar="1h")
-        except Exception:
+        except Exception:  # noqa: S112, BLE001  # skip tickers without candles
             continue
         if df.empty:
             continue

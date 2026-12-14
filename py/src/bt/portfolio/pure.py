@@ -19,7 +19,6 @@ from src.bt.state.types import (
     CommissionModel,
     EquityPoint,
     FillEvent,
-    FixedCommission,
     PortfolioState,
     Position,
     Trade,

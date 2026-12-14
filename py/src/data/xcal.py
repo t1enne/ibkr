@@ -54,5 +54,5 @@ def is_non_trading_day(d: datetime, market: str | None = None) -> bool:
         return True
     try:
         return not get_xcal(market).is_session(d.strftime("%Y-%m-%d"))
-    except Exception:
+    except Exception:  # noqa: BLE001  # no calendar for the venue -> not a session day
         return False

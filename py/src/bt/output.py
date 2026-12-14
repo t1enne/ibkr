@@ -248,7 +248,7 @@ def _call_plot(
             results, symbol=sym, interval=interval, params=params
         )
         frame["plot"] = asdict(fn(ctx, params))
-    except Exception as exc:  # plotting must never fail a computed backtest
+    except Exception as exc:  # plotting must never fail a computed backtest  # noqa: BLE001  # plot spec must never fail a computed backtest
         logger.warning("plot spec failed for %s (%s); omitting", sym, exc)
 
 

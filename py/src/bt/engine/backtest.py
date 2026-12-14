@@ -423,7 +423,7 @@ def _get_bench_curves(config: StrategyConfig, bt: Backtest):
         return build_benchmark_curves(
             bm_df, config, bt.window.test_start, bt.window.test_end
         )
-    except Exception:
+    except Exception:  # noqa: BLE001  # benchmark curves degrade to empty
         return {}
 
 
