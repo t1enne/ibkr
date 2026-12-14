@@ -28,6 +28,7 @@ from typing import cast
 
 import pandas as pd
 
+from src.data.ticker import normalise
 from src.data.venue import bare_ticker
 from src.exec.types import OrderSide
 from src.live.adapters.ibkr.trades import Execution
@@ -76,7 +77,7 @@ class SeriesSymbols:
 
     def broker_of(self, key: str) -> str:
         """The gateway symbol for series key *key* (the key itself when unlisted)."""
-        return self.by_key.get(key.strip().upper(), bare_ticker(key.strip()))
+        return self.by_key.get(normalise(key), bare_ticker(key))
 
     def key_of(self, broker: str) -> str:
         """The series key a broker symbol names (the symbol itself when unlisted)."""
@@ -97,7 +98,7 @@ def series_symbols(symbols: Iterable[str]) -> SeriesSymbols:
     by_key: dict[str, str] = {}
     by_broker: dict[str, str] = {}
     for raw in symbols:
-        key = raw.strip().upper()
+        key = normalise(raw)
         if not key:
             raise ValueError("a series key must not be empty")
         broker = bare_ticker(key)

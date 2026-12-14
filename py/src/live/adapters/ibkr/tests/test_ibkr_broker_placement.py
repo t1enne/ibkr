@@ -285,8 +285,10 @@ async def test_a_foreign_order_carries_its_venue() -> None:
     )
 
     assert placed.ok
-    # The gateway is asked for the BARE ticker ON the venue — never "ENI.MI".
-    assert asked == [("ENI", "BVME")]
+    # The lookup is handed the SERIES KEY and the venue; deriving the BARE gateway
+    # ticker from it ("ENI", never "ENI.MI") is the default lookup's job, so a
+    # broker-qualified key cannot be mistaken for a gateway symbol either.
+    assert asked == [("ENI.MI", "BVME")]
     ticket = json.loads(submit.calls[0].request.content.decode())["orders"][0]
     assert ticket["exchange"] == "BVME"
 

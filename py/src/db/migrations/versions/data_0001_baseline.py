@@ -9,6 +9,12 @@ bookkeeping agree with reality on an existing file.
 ``create_tables`` is ``IF NOT EXISTS``, so running it against existing tables is a
 no-op, and it is what creates them on a genuinely fresh file.
 
+``symbol``/``candle`` are created from FROZEN DDL below, not from the current
+models: a fresh file must walk the same history the operator's file walked, and
+``data_0003``/``data_0004`` read ``symbol.conid`` — a column later migrations drop.
+The models describe TODAY's shape; this module describes the shape of its own day
+(the same reason ``data_0003`` carries its own frozen venue vocabulary).
+
 ``fundamental`` carries a SECOND piece of schema ``create_tables`` cannot express:
 its natural-key UNIQUE index, which is what makes the fundamentals insert
 idempotent. So the migration also runs
@@ -34,17 +40,48 @@ from __future__ import annotations
 import peewee
 
 from src.db.models import DATA_MODELS, ensure_natural_key_index
+from src.db.models.broker_symbol import LEGACY_BROKER_SYMBOL_DDL
 
 NAME = "data_0001_baseline"
 
+#: The candle/research shape as of this migration, frozen (see the module docstring).
+#: The candle index comes with it: the TS pipeline that built these tables created
+#: it, so a file claiming this shape must carry it too.
+_LEGACY_DDL: tuple[str, ...] = (
+    (
+        'CREATE TABLE IF NOT EXISTS "symbol" ("conid" integer primary key, '
+        '"ticker" text not null, "market" text not null, "currency" text not null, '
+        '"name" text)'
+    ),
+    (
+        'CREATE TABLE IF NOT EXISTS "candle" ("id" integer primary key autoincrement, '
+        '"ticker" text not null, "conid" integer not null references "symbol" '
+        '("conid"), "timestamp" integer not null, "open" real not null, '
+        '"high" real not null, "low" real not null, "close" real not null, '
+        '"volume" real not null)'
+    ),
+    (
+        "CREATE UNIQUE INDEX IF NOT EXISTS candle_ticker_timestamp_idx "
+        "ON candle (ticker, timestamp)"
+    ),
+    # ``broker_symbol`` is created from the shared FROZEN text, not left to
+    # ``create_tables`` below: the model describes today's CHECK, while the shape
+    # of this migration's day is what ``data_0004`` put on the operator's file.
+    # Both detectors (``data_0004``/``data_0005``) read that text back, so a fresh
+    # file must walk the same path instead of diverging in ``sqlite_master``.
+    LEGACY_BROKER_SYMBOL_DDL,
+)
+
 
 def up(db: peewee.SqliteDatabase) -> None:
-    """Create the candle/research tables and the fundamentals natural-key index.
+    """Claim the candle/research tables and the fundamentals natural-key index.
 
     The models are permanently bound to the process-global data handle, so the
     ``bind_ctx`` is what makes ``create_tables`` target the db the RUNNER is
     working on (the CLI may be pointed at a different file).
     """
+    for statement in _LEGACY_DDL:
+        db.execute_sql(statement)
     with db.bind_ctx(DATA_MODELS):
         db.create_tables(DATA_MODELS)
         ensure_natural_key_index(db)

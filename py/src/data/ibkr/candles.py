@@ -1,23 +1,24 @@
 import asyncio
-from datetime import datetime, timedelta, date, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Optional, cast
 
-from peewee import fn
-from src.data.types import CandleSchema, SymbolSchema, db
 from ib_rest_api_client.api.trading_market_data import get_iserver_marketdata_history
-from ib_rest_api_client.models import IserverHistoryBidAskResponse
-from ib_rest_api_client.models import GetIserverMarketdataHistoryDirection
+from ib_rest_api_client.models import (
+    GetIserverMarketdataHistoryDirection,
+    IserverHistoryBidAskResponse,
+)
+from peewee import fn
+
+from src.data.types import CandleDict, CandleSchema, SymbolSchema, db
+from src.data.xcal import is_non_trading_day
+from src.db.models.broker_symbol import broker_id_for, canonical_broker_id
+from src.shared.runtime_log import error as _log_error
+from src.shared.runtime_log import info as _log_info
+from src.shared.runtime_log import warn as _log_warn
 
 from .client import default_client
-from .shared import get_contract_info
 from .rate_limiter import with_retry
-from src.data.types import CandleDict
-from src.data.xcal import is_non_trading_day
-from src.shared.runtime_log import (
-    error as _log_error,
-    info as _log_info,
-    warn as _log_warn,
-)
+from .shared import get_contract_info
 
 # Maximum number of candles per API request
 MAX_CANDLES_PER_REQUEST = 1000
@@ -48,40 +49,49 @@ CHUNK_THROTTLE_STATUSES = frozenset({429, 503})
 CHUNK_THROTTLE_ATTEMPTS = 6
 
 
-def _refuse_foreign_conid(batch: list[CandleDict]) -> None:
-    """Refuse a batch whose series key already holds a DIFFERENT conid's bars.
+def _refuse_unmapped_series(conid: int, ticker: str) -> None:
+    """Refuse a batch whose series key is not bound to *conid* in ``broker_symbol``.
 
     ``on_conflict_ignore`` drops the incoming row on the ``(ticker, timestamp)``
     unique index, so a cross-venue mix-up would look exactly like a successful
-    re-download: the fetch reports done and the bar count never moves. The stored
-    row names the series' real owner, so compare against it and fail loud.
+    re-download: the fetch reports done and the bar count never moves. The mapping
+    is the only place a series' contract id lives, so it is what the batch is
+    checked against — an unmapped series is refused too, because bars under a key
+    nobody recorded a contract for cannot be attributed afterwards.
 
     Raises:
-        ValueError: the batch spans more than one series, or the series belongs
-            to another conid.
+        ValueError: the series is unmapped, or bound to a different conid.
     """
-    series = {(c["ticker"], c["conid"]) for c in batch}
-    if len(series) != 1:
-        raise ValueError(f"one candle batch must be one series, got {sorted(series)}")
-    ticker, conid = next(iter(series))
-    owner = (
-        CandleSchema.select(CandleSchema.conid)
-        .where(CandleSchema.ticker == ticker, CandleSchema.conid != conid)
-        .limit(1)
-        .first()
-    )
-    if owner is not None:
+    stored = broker_id_for(ticker)
+    if stored is None:
         raise ValueError(
-            f"candle series {ticker} already belongs to conid {owner.conid}; "
+            f"no ibkr broker id for {ticker} in broker_symbol; refusing to write "
+            f"candles for conid {conid}"
+        )
+    if stored != canonical_broker_id(conid):
+        raise ValueError(
+            f"candle series {ticker} already belongs to conid {stored}; "
             f"refusing to write conid {conid}"
         )
 
 
-def _chunked_insert(insert_data: list[CandleDict], batch_size: int = 500) -> None:
-    """Insert candles in batches to avoid SQLite's variable limit."""
+def _chunked_insert(
+    conid: int, insert_data: list[CandleDict], batch_size: int = 500
+) -> None:
+    """Insert candles in batches to avoid SQLite's variable limit.
+
+    *conid* is the contract the batch was FETCHED for and travels beside the rows
+    because a candle row is keyed by the tape (``ticker``, ``timestamp``); it is
+    what the series-ownership guard checks, never a stored column.
+    """
+    if not insert_data:
+        return
+    tickers = {row["ticker"] for row in insert_data}
+    if len(tickers) != 1:
+        raise ValueError(f"one candle batch must be one series, got {sorted(tickers)}")
     for i in range(0, len(insert_data), batch_size):
         batch = insert_data[i : i + batch_size]
-        _refuse_foreign_conid(batch)
+        _refuse_unmapped_series(conid, batch[0]["ticker"])
         with db.atomic():
             CandleSchema.insert_many(batch).on_conflict_ignore().execute()
 
@@ -473,7 +483,6 @@ async def _fetch_candles_iterative(
             list[CandleDict],
             [
                 {
-                    "conid": conid,
                     "ticker": ticker,
                     "timestamp": item.t,
                     "open": item.o,
@@ -574,7 +583,7 @@ async def candles(
         # Write each chunk as it arrives so a multi-year backfill never buffers
         # the whole range in memory.
         try:
-            _chunked_insert(chunk, batch_size=500)
+            _chunked_insert(conid, chunk, batch_size=500)
         except Exception:
             _log_error(f"bulk insert failed for {ticker}")
             raise

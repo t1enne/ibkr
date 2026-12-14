@@ -16,8 +16,11 @@ from peewee import Model
 from src.db.models.broker_symbol import (
     BROKER_SYMBOL_MODELS,
     BrokerSymbolSchema,
+    broker_id_for,
     canonical_broker_id,
     ensure_broker_symbol_indexes,
+    record_broker_id,
+    ticker_for_broker_id,
 )
 from src.db.models.candles import CANDLE_MODELS, CandleSchema, SymbolSchema
 from src.db.models.fundamentals import (
@@ -48,7 +51,10 @@ __all__ = [
     "CandleSchema",
     "FundamentalSchema",
     "SymbolSchema",
+    "broker_id_for",
     "canonical_broker_id",
     "ensure_broker_symbol_indexes",
     "ensure_natural_key_index",
+    "record_broker_id",
+    "ticker_for_broker_id",
 ]

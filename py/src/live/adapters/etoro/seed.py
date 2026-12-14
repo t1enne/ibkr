@@ -11,6 +11,14 @@ ticker. Apply is ONE ``BEGIN IMMEDIATE`` transaction with explicit
 ``ON CONFLICT(broker, ticker) DO UPDATE`` upserts — any violation rolls
 back every row; ``INSERT OR IGNORE`` is banned (spec §D.7).
 
+SOURCE STRENGTH GATES EVERY OVERWRITE (``capture:`` > ``seed`` > ``search:``, see
+:func:`~src.db.models.broker_symbol.decide_mapping_write`): an equal-or-weaker
+claim on a different id is REFUSED by name, and only a stronger one may re-point a
+row. This is the ``ENI.MI`` lesson — a live ``search:`` overwrote a ``seed`` id
+and the migration would have blessed the wrong instrument. Strength is checked in
+:func:`validate_rows` (before any SQL) and the diff says ``no-op``/``update`` to
+match, so ``--apply`` confirms what will actually land.
+
 Manual-SQL emergency runbook (operator only, never a cycle): use the same
 upsert shape and columns, and FIRST check the broker spelling is exactly
 ``'ibkr'`` or ``'etoro'`` lowercase — the manual path bypasses vocab
@@ -32,7 +40,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import get_args
 
-from src.db.models.broker_symbol import canonical_broker_id
+from src.data.ticker import broker_of, normalise, require_broker
+from src.db.models.broker_symbol import (
+    SourceConflict,
+    canonical_broker_id,
+    decide_mapping_write,
+)
 from src.live.scope import BrokerName
 
 # Public: adapter resolver reuses this exact shape (no second copy).
@@ -62,6 +75,25 @@ class SeedRejected(ValueError):
     """A seed row failed validation; no SQL has run."""
 
 
+def _series_key(broker: object, raw: object) -> str:
+    """The row's series key: grammar-validated, qualifier matching *broker*.
+
+    A qualified key (``BTC@etoro``) is the honest way to name a tape whose plain
+    ticker names another broker's instrument; a key qualified for a DIFFERENT
+    broker is refused here, because seeding it would bind one broker's id to
+    another broker's tape.
+
+    Raises:
+        SeedRejected: not a string, malformed, or qualified for another broker.
+    """
+    if not isinstance(raw, str):
+        raise SeedRejected(f"ticker {raw!r} is not a string")
+    try:
+        return require_broker(normalise(raw), str(broker))
+    except ValueError as exc:
+        raise SeedRejected(str(exc)) from None
+
+
 def _now_iso() -> str:
     """The tool clock's ISO8601 UTC stamp, written on every insert/update."""
     return datetime.now(UTC).isoformat()
@@ -72,11 +104,17 @@ def validate_rows(
 ) -> tuple[SeedRow, ...]:
     """Validate raw seed dicts against vocab, shape, and the data DB. No writes.
 
-    Rejects (``SeedRejected``): a broker outside ``BrokerName``, a non-UPPER
-    or orphan ticker (in neither ``symbol`` nor ``candle``), a non-canonical
-    ``broker_id``, a malformed ``source``, a ``(broker, broker_id)`` already
-    bound to a different ticker, or a duplicate ``(broker, ticker)`` with a
-    differing ``broker_id`` — in the file or the DB.
+    An ORPHAN check exception: an unqualified ticker must name a stored series (in
+    ``symbol`` or ``candle``), while a broker-qualified one need not — a tape can
+    exist at one broker only (eToro's crypto ``BTC@etoro`` has no IBKR candles), and
+    the qualifier already pins which broker it belongs to.
+
+    Rejects (``SeedRejected``): a broker outside ``BrokerName``, a malformed
+    ticker or one qualified for another broker, an orphan ticker (in neither
+    ``symbol`` nor ``candle``), a non-canonical ``broker_id``, a malformed
+    ``source``, a ``(broker, broker_id)`` already bound to a different ticker, or a
+    duplicate ``(broker, ticker)`` with a differing ``broker_id`` — in the file or
+    the DB.
     """
     rows: list[SeedRow] = []
     bound: dict[tuple[str, str], str] = {}
@@ -90,8 +128,7 @@ def validate_rows(
             raise SeedRejected(
                 f"broker {broker!r} not in BrokerName {get_args(BrokerName)}"
             )
-        if not isinstance(ticker, str) or not ticker or ticker != ticker.upper():
-            raise SeedRejected(f"ticker {ticker!r} is not an UPPERCASE series key")
+        ticker = _series_key(broker, ticker)
         canon = canonical_broker_id(broker_id)
         if canon is None:
             raise SeedRejected(
@@ -106,7 +143,7 @@ def validate_rows(
             "WHERE ticker = ? LIMIT 1",
             (ticker, ticker),
         ).fetchone()
-        if known is None:
+        if known is None and broker_of(ticker) is None:
             raise SeedRejected(f"ticker {ticker} in neither symbol nor candle (orphan)")
         clash = conn.execute(
             "SELECT ticker FROM broker_symbol WHERE broker = ? AND broker_id = ?",
@@ -114,6 +151,23 @@ def validate_rows(
         ).fetchone()
         if clash is not None and clash[0] != ticker:
             raise SeedRejected(f"{broker}:{canon} already bound to {clash[0]}")
+        # Source strength, checked here so a refusal costs no transaction: an
+        # equal-or-weaker claim must never re-point a stored id (that is how
+        # ENI.MI's 29816844 became '7'), and `--apply` is confirmed against a diff
+        # that already knows the row will be refused.
+        stored = conn.execute(
+            "SELECT broker_id, source FROM broker_symbol WHERE broker = ? AND ticker = ?",
+            (broker, ticker),
+        ).fetchone()
+        try:
+            decide_mapping_write(
+                ticker=ticker,
+                existing=None if stored is None else (stored[0], stored[1]),
+                broker_id=canon,
+                source=source,
+            )
+        except SourceConflict as exc:
+            raise SeedRejected(str(exc)) from None
         prior = bound.setdefault((str(broker), canon), ticker)
         if prior != ticker:
             raise SeedRejected(f"{broker}:{canon} bound to two tickers in seed file")
@@ -130,18 +184,26 @@ def validate_rows(
 
 
 def plan_rows(conn: sqlite3.Connection, rows: Sequence[SeedRow]) -> tuple[str, ...]:
-    """The reviewed diff lines (insert/update/no-op) — reads only, writes nothing."""
+    """The reviewed diff lines (insert/update/no-op) — reads only, writes nothing.
+
+    The verb follows the SAME decision ``apply_rows`` will take
+    (:func:`~src.db.models.broker_symbol.decide_mapping_write`), so a row whose
+    evidence is not strong enough reads as ``no-op`` instead of promising an update
+    the apply path would then refuse.
+    """
     lines: list[str] = []
     for row in rows:
         found = conn.execute(
-            "SELECT broker_id FROM broker_symbol WHERE broker = ? AND ticker = ?",
+            "SELECT broker_id, source FROM broker_symbol WHERE broker = ? AND ticker = ?",
             (row.broker, row.ticker),
         ).fetchone()
-        verb = (
-            "insert"
-            if found is None
-            else ("no-op" if found[0] == row.broker_id else "update")
+        decided = decide_mapping_write(
+            ticker=row.ticker,
+            existing=None if found is None else (found[0], found[1]),
+            broker_id=row.broker_id,
+            source=row.source,
         )
+        verb = "insert" if found is None else ("no-op" if decided is None else "update")
         lines.append(
             f"{verb} {row.broker} {row.ticker} -> {row.broker_id} ({row.source})"
         )
@@ -151,7 +213,13 @@ def plan_rows(conn: sqlite3.Connection, rows: Sequence[SeedRow]) -> tuple[str, .
 def apply_rows(
     db_path: Path, rows: Sequence[SeedRow], *, stamp: str | None = None
 ) -> None:
-    """Apply validated rows in ONE ``BEGIN IMMEDIATE`` transaction (all or nothing)."""
+    """Apply validated rows in ONE ``BEGIN IMMEDIATE`` transaction (all or nothing).
+
+    The rows are pre-validated: :func:`validate_rows` has already refused any row
+    whose ``source`` cannot outrank the stored one, so this stays a plain upsert on
+    purpose — a mid-apply UNIQUE violation must still reach the caller as SQLite's
+    own error, which is what proves the transaction rolls back.
+    """
     when = stamp or _now_iso()
     conn = sqlite3.connect(db_path)
     try:

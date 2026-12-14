@@ -25,18 +25,37 @@ from src.data.ibkr import shared
 from src.data.ibkr.candles import _chunked_insert
 from src.data.types import CandleDict, CandleSchema, SymbolSchema
 from src.data.venue import UnmappedVenueError
+from src.db.models.broker_symbol import BrokerSymbolSchema
 
 pytestmark = pytest.mark.db
 
 
 @pytest.fixture()
 def temp_db(tmp_path: Path) -> Iterator[peewee.SqliteDatabase]:
-    """A temp sqlite file with ``symbol`` and ``candle`` bound to their models."""
+    """A temp sqlite file with symbol/candle/broker_symbol bound to their models."""
     database = peewee.SqliteDatabase(str(tmp_path / "guard.sqlite"))
-    models = (SymbolSchema, CandleSchema)
+    models = (SymbolSchema, CandleSchema, BrokerSymbolSchema)
     with database.bind_ctx(models):
         database.create_tables(models)
+        # The real file's unique index: ``on_conflict_ignore`` is what makes a
+        # re-download idempotent, and it needs the constraint to exist.
+        database.execute_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS candle_ticker_timestamp_idx "
+            "ON candle (ticker, timestamp)"
+        )
         yield database
+
+
+def _mapped(ticker: str, broker_id: str, market: str = "MEXI") -> None:
+    """A stored series plus the IBKR id its bars must come from."""
+    SymbolSchema.create(ticker=ticker, market=market, currency="MXN")
+    BrokerSymbolSchema.create(
+        broker="ibkr",
+        ticker=ticker,
+        broker_id=broker_id,
+        updated_at="t",
+        source="seed",
+    )
 
 
 def _gateway_info(conid: int, exchange: str, currency: str) -> dict[str, object]:
@@ -52,7 +71,7 @@ def _gateway_info(conid: int, exchange: str, currency: str) -> dict[str, object]
 
 def test_a_key_owned_by_another_conid_is_refused(temp_db, monkeypatch):
     """The MEXI listing already owns ``EA.MX``; a second conid must not take it."""
-    SymbolSchema.create(conid=295338948, ticker="EA.MX", market="MEXI", currency="MXN")
+    _mapped("EA.MX", "295338948")
 
     async def _fetch(conid: int) -> dict[str, object]:
         return _gateway_info(conid, "MEXI", "MXN")
@@ -84,7 +103,7 @@ def test_a_venue_with_no_key_rule_is_refused_before_the_fetch(temp_db, monkeypat
 def test_a_stored_conid_is_returned_without_a_fetch(temp_db, monkeypatch):
     """Re-resolving a known conid is a read: an idempotent re-download must not
     pay for the contract info call again."""
-    SymbolSchema.create(conid=1, ticker="AAPL", market="SMART", currency="USD")
+    _mapped("AAPL", "1", "SMART")
 
     async def _boom(_conid: int) -> dict[str, object]:
         raise AssertionError("a stored conid needs no contract lookup")
@@ -115,9 +134,8 @@ def test_the_inserted_key_is_the_venues_key_not_the_contracts_exchange(
     assert (stored.ticker, stored.market) == ("ENI.MI", "BVME")
 
 
-def _candle(conid: int, timestamp: int) -> CandleDict:
+def _candle(timestamp: int) -> CandleDict:
     return {
-        "conid": conid,
         "ticker": "EA.MX",
         "timestamp": timestamp,
         "open": 1.0,
@@ -130,17 +148,27 @@ def _candle(conid: int, timestamp: int) -> CandleDict:
 
 def test_a_candle_write_refuses_another_conids_series(temp_db):
     """``on_conflict_ignore`` would swallow this batch and look like success."""
-    _chunked_insert([_candle(295338948, 1_700_000_000_000)])
+    _mapped("EA.MX", "295338948")
+    _chunked_insert(295338948, [_candle(1_700_000_000_000)])
 
     with pytest.raises(ValueError, match="EA.MX already belongs to conid 295338948"):
-        _chunked_insert([_candle(268995, 1_700_003_600_000)])
+        _chunked_insert(268995, [_candle(1_700_003_600_000)])
 
     assert CandleSchema.select().count() == 1
 
 
+def test_a_candle_write_for_an_unmapped_series_is_refused(temp_db):
+    """Bars under a key nobody bound to a contract cannot be attributed later."""
+    with pytest.raises(ValueError, match="no ibkr broker id for EA.MX"):
+        _chunked_insert(295338948, [_candle(1_700_000_000_000)])
+
+    assert CandleSchema.select().count() == 0
+
+
 def test_a_candle_write_for_the_same_conid_stays_silent(temp_db):
     """The normal re-download path writes the same conid again — no refusal."""
-    _chunked_insert([_candle(295338948, 1_700_000_000_000)])
-    _chunked_insert([_candle(295338948, 1_700_000_000_000)])
+    _mapped("EA.MX", "295338948")
+    _chunked_insert(295338948, [_candle(1_700_000_000_000)])
+    _chunked_insert(295338948, [_candle(1_700_000_000_000)])
 
-    assert CandleSchema.select().where(CandleSchema.conid == 295338948).count() >= 1
+    assert CandleSchema.select().where(CandleSchema.ticker == "EA.MX").count() == 1

@@ -12,6 +12,7 @@ from typing import Optional
 
 import pandas as pd
 
+from src.data.ticker import normalise
 from src.db.connection import get_connection  # noqa: F401  (re-export)
 from src.db.path import DEFAULT_DB_PATH
 
@@ -37,25 +38,28 @@ def query_candles(
     con = get_connection(db_path)
     cur = con.cursor()
 
+    # The stored spelling comes from the grammar, never from SQL ``UPPER``: that
+    # would fold a broker qualifier too (``BTC@ibkr`` -> ``BTC@IBKR``) and miss
+    # the row. The value is a parameter, so no quoting is involved.
+    key = normalise(symbol)
     _sd = int(start_ts.timestamp() * 1000) if start_ts else None
     _ed = int(end_ts.timestamp() * 1000) if end_ts else None
 
     from_clause = f"AND timestamp >= {_sd}" if _sd else ""
     to_clause = f"AND timestamp <= {_ed}" if _ed else ""
 
-    # Query candle.ticker directly (indexed, uppercase as stored) rather than a
-    # join through the symbol table: the candle.conid -> symbol.conid lookup is
-    # unindexed and makes the load ~20x slower.
+    # Query candle.ticker directly (unique index on (ticker, timestamp)) rather
+    # than a join through the symbol table.
     q = f"""
         SELECT ticker AS symbol,
                timestamp,
                open, high, low, close, volume
         FROM candle
-        WHERE ticker = UPPER('{symbol}')
+        WHERE ticker = ?
         {from_clause} {to_clause}
         ORDER BY timestamp ASC
     """
-    rows = cur.execute(q).fetchall()
+    rows = cur.execute(q, (key,)).fetchall()
     con.close()
 
     if not rows:

@@ -40,19 +40,42 @@ __all__ = [
     "SyncResult",
     "UniverseConf",
     "db",
+    "isymbol_from_row",
 ]
 
 
 # ── Dataclass mirrors of ORM models ────────────────────────────
 
 
+def isymbol_from_row(row: SymbolSchema, broker_id: str) -> ISymbol:
+    """The in-memory symbol for *row*, labelled with its broker's instrument id.
+
+    The single place a TEXT broker id becomes an ``int``: ``broker_symbol`` stores
+    canonical decimal text and the IBKR history endpoint takes an integer. Every
+    other caller keeps the text id as it found it.
+    """
+    return ISymbol(
+        conid=int(broker_id),
+        ticker=str(row.ticker),
+        market=str(row.market),
+        currency=str(row.currency),
+        name=None if row.name is None else str(row.name),
+    )
+
+
 @dataclass
 class ISymbol:
-    """Dataclass matching SymbolSchema Peewee model.
+    """The in-memory view of a ``symbol`` row plus its broker instrument id.
 
-    ``ticker`` is the listing's SERIES KEY (see :mod:`src.data.venue`): the
-    string a strategy names its price history by, and the one ``candle.ticker``
-    holds. ``market`` is the venue that key was derived for.
+    ``ticker`` is the listing's SERIES KEY (see :mod:`src.data.venue` and
+    :mod:`src.data.ticker`): the string a strategy names its price history by, and
+    the one ``candle.ticker`` holds. ``market`` is the venue that key was derived
+    for.
+
+    ``conid`` is a BROKER id and NOT a ``symbol`` column: it is read from
+    ``broker_symbol`` and cast to ``int`` at this edge. It is carried here because
+    the IBKR history endpoint takes an integer contract id; nothing durable keys on
+    it.
     """
 
     conid: int
@@ -66,7 +89,6 @@ class ISymbol:
 class ICandle:
     """Dataclass matching CandleSchema Peewee model."""
 
-    conid: int
     ticker: str
     timestamp: int
     open: float
@@ -83,10 +105,12 @@ class CandleDict(TypedDict, total=True):
     """A single OHLCV candle from IBKR, ready for DB insertion.
 
     total=True means every key is required — invalid states
-    (missing fields) are structurally impossible.
+    (missing fields) are structurally impossible. There is no ``conid``: a candle
+    row is keyed by the TAPE (``ticker``, ``timestamp``), and the contract id of a
+    fetch travels beside the batch, never inside a row (see
+    :func:`src.data.ibkr.candles._chunked_insert`).
     """
 
-    conid: int
     ticker: str
     timestamp: int  # milliseconds since epoch
     open: float

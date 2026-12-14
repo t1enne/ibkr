@@ -7,7 +7,7 @@
   },
   {
     "broker": "etoro",
-    "ticker": "BTC",
+    "ticker": "BTC@etoro",
     "broker_id": "100000",
     "source": "capture:2026-12-13"
   },

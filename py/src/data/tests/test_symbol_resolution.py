@@ -20,6 +20,7 @@ import pytest
 from src.data import symbols as symbols_mod
 from src.data.types import ISymbol, SymbolSchema
 from src.data.venue import UnmappedVenueError
+from src.db.models.broker_symbol import BrokerSymbolSchema
 
 
 @pytest.mark.asyncio
@@ -27,6 +28,8 @@ async def test_known_ticker_comes_from_the_db_without_a_gateway_call(monkeypatch
     stored = ISymbol(conid=1, ticker="ENI.MI", market="BVME", currency="EUR")
 
     monkeypatch.setattr(symbols_mod.SymbolSchema, "get_or_none", lambda *_: stored)
+    # The id comes from ``broker_symbol``: a stored row alone no longer carries one.
+    monkeypatch.setattr(symbols_mod, "broker_id_for", lambda _ticker: "1")
 
     async def _boom(*_args, **_kwargs):
         raise AssertionError("the API must not be consulted for a stored ticker")
@@ -204,19 +207,32 @@ async def test_an_unmapped_venue_raises_instead_of_resolving_bare():
 
 @pytest.fixture()
 def symbol_db(tmp_path: Path) -> Iterator[peewee.SqliteDatabase]:
-    """A temp sqlite file with the ``symbol`` table bound to the real model."""
+    """A temp sqlite file with the ``symbol``/``broker_symbol`` models bound."""
     database = peewee.SqliteDatabase(str(tmp_path / "symbols.sqlite"))
-    with database.bind_ctx((SymbolSchema,)):
-        database.create_tables((SymbolSchema,))
+    models = (SymbolSchema, BrokerSymbolSchema)
+    with database.bind_ctx(models):
+        database.create_tables(models)
         yield database
+
+
+def _mapped(ticker: str, broker_id: str, market: str, currency: str = "EUR") -> None:
+    """A stored listing: the series row plus the IBKR id that names its contract."""
+    SymbolSchema.create(ticker=ticker, market=market, currency=currency)
+    BrokerSymbolSchema.create(
+        broker="ibkr",
+        ticker=ticker,
+        broker_id=broker_id,
+        updated_at="t",
+        source="seed",
+    )
 
 
 @pytest.mark.db
 @pytest.mark.asyncio
 async def test_two_venues_of_one_ticker_resolve_to_two_listings(symbol_db):
     """One ticker, two venues, two conids: the DB row is what disambiguates."""
-    SymbolSchema.create(conid=1, ticker="ENI.MI", market="BVME", currency="EUR")
-    SymbolSchema.create(conid=2, ticker="ENI.PA", market="SBF", currency="EUR")
+    _mapped("ENI.MI", "1", "BVME")
+    _mapped("ENI.PA", "2", "SBF")
 
     resolved = await symbols_mod.resolve_symbols(["ENI.MI", "ENI.PA"], "BVME")
 
@@ -230,8 +246,8 @@ async def test_two_venues_of_one_ticker_resolve_to_two_listings(symbol_db):
 @pytest.mark.asyncio
 async def test_a_bare_ticker_resolves_through_its_venue_key(symbol_db):
     """``ENI`` in a ``BVME`` universe is the ``ENI.MI`` listing, not a US one."""
-    SymbolSchema.create(conid=1, ticker="ENI.MI", market="BVME", currency="EUR")
-    SymbolSchema.create(conid=3, ticker="ENI", market="SMART", currency="USD")
+    _mapped("ENI.MI", "1", "BVME")
+    _mapped("ENI", "3", "SMART", "USD")
 
     resolved = await symbols_mod.resolve_symbols(["ENI"], "BVME")
 

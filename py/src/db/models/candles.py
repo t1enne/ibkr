@@ -9,6 +9,14 @@ The path used to be ``os.getcwd()/".."/"data"/"ibkr.db"`` (see
 :mod:`src.data.types` history): that read or WROTE a different file depending on
 the caller's working directory. Resolving it file-relative fixes that, and is a
 deliberate behaviour change.
+
+**The key is the ticker, and no broker id lives here.** ``symbol.ticker`` is the
+primary key — the tape identity of one price history (see :mod:`src.data.ticker`),
+and ``candle`` rows hang off that same string. A broker's opaque instrument id
+lives ONLY in ``broker_symbol`` (:mod:`src.db.models.broker_symbol`), because the
+two tables answer different questions: a series has one key, but a broker answers
+about its own instrument, and a schema storing the id in both places disagrees with
+itself the moment one instrument is reachable through two tapes.
 """
 
 from __future__ import annotations
@@ -19,8 +27,9 @@ from src.db.connection import db
 
 
 class SymbolSchema(Model):
-    conid = IntegerField(primary_key=True)
-    ticker = CharField()
+    """One tape's listing, keyed by its ticker (the series key, PK)."""
+
+    ticker = CharField(primary_key=True)
     name = CharField(null=True)
     market = CharField()
     currency = CharField()
@@ -31,7 +40,8 @@ class SymbolSchema(Model):
 
 
 class CandleSchema(Model):
-    conid = IntegerField()
+    """One OHLCV bar of one tape, keyed by (ticker, timestamp)."""
+
     ticker = CharField()
     timestamp = IntegerField()
     open = FloatField()
@@ -49,4 +59,4 @@ class CandleSchema(Model):
 #: needs all of them in one place.
 CANDLE_MODELS: tuple[type[Model], ...] = (SymbolSchema, CandleSchema)
 
-__all__ = ["CandleSchema", "CANDLE_MODELS", "SymbolSchema"]
+__all__ = ["CANDLE_MODELS", "CandleSchema", "SymbolSchema"]

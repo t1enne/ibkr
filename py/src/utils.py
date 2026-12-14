@@ -15,6 +15,12 @@ from src.data.resample import resample_ohlcv
 # lazy-import hop that used to dodge the ``src.data`` initializer cycle is gone.
 from src.db.connection import get_connection
 
+# Only the BASE of a series key is folded, and the qualifier is preserved exactly
+# (``btc@ibkr`` -> ``BTC@ibkr``). ``UPPER(?)`` in the query below cannot express
+# that: it turns ``btc@ibkr`` into ``BTC@IBKR``, which matches no row, so every
+# backtest on a broker-qualified tape silently read zero bars.
+from src.data.ticker import qualify, split
+
 # ``to_optional_ts``/``parse_timestamp`` moved to the ``src.timestamps`` leaf so
 # ``src.data._shared`` can import them without reaching back into ``src.utils``
 # (which imports ``src.data.resample`` and closed an import cycle). Re-exported
@@ -41,6 +47,9 @@ def get_local_candles(
     _sd = int(_start.timestamp() * 1000) if _start else 0
     _ed = int(_end.timestamp() * 1000)
 
+    # The stored spelling comes from the grammar (base folded, qualifier verbatim),
+    # never from SQL ``UPPER``: a parameter is involved, so no quoting is at stake.
+    key = qualify(*split(symbol))
     q = """
         select ticker as symbol,
                timestamp,
@@ -50,12 +59,12 @@ def get_local_candles(
                close,
                volume
         from candle
-        where ticker = UPPER(?)
+        where ticker = ?
           and timestamp >= ?
           and timestamp <= ?
         order by timestamp asc
     """
-    res = cur.execute(q, (symbol, _sd, _ed))
+    res = cur.execute(q, (key, _sd, _ed))
     data = res.fetchall()
     con.close()
     columns = pd.Index(

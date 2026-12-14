@@ -34,6 +34,7 @@ import pandas as pd
 from src.bt.exchange import execute_signal
 from src.bt.portfolio.pure import cohort_cash_scale
 from src.bt.state import ActionType, FillEvent, PortfolioState, Position
+from src.data.ticker import base_of, normalise, require_broker
 from src.db.models.broker_symbol import canonical_broker_id
 from src.db.path import resolve_db_path
 from src.exec.types import OrderType
@@ -429,7 +430,11 @@ def _ro_connect(db_path: Path) -> sqlite3.Connection | None:
 
 
 def _candidate_row(db_path: Path, ticker: str) -> tuple[str, str] | None:
-    """Stored ``(etoro, ticker)`` -> (canonical id, source); read-only."""
+    """Stored ``(etoro, ticker)`` -> (canonical id, source); read-only.
+
+    *ticker* is the series key AS STORED, so a qualified ``BTC@etoro`` is looked up
+    verbatim: upper-casing it would fold the qualifier and miss the row.
+    """
     conn = _ro_connect(db_path)
     if conn is None:
         return None
@@ -437,7 +442,7 @@ def _candidate_row(db_path: Path, ticker: str) -> tuple[str, str] | None:
         found = conn.execute(
             "SELECT broker_id, source FROM broker_symbol "
             "WHERE broker = 'etoro' AND ticker = ?",
-            (ticker.upper(),),
+            (normalise(ticker),),
         ).fetchone()
     except sqlite3.Error:
         return None
@@ -799,8 +804,18 @@ class EtoroAdapter:
         absent). Any miss is ``Err(rejected)`` with NO fallback to the
         stored id alone and NO data-DB write. Closes/attest never call
         this (pid-only resolution, §D.7).
+
+        A broker-qualified key (``BTC@etoro``) is the tape this DATA file records
+        and is looked up verbatim in ``broker_symbol``; eToro itself is asked for
+        the key's bare ticker, because the qualifier is this repo's label, not the
+        platform's. A key qualified for another broker is an ``Err`` here — never a
+        fallback onto eToro's own instrument.
         """
-        key = ticker.upper()
+        try:
+            key = require_broker(ticker, "etoro")
+        except ValueError as exc:
+            return Err(feed_error("rejected", str(exc), ticker))
+        query = base_of(key)
         if key in self._cache:
             return Ok(self._cache[key])
         stored = _candidate_row(self.data_db_path, key)
@@ -816,7 +831,7 @@ class EtoroAdapter:
                 )
             )
         try:
-            found = parse_search_exact(await self.client.search(key), key)
+            found = parse_search_exact(await self.client.search(query), query)
             row = (
                 parse_instrument_row(
                     await self.client.instruments(candidate), candidate
@@ -829,7 +844,7 @@ class EtoroAdapter:
         # Verbatim spec gate: instruments anchor is symbolFull ONLY
         # (internalSymbolFull is the search anchor, not interchangeable).
         symbol = _pick(row, "symbolFull") if row else None
-        if found != candidate or row is None or symbol != key:
+        if found != candidate or row is None or symbol != query:
             return Err(
                 feed_error("rejected", f"etoro verification failed for {key}", key)
             )

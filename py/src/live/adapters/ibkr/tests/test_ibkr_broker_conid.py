@@ -23,6 +23,7 @@ import pytest
 from ib_rest_api_client.models import SecdefSearchResponseItem
 
 from src.data.types import SymbolSchema
+from src.db.models.broker_symbol import BrokerSymbolSchema
 from src.live.adapters.ibkr import broker as broker_mod
 
 
@@ -78,11 +79,24 @@ def _stub_search(
 
 @pytest.fixture()
 def symbol_db(tmp_path: Path) -> Iterator[peewee.SqliteDatabase]:
-    """A temp sqlite file with the ``symbol`` table bound to the real model."""
+    """A temp sqlite file with ``symbol``/``broker_symbol`` bound to the models."""
     database = peewee.SqliteDatabase(str(tmp_path / "symbols.sqlite"))
-    with database.bind_ctx((SymbolSchema,)):
-        database.create_tables((SymbolSchema,))
+    models = (SymbolSchema, BrokerSymbolSchema)
+    with database.bind_ctx(models):
+        database.create_tables(models)
         yield database
+
+
+def _mapped(ticker: str, broker_id: str, market: str, currency: str = "USD") -> None:
+    """A stored listing plus the IBKR id that names its contract."""
+    SymbolSchema.create(ticker=ticker, market=market, currency=currency)
+    BrokerSymbolSchema.create(
+        broker="ibkr",
+        ticker=ticker,
+        broker_id=broker_id,
+        updated_at="t",
+        source="seed",
+    )
 
 
 @pytest.mark.asyncio
@@ -98,7 +112,7 @@ async def test_default_conid_lookup_refuses_ambiguity_without_a_db_match(
             _contract("1", "AAPL"), _contract("2", "AAPL")
         ),
     )
-    monkeypatch.setattr(broker_mod, "_db_conid_for_listing", lambda _t, _v: None)
+    monkeypatch.setattr(broker_mod, "_db_broker_id_for_listing", lambda _t, _v: None)
     with pytest.raises(ValueError, match="ambiguous"):
         await broker_mod._default_conid_lookup("AAPL")
 
@@ -174,7 +188,7 @@ async def test_a_same_venue_duplicate_still_resolves_via_the_db_tie_break(
     series key ``SHOP``) rather than the bare ticker, so a cross-listed ticker
     cannot be tie-broken onto another venue's conid.
     """
-    SymbolSchema.create(conid=2, ticker="SHOP", market="SMART", currency="USD")
+    _mapped("SHOP", "2", "SMART")
 
     with pytest.MonkeyPatch.context() as patch:
         _stub_search(
@@ -191,11 +205,17 @@ async def test_a_same_venue_duplicate_still_resolves_via_the_db_tie_break(
 def test_the_db_tie_break_reads_the_venue_series_key(
     symbol_db: peewee.SqliteDatabase,
 ) -> None:
-    """``ENI`` on ``BVME`` is looked up as ``ENI.MI`` — never as the bare ticker."""
-    SymbolSchema.create(conid=200, ticker="ENI.MI", market="BVME", currency="EUR")
-    SymbolSchema.create(conid=100, ticker="ENI", market="SMART", currency="USD")
+    """``ENI`` on ``BVME`` is looked up as ``ENI.MI`` — never as the bare ticker.
 
-    assert broker_mod._db_conid_for_listing("ENI", "BVME") == 200
-    assert broker_mod._db_conid_for_listing("ENI", None) == 100
+    The mapping row is what the tie-break reads, so the id is TEXT here and is only
+    cast where a caller needs an int (the gateway request).
+    """
+    _mapped("ENI.MI", "200", "BVME", "EUR")
+    _mapped("ENI", "100", "SMART")
+
+    assert broker_mod._db_broker_id_for_listing("ENI", "BVME") == "200"
+    assert broker_mod._db_broker_id_for_listing("ENI", None) == "100"
     # A venue with no series-key rule is no preference, not a wrong row.
-    assert broker_mod._db_conid_for_listing("ENI", "TSX") is None
+    assert broker_mod._db_broker_id_for_listing("ENI", "TSX") is None
+    # A broker-qualified key keeps its qualifier in the DB lookup.
+    assert broker_mod._db_broker_id_for_listing("BTC@ibkr", None) is None

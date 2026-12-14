@@ -6,19 +6,20 @@ Pure display/gap helpers shared across the `data` command modules
 
 from __future__ import annotations
 
+import json
 import sys
 from datetime import datetime, timedelta
 from typing import Optional
 
 import click
-import json
 import pandas as pd
 
-from src.timestamps import to_optional_ts
-from src.data.symbols import load_universe_config, market_for_ticker
 from src.data.db import query_candles
+from src.data.symbols import load_universe_config, market_for_ticker
+from src.data.ticker import normalise
 from src.data.types import PreviewResult, SymbolRequest
 from src.data.xcal import is_non_trading_day
+from src.timestamps import to_optional_ts
 
 
 def _all_non_trading(
@@ -104,13 +105,17 @@ def print_recap(
     """Query each symbol from DB and print its recap to stderr.
 
     The venue comes from the symbol's own row, so a European listing is measured
-    against its own holiday calendar rather than New York's.
+    against its own holiday calendar rather than New York's. The ticker goes to
+    :func:`~src.data.db.query_candles` as the series key it is — folding it with
+    ``str.upper()`` would rewrite a broker qualifier (``BTC@ibkr`` -> ``BTC@IBKR``)
+    and find nothing.
     """
     for sym in symbols:
+        key = normalise(sym)
         start_ts = to_optional_ts(from_date)
         end_ts = to_optional_ts(to_date)
-        df = query_candles(sym.upper(), start_ts, end_ts, bar)
-        click.echo(recap(df, sym.upper(), market_for_ticker(sym)), err=True)
+        df = query_candles(key, start_ts, end_ts, bar)
+        click.echo(recap(df, key, market_for_ticker(key)), err=True)
 
 
 def read_ohlcv_stdin() -> pd.DataFrame:
@@ -150,13 +155,30 @@ def resolve_symbol_list(
 
     An inline list carries no venue, so it takes the historical US path; a
     universe file may declare one (``"exchange": "BVME"``).
+
+    Every inline ticker is normalised through the grammar — base folded, broker
+    qualifier kept EXACTLY as typed — because a qualified tape is a legitimate
+    argument (``btc@ibkr`` is ``BTC@ibkr``) while a qualifier naming no broker
+    (``BTC@ETORO``) is a usage error that belongs at the CLI edge, not a crash from
+    deep in the query path.
+
+    Raises:
+        click.UsageError: an inline ticker is not a valid series key.
     """
     if universe:
         conf = load_universe_config(universe)
         return SymbolRequest(tickers=tuple(conf.symbols), exchange=conf.exchange)
     if symbols:
-        return SymbolRequest(tickers=tuple(map(str.upper, symbols)))
+        return SymbolRequest(tickers=tuple(_ticker_arg(sym) for sym in symbols))
     raise click.UsageError("provide SYMBOLS or --universe/-U")
+
+
+def _ticker_arg(raw: str) -> str:
+    """*raw* as its stored series key, or a usage error naming the argument."""
+    try:
+        return normalise(raw)
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from None
 
 
 def display_preview(
@@ -186,7 +208,9 @@ def display_preview(
 
         start_ts = to_optional_ts(from_date)
         end_ts = to_optional_ts(to_date)
-        df = query_candles(ticker.upper(), start_ts, end_ts)
+        # ``ticker`` is already a series key (the plans come from resolution), so it
+        # is passed through unfolded: ``query_candles`` normalises it itself.
+        df = query_candles(ticker, start_ts, end_ts)
         if not df.empty:
             gaps = find_gaps_48h(df, market_for_ticker(ticker))
             if gaps:

@@ -192,3 +192,46 @@ def test_load_candles_uses_the_stored_venue_of_each_symbol(monkeypatch):
     df = load_candles(["IT"], _ts("2026-04-02"), _ts("2026-04-07"), "1h")
 
     assert len(df["IT"].index) == 2
+
+
+def test_a_qualified_ticker_loads_its_bars_through_the_feed(tmp_path, monkeypatch):
+    """M1: the backtest read is qualifier-transparent.
+
+    ``src.utils.get_local_candles`` is what ``load_candles`` reads every backtest
+    through, and it folded the WHOLE ticker in SQL (``WHERE ticker = UPPER(?)``), so
+    a broker-qualified tape (``BTC@ibkr``) matched no row and every backtest on it
+    silently saw zero bars. Only the DB connection is patched; the query and the
+    spelling rule are the real ones.
+    """
+    import sqlite3
+
+    import src.utils as utils_mod
+
+    path = tmp_path / "candles.sqlite"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE candle (ticker TEXT NOT NULL, timestamp INTEGER NOT NULL,"
+        " open REAL, high REAL, low REAL, close REAL, volume REAL)"
+    )
+    for hour in (0, 1):
+        conn.execute(
+            "INSERT INTO candle VALUES ('BTC@ibkr', ?, 1, 2, 0.5, 1.5, 10)",
+            (int(_ts(f"2024-01-02 0{hour}:00").timestamp() * 1000),),
+        )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(
+        utils_mod, "get_connection", lambda *a, **k: sqlite3.connect(path)
+    )
+
+    for asked in ("BTC@ibkr", "btc@ibkr"):
+        df = load_candles(
+            [asked],
+            _ts("2024-01-01"),
+            _ts("2024-01-10"),
+            "1h",
+            max_gap=pd.Timedelta.max,
+        )
+
+        assert len(df) == 2, f"{asked} matched no candle row"
+        assert set(df.columns.get_level_values(0)) == {asked}

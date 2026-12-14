@@ -54,7 +54,13 @@ def test_etoro_code_never_touches_ibkr_exposure_fold() -> None:
 
 
 def test_exactly_one_brokername_literal_in_src() -> None:
-    """§D.4 grep gate: one live BrokerName literal; bt's vocab is distinct."""
+    """§D.4 grep gate: one live BrokerName literal; bt's vocab is distinct.
+
+    The literal lives in ``src/shared/brokers.py`` — the leaf both the LIVE and the
+    DATA layer may import (a qualified ``symbol.ticker`` validates the same
+    vocabulary), with ``src.live.scope`` re-exporting it. Still exactly one hit:
+    the guard's teeth are the count, not the file name.
+    """
     needle = 'Literal["ibkr", ' + '"etoro"]'  # split so this test is not a hit
     src = Path(__file__).resolve().parents[4]
     hits = [
@@ -62,7 +68,12 @@ def test_exactly_one_brokername_literal_in_src() -> None:
         for path in src.rglob("*.py")
         if needle in path.read_text(errors="ignore")
     ]
-    assert hits == [str(src / "live" / "scope.py")]
+    assert hits == [str(src / "shared" / "brokers.py")]
+    assert "BrokerName" in (src / "live" / "scope.py").read_text(), (
+        "scope re-exports it"
+    )
+    bt = (src / "bt" / "types.py").read_text()
+    assert needle not in bt, "bt's same-named vocabulary must stay a different literal"
 
 
 def test_eligible_cfg_bars_gate() -> None:

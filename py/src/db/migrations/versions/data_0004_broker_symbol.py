@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 import peewee
 
 from src.db.models.broker_symbol import (
+    LEGACY_BROKER_SYMBOL_DDL,
     create_broker_symbol_table,
     ensure_broker_symbol_indexes,
 )
@@ -31,8 +32,15 @@ _BACKFILL = (
 
 
 def up(db: peewee.SqliteDatabase) -> None:
-    """Create the table if absent, ensure indexes, backfill IBKR rows."""
+    """Create the table if absent, ensure indexes, backfill IBKR rows.
+
+    The create uses the FROZEN pre-qualifier DDL (:data:`LEGACY_BROKER_SYMBOL_DDL`),
+    which is the text this migration actually wrote on the operator's file: a file
+    arriving here without the table must get that shape, not today's, or
+    ``data_0005`` (which recognises the old shape by its CHECK text) would skip the
+    rebuild and leave the two files with different ``sqlite_master`` text.
+    """
     stamp = datetime.now(UTC).isoformat()
-    create_broker_symbol_table(db)
+    create_broker_symbol_table(db, ddl=LEGACY_BROKER_SYMBOL_DDL)
     ensure_broker_symbol_indexes(db)
     db.execute_sql(_BACKFILL, (stamp,))

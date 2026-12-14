@@ -8,18 +8,41 @@ error mapping.
 
 :func:`get_contract_info` is the ONLY path that inserts a ``symbol`` row, so it
 is where the series-key invariants are enforced: a venue with no suffix rule and
-a key already owned by another conid are both refused rather than stored. A
+a key already owned by another contract are both refused rather than stored. A
 second listing under one key would leave its calendar, its currency and its bars
 ambiguous, and nothing downstream could tell which one won.
+
+**The two tables answer two questions.** ``symbol`` says "this series key is a
+listing on this venue" and holds NO broker id; ``broker_symbol`` says "this
+broker's instrument id names that series". A write therefore records BOTH: the
+series row here, then the id through
+:func:`src.db.models.broker_symbol.record_broker_id` — one transaction, so a
+symbol can never exist with its contract id missing.
 """
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any, Dict
 
 from src.data.ibkr.client import IbkrError, default_client
-from src.data.types import ISymbol, SymbolSchema
+from src.data.ticker import normalise
+from src.data.types import ISymbol, SymbolSchema, db, isymbol_from_row
 from src.data.venue import require_keyable, series_key
+from src.db.models.broker_symbol import (
+    broker_id_for,
+    record_broker_id,
+    ticker_for_broker_id,
+)
+
+#: ``source`` spelling for a mapping learned from a gateway search (the seed tool
+#: validates the same shape: ``search:<YYYY-MM-DD>``).
+_SOURCE = "search"
+
+
+def _today() -> str:
+    """The UTC date stamped into a search-derived mapping's ``source``."""
+    return datetime.now(UTC).date().isoformat()
 
 
 async def fetch_contract_info(conid: int) -> Dict[str, Any]:
@@ -35,7 +58,11 @@ async def get_contract_info(
     market: str | None = None,
     ticker: str | None = None,
 ) -> ISymbol:
-    """Resolve *conid* to its stored symbol row, fetching and persisting on miss.
+    """Resolve *conid* to its series row, fetching and persisting on miss.
+
+    The reverse lookup is ``broker_symbol``: an instrument id already bound to a
+    series key is a read, so an idempotent re-download never pays for a contract
+    info call.
 
     *market* is the venue the caller resolved the conid FOR (a universe's
     ``exchange``). It is stored in preference to the contract's own ``exchange``
@@ -44,36 +71,51 @@ async def get_contract_info(
     ``SMART`` would silently mean New York.
 
     *ticker* overrides the label stored in the row, so a caller that names its
-    symbols by series key (a universe listing ``ENI.MI``) keeps that name and the
-    row stays findable by the string its own config uses. The stored value is
-    normalised through :func:`src.data.venue.series_key`, so ``ENI`` on ``BVME``
-    and ``ENI.MI`` on ``BVME`` land on the same key.
+    symbols by series key (a universe listing ``ENI.MI``, or a broker-qualified
+    ``BTC@ibkr``) keeps that name and the row stays findable by the string its
+    own config uses. The stored value is normalised through
+    :func:`src.data.venue.series_key`, so ``ENI`` on ``BVME`` and ``ENI.MI`` on
+    ``BVME`` land on the same key, and a qualified label keeps its qualifier.
 
     Raises:
+        ValueError: the label is a malformed ticker, or the derived key already
+            belongs to a different contract.
         UnmappedVenueError: the venue has no series-key suffix rule.
-        ValueError: the derived key already belongs to a different conid.
     """
-    symbol = SymbolSchema.get_or_none(SymbolSchema.conid == conid)
-    if symbol is not None:
-        return symbol
+    known = ticker_for_broker_id(conid)
+    if known is not None:
+        row = SymbolSchema.get_or_none(SymbolSchema.ticker == known)
+        if row is not None:
+            return isymbol_from_row(row, str(conid))
 
     require_keyable(market)
     cinfo = await fetch_contract_info(conid)
 
     venue = (market or cinfo["exchange"]).strip().upper()
-    key = series_key(ticker or cinfo["symbol"], venue)
+    key = series_key(normalise(ticker or cinfo["symbol"]), venue)
 
     owner = SymbolSchema.get_or_none(SymbolSchema.ticker == key)
     if owner is not None:
         raise ValueError(
-            f"series key {key} already belongs to conid {owner.conid} "
+            f"series key {key} already belongs to conid {broker_id_for(key)} "
             f"(venue {owner.market}); refusing to point it at conid {conid}"
         )
 
-    return SymbolSchema.create(
-        conid=conid,
+    with db.atomic():
+        SymbolSchema.create(
+            ticker=key,
+            name=cinfo.get("company_name"),
+            market=venue,
+            currency=cinfo["currency"],
+        )
+        record_broker_id(key, conid, source=f"{_SOURCE}:{_today()}")
+    return ISymbol(
+        conid=int(conid),
         ticker=key,
-        name=cinfo.get("company_name"),
         market=venue,
         currency=cinfo["currency"],
+        name=cinfo.get("company_name"),
     )
+
+
+__all__ = ["fetch_contract_info", "get_contract_info"]

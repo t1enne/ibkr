@@ -24,11 +24,13 @@ from pathlib import Path
 from typing import Literal, cast, get_args
 
 from src.live.types import LiveConfig
+from src.shared.brokers import BrokerName
 
-#: Brokers the mapping table may name — THE broker enum (spec §D.4). One
-#: spelling, defined here only; ``src/bt/types.BrokerName`` is a different
-#: (StrategyConfig) vocabulary and must never be confused for this one.
-BrokerName = Literal["ibkr", "etoro"]
+# ``BrokerName`` is THE broker enum (spec §D.4) and is re-exported from
+# :mod:`src.shared.brokers`, where the one literal lives: the DATA layer validates
+# the same vocabulary for a qualified ``symbol.ticker`` and must not import
+# ``src.live``. ``src/bt/types.BrokerName`` is a different (StrategyConfig)
+# vocabulary and must never be confused for this one.
 
 #: Adapters a scope may name, derived from ``BrokerName`` plus synthetic sim.
 #: Anything else fails to parse. Flattened HERE (not re-derived in options.py)

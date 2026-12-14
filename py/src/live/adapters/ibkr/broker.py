@@ -52,8 +52,9 @@ from src.bt.state import (
 )
 from src.data.ibkr.client import IbkrClient, IbkrError
 from src.data.ibkr.lookup import search_contracts
-from src.data.types import SymbolSchema
-from src.data.venue import UnmappedVenueError, series_key, venue_for_key
+from src.data.ticker import require_broker
+from src.data.venue import UnmappedVenueError, bare_ticker, series_key, venue_for_key
+from src.db.models.broker_symbol import IBKR, broker_id_for, canonical_broker_id
 from src.exec.refs import scope_tag
 from src.exec.types import Fill, OrderSide, OrderState
 from src.live.adapters.ibkr.mapping import (
@@ -164,12 +165,13 @@ def _names_the_ticker(candidate: SecdefSearchResponseItem, ticker: str) -> bool:
     return isinstance(symbol, str) and symbol.strip().upper() == ticker.strip().upper()
 
 
-def _db_conid_for_listing(ticker: str, venue: str | None) -> int | None:
-    """The conid the DB ``symbol`` row pairs with *ticker* ON *venue*, if any.
+def _db_broker_id_for_listing(ticker: str, venue: str | None) -> str | None:
+    """The IBKR instrument id ``broker_symbol`` pairs with *ticker* ON *venue*.
 
-    The row is looked up by SERIES KEY (``ENI.MI``), never by the bare ticker: the
-    key is what one listing of one ticker is stored under, so a cross-listed
-    ticker cannot be tie-broken onto another venue's contract.
+    The row is looked up by SERIES KEY (``ENI.MI``, or a qualified ``BTC@ibkr``),
+    never by the bare ticker: the key is what one tape of one ticker is stored
+    under, so a cross-listed ticker cannot be tie-broken onto another venue's
+    contract.
 
     A PREFERENCE, never an override: used only as a tie-break among secdef
     candidates that share a ticker. ``None`` when the ticker is unknown to the DB,
@@ -181,10 +183,9 @@ def _db_conid_for_listing(ticker: str, venue: str | None) -> int | None:
     except UnmappedVenueError, ValueError:
         return None
     try:
-        s = SymbolSchema.get_or_none(SymbolSchema.ticker == key)
+        return broker_id_for(key)
     except Exception:
         return None
-    return int(s.conid) if s is not None else None
 
 
 def _prefer_db_conid(
@@ -192,17 +193,21 @@ def _prefer_db_conid(
     ticker: str,
     venue: str | None,
 ) -> SecdefSearchResponseItem:
-    """Pick one candidate when several share *ticker*, preferring the DB's conid.
+    """Pick one candidate when several share *ticker*, preferring DB's instrument id.
 
     The secdef search routinely returns multiple listings of one ticker (e.g.
     SHOP — two US STK rows, only one of which is the contract our data/backtest
-    treats as SHOP). The candle DB ``symbol`` row is the authoritative local
-    answer: among the candidates, the one whose conid matches the row for THIS
-    venue's series key wins. If none does, we fail closed — a live order must
-    never land on a guess.
+    treats as SHOP). The ``broker_symbol`` mapping is the authoritative local
+    answer: among the candidates, the one whose conid canonicalises to the mapped
+    id for THIS venue's series key wins. If none does, we fail closed — a live
+    order must never land on a guess.
     """
-    known = _db_conid_for_listing(ticker, venue)
-    preferred = [c for c in matches if known is not None and str(c.conid) == str(known)]
+    known = _db_broker_id_for_listing(ticker, venue)
+    preferred = [
+        c
+        for c in matches
+        if known is not None and canonical_broker_id(c.conid) == known
+    ]
     if preferred:
         return preferred[0]
     hosts = ", ".join(
@@ -211,7 +216,7 @@ def _prefer_db_conid(
     )
     raise ValueError(
         f"ambiguous contract for {ticker} on {venue or 'the US set'}: candidates "
-        f"{hosts} (none matches DB conid {known or 'unknown'})"
+        f"{hosts} (none matches DB broker id {known or 'unknown'})"
     )
 
 
@@ -223,29 +228,36 @@ async def _default_conid_lookup(ticker: str, venue: str | None = None) -> int:
     venues (``ENI`` on ``BVME`` and on ``SBF``), so the venue is what makes the
     answer a single contract. ``venue=None`` keeps the historical US-only filter.
 
-    Refuses (``ValueError`` -> a typed ``FeedError``) when no candidate names the
-    ticker, when the candidates share no single conid AND none matches the candle
-    DB's conid for this venue's series key (ambiguous), or when the chosen
-    contract is ``restricted``.
+    *ticker* is the SERIES KEY the strategy named, so it may carry a broker
+    qualifier (``BTC@ibkr``). The qualifier is validated against this adapter and
+    is not part of the question asked of the gateway — the search string is that
+    key's bare ticker — but it stays on the key used for the DB tie-break.
+
+    Refuses (``ValueError`` -> a typed ``FeedError``) when the key is qualified for
+    another broker, when no candidate names the ticker, when the candidates share
+    no single conid AND none matches the mapped broker id for this venue's series
+    key (ambiguous), or when the chosen contract is ``restricted``.
     """
-    candidates = await search_contracts(ticker, venue)
-    matches = tuple(c for c in candidates if _names_the_ticker(c, ticker))
+    key = require_broker(ticker, IBKR)
+    query = bare_ticker(key)
+    candidates = await search_contracts(query, venue)
+    matches = tuple(c for c in candidates if _names_the_ticker(c, query))
     if not matches:
         raise ValueError(
-            f"secdef search for {ticker} returned no contract naming {ticker}"
+            f"secdef search for {query} returned no contract naming {query}"
         )
     conids = {str(c.conid) for c in matches}
     if len(conids) == 1:
         chosen = matches[0]
     elif len(conids) > 1:
-        chosen = _prefer_db_conid(matches, ticker, venue)
+        chosen = _prefer_db_conid(matches, key, venue)
     else:
-        raise ValueError(f"secdef search for {ticker} returned no conid")
+        raise ValueError(f"secdef search for {query} returned no conid")
     if chosen.restricted is True:
-        raise ValueError(f"contract for {ticker} is restricted (not tradable)")
+        raise ValueError(f"contract for {query} is restricted (not tradable)")
     conid = chosen.conid
     if not isinstance(conid, str) or not conid.strip():
-        raise ValueError(f"secdef search for {ticker} returned no conid")
+        raise ValueError(f"secdef search for {query} returned no conid")
     return int(conid)
 
 
@@ -819,17 +831,15 @@ class IbkrBroker(BracketProtectionMixin):
     async def _conid(self, symbol: str) -> int:
         """The IBKR conid for *symbol*, resolved once and cached for the run.
 
-        The lookup is handed the BARE broker symbol and the venue that key names:
-        the gateway knows ``ENI``, not ``ENI.MI``, and only the venue pair makes it
-        one contract. Both are derived from the key, so the same key always asks
-        the same question.
+        The lookup is handed the SERIES KEY and the venue that key names: the
+        lookup derives the gateway's own search string from the key (the gateway
+        knows ``ENI``, not ``ENI.MI`` or ``BTC@ibkr``) and uses the key itself for
+        the DB tie-break, so the same key always asks the same question.
         """
         cached = self._conid_cache.get(symbol)
         if cached is not None:
             return cached
-        conid = await self._conid_lookup(
-            self._symbols.broker_of(symbol), self._venue_of(symbol)
-        )
+        conid = await self._conid_lookup(symbol, self._venue_of(symbol))
         self._conid_cache[symbol] = conid
         return conid
 

@@ -7,6 +7,12 @@ key** is the string a strategy names one price history by, and it is what
 * a US or synthetic venue keeps the ticker bare (``AAPL``, ``GATE_VIX``);
 * every other venue appends its suffix (``ENI.MI``).
 
+A key may additionally carry a local broker qualifier (``BTC@ibkr`` — see
+:mod:`src.data.ticker` for the collision rule). It is transparent here: every rule
+in this module applies to the BASE, and :func:`series_key` re-attaches the
+qualifier while :func:`bare_ticker` drops it, because a broker is asked for an
+instrument, never for a local tape label.
+
 An unmapped venue is a hard error, never an invented suffix: a guessed suffix
 silently allocates a second series for the same listing, and the bars then hide
 under the wrong calendar and currency.
@@ -27,6 +33,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
+
+from src.data.ticker import qualify, split
 
 #: Venues whose series keys are BARE: the US listing set. ``SMART`` is IBKR's
 #: routed US default and must be here — it is what most US rows record.
@@ -174,7 +182,8 @@ def series_key(ticker: str, venue: str | None) -> str:
     ``series_key("ENI", "BVME")`` are one key, and a suffixed ticker overrides
     the venue a universe declared (that is what makes a pan-European universe a
     plain list). Both halves are upper-cased, which is how the DB stores them, so
-    a key compares directly with ``symbol.ticker``.
+    a key compares directly with ``symbol.ticker``. A broker qualifier
+    (``BTC@ibkr``) is preserved verbatim and does not take part in the rule.
 
     The venue is validated even when the ticker overrides it: an unmapped venue
     is a configuration error in either spelling.
@@ -182,15 +191,15 @@ def series_key(ticker: str, venue: str | None) -> str:
     Raises :class:`UnmappedVenueError` for a non-US venue with no suffix rule and
     ``ValueError`` for an empty ticker.
     """
-    upper = ticker.strip().upper()
-    if not upper:
+    base, broker = split(ticker)
+    if not base:
         raise ValueError("a series key needs a ticker")
     if is_bare_venue(venue):
-        return upper
+        return qualify(base, broker)
     suffix_for_venue = suffix(venue)  # validates the venue even if overridden below
-    if venue_of(upper) is not None:
-        return upper
-    return f"{upper}.{suffix_for_venue}"
+    if venue_of(base) is not None:
+        return qualify(base, broker)
+    return qualify(f"{base}.{suffix_for_venue}", broker)
 
 
 def try_series_key(ticker: str, venue: str | None) -> str | None:
@@ -227,18 +236,23 @@ def venue_of(key: str) -> str | None:
     not a suffix (``BRK.B``), so a key genuinely does not say which venue it came
     from. Read the ``symbol`` row instead.
     """
-    _, dot, tail = key.rpartition(".")
+    base, _ = split(key)
+    _, dot, tail = base.rpartition(".")
     return tail.upper() if dot and tail.upper() in _SUFFIXES else None
 
 
 def bare_ticker(key: str) -> str:
-    """*key* without a KNOWN venue suffix — the string a gateway search wants.
+    """*key* without a KNOWN venue suffix or broker qualifier — a search string.
 
     Best effort in the same sense as :func:`venue_of`: a dot that is not one of
     this module's suffixes stays put, so a US name such as ``BRK.B`` survives.
+
+    The broker qualifier is dropped here: the gateway and an eToro search know the
+    instrument's own name, never this repo's local ``@broker`` tape label.
     """
-    head, dot, tail = key.rpartition(".")
-    return head if dot and head and tail.upper() in _SUFFIXES else key
+    base, _ = split(key)
+    head, dot, tail = base.rpartition(".")
+    return head if dot and head and tail.upper() in _SUFFIXES else base
 
 
 def venue_for_key(key: str, exchange: str | None = None) -> str | None:
