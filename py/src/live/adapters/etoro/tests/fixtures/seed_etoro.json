@@ -57,7 +57,7 @@
     "broker": "etoro",
     "ticker": "SPY",
     "broker_id": "3000",
-    "source": "search:2026-12-13"
+    "source": "capture:2026-12-14"
   },
   {
     "broker": "etoro",
