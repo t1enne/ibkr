@@ -77,6 +77,7 @@ profile and the distance history but never arm or trade.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from typing import Literal, cast
 
@@ -86,6 +87,7 @@ import pandas as pd
 from src.bt.state import ActionType, Position
 from src.bt.strategies._fund_amp import FundMetric, fund_score
 from src.bt.strategies.dsl import StrategyContext, strategy
+from src.bt.strategies.series import SeriesView
 from src.bt.strategies.types import (
     Marker,
     Overlay,
@@ -113,6 +115,16 @@ _VIX_MIN_PRINTS = 60  # minimum grid rows before the rank gates anything
 _SELECT_KEY = "vix_poc_selection"
 _SELECT_LOOK = 60  # trailing bars for selection $vol (structural, vwatr-like)
 _VIX_HI_SPLIT = 0.75  # r25: hi-VIX regime = rank >= split (band midpoint-ish)
+# Realized-vol sensor (structural constants, not fitted degrees of freedom):
+# the trailing daily-return window, its annualisation, the short rank window,
+# and the retained history cap.
+_RV_KEY = "vix_poc_rv_sensor"
+_RV_WINDOW = 20  # daily returns behind the per-symbol realized vol
+_RV_TAIL = _RV_WINDOW + 1  # closes needed for those returns (current included)
+_RV_ANN = 15.874507866387544  # sqrt(252): daily -> annualised vol
+_RV_SHORT_RANK_WINDOW = 60  # short percentile window behind rv_sensor
+_RV_HIST_CAP = 2000  # bound on the retained universe-rv history
+_DYN_STR_MAX = 3.0  # widening past 1 just saturates more of the rank range
 
 
 @dataclass(frozen=True)
@@ -185,9 +197,12 @@ class Params(StrategyParams):
     # fundamentals rank (dyn_fund_kind); "dist" = own-symbol |smoothed z|
     # excess over arm_z, pseudo-ranked via dyn_score_band (no cross-section
     # needed -- _process only has own-symbol z cheaply at entry); "vix" =
-    # VIX trailing rank(250) pseudo-ranked inside its [min,max) gate band.
-    # dyn_fund_str is reused as the strength for all three kinds (|str|<=1,
-    # sign flips direction); unreadable/neutral score -> multiplier 1.0.
+    # VIX trailing rank(250) pseudo-ranked inside its [min,max) gate band;
+    # "rv" = realized-vol sensor's trailing percentile (rv_sensor selector,
+    # already in [0,1]). dyn_fund_str is reused as the strength for all kinds
+    # (|str|<=_DYN_STR_MAX, sign flips direction); larger strength saturates
+    # the multiplier clamp [0.05,2.0] over more of the rank range.
+    # unreadable/neutral score -> multiplier 1.0.
     dyn_score_kind: str = "fund"
     # dist pseudo-rank scale: r=clamp((|z|-arm_z)/dyn_score_band, 0, 1); at
     # |z|=arm_z r=0 (mult 1-str), at |z|>=arm_z+band r=1 (mult 1+str).
@@ -232,6 +247,14 @@ class Params(StrategyParams):
     sl_long_hi_mult: float = 1.0
     sl_short_lo_mult: float = 1.0
     sl_short_hi_mult: float = 1.0
+    # --- Realized-vol state sensor (feeds the "rv" dyn kind) ---
+    # The sensor ranks the universe's realized vol (mean across the traded
+    # symbols of each symbol's own trailing realized vol) inside its own
+    # trailing history -- causal at the entry bar, ctx.shared state.
+    # Which percentile forms rv_rank: the long trailing window, the short
+    # one, or the higher of the two.
+    rv_sensor: Literal["rank250", "rank60", "dual"] = "rank250"
+    rv_rank_window: int = 250
 
 
 @dataclass(frozen=True)
@@ -251,6 +274,27 @@ class _State:
     hold_bars: int = 0  # bars since entry (entry bar excluded; valid in position)
 
 
+@dataclass(frozen=True)
+class _RvSym:
+    """One symbol's sensor cursor: visible bar count, last close, return tail."""
+
+    n: int = 0  # visible bars at the last sensor pass
+    last: float = 0.0  # newest close seen (0.0: none yet)
+    rets: tuple[float, ...] = ()  # trailing daily returns, capped at _RV_WINDOW
+    rv: float = float("nan")  # realized vol from those returns (NaN until full)
+
+
+@dataclass(frozen=True)
+class _RvSensor:
+    """Per-run sensor state: per-symbol cursors, universe vol history, ranks."""
+
+    ts: object = None  # timestamp of the last bar the sensor consumed
+    syms: tuple[_RvSym, ...] = ()  # per-symbol cursors, ctx.symbols order
+    u_hist: tuple[float, ...] = ()  # trailing universe realized vol, newest last
+    rank_long: float | None = None  # long-window percentile at ts (None: thin)
+    rank_short: float | None = None  # short-window percentile at ts (None: thin)
+
+
 def _check_params(p: Params) -> None:
     """Fail fast on a mis-authored config rather than trading nonsense."""
     assert p.vp_window > 0
@@ -264,8 +308,8 @@ def _check_params(p: Params) -> None:
     assert p.time_stop_bars >= 0
     assert p.time_stop_mfe_atr >= 0.0
     assert p.entry_mode in ("ema", "mr")
-    assert abs(p.dyn_fund_str) <= 1.0
-    assert p.dyn_score_kind in ("fund", "dist", "vix")
+    assert abs(p.dyn_fund_str) <= _DYN_STR_MAX
+    assert p.dyn_score_kind in ("fund", "dist", "vix", "rv")
     assert 0.0 <= p.cs_floor <= 1.0
     assert abs(p.dyn_cs_str) <= 2.0
     assert p.select_n >= 0
@@ -274,6 +318,8 @@ def _check_params(p: Params) -> None:
     assert 0.0 <= p.risk_pct <= 1.0
     assert p.dyn_score_band > 0
     assert p.ema_gap_min >= 0.0
+    assert p.rv_sensor in ("rank250", "rank60", "dual")
+    assert 1 < p.rv_rank_window <= _RV_HIST_CAP
     assert p.tp_long_lo_mult > 0.0
     assert p.tp_long_hi_mult > 0.0
     assert p.tp_short_lo_mult > 0.0
@@ -328,6 +374,141 @@ def _vix_rank(ctx: StrategyContext) -> float | None:
     rank = vix.rank(_VIX_RANK_WINDOW)
     assert 0.0 <= rank <= 1.0
     return float(rank)
+
+
+def _rv_sensor(ctx: StrategyContext, p: Params) -> _RvSensor:
+    """Advance the realized-vol sensor to the current bar, once per bar.
+
+    Cached by timestamp in ``ctx.shared`` so the per-symbol ``on_candle``
+    passes share one pass. Reads cursor-truncated closes only: the tail is
+    extended by the bar the cursor has just exposed, never beyond it.
+    """
+    cur: _RvSensor | None = ctx.shared.get(_RV_KEY)
+    ts = ctx.timestamp
+    if cur is not None and cur.ts == ts:
+        return cur
+    base = cur if cur is not None else _RvSensor()
+    nxt = _rv_step(ctx, p, base, ts)
+    ctx.shared[_RV_KEY] = nxt
+    assert nxt.ts == ts
+    return nxt
+
+
+def _rv_step(ctx: StrategyContext, p: Params, prev: _RvSensor, ts: object) -> _RvSensor:
+    """One bar of the sensor (pure): per-symbol vol, universe mean, ranks."""
+    syms = tuple(s for s in ctx.symbols if not s.startswith("GATE_"))
+    assert len(syms) > 0
+    # A changed symbol list means stale shared state (another run's shape).
+    prior = prev.syms if len(prev.syms) == len(syms) else ()
+    rows = tuple(
+        _rv_sym_step(ctx, sym, prior[i] if prior else _RvSym())
+        for i, sym in enumerate(syms)
+    )
+    cap = max(p.rv_rank_window, _RV_SHORT_RANK_WINDOW)
+    assert 1 < cap <= _RV_HIST_CAP
+    hist = (prev.u_hist + (_u_rv(rows),))[-cap:]
+    assert len(hist) <= cap
+    return _RvSensor(
+        ts=ts,
+        syms=rows,
+        u_hist=hist,
+        rank_long=_rv_percentile(hist, p.rv_rank_window),
+        rank_short=_rv_percentile(hist, _RV_SHORT_RANK_WINDOW),
+    )
+
+
+def _rv_sym_step(ctx: StrategyContext, sym: str, prev: _RvSym) -> _RvSym:
+    """Extend one symbol's return tail by the bars the cursor newly exposed."""
+    view = ctx.ta.close(sym)
+    n = len(view)
+    if n == prev.n:
+        return prev  # nothing new visible for this symbol
+    if n == 0:
+        return _RvSym(n=0)
+    if n != prev.n + 1 or prev.last <= 0.0:  # first sight, or a data gap
+        return _rv_sym_rebuild(view, n)
+    px = float(view[n - 1])
+    assert math.isfinite(px) and px > 0.0
+    rets = (prev.rets + (px / prev.last - 1.0,))[-_RV_WINDOW:]
+    return _RvSym(n=n, last=px, rets=rets, rv=_rv_std(rets))
+
+
+def _rv_sym_rebuild(view: SeriesView, n: int) -> _RvSym:
+    """Tail rebuilt from the visible closes only (first sight, or a data gap)."""
+    lo = max(0, n - _RV_TAIL)
+    closes = tuple(float(view[i]) for i in range(lo, n))
+    assert len(closes) == min(n, _RV_TAIL)
+    assert all(math.isfinite(c) and c > 0.0 for c in closes)
+    rets = tuple(closes[i] / closes[i - 1] - 1.0 for i in range(1, len(closes)))
+    assert len(rets) <= _RV_WINDOW
+    return _RvSym(n=n, last=closes[-1], rets=rets, rv=_rv_std(rets))
+
+
+def _rv_std(rets: tuple[float, ...]) -> float:
+    """Annualised sample stdev of the trailing returns; NaN until the tail fills."""
+    if len(rets) < _RV_WINDOW:
+        return float("nan")
+    tail = rets[-_RV_WINDOW:]
+    assert len(tail) == _RV_WINDOW
+    mean = sum(tail) / _RV_WINDOW
+    var = sum((r - mean) ** 2 for r in tail) / (_RV_WINDOW - 1)
+    assert var >= 0.0
+    rv = math.sqrt(var) * _RV_ANN
+    assert math.isfinite(rv) and rv >= 0.0
+    return rv
+
+
+def _u_rv(rows: tuple[_RvSym, ...]) -> float:
+    """Universe realized vol: mean of the readable symbol vols; NaN if none."""
+    vals = [row.rv for row in rows if math.isfinite(row.rv)]
+    if not vals:
+        return float("nan")
+    assert len(vals) <= len(rows)
+    return sum(vals) / len(vals)
+
+
+def _rv_percentile(hist: tuple[float, ...], window: int) -> float | None:
+    """Share of the prior trailing values strictly below the newest; None if thin.
+
+    Reads the newest value against the ``window``-1 values behind it, so the
+    current bar is the read point and nothing past it is touched.
+    """
+    assert window >= 2
+    if len(hist) < window:
+        return None
+    tail = np.asarray(hist[-window:], dtype=float)
+    assert tail.size == window
+    if not np.all(np.isfinite(tail)):
+        return None
+    rank = float(np.count_nonzero(tail[:-1] < float(tail[-1])) / (window - 1))
+    assert 0.0 <= rank <= 1.0
+    return rank
+
+
+def _rv_active(p: Params) -> bool:
+    """True when the rv sensor feeds the dynamic-size multiplier."""
+    return p.dyn_size and p.dyn_score_kind == "rv" and p.dyn_fund_str != 0.0
+
+
+def _rv_rank(ctx: StrategyContext, p: Params) -> float | None:
+    """Current-bar rv rank (sensor selector); None when the sensor is off.
+
+    Only the "rv" dyn-size kind reads it; inactive means no read, so the
+    default run never pays for the sensor. A thin/unreadable history returns
+    None and the consumer stays neutral (see _dyn_mult).
+    """
+    if not _rv_active(p):
+        return None
+    sensor = ctx.shared.get(_RV_KEY)
+    assert isinstance(sensor, _RvSensor), "sensor must run before any read"
+    assert sensor.ts == ctx.timestamp
+    if p.rv_sensor == "rank250":
+        return sensor.rank_long
+    if p.rv_sensor == "rank60":
+        return sensor.rank_short
+    assert p.rv_sensor == "dual"
+    pick = [r for r in (sensor.rank_long, sensor.rank_short) if r is not None]
+    return float(max(pick)) if pick else None
 
 
 def _distance_z(prior: tuple[float, ...], current: float, window: int) -> float | None:
@@ -411,7 +592,12 @@ def _gap_passes(p: Params, gap_atr: float) -> bool:
 
 
 def _dyn_mult(
-    ctx: StrategyContext, p: Params, sym: str, z: float | None, vix_rank: float | None
+    ctx: StrategyContext,
+    p: Params,
+    sym: str,
+    z: float | None,
+    vix_rank: float | None,
+    rv_rank: float | None,
 ) -> float:
     """Dynamic-size multiplier in [~0, 1+|str|]; 1.0 neutral/unreadable.
 
@@ -420,8 +606,10 @@ def _dyn_mult(
       the only z available cheaply at entry (_process state); cross-sectional
       z would need every symbol's POC/z at that timestamp.
     vix: r=clamp((vix_rank-vix_rank_min)/(vix_rank_max-vix_rank_min),0,1)
-      inside the gated band. Both: mult=clamp(1+str*(2r-1), 0.05, 2.0);
-    negative str flips (damp extremes/high-VIX, amplify marginal/low-VIX).
+      inside the gated band.
+    rv: r=rv_rank, the realized-vol sensor's trailing percentile [0,1].
+    All: mult=clamp(1+str*(2r-1), 0.05, 2.0); negative str flips (damp
+    extremes/high-VIX/high-vol, amplify marginal/low-VIX/low-vol).
     """
     if not p.dyn_size or p.dyn_fund_str == 0.0:
         return 1.0
@@ -431,6 +619,11 @@ def _dyn_mult(
         if z is None or not np.isfinite(z):
             return 1.0
         r = min(1.0, max(0.0, (abs(z) - p.arm_z) / p.dyn_score_band))
+    elif p.dyn_score_kind == "rv":
+        if rv_rank is None or not np.isfinite(rv_rank):
+            return 1.0
+        assert 0.0 <= rv_rank <= 1.0
+        r = rv_rank
     else:  # vix
         if vix_rank is None or not np.isfinite(vix_rank):
             return 1.0
@@ -598,11 +791,13 @@ def _enter(
     z: float | None = None,
     vix_rank: float | None = None,
     cs_mult: float = 1.0,
+    rv_rank: float | None = None,
 ) -> None:
     """Open in ``direction`` with ATR-multiple absolute SL/TP legs.
 
     Sizing order: risk-% base (if on, live-equity fraction) else p.size,
-    then CS amp, then existing dyn multiplier; capped at 1 throughout.
+    then CS amp, then the dynamic-size multiplier; capped at 1 throughout.
+    The TP bracket is the regime/dir multiplier only.
     """
     px = ctx.price(sym)
     sl_mult = _sl_mult(p, direction, vix_rank)
@@ -622,7 +817,7 @@ def _enter(
         size = p.size
     size = min(1.0, size * cs_mult)
     if p.dyn_size and p.dyn_fund_str != 0.0:
-        size = min(1.0, size * _dyn_mult(ctx, p, sym, z, vix_rank))
+        size = min(1.0, size * _dyn_mult(ctx, p, sym, z, vix_rank, rv_rank))
     assert 0.0 < size <= 1.0
     suffix = "armed + EMA aligned" if p.entry_mode == "ema" else "armed (MR)"
     tp_mult = _tp_mult(p, direction, vix_rank)
@@ -891,7 +1086,9 @@ def _process(ctx: StrategyContext, p: Params, sym: str, snap: object) -> None:
                 states[sym] = state  # arm persists; recheck next bar
                 return
             cs_mult = _cs_mult(p, r_cs)
-        _enter(ctx, sym, p, state.armed, float(atr), z, vix_rank, cs_mult)
+        _enter(
+            ctx, sym, p, state.armed, float(atr), z, vix_rank, cs_mult, _rv_rank(ctx, p)
+        )
         bars = ctx.ohlcv(sym)
         # Seed chandelier extremes with the entry bar itself (closed at
         # signal time); later bars extend them in _chandelier.
@@ -914,6 +1111,11 @@ def _process(ctx: StrategyContext, p: Params, sym: str, snap: object) -> None:
 def on_candle(ctx: StrategyContext) -> None:
     p: Params = ctx.params
     _check_params(p)
+    # Realized-vol sensor: one pass per bar (timestamp-cached), before any
+    # symbol work, so its history sees every bar whether or not one enters.
+    # Inactive -> never read, never computed.
+    if _rv_active(p):
+        _rv_sensor(ctx, p)
     profs: dict[str, OnlineVP] = ctx.shared.setdefault(_VP_KEY, {})
     for sym in ctx.symbols:
         if sym.startswith("GATE_"):
