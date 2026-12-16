@@ -215,3 +215,31 @@ def test_resize_add_never_exceeds_the_cash_budget():
     qty = ctx._signals[0].qty
     assert qty == pytest.approx(round(qty, 4), abs=0.0)
     assert qty * 100.0 <= 1_000.0 - max(0.02 * 1_000.0, 1.0) + 1e-6
+
+
+def test_default_size_mode_is_equity():
+    """REGRESSION: omitting ``size_mode`` must size off live MTM equity.
+
+    Book: 10,000 cash + 100 shares marked 120 = 22,000 equity vs 10,000 initial
+    capital, so the two bases are unambiguous. Pre-fix the default was
+    ``"capital"`` and the emitted qty was 0.5 * 10,000 / 120 = 41.6667;
+    post-fix it is 0.5 * 22,000 / 120 = 91.6667.
+    """
+    portfolio = _lot(ActionType.long, 100.0, 100.0, 120.0)
+    for emit in ("long", "short"):
+        ctx = _ctx(portfolio, price=120.0)
+        getattr(ctx, emit)("AAA", size=0.5)
+        assert ctx._signals[0].qty == pytest.approx(0.5 * 22_000.0 / 120.0)
+
+
+def test_explicit_capital_size_mode_keeps_the_initial_capital_base():
+    """Characterisation: explicit ``size_mode="capital"`` is still opt-in.
+
+    The legacy path must keep sizing off initial capital (10,000), not the
+    current 22,000 equity.
+    """
+    portfolio = _lot(ActionType.long, 100.0, 100.0, 120.0)
+    for emit in ("long", "short"):
+        ctx = _ctx(portfolio, price=120.0)
+        getattr(ctx, emit)("AAA", size=0.5, size_mode="capital")
+        assert ctx._signals[0].qty == pytest.approx(0.5 * 10_000.0 / 120.0)

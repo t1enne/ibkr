@@ -1,5 +1,5 @@
 """Point-in-time fundamentals amplifier, shared by every strategy that sizes on
-one fundamental.
+one fundamental (or an equal-weight blend of several).
 
 Conserved re-rank: each name's multiplier is its percentile mapped through
 ``fund_mult`` and then divided by the mean multiplier of the names that were
@@ -35,6 +35,15 @@ Four rules are load-bearing, each with its reason written at the code:
 The fiscal-span constants are COPIED here rather than imported from a
 DB-loading module: that shape cannot run inside ``on_candle``. Only the
 RULES travel, applied to the cursor-safe accessors.
+
+ONE KIND IS NOT A FILING-STEP READ (``turnover``): 20-day average dollar volume
+(``close * volume``, daily bars) over TTM revenue. Its dollar-volume leg moves
+every bar, so it is read from the cursor-truncated candle feed at the bar and
+cached per cursor (``fund_cross_section``) rather than per visible filing. The
+ratio is split-invariant, which is why it is used instead of market cap:
+``shares_outstanding`` is as-filed (not split-adjusted) while candles are, and
+several names carry no shares rows at all. Revenue is the same ``_ttm`` window
+the other metrics use, so the read stays point-in-time.
 """
 
 from __future__ import annotations
@@ -43,7 +52,7 @@ import bisect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from typing import Literal
+from typing import Literal, cast
 
 import numpy as np
 import pandas as pd
@@ -102,10 +111,31 @@ FundMetric = Literal[
     "netmarg_roc",
     "fcfmarg_roc",
     "roa_roc",
+    "eps_yoy",
 ]
+#: The one candle-derived metric: it moves every bar, so it is never a
+#: filing-step reader (see ``_turnover``).
+TurnoverMetric = Literal["turnover"]
+#: Any metric a strategy may rank on (filing-step or candle-derived).
+MetricKind = FundMetric | TurnoverMetric
 #: The single source of truth for allowed modes: the dataclass field and every
 #: reader are typed off this alias, so a mode cannot exist in one place only.
-FundKind = Literal["off", FundMetric]
+FundKind = Literal["off", FundMetric, TurnoverMetric]
+#: Any ``risk_fund`` spec a strategy may set: one mode, or a sequence of modes
+#: whose amp budget is SPLIT EQUALLY (the mean of the component scores). A
+#: leading ``-`` on a name inverts THAT factor's rank only; the sign multiplies
+#: the global ``risk_fund_str`` strength, so a mixed-direction pair needs no
+#: extra parameter.
+FundSpec = FundKind | Sequence[str]
+#: Bound on a split spec: a wider one is a config error, not a blend.
+_MAX_FUND_TERMS: int = 4
+#: Parsed spec term: one metric mode and its own sign.
+FundTerm = tuple[MetricKind, float]
+#: Daily bars in the turnover proxy's dollar-volume average (one month).
+_TURNOVER_WIN: int = 20
+#: The completed daily feed the turnover average reads, whatever base bar the run
+#: uses; a run without a daily feed reads neutral rather than intraday bars.
+_TURNOVER_INTERVAL: str = "1d"
 #: The one mode where a LOWER value is the better company (high accruals = cash
 #: earnings the cash flow never backed), so the cross-section ranks it inverted.
 _INVERTED_METRIC: FundMetric = "accruals"
@@ -158,10 +188,11 @@ class _FundPIT:
     operating_cash_flow: SeriesPIT
     free_cash_flow: SeriesPIT
     assets: SeriesPIT
+    eps_diluted: SeriesPIT
 
     @property
     def visible_count(self) -> int:
-        """Visible rows summed over all six series -- the per-metric cache key.
+        """Visible rows summed over all seven series -- the per-metric cache key.
 
         Monotone in the cursor: it steps exactly when ANY of the statements gains
         a filing, and a metric can never change on a bar where none did.
@@ -173,6 +204,7 @@ class _FundPIT:
             + self.operating_cash_flow.visible
             + self.free_cash_flow.visible
             + self.assets.visible
+            + self.eps_diluted.visible
         )
 
 
@@ -306,6 +338,25 @@ def _rev_yoy(revenue: SeriesPIT) -> float | None:
     like with like; WHICH facts are visible stays the cursor's call.
     """
     spans = _visible_spans(revenue)
+    if not spans:
+        return None
+    now = _ttm_window(spans, None)
+    prior = _ttm_window(spans, spans[-1].end - timedelta(days=_YOY_LAG_DAYS))
+    if now is None or prior is None or prior.value <= 0:
+        return None
+    if not _ends_a_lag_before(later=now, earlier=prior, years=1):
+        return None
+    return (now.value - prior.value) / prior.value
+
+
+def _eps_yoy(eps: SeriesPIT) -> float | None:
+    """TTM diluted-EPS growth year over year, as a fraction.
+
+    Mirror of ``_rev_yoy``: the prior window is pinned a year back on the PERIOD
+    axis, and a non-positive prior base is ``None`` -- a loss-to-profit swing
+    has no percentage growth, so a sign flip is never reported as one.
+    """
+    spans = _visible_spans(eps)
     if not spans:
         return None
     now = _ttm_window(spans, None)
@@ -534,7 +585,12 @@ _FUND_READERS: dict[FundMetric, Callable[[_FundPIT], float | None]] = {
     "netmarg_roc": lambda pit: _ratio_roc(pit.net_income, pit.revenue),
     "fcfmarg_roc": lambda pit: _ratio_roc(pit.free_cash_flow, pit.revenue),
     "roa_roc": _roa_roc,
+    "eps_yoy": lambda pit: _eps_yoy(pit.eps_diluted),
 }
+
+#: Every legal non-``"off"`` mode name: a bad ``risk_fund`` fails at parse time
+#: instead of silently dropping a leg.
+_FUND_MODES: frozenset[str] = frozenset(_FUND_READERS) | {"turnover"}
 
 
 def fund_pit(store: Fundamentals, sym: str) -> _FundPIT:
@@ -553,6 +609,7 @@ def fund_pit(store: Fundamentals, sym: str) -> _FundPIT:
         operating_cash_flow=cashflow.operating_cash_flow,
         free_cash_flow=cashflow.free_cash_flow,
         assets=store.balance(sym).assets,
+        eps_diluted=income.eps_diluted,
     )
 
 
@@ -580,6 +637,7 @@ def metric_segments(
                     pit.operating_cash_flow,
                     pit.free_cash_flow,
                     pit.assets,
+                    pit.eps_diluted,
                 )
                 for stamp in series.filed
             }
@@ -595,6 +653,7 @@ def metric_segments(
             operating_cash_flow=pit.operating_cash_flow.bind(lambda s=stamp: s),
             free_cash_flow=pit.free_cash_flow.bind(lambda s=stamp: s),
             assets=pit.assets.bind(lambda s=stamp: s),
+            eps_diluted=pit.eps_diluted.bind(lambda s=stamp: s),
         )
         values.append(readers[kind](bound))
     return stamps, tuple(values)
@@ -654,13 +713,52 @@ def _fund_value(ctx: StrategyContext, sym: str, kind: FundMetric) -> float | Non
     return value
 
 
+def _turnover(ctx: StrategyContext, sym: str) -> float | None:
+    """20-day average dollar volume over TTM revenue, or ``None`` unreadable.
+
+    ``close * volume`` off the cursor-truncated daily feed, averaged over
+    ``_TURNOVER_WIN`` bars and divided by the symbol's TTM revenue window
+    (``_ttm`` over the visible spans). Split-invariant by construction, so no
+    market-cap read is needed; both legs are point-in-time. ``None`` when the
+    daily feed is short or absent, the candle read fails, revenue's window does
+    not close, or revenue is not positive.
+    """
+    try:
+        o = ctx.ohlcv(sym, _TURNOVER_INTERVAL)
+    except KeyError:
+        return None
+    close = o.close.to_array()
+    volume = o.volume.to_array()
+    if close.size < _TURNOVER_WIN or volume.size < _TURNOVER_WIN:
+        return None
+    adv = float(np.mean(close[-_TURNOVER_WIN:] * volume[-_TURNOVER_WIN:]))
+    if not np.isfinite(adv):
+        return None
+    win = _ttm(_fund_pit(ctx, sym).revenue)
+    if win is None or win.value <= 0.0:
+        return None
+    return adv / win.value
+
+
+def _metric_value(ctx: StrategyContext, sym: str, kind: MetricKind) -> float | None:
+    """``kind``'s raw value for ``sym`` at the cursor, or ``None`` unreadable.
+
+    The filing-step metrics go through ``_fund_value``'s per-filing cache; the
+    candle-derived turnover cannot (its value moves every bar and its cache is
+    ``fund_cross_section``'s per-cursor one).
+    """
+    if kind == "turnover":
+        return _turnover(ctx, sym)
+    return _fund_value(ctx, sym, kind)
+
+
 def fund_mult(strength: float, r: float) -> float:
     """Clamped ``1 + strength*(2r - 1)``: percentile ``r`` in [0,1], neutral 1.0."""
     raw = 1.0 + strength * (2.0 * r - 1.0)
     return float(min(_FUND_MULT_HI, max(_FUND_MULT_LO, raw)))
 
 
-def _ranked(kind: FundMetric, value: float) -> float:
+def _ranked(kind: FundKind, value: float) -> float:
     """The value a mode RANKS on: ``accruals`` negated so LOWER ranks better.
 
     High accruals mean earnings the cash flow did not back, so the quality sign is
@@ -671,7 +769,7 @@ def _ranked(kind: FundMetric, value: float) -> float:
 
 
 def fund_cross_section(
-    ctx: StrategyContext, kind: FundMetric, strength: float
+    ctx: StrategyContext, kind: MetricKind, strength: float
 ) -> FundCross:
     """One bucket's fundamentals cross-section, cached in ``ctx.shared``.
 
@@ -698,7 +796,7 @@ def fund_cross_section(
     for sym in ctx.symbols:
         if sym.startswith("GATE_"):
             continue
-        v = _fund_value(ctx, sym, kind)
+        v = _metric_value(ctx, sym, kind)
         if v is not None and np.isfinite(v):
             vals[sym] = _ranked(kind, v)
     pct = {sym: pct_rank(vals, sym) for sym in vals}
@@ -712,16 +810,54 @@ def fund_cross_section(
     return out
 
 
+def fund_spec(spec: FundSpec) -> tuple[FundTerm, ...]:
+    """Parse a ``risk_fund`` spec into ``(mode, sign)`` terms.
+
+    A bare string is a one-term spec, so every single-mode config behaves
+    exactly as before, and ``"off"`` (or an empty sequence) yields no terms.
+    A sequence is split equally by ``fund_score``. A leading ``-`` inverts THAT
+    factor's rank only: the parsed sign multiplies the global ``risk_fund_str``
+    strength, so a mixed-direction pair costs one ``-`` and no new parameter.
+    """
+    tokens = (spec,) if isinstance(spec, str) else tuple(spec)
+    terms: list[FundTerm] = []
+    for token in tokens:
+        negated = token.startswith("-")
+        name = token[1:] if negated else token
+        if name == "off":
+            continue
+        assert name in _FUND_MODES, f"unknown risk_fund mode {token!r}"
+        terms.append((cast(MetricKind, name), -1.0 if negated else 1.0))
+    assert len(terms) <= _MAX_FUND_TERMS, f"risk_fund split too wide: {tokens!r}"
+    return tuple(terms)
+
+
+def _leg_score(
+    ctx: StrategyContext, kind: MetricKind, strength: float, sym: str
+) -> float:
+    """One factor's conserved score for ``sym``; neutral 1.0 when unreadable."""
+    cross = fund_cross_section(ctx, kind, strength)
+    r = cross.pct.get(sym)
+    if r is None or not np.isfinite(cross.mean_mult) or cross.mean_mult <= 0.0:
+        return 1.0
+    return fund_mult(strength, r) / cross.mean_mult
+
+
 def fund_score(
-    ctx: StrategyContext, kind: FundKind, strength: float, sym: str
+    ctx: StrategyContext, spec: FundSpec, strength: float, sym: str
 ) -> float:
     """CONSERVED-IN-EXPECTATION fundamentals amplifier: the multiplier over its
-    readable cohort's mean.
+    readable cohort's mean, or the equal-weight mean of several such scores.
 
-    Dividing by ``mean_mult`` is the point of the term: the factor then re-RANKS
-    the cohort instead of levering it, so nothing inflates SYSTEMATICALLY merely
-    because every name got bigger (the same construction as the dollar-volume
-    concentration score, which compensates by cutting the rest).
+    A single mode is the old behaviour verbatim. A sequence of modes SPLITS the
+    amp budget equally: each leg is conserved over its own readable cohort and
+    the scores are averaged, so ``risk_amp`` multiplies the average. A name
+    unreadable on one leg takes the neutral 1.0 for that leg.
+
+    Dividing each leg by ``mean_mult`` is the point of the term: the factor then
+    re-RANKS the cohort instead of levering it, so nothing inflates
+    SYSTEMATICALLY merely because every name got bigger (the same construction as
+    the dollar-volume concentration score, which compensates by cutting the rest).
 
     The mean is taken over every READABLE symbol in ``ctx.symbols``, not over the
     sized names: the selected book is a subset (top-k / top-35), so its mean sits
@@ -730,13 +866,13 @@ def fund_score(
     exact fix would normalise over the emitted cohort, which this factor cannot
     see from inside the sizing hook.
 
-    Neutral (1.0, and never 0) when the mode is off, the strength is 0, or the
+    Neutral (1.0, and never 0) when the spec is off, the strength is 0, or the
     name has no readable fundamental: a missing filing is not a weak company.
     """
-    if kind == "off" or strength == 0.0:
+    if strength == 0.0:
         return 1.0
-    cross = fund_cross_section(ctx, kind, strength)
-    r = cross.pct.get(sym)
-    if r is None or not np.isfinite(cross.mean_mult) or cross.mean_mult <= 0.0:
+    terms = fund_spec(spec)
+    if not terms:
         return 1.0
-    return fund_mult(strength, r) / cross.mean_mult
+    legs = tuple(_leg_score(ctx, mode, strength * sign, sym) for mode, sign in terms)
+    return sum(legs) / len(legs)

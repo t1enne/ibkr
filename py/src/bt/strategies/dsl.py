@@ -95,9 +95,11 @@ class StrategyContext:
     shortcuts don't cover -- the DSL allows it, it just makes the common path
     safe by construction.
 
-    Sizing: ``size`` is a 0..1 fraction of *initial* capital converted to an
-    absolute share count (``size * initial_capital / close``) — a fixed-percent
-    order, not scaled by available cash. When ``size`` is omitted, the signal is
+    Sizing: ``size`` is a 0..1 fraction of the capital base chosen by
+    ``size_mode`` (default ``"equity"`` = live MTM equity; ``"capital"`` =
+    initial capital) converted to an absolute share count (``size * base /
+    price``) — a fixed-size order, not scaled by available cash. When ``size``
+    is omitted, the signal is
     emitted with ``qty=0`` and the engine's shared sizing layer computes the
     share count from ``SizingParams`` (equity/cash base, size). Risk-targeted
     sizing (``risk_pct`` + stop/ATR) lives in the strategy via
@@ -593,7 +595,7 @@ class StrategyContext:
         tp: float | None = None,
         tag: str = "",
         reason: Any = "long",
-        size_mode: Literal["capital", "equity"] = "capital",
+        size_mode: Literal["capital", "equity"] = "equity",
     ) -> None:
         """Open a long position in ``sym`` ``size`` fraction of capital.
 
@@ -602,11 +604,11 @@ class StrategyContext:
         converted to an absolute share count (``size * base / price``) before
         emission — a fixed-size order, not scaled by available cash.
 
-        ``size_mode='capital'`` (default) sizes off *initial* capital (legacy;
-        fixed dollar amount). ``size_mode='equity'`` sizes off *current* MTM
-        equity so a ``size`` is a live fraction that grows/shrinks with PnL and
-        keeps capital utilization high — the share count is recomputed from the
-        live book at emit time. When ``size`` is omitted the engine's shared
+        ``size_mode='equity'`` (default) sizes off *current* MTM equity so a
+        ``size`` is a live fraction that grows/shrinks with PnL and keeps
+        capital utilization high — the share count is recomputed from the live
+        book at emit time. ``size_mode='capital'`` sizes off *initial* capital
+        (legacy; fixed dollar amount). When ``size`` is omitted the engine's shared
         sizing layer sizes the position (signal emitted with ``qty=0``),
         regardless of ``size_mode``.
         ``sl``/``tp`` are ABSOLUTE PRICES (same convention as
@@ -632,7 +634,7 @@ class StrategyContext:
         tp: float | None = None,
         tag: str = "",
         reason: Any = "short",
-        size_mode: Literal["capital", "equity"] = "capital",
+        size_mode: Literal["capital", "equity"] = "equity",
     ) -> None:
         """Open a short position in ``sym`` ``size`` fraction of capital.
 
@@ -640,11 +642,11 @@ class StrategyContext:
         share count (``size * base / price``) before emission — a fixed-size
         order, not scaled by available cash.
 
-        ``size_mode='capital'`` (default) sizes off *initial* capital (legacy;
-        fixed dollar amount). ``size_mode='equity'`` sizes off *current* MTM
-        equity so ``size`` is a live fraction that grows/shrinks with PnL and
-        keeps capital utilization high — the share count is recomputed from the
-        live book at emit time. When ``size`` is omitted the engine's shared
+        ``size_mode='equity'`` (default) sizes off *current* MTM equity so
+        ``size`` is a live fraction that grows/shrinks with PnL and keeps
+        capital utilization high — the share count is recomputed from the live
+        book at emit time. ``size_mode='capital'`` sizes off *initial* capital
+        (legacy; fixed dollar amount). When ``size`` is omitted the engine's shared
         sizing layer sizes the position (signal emitted with ``qty=0``),
         regardless of ``size_mode``. ``sl``/``tp`` are ABSOLUTE PRICES (same
         convention as :meth:`set_stops`) — the short leg's ``sl`` is ABOVE the
@@ -756,7 +758,7 @@ class StrategyContext:
         tp: float | None,
         reason: Any,
         tag: str = "",
-        size_mode: Literal["capital", "equity"] = "capital",
+        size_mode: Literal["capital", "equity"] = "equity",
     ) -> None:
         self._assert_tradable(action, sym)
         price = self.price(sym)
@@ -765,11 +767,11 @@ class StrategyContext:
         # (see ``pure.py``), exactly as it does for ``set_stops``. A strategy
         # holding a fractional distance converts it before emitting.
         # Explicit ``size`` -> 0..1 fraction of a capital base -> absolute share
-        # count. ``size_mode`` picks the base: ``"capital"`` = initial capital
-        # (legacy fixed-dollar behavior); ``"equity"`` = live MTM equity, so a
-        # ``size`` tracks the growing/shrinking book (compounds with PnL, keeps
-        # utilization high). Omitted ``size`` -> qty=0, sized by the engine's
-        # shared sizing layer regardless of ``size_mode``.
+        # count. ``size_mode`` picks the base: ``"equity"`` (default) = live
+        # MTM equity, so a ``size`` tracks the growing/shrinking book (compounds
+        # with PnL, keeps utilization high); ``"capital"`` = initial capital
+        # (legacy fixed-dollar behavior). Omitted ``size`` -> qty=0, sized by the
+        # engine's shared sizing layer regardless of ``size_mode``.
         base = (
             self._state.portfolio.initial_capital
             if size_mode == "capital"

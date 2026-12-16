@@ -94,7 +94,10 @@ def visible_prints(
 ) -> int:
     """Count of prints visible at ``cursor`` for a base bar of ``interval``.
 
-    ``dates`` must be ascending (they are the FF'd daily grid). The rule:
+    ``dates`` must be ascending (they are the FF'd daily grid); that
+    precondition is asserted once at series load in :meth:`Macro.__getattr__`
+    and relied on here, because a full-grid pairwise check on every call is
+    the strategy hot path's dominant cost. The rule:
 
     * intraday bar dated ``D`` — returns the prints dated before ``D`` (strict),
       because ``D``'s print *is* ``D``'s close and is not public intraday;
@@ -108,9 +111,6 @@ def visible_prints(
     those two cases before calling in; passing ``None`` here always means
     "unbound".
     """
-    assert all(a <= b for a, b in itertools.pairwise(dates)), (
-        "visible_prints needs ascending dates"
-    )
     if cursor is None:
         return len(dates)
     stamp = pd.Timestamp(cursor)
@@ -317,8 +317,14 @@ class Macro:
         cached = self._cache.get(name)
         if cached is None:
             series = load_macro_series(name, source_dir=self._dir)
+            dates = tuple(cast(pd.Timestamp, pd.Timestamp(ts)) for ts in series.index)
+            # ``visible_prints`` bisects this grid, so ascending order is a
+            # precondition of every read; assert it once per run at load.
+            assert all(a <= b for a, b in itertools.pairwise(dates)), (
+                f"macro series {name!r} dates are not ascending"
+            )
             cached = (
-                tuple(cast(pd.Timestamp, pd.Timestamp(ts)) for ts in series.index),
+                dates,
                 tuple(float(v) for v in series.to_numpy(dtype=float)),
             )
             self._cache[name] = cached

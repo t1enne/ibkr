@@ -413,6 +413,10 @@ class Fundamentals:
         """Revenue year-on-year growth, filings visible at each bar."""
         return self._metric(symbol, "revyoy", interval)
 
+    def eps_yoy(self, symbol: str, interval: str | None = None) -> SeriesView:
+        """TTM diluted-EPS year-on-year growth, filings visible at each bar."""
+        return self._metric(symbol, "eps_yoy", interval)
+
     def opmarg(self, symbol: str, interval: str | None = None) -> SeriesView:
         """TTM operating margin, filings visible at each bar."""
         return self._metric(symbol, "opmarg", interval)
