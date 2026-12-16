@@ -42,3 +42,10 @@ max_age = 5
 
 # Set true to skip the pre-cycle candle sync.
 # no_sync = false
+
+[bt]
+# Backtest fill timing. true = a signal fills at the NEXT bar's open;
+# false = it fills on its own signal bar at the signal price. Default: true.
+# An explicit `--fill-next-bar` / `--no-fill-next-bar` flag, or the strategy
+# JSON's own `fill_next_bar` field, wins over this file.
+fill_next_bar = true

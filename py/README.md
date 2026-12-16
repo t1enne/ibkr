@@ -245,8 +245,9 @@ uv run ibkr data dl --universe universes/nsdq.json --from 2019-01-01
 
 One command, two transports: candles come from the IBKR Gateway (bounded by
 `--from`/`--to`, idempotent, `on_conflict_ignore`); SEC EDGAR fundamentals come
-directly from SEC (no Gateway, payloads cached on disk) as sparse fiscal rows,
-reported in a `fundamentals:` recap block. The symbol list is resolved once for
+directly from SEC (no Gateway, payloads cached on disk) as wide fiscal rows
+(one row per filed statement period, nullable field columns), reported in a
+`fundamentals:` recap block. The symbol list is resolved once for
 both, and the SEC pass always runs. `--fundamentals-from`/`--fundamentals-to`
 bound the _filing_ date, `--refresh-fundamentals` bypasses the SEC payload
 cache, `--fundamentals-cache` sets its directory. The candle window is

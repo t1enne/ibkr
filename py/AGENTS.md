@@ -211,6 +211,11 @@ uv run ibkr db migrate --down --yes  # unwind (refuses an irreversible target)
   `open`, `high`, `low`, `close`, `volume`. Indexed on `(ticker, timestamp)` —
   always filter by `ticker`, never join through `symbol.conid` (that join is
   unindexed and ~20x slower). `ticker` is stored UPPERCASE.
+- **`fundamental`**: wide fiscal rows, one row per `(ticker, statement, period
+  span, filed)` filing with one nullable column per normalized statement field
+  (the field-name tuples live in `src/db/models/fundamentals.py`). Unique index
+  on the natural key; the query layer expands a wide row back into the sparse
+  `FundamentalRow` domain rows.
 - **`peewee_migration`**: `name` (PK), `applied_at`. OUR bookkeeping, separate from
   the TS-created `kysely_migration` (which the TypeScript data pipeline owns and
   may rewrite — sharing it would couple two tools' rollout state).
@@ -831,8 +836,8 @@ Authoring is the DSL, so sizing flows through the DSL + engine `SizingParams`
   (`equity`/`cash`/`fixed` base + `size` fraction, per-symbol + cash caps). A
   `close` always flattens the targeted lot.
 - **`qty > 0` (explicit):** `ctx.long(sym, size=0.1)` converts the 0–1 fraction
-  of the capital base (`size_mode="capital"` = initial capital, `"equity"` = live
-  MTM equity) to an absolute share count before the signal is emitted. Either way,
+  of the capital base (`size_mode="equity"` (default) = live MTM equity,
+  `"capital"` = initial capital) to an absolute share count before the signal is emitted. Either way,
   `qty` on the emitted `TradeSignal` is an absolute share count, not a fraction —
   the engine never rescales a DSL-emitted `qty`.
 

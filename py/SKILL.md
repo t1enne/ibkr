@@ -229,8 +229,9 @@ Surface (all cursor-safe, no future bars):
   Read the current bar with `view[-1]` / `.last()`; count back with negative indexing
   (`view[-2]` = one bar ago); never out of range — the view is cursor-truncated, so it
   structurally cannot leak a future bar.
-- `ctx.long / ctx.short(sym, size=, sl=, tp=, size_mode="capital"|"equity")` — open a fresh lot,
-  `size` = 0..1 fraction of the capital base. `sl`/`tp` are **ABSOLUTE PRICES**, same convention
+- `ctx.long / ctx.short(sym, size=, sl=, tp=, size_mode="equity"|"capital")` — open a fresh lot,
+  `size` = 0..1 fraction of the capital base: `size_mode="equity"` (default) sizes off live MTM
+  equity, `"capital"` off initial capital. `sl`/`tp` are **ABSOLUTE PRICES**, same convention
   as `ctx.set_stops` — a strategy holding a fractional distance (`p.entry_stop_atr * atr / px`)
   converts it itself (`px * (1 - pct)` long, `px * (1 + pct)` short; helper: `sl_tp_from_pct`).
   The level is fixed at signal time, so it reflects the signal bar's price, not the fill's.
@@ -296,6 +297,12 @@ classification bucket they earn — see `strats/README.md`):
   position sizing, stop-loss/take-profit, and any model hyper-params live here
   (strategy-owned, per-trade). There is **no** top-level `model_updater`/`model_params` —
   cross-candle model state is owned by the strategy itself
+- `fill_next_bar` — optional fill-timing override for this strategy: `true`
+  fills each signal at the NEXT bar's open, `false` fills it on its own signal
+  bar at the signal price. Leave it out and the run reads
+  `config.toml [bt] fill_next_bar` (then the code default, next bar's open),
+  so an existing JSON keeps its behavior. `--fill-next-bar` /
+  `--no-fill-next-bar` on `bt run`/`split`/`sweep`/`optimize` overrides both.
 
 **Available tickers** — see `/home/nasrt/Documents/code/dev/ibkr/py/universes/*.json` for symbols with local data.
 
@@ -463,9 +470,10 @@ uv run python scripts/login_ibkr.py   # else login
 
 ## SEC EDGAR fundamentals (part of `data dl`, no Gateway needed)
 
-The same command stores SEC EDGAR (XBRL) filings in the local DB as **sparse
-fiscal rows** — one row per `(ticker, statement, field, period)` filing (~5
-rows per symbol per year, not a daily grid), plus a `fundamentals:` recap block:
+The same command stores SEC EDGAR (XBRL) filings in the local DB as **wide
+fiscal rows** — one row per `(ticker, statement, period span, filed)` filing
+with a nullable column per normalized field (partial XBRL coverage leaves holes,
+not fabricated values), plus a `fundamentals:` recap block:
 
 ```bash
 uv run ibkr data dl AAPL MSFT --from 2019-01-01        # candles + fundamentals
@@ -705,9 +713,11 @@ the positions still open when the window ended, which the engine's `_finalize`
 force-closed at the final bar. They are engine fills, not strategy intent
 (`close_reason == end`), and are reported by default — no flag.
 
-An explicit `close` on the final bar is `fill_at_next_open=True`, so it stays
-pending and `_finalize` drops it: that lot is force-closed and reported under
-`held` while `signals` also shows the `close` — expected, not a contradiction.
+An explicit `close` on the final bar is `fill_at_next_open=True` under the
+strategy's fill timing, so it stays pending and `_finalize` drops it: that lot
+is force-closed and reported under `held` while `signals` also shows the
+`close` — expected, not a contradiction. (With fill-on-signal-bar timing the
+close fills on its own bar instead, so nothing is left held.)
 
 The intent table is an order ticket, not a metric sheet: signal-time price,
 qty, stop-loss, take-profit, and the bar it fired on. Output is an intent rank
