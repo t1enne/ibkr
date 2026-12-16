@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 import re
-from typing import cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, cast
 
 import click
 import pandas as pd
+
+if TYPE_CHECKING:
+    from src.bt.types import StrategyConfig
 
 
 def _json_default(o):
@@ -83,6 +87,40 @@ def parse_max_gap(raw: str | None) -> pd.Timedelta:
             f"Invalid --max-gap {raw!r}; must be > 0 (or 'off' to disable)."
         )
     return cast(pd.Timedelta, pd.Timedelta(days=days))
+
+
+#: ``--fill-next-bar/--no-fill-next-bar`` — shared by every bt command so the
+#: flag's name, default and wording cannot drift between them.
+FILL_NEXT_BAR_HELP = (
+    "Fill a signal at the NEXT bar's open; --no-fill-next-bar fills it on the "
+    "signal bar at the signal price. Default: config.toml [bt] fill_next_bar."
+)
+
+
+def resolved_bt_config(
+    cfg: StrategyConfig, fill_next_bar: bool | None
+) -> StrategyConfig:
+    """``cfg`` with fill timing resolved and stamped onto the config field.
+
+    Precedence: CLI flag > the strategy JSON's own field > ``config.toml [bt]``
+    > code default. The stamped field is the transport: every fan-out worker
+    (sweep/split/optimize) pickles only a ``StrategyConfig``, so the merged
+    value has to ride in it rather than in a side channel. A bad ``[bt]`` value
+    is a CLI usage error, never a traceback.
+    """
+    from src.bt.options import BtOptions, merge_bt_options
+    from src.config import read_bt_config
+
+    try:
+        options = merge_bt_options(
+            fill_next_bar,
+            read_bt_config(),
+            BtOptions(),
+            strategy_field=cfg.fill_next_bar,
+        )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    return replace(cfg, fill_next_bar=options.fill_next_bar)
 
 
 def cli_ts(dt) -> pd.Timestamp:

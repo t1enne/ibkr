@@ -63,7 +63,13 @@ import numpy as np
 
 from src.bt.size.pure import risk_sized_qty
 from src.bt.state import ActionType
-from src.bt.strategies._fund_amp import FundKind, fund_score, pct_rank
+from src.bt.strategies._fund_amp import (
+    FundSpec,
+    fund_mult,
+    fund_score,
+    fund_spec,
+    pct_rank,
+)
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.types import (
     Marker,
@@ -107,7 +113,7 @@ class Params(StrategyParams):
     risk_pct: float = 0.004
     risk_amp: float = 0.0  # 0 = flat; see _amp_score (non-conserved re-lever)
     risk_topk: int = 0  # >0 = also concentrate onto the top-K by dollar vol
-    risk_fund: FundKind = "off"
+    risk_fund: FundSpec = "off"
     risk_fund_str: float = 0.0
     # -- rolling universe selection (0 = OFF: trade every configured symbol) --
     select_top_n: int = 0  # >0 -> trade only the rolling top-N survivors
@@ -423,14 +429,19 @@ def _amp_score(p: Params, ctx: StrategyContext, sym: str) -> float:
     """Size multiplier: trend re-lever inside a leg up, times optional
     dollar-volume top-K concentration.
 
-    1. ``risk_amp``: ``1 + amp*(2*trend_pct - 1)``, gated to the leg-up. ``0``
-       or gate shut -> flat.
+    1. ``risk_amp``: ``fund_mult(amp, trend_pct)`` -- the same clamped map the
+       fund leg uses, so the multiplier stays in positive space and the rank
+       response is continuous instead of going negative and being silently
+       dropped by ``qty <= 0``. Gated to the leg-up; ``0`` or gate shut -> flat.
     2. ``risk_topk > 0``: top-K names by trailing dollar volume draw
        ``x(1+_DV_CONC)``, the rest take a compensating cut, so the cohort's
        total budget is unchanged.
     3. ``risk_fund``: conserved-in-expectation fundamentals re-rank via
        ``_fund_amp.fund_score`` (strategy logic over the raw
-       ``ctx.fundamentals.<metric>()`` reads); ``"off"`` or
+       ``ctx.fundamentals.<metric>()`` reads), divided by the mean over the
+       SELECTED cohort when ``select_top_n`` is on, so the factor re-ranks the
+       book it actually sizes. A list of modes splits the amp budget equally
+       across them, and a leading ``-`` inverts that mode only; ``"off"`` or
        ``risk_fund_str == 0`` is a no-op and never touches the store.
 
     All neutral when off. A missing trend read is not a weak trend.
@@ -438,18 +449,19 @@ def _amp_score(p: Params, ctx: StrategyContext, sym: str) -> float:
     if (
         p.risk_amp == 0
         and p.risk_topk == 0
-        and (p.risk_fund == "off" or p.risk_fund_str == 0.0)
+        and (p.risk_fund_str == 0.0 or not fund_spec(p.risk_fund))
     ):
         return 1.0
     score = 1.0
     if p.risk_amp != 0:
         pcts, leg_up = _trend_cross_section(ctx, p)
         if leg_up and sym in pcts:
-            score *= 1.0 + p.risk_amp * (2.0 * pcts[sym] - 1.0)
+            score *= fund_mult(p.risk_amp, pcts[sym])
     if p.risk_topk > 0:
         score *= _dv_topk_score(ctx, p, sym)
-    if p.risk_fund != "off" and p.risk_fund_str != 0.0:
-        score *= fund_score(ctx, p.risk_fund, p.risk_fund_str, sym)
+    if p.risk_fund_str != 0.0:
+        cohort = _selection(ctx, p) if p.select_top_n > 0 else None
+        score *= fund_score(ctx, p.risk_fund, p.risk_fund_str, sym, cohort)
     return score
 
 
@@ -752,6 +764,12 @@ def _entry(
     # what keeps deployment (and therefore Ann) up as equity compounds.
     equity = ctx.current_equity()
     score = _fred_band_score(ctx) * _amp_score(p, ctx, sym)
+    # Explicit sign cutoff: a non-positive size multiplier is a no-op entry.
+    # Sizing divides into an already-damped score, so relying on
+    # ``risk_sized_qty`` returning 0 for a negative ``risk_eff`` would make this
+    # rule an implicit side effect of the arithmetic.
+    if score <= 0.0:
+        return
     cohort = _breakout_count(ctx, p)
     book = cohort + sum(1 for s in ctx.symbols if ctx.quantity(s) != 0)
     if book > _BOOK_SLOTS:

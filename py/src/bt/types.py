@@ -95,6 +95,13 @@ class StrategyConfig:
     #: the per-scope book key AND the cOID prefix a strategy uses to recognise
     #: its own fills on a shared account. Defaults to ``name`` when unset.
     scope: str | None = None
+    #: Fill timing for this strategy's signals: ``True`` fills at the NEXT bar's
+    #: open, ``False`` fills on the signal bar at the signal's own price.
+    #: ``None`` (the default) defers to ``config.toml [bt] fill_next_bar`` and
+    #: then the code default, so existing JSONs are unaffected. The bt CLIs
+    #: stamp the resolved value here, which is what carries it into the
+    #: fan-out workers (sweep/split/optimize pickle only a ``StrategyConfig``).
+    fill_next_bar: bool | None = None
 
     def __post_init__(self) -> None:
         if not self.scope:

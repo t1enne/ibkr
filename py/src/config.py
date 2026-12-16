@@ -149,3 +149,35 @@ def read_live_config() -> LiveConfig:
         dry_run=dry_run,
         format=fmt,
     )
+
+
+@dataclass(frozen=True)
+class BtConfig:
+    """``[bt]`` section values, all optional. ``None`` = absent from file.
+
+    Entrypoint code merges this with CLI flags + the strategy JSON field +
+    code defaults (:func:`src.bt.options.merge_bt_options`).
+    """
+
+    #: ``True`` fills a signal at the next bar's open, ``False`` on the signal
+    #: bar at the signal's own price.
+    fill_next_bar: bool | None = None
+
+
+def read_bt_config() -> BtConfig:
+    """Parse the ``[bt]`` TOML table into a :class:`BtConfig`.
+
+    Missing file, missing table, and missing keys all produce the default
+    (``None``-filled) config — the file is an override surface, not a
+    requirement. A wrong TYPE raises eagerly so a typo cannot silently invert
+    every fill in the run.
+    """
+    raw = _table("bt")
+    fill_next_bar: object | None = raw.get("fill_next_bar")
+
+    if fill_next_bar is not None and not isinstance(fill_next_bar, bool):
+        raise ValueError(
+            f"bt.fill_next_bar must be true/false, got {fill_next_bar!r}"
+        )
+
+    return BtConfig(fill_next_bar=fill_next_bar)

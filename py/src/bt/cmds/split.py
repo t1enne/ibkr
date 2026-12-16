@@ -6,7 +6,12 @@ import json
 
 import click
 
-from src.bt.cmds._shared import cli_ts, parse_max_gap
+from src.bt.cmds._shared import (
+    FILL_NEXT_BAR_HELP,
+    cli_ts,
+    parse_max_gap,
+    resolved_bt_config,
+)
 from src.bt.parallel import MAX_WORKERS
 
 
@@ -53,6 +58,12 @@ from src.bt.parallel import MAX_WORKERS
     default="text",
     help="Report format.",
 )
+@click.option(
+    "--fill-next-bar/--no-fill-next-bar",
+    "fill_next_bar",
+    default=None,
+    help=FILL_NEXT_BAR_HELP,
+)
 def split(
     strategy_file: str,
     is_end,
@@ -61,6 +72,7 @@ def split(
     workers: int,
     max_gap: str | None,
     fmt: str,
+    fill_next_bar: bool | None,
 ):
     """Walk-forward / single-split in-sample vs out-of-sample validation.
 
@@ -77,6 +89,7 @@ def split(
     )
 
     cfg = load_strategy(strategy_file)
+    cfg = resolved_bt_config(cfg, fill_next_bar)
 
     def _stream_fold(fold, is_result, oos_result) -> None:
         click.echo(

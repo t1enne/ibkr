@@ -2,14 +2,15 @@
 one fundamental (or an equal-weight blend of several).
 
 Conserved re-rank: each name's multiplier is its percentile mapped through
-``fund_mult`` and then divided by the mean multiplier of the names that were
-READ (``fund_score``), so the factor re-ranks the cross-section instead of
-levering it. Conservation is in EXPECTATION, over the readable cross-section --
-not exactly over the sized book: the mean is taken over every readable symbol in
-``ctx.symbols`` while the sized cohort is a subset (top-k / top-35), so a subset
-mean is a sample mean around 1.0, never exactly 1.0. What the divisor buys is no
-SYSTEMATIC inflation as coverage or strength changes; ``Scaled``/``Rejected``
-can still drift by the sampling noise of who got read, and that is the ceiling.
+``fund_mult`` and then divided by the mean multiplier of the divisor population
+(``fund_score``), so the factor re-ranks the cross-section instead of levering
+it. The divisor is the readable cross-section by default; a caller that knows its
+sized book passes it as ``cohort`` and gets the mean over THAT set's readable
+names, a pure renormalisation. Conservation is in EXPECTATION, over the divisor
+population -- not exactly over the sized book when the default is used: the
+selected cohort is a subset (top-k / top-35), so its mean can sit away from 1.0
+and ``Scaled``/``Rejected`` drift with the sampling of who got read. What the
+divisor buys is no SYSTEMATIC inflation as coverage or strength changes.
 
 Four rules are load-bearing, each with its reason written at the code:
 
@@ -769,27 +770,34 @@ def _ranked(kind: FundKind, value: float) -> float:
 
 
 def fund_cross_section(
-    ctx: StrategyContext, kind: MetricKind, strength: float
+    ctx: StrategyContext,
+    kind: MetricKind,
+    strength: float,
+    cohort: frozenset[str] | None = None,
 ) -> FundCross:
     """One bucket's fundamentals cross-section, cached in ``ctx.shared``.
 
     ``pct`` is the fraction of readable names strictly below each symbol (ties
     split) -- ``pct_rank``'s rule, so this ranks exactly like the dollar-volume
-    factor -- and ``mean_mult`` is the mean multiplier at ``strength`` over that
-    same population.
+    factor -- and ``mean_mult`` is the mean multiplier at ``strength`` over
+    ``cohort``'s readable names when a cohort is given, else over the whole
+    readable universe. ``cohort=None`` keeps the old universe divisor, so
+    callers that do not know their sized book are unchanged; passing the sized
+    cohort makes the divisor match the book the factor actually sizes.
     Names with no read are ABSENT, which is what makes their multiplier exactly
     1.0 and keeps them out of the divisor as well.
 
-    Ranking over the whole readable universe, not just the selected names: the
+    Ranking stays over the whole readable universe, not just the selected names: the
     selection gate already decides who may open, and re-ranking 35 names that stay
     picked for 126 bars would be a near-static factor on a thin cross-section.
     """
-    cache: dict[tuple[str, float, object], FundCross] = ctx.shared.setdefault(
+    cache: dict[tuple[str, float, object, object], FundCross] = ctx.shared.setdefault(
         _FUND_XS_KEY, {}
     )
     # Keyed on the CURSOR as well as the read: visibility grows bar by bar, so a
-    # cross-section is only valid for the timestamp it was built on.
-    key = (kind, strength, ctx.candle.timestamp)
+    # cross-section is only valid for the timestamp it was built on. The cohort
+    # changes the divisor, so it is part of the key too.
+    key = (kind, strength, ctx.candle.timestamp, cohort)
     if key in cache:
         return cache[key]
     vals: dict[str, float] = {}
@@ -800,8 +808,9 @@ def fund_cross_section(
         if v is not None and np.isfinite(v):
             vals[sym] = _ranked(kind, v)
     pct = {sym: pct_rank(vals, sym) for sym in vals}
+    names = list(pct) if cohort is None else [s for s in pct if s in cohort]
     mean = (
-        float(np.mean([fund_mult(strength, r) for r in pct.values()])) if pct else 1.0
+        float(np.mean([fund_mult(strength, pct[s]) for s in names])) if names else 1.0
     )
     out = FundCross(pct=pct, mean_mult=mean)
     if len(cache) > 8:  # keep the per-run cache bounded
@@ -833,10 +842,14 @@ def fund_spec(spec: FundSpec) -> tuple[FundTerm, ...]:
 
 
 def _leg_score(
-    ctx: StrategyContext, kind: MetricKind, strength: float, sym: str
+    ctx: StrategyContext,
+    kind: MetricKind,
+    strength: float,
+    sym: str,
+    cohort: frozenset[str] | None = None,
 ) -> float:
     """One factor's conserved score for ``sym``; neutral 1.0 when unreadable."""
-    cross = fund_cross_section(ctx, kind, strength)
+    cross = fund_cross_section(ctx, kind, strength, cohort)
     r = cross.pct.get(sym)
     if r is None or not np.isfinite(cross.mean_mult) or cross.mean_mult <= 0.0:
         return 1.0
@@ -844,7 +857,11 @@ def _leg_score(
 
 
 def fund_score(
-    ctx: StrategyContext, spec: FundSpec, strength: float, sym: str
+    ctx: StrategyContext,
+    spec: FundSpec,
+    strength: float,
+    sym: str,
+    cohort: frozenset[str] | None = None,
 ) -> float:
     """CONSERVED-IN-EXPECTATION fundamentals amplifier: the multiplier over its
     readable cohort's mean, or the equal-weight mean of several such scores.
@@ -859,12 +876,13 @@ def fund_score(
     SYSTEMATICALLY merely because every name got bigger (the same construction as
     the dollar-volume concentration score, which compensates by cutting the rest).
 
-    The mean is taken over every READABLE symbol in ``ctx.symbols``, not over the
-    sized names: the selected book is a subset (top-k / top-35), so its mean sits
-    around 1.0 but is not exactly 1.0, and ``Scaled``/``Rejected`` can still drift
-    with the sampling of who got read. That residual is the honest ceiling; an
-    exact fix would normalise over the emitted cohort, which this factor cannot
-    see from inside the sizing hook.
+    ``cohort`` selects the divisor population. ``None`` divides by the mean over
+    every READABLE symbol in ``ctx.symbols`` -- the historical contract, kept for
+    callers with no sized book to name. A caller that passes its sized cohort
+    (the selected picks) gets the divisor over THAT set's readable names, a pure
+    renormalisation that removes the cohort-sampling leak where the selected
+    names' mean multiplier differs from the universe mean. Callers that do not
+    pass ``cohort`` are unchanged by construction.
 
     Neutral (1.0, and never 0) when the spec is off, the strength is 0, or the
     name has no readable fundamental: a missing filing is not a weak company.
@@ -874,5 +892,7 @@ def fund_score(
     terms = fund_spec(spec)
     if not terms:
         return 1.0
-    legs = tuple(_leg_score(ctx, mode, strength * sign, sym) for mode, sign in terms)
+    legs = tuple(
+        _leg_score(ctx, mode, strength * sign, sym, cohort) for mode, sign in terms
+    )
     return sum(legs) / len(legs)

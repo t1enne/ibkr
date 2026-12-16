@@ -7,7 +7,12 @@ import os
 
 import click
 
-from src.bt.cmds._shared import _json_default, parse_max_gap
+from src.bt.cmds._shared import (
+    FILL_NEXT_BAR_HELP,
+    _json_default,
+    parse_max_gap,
+    resolved_bt_config,
+)
 
 
 @click.command(name="run")
@@ -60,6 +65,12 @@ from src.bt.cmds._shared import _json_default, parse_max_gap
     help="Skip the strategy's declarative plot spec (candlesticks only). "
     "Also suppressed when IBKR_PLOT_SPEC=0.",
 )
+@click.option(
+    "--fill-next-bar/--no-fill-next-bar",
+    "fill_next_bar",
+    default=None,
+    help=FILL_NEXT_BAR_HELP,
+)
 def run(
     strategy_file: str,
     fmt: str,
@@ -68,6 +79,7 @@ def run(
     trades: bool,
     max_gap: str | None,
     no_plot_spec: bool,
+    fill_next_bar: bool | None,
 ):
     """Run a backtest from a strategy JSON config file.
 
@@ -108,6 +120,7 @@ def run(
     )
 
     config = load_strategy(strategy_file)
+    config = resolved_bt_config(config, fill_next_bar)
     results = run_backtest_results(config, max_gap=parse_max_gap(max_gap))
     spec = _plot_spec_enabled(no_plot_spec)
     if plot:

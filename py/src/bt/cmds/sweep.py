@@ -6,7 +6,12 @@ import json
 
 import click
 
-from src.bt.cmds._shared import parse_max_gap, parse_param_grid
+from src.bt.cmds._shared import (
+    FILL_NEXT_BAR_HELP,
+    parse_max_gap,
+    parse_param_grid,
+    resolved_bt_config,
+)
 from src.bt.parallel import MAX_WORKERS
 
 
@@ -49,6 +54,12 @@ from src.bt.parallel import MAX_WORKERS
     default="text",
     help="Report format.",
 )
+@click.option(
+    "--fill-next-bar/--no-fill-next-bar",
+    "fill_next_bar",
+    default=None,
+    help=FILL_NEXT_BAR_HELP,
+)
 def sweep(
     strategy_file: str,
     param_grid: str,
@@ -57,6 +68,7 @@ def sweep(
     workers: int,
     max_gap: str | None,
     fmt: str,
+    fill_next_bar: bool | None,
 ):
     """Sweep a strategy's params over a grid and rank backtest results.
 
@@ -82,6 +94,7 @@ def sweep(
         raise click.UsageError(str(exc)) from exc
 
     cfg = load_strategy(strategy_file)
+    cfg = resolved_bt_config(cfg, fill_next_bar)
 
     # Stream results to stdout as each combo finishes, then re-render the
     # ranked table once at the end.

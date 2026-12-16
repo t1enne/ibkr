@@ -18,6 +18,9 @@ Pipeline invariants:
     must avoid races (e.g. close+reopen): close signals fill at next bar's
     open (Stage 4), open/rebalance fill same-bar (Stage 6), so they never
     collide on the same pass.
+  - Fill timing is engine-owned: every freshly generated signal is stamped
+    with the run's ``fill_next_bar`` switch (see ``_apply_fill_timing``), so a
+    strategy says WHAT to trade and the run decides on WHICH bar it fills.
   - Signals are bucketed by symbol into a dict. _execute_pending reads
     directly from the current symbol's bucket — no O(N) scan over all
     pending signals.
@@ -50,9 +53,11 @@ import pandas as pd
 from src.bt.engine.candle_store import CandleRows, CandleStore
 from src.bt.engine.utils import build_htf_feeds, candle_generator, merge_bt_state
 from src.bt.metrics import calculate_portfolio_result
+from src.bt.options import BtOptions, merge_bt_options
 from src.bt.strategies import resolve_params
 from src.bt.strategies.ta_context import TaContext
 from src.bt.warmup import parse_warmup_bars
+from src.config import read_bt_config
 
 if TYPE_CHECKING:
     from src.bt.types import StrategyConfig
@@ -95,6 +100,9 @@ class Backtest:
 
     This is a pure dataclass - no methods, no state. It just holds config.
     All backtest logic is in the standalone run_backtest function.
+
+    ``fill_next_bar`` is the resolved fill timing (never ``None``): the
+    strategy config's own field, else ``config.toml [bt]``, else the default.
     """
 
     config: StrategyConfig
@@ -102,6 +110,9 @@ class Backtest:
     execution_params: ExecutionParams = field(init=False)
     risk_config: RiskConfig = field(init=False)
     sizing: SizingParams = field(init=False)
+    #: Resolved fill timing — never ``None``. Direct callers (no CLI flag) get
+    #: the strategy JSON's field, else ``config.toml [bt]``, else the default.
+    fill_next_bar: bool = field(init=False)
 
     def __post_init__(self):
         self.window = EngineWindow(
@@ -124,6 +135,14 @@ class Backtest:
         # the engine to signals whose qty <= 0. Risk-targeted sizing is
         # strategy-owned (see size.risk_sized_qty) and never routed here.
         self.sizing = SizingParams.from_dict(self.config.strategy_params)
+        # No CLI flag here: the bulkhead is the config's own field, then the
+        # operator file, then the code default (see ``merge_bt_options``).
+        self.fill_next_bar = merge_bt_options(
+            None,
+            read_bt_config(),
+            BtOptions(),
+            strategy_field=self.config.fill_next_bar,
+        ).fill_next_bar
 
 
 def run_backtest(
@@ -568,7 +587,14 @@ def _flush_bar(
         last = bar[-1]
         if last.symbol == last_symbol:
             state = _generate_signals(
-                state, last, resolved_params, strategy_fn, last_symbol, True, rows
+                state,
+                last,
+                resolved_params,
+                strategy_fn,
+                last_symbol,
+                True,
+                rows,
+                bt.fill_next_bar,
             )
         return state
 
@@ -607,6 +633,7 @@ def _flush_bar(
         last_symbol,
         can_trade,
         rows,
+        bt.fill_next_bar,
         signal_observer=signal_observer,
     )
 
@@ -654,6 +681,25 @@ def _flush_bar(
     return state
 
 
+def _apply_fill_timing(
+    signals: tuple[TradeSignal, ...], fill_next_bar: bool
+) -> tuple[TradeSignal, ...]:
+    """Stamp the run's fill-timing switch onto freshly generated signals.
+
+    The engine — not the strategy — owns WHEN a signal fills: ``True`` leaves
+    the signal pending so Stage 4 fills it at the next bar's open, ``False``
+    lets Stage 6 fill it on this bar at ``signal.price``. ``stop_update`` is a
+    level-arming order, never a fill (the bar drain pulls it out before Stage
+    6), so its own flag is left exactly as the strategy set it.
+    """
+    return tuple(
+        sig
+        if sig.action is ActionType.stop_update
+        else replace(sig, fill_at_next_open=fill_next_bar)
+        for sig in signals
+    )
+
+
 def _drain_stop_updates(
     state: BacktestState,
 ) -> tuple[tuple[TradeSignal, ...], BacktestState]:
@@ -686,6 +732,7 @@ def _generate_signals(
     last_symbol: str | None,
     can_trade: bool,
     rows: CandleRows,
+    fill_next_bar: bool,
     signal_observer: Callable | None = None,
 ) -> BacktestState:
     """Run strategy on last symbol per timestamp, bucket signals by symbol.
@@ -720,7 +767,9 @@ def _generate_signals(
             state, {"portfolio": replace(state.portfolio, positions=positions)}
         )
 
-    new_signals = strategy_fn(state, candle, resolved_params)
+    new_signals = _apply_fill_timing(
+        tuple(strategy_fn(state, candle, resolved_params)), fill_next_bar
+    )
     if not new_signals:
         return state
 

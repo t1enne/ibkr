@@ -236,6 +236,37 @@ def test_missing_fundamental_read_is_neutral_one() -> None:
     assert fund_score(_empty_ctx(), "fcfmarg_roc", 1.0, "AAA") == 1.0
 
 
+def _turnover_cohort_ctx() -> StrategyContext:
+    """Four names, strictly ordered turnover: AAA < BBB < CCC < DDD."""
+    candles = {
+        sym: ([10.0] * _TURNOVER_WIN, [100.0 * (i + 1)] * _TURNOVER_WIN)
+        for i, sym in enumerate(("AAA", "BBB", "CCC", "DDD"))
+    }
+    revenue = {sym: (100.0, "2024-01-31") for sym in candles}
+    return _candle_ctx(candles, revenue)
+
+
+def test_cohort_divisor_renormalises_over_the_given_cohort() -> None:
+    """Passing the cohort makes the score mean 1.0 over that cohort."""
+    ctx = _turnover_cohort_ctx()
+    cohort = frozenset({"CCC", "DDD"})
+    hi = fund_score(ctx, "turnover", 1.0, "DDD", cohort)
+    mid = fund_score(ctx, "turnover", 1.0, "CCC", cohort)
+    assert (hi + mid) / 2.0 == pytest.approx(1.0)
+    assert hi > mid
+    # Universe divisor differs: its mean includes the two low ranks.
+    assert fund_score(ctx, "turnover", 1.0, "DDD") > hi
+
+
+def test_cohort_none_matches_the_old_universe_contract() -> None:
+    """``cohort=None`` is the historical universe divisor, unchanged."""
+    ctx = _turnover_cohort_ctx()
+    for sym in ("AAA", "BBB", "CCC", "DDD"):
+        assert fund_score(ctx, "turnover", 1.0, sym, None) == pytest.approx(
+            fund_score(ctx, "turnover", 1.0, sym)
+        )
+
+
 def _annual_row(
     sym: str, statement: Statement, field: str, value: float, end: str
 ) -> FundamentalRow:
