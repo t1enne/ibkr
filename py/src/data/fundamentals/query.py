@@ -24,6 +24,7 @@ from peewee import SqliteDatabase
 
 from src.data.fundamentals.schema import (
     _SNAPSHOT_BY_STATEMENT,
+    FIELD_COLUMNS_BY_STATEMENT,
     BalanceSheet,
     CashFlow,
     Form,
@@ -38,6 +39,7 @@ from src.data.fundamentals.schema import (
     statement_of,
 )
 from src.data.ticker import normalise
+from src.db.models.fundamentals import refuse_legacy_sparse
 from src.timestamps import parse_timestamp
 
 if TYPE_CHECKING:
@@ -49,29 +51,34 @@ if TYPE_CHECKING:
 def load_stated(
     symbol: str, db_conn: SqliteDatabase | None = None
 ) -> tuple[FundamentalRow, ...]:
-    """All stored rows for ``symbol``, oldest filing first.
+    """All stored rows for ``symbol``, oldest filing first, one per non-NULL field.
 
-    A single indexed read of the whole symbol (a few hundred rows even for a
-    long history) — series are assembled in memory once per run rather than
-    queried per access in the hot loop. The key is canonicalised by the ticker
-    grammar: a bare key folds to its upper-case base as stored, while a
-    qualified key (``BTC@etoro``) resolves only to its EXACT stored key — never
-    folded to the bare base, so a same-named issuer's fundamentals cannot leak
-    onto another broker's tape. A qualified ticker with no stored rows reads as
-    "no fundamentals". An unmigrated DB (no ``fundamental`` table yet) reads as
-    "no fundamentals" rather than raising into the backtest preamble.
+    Each wide storage row is expanded back into sparse :class:`FundamentalRow`
+    values (absent field columns are skipped, not zero-filled), so the PIT
+    dedupe and series logic below stays independent of the storage shape. The
+    query is a single indexed read of the whole symbol — series are assembled in
+    memory once per run rather than queried per access in the hot loop. The key
+    is canonicalised by the ticker grammar: a bare key folds to its upper-case
+    base as stored, while a qualified key (``BTC@etoro``) resolves only to its
+    EXACT stored key — never folded to the bare base, so a same-named issuer's
+    fundamentals cannot leak onto another broker's tape. A qualified ticker with
+    no stored rows reads as "no fundamentals". An unmigrated DB (no
+    ``fundamental`` table yet) reads as "no fundamentals" rather than raising
+    into the backtest preamble; a legacy sparse table refuses loudly (naming
+    ``ibkr db migrate``) instead of failing on a missing wide column.
     """
     key = normalise(symbol)
     conn = db_conn if db_conn is not None else _default_conn()
     with _using(conn):
         if not conn.table_exists(FundamentalSchema):
             return ()
+        refuse_legacy_sparse(conn)
         query = (
             FundamentalSchema.select()
             .where(FundamentalSchema.ticker == key)
             .order_by(FundamentalSchema.filed)
         )
-        return tuple(_to_row(record) for record in query)
+        return tuple(row for record in query for row in _to_rows(record))
 
 
 def _from_ms(ms: int) -> pd.Timestamp:
@@ -79,22 +86,36 @@ def _from_ms(ms: int) -> pd.Timestamp:
     return cast(pd.Timestamp, pd.Timestamp(int(ms), unit="ms"))
 
 
-def _to_row(record: FundamentalSchema) -> FundamentalRow:
-    """peewee record -> canonical row (epoch-ms ints back to Timestamps).
+def _to_rows(record: FundamentalSchema) -> list[FundamentalRow]:
+    """peewee wide record -> sparse canonical rows (one per non-NULL field).
 
     The casts are peewee's: a model attribute is statically a ``Field``
     descriptor even though ``select()`` hands back the hydrated value.
     """
-    return FundamentalRow(
-        ticker=cast(str, record.ticker),
-        statement=cast(Statement, record.statement),
-        field=cast(str, record.field),
-        value=float(cast(float, record.value)),
-        period_start=_from_ms(cast(int, record.period_start)),
-        period_end=_from_ms(cast(int, record.period_end)),
-        filed=_from_ms(cast(int, record.filed)),
-        form=cast(Form, record.form),
-    )
+    ticker = cast(str, record.ticker)
+    statement = cast(Statement, record.statement)
+    form = cast(Form, record.form)
+    period_start = _from_ms(cast(int, record.period_start))
+    period_end = _from_ms(cast(int, record.period_end))
+    filed = _from_ms(cast(int, record.filed))
+    rows: list[FundamentalRow] = []
+    for field in FIELD_COLUMNS_BY_STATEMENT[statement]:
+        value = getattr(record, field)
+        if value is None:
+            continue
+        rows.append(
+            FundamentalRow(
+                ticker=ticker,
+                statement=statement,
+                field=field,
+                value=float(cast(float, value)),
+                period_start=period_start,
+                period_end=period_end,
+                filed=filed,
+                form=form,
+            )
+        )
+    return rows
 
 
 def as_first_stated(rows: Iterable[FundamentalRow]) -> tuple[FundamentalRow, ...]:
@@ -103,7 +124,10 @@ def as_first_stated(rows: Iterable[FundamentalRow]) -> tuple[FundamentalRow, ...
     The as-first-stated rule in one sort: a restatement (a later ``filed`` for
     an already-stated period) is dropped, so a prior period's value can never be
     rewritten by a subsequent 10-K. Ties on ``filed`` keep the first row seen in
-    sorted order, which makes the result independent of caller ordering.
+    sorted order, which makes the result independent of caller ordering. At
+    cursor ``t``, a period's fact is the earliest-filed row among those with
+    ``filed <= t``: the period is invisible until that earliest filing's
+    ``filed``, and later restatements never move the curve.
     """
     ranked = sorted(
         rows,
@@ -136,7 +160,10 @@ def build_series(
 
     The dedupe happens here (not in the store) so ``rows`` may hold every filing:
     the earliest filing of each period owns the curve, and a restatement never
-    joins it. Surviving rows are period-ascending.
+    joins it. At cursor ``t``, a period's fact is the earliest-filed row among
+    those with ``filed <= t`` — the earliest filing is the only value the curve
+    ever shows, and later restatements never move it. Surviving rows are
+    period-ascending.
 
     ``filed`` is deliberately **not** asserted to ascend with ``period_end``.
     That holds on a dense 10-Q grid, but sparse SEC data breaks it: a cumulative

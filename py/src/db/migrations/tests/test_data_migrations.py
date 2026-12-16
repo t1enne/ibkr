@@ -31,6 +31,7 @@ from src.db.migrations.versions import DATA_MIGRATIONS
 from src.db.migrations.versions import data_0003_symbol_ticker_unique as m0003
 from src.db.migrations.versions import data_0004_broker_symbol as m0004
 from src.db.migrations.versions import data_0005_ticker_identity as m0005
+from src.db.migrations.versions import data_0006_fundamentals_wide as m0006
 
 pytestmark = pytest.mark.db
 
@@ -90,6 +91,7 @@ def test_a_fresh_file_applies_the_registry_in_tuple_order_once(db):
         m0003.NAME,
         m0004.NAME,
         m0005.NAME,
+        m0006.NAME,
     )
     assert run_pending(db, DATA_MIGRATIONS) == (), "a second run applies once"
     assert "symbol_symbol_idx" not in _indexes(db)
@@ -135,6 +137,7 @@ def test_a_split_series_needs_no_migration(db):
         m0003.NAME,
         m0004.NAME,
         m0005.NAME,
+        m0006.NAME,
     ), "the baseline was already applied by the seed"
 
 

@@ -222,47 +222,121 @@ def test_duplicate_fact_repeats_dedupe() -> None:
     assert len(rows) == 1
 
 
-def test_free_cash_flow_derived_and_anchored_to_later_filing() -> None:
-    """FCF = ocf - |capex|, visible only once the later of the two inputs was filed."""
-    ocf = {
-        "units": {
-            "USD": [
-                {
-                    "start": "2024-01-01",
-                    "end": "2024-03-31",
-                    "val": 200.0,
-                    "form": "10-Q",
-                    "filed": "2024-05-01",
-                }
-            ]
+def test_free_cash_flow_requires_both_components_in_the_same_filing() -> None:
+    """No FCF row exists when OCF and capex live in different filings.
+
+    The per-filing derive pairs components on ``(start, end, filed)``; crossing
+    filings would fabricate a value no single filing ever reported. A same-filed
+    pair produces one row anchored to that filing's ``filed``/``form``.
+    """
+
+    def _body(val: float, filed: str) -> dict:
+        return {
+            "units": {
+                "USD": [
+                    {
+                        "start": "2024-01-01",
+                        "end": "2024-03-31",
+                        "val": val,
+                        "form": "10-Q",
+                        "filed": filed,
+                    }
+                ]
+            }
         }
-    }
-    capex = {
-        "units": {
-            "USD": [
-                {
-                    "start": "2024-01-01",
-                    "end": "2024-03-31",
-                    "val": -80.0,
-                    "form": "10-Q",
-                    "filed": "2024-06-15",
-                }
-            ]
-        }
-    }
-    payload = _payload(
-        ("NetCashProvidedByUsedInOperatingActivities", ocf),
-        ("PaymentsToAcquirePropertyPlantAndEquipment", capex),
+
+    cross_filed = _payload(
+        ("NetCashProvidedByUsedInOperatingActivities", _body(200.0, "2024-05-01")),
+        (
+            "PaymentsToAcquirePropertyPlantAndEquipment",
+            _body(-80.0, "2024-06-15"),
+        ),
+    )
+    assert [
+        r
+        for r in sec_payload_to_rows("AAPL", cross_filed)
+        if r.field == "free_cash_flow"
+    ] == []
+
+    same_filed = _payload(
+        ("NetCashProvidedByUsedInOperatingActivities", _body(200.0, "2024-06-15")),
+        (
+            "PaymentsToAcquirePropertyPlantAndEquipment",
+            _body(-80.0, "2024-06-15"),
+        ),
     )
     fcf = [
-        r for r in sec_payload_to_rows("AAPL", payload) if r.field == "free_cash_flow"
+        r
+        for r in sec_payload_to_rows("AAPL", same_filed)
+        if r.field == "free_cash_flow"
     ]
     assert len(fcf) == 1
     assert fcf[0].value == 120.0
     assert fcf[0].filed == ts("2024-06-15")
+    assert fcf[0].form == "10-Q"
     # Capex keeps its reported (negative) sign on the row itself.
-    raw_capex = [r for r in sec_payload_to_rows("AAPL", payload) if r.field == "capex"]
+    raw_capex = [
+        r for r in sec_payload_to_rows("AAPL", same_filed) if r.field == "capex"
+    ]
     assert raw_capex[0].value == -80.0
+
+
+def test_free_cash_flow_derived_per_filing_for_restatements() -> None:
+    """Each filing carries its own FCF: a 10-Q report and its 10-K restatement
+    both emit a row, at their own ``filed`` date and from their own numbers.
+
+    As-first-stated selection is the read layer's job (earliest-filed row for
+    the period), so the derive keeps both facts intact.
+    """
+    ocf = _multi_facts(
+        {
+            "start": "2024-01-01",
+            "end": "2024-03-31",
+            "val": 200.0,
+            "form": "10-Q",
+            "filed": "2024-05-01",
+        },
+        {
+            "start": "2024-01-01",
+            "end": "2024-03-31",
+            "val": 240.0,
+            "form": "10-K",
+            "filed": "2025-03-01",
+        },
+    )
+    capex = _multi_facts(
+        {
+            "start": "2024-01-01",
+            "end": "2024-03-31",
+            "val": -80.0,
+            "form": "10-Q",
+            "filed": "2024-05-01",
+        },
+        {
+            "start": "2024-01-01",
+            "end": "2024-03-31",
+            "val": -90.0,
+            "form": "10-K",
+            "filed": "2025-03-01",
+        },
+    )
+    payload = _payload(
+        ("NetCashProvidedByUsedInOperatingActivities", ocf),
+        ("PaymentsToAcquirePropertyPlantAndEquipment", capex),
+    )
+    fcf = sorted(
+        (
+            r
+            for r in sec_payload_to_rows("AAPL", payload)
+            if r.field == "free_cash_flow"
+        ),
+        key=lambda r: r.filed,
+    )
+    assert len(fcf) == 2
+    assert fcf[0].filed == ts("2024-05-01")
+    assert fcf[0].value == 120.0
+    assert fcf[1].filed == ts("2025-03-01")
+    assert fcf[1].value == 150.0
 
 
 def test_no_fcf_when_a_component_is_missing() -> None:

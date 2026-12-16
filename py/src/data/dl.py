@@ -341,9 +341,10 @@ def dl_cmd(
     """Download IBKR candles + SEC fundamentals for SYMBOLS or --universe.
 
     Candles come from the Gateway, bounded by `--from`/`--to`; fundamentals come
-    from EDGAR as sparse fiscal rows, unbounded by default (a strategy's
-    as-first-stated history needs the earliest filings, so the candle window is
-    never silently imposed on it).
+    from EDGAR as wide fiscal rows (one per filed statement period, nullable
+    field columns), unbounded by default (a strategy's as-first-stated history
+    needs the earliest filings, so the candle window is never silently imposed on
+    it).
     """
     symbols_list = resolve_symbol_list(symbols, universe)
 

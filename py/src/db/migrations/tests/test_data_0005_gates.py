@@ -190,7 +190,7 @@ def test_agreement_then_up_and_down_restore_the_verified_conid_exactly(db):
     _corrected(db)
     names = run_pending(db, DATA_MIGRATIONS)
 
-    assert names[-1] == m0005.NAME
+    assert m0005.NAME in names
     assert "conid" not in table_columns(db, "symbol")
     assert "conid" not in table_columns(db, "candle")
     assert _rows(

@@ -24,10 +24,15 @@ from src.db.models.broker_symbol import (
 )
 from src.db.models.candles import CANDLE_MODELS, CandleSchema, SymbolSchema
 from src.db.models.fundamentals import (
+    BALANCE_FIELDS,
+    CASHFLOW_FIELDS,
+    FIELD_COLUMNS_BY_STATEMENT,
     FUNDAMENTAL_MODELS,
+    INCOME_FIELDS,
     NATURAL_KEY_COLUMNS,
     NATURAL_KEY_DDL,
     NATURAL_KEY_INDEX,
+    VALUE_COLUMNS,
     FundamentalSchema,
     ensure_natural_key_index,
 )
@@ -40,13 +45,18 @@ DATA_MODELS: tuple[type[Model], ...] = (
 )
 
 __all__ = [
+    "BALANCE_FIELDS",
     "BROKER_SYMBOL_MODELS",
     "CANDLE_MODELS",
+    "CASHFLOW_FIELDS",
     "DATA_MODELS",
+    "FIELD_COLUMNS_BY_STATEMENT",
     "FUNDAMENTAL_MODELS",
+    "INCOME_FIELDS",
     "NATURAL_KEY_COLUMNS",
     "NATURAL_KEY_DDL",
     "NATURAL_KEY_INDEX",
+    "VALUE_COLUMNS",
     "BrokerSymbolSchema",
     "CandleSchema",
     "FundamentalSchema",

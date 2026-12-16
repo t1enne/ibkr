@@ -330,26 +330,31 @@ def _free_cash_flow_rows(
     ticker: str,
     rows: list[FundamentalRow],
 ) -> list[FundamentalRow]:
-    """Derived FCF rows: ``operating_cash_flow - |capex|`` per fiscal period.
+    """Derived FCF rows: ``operating_cash_flow - |capex|`` **per filing**.
 
-    Only periods where both components were filed for the same span produce a
-    row — a half-computed FCF would silently misread as a real number. Derived
-    rows inherit the *later* of the two component filings: the number did not
-    exist publicly until both inputs were published.
+    A filing's OCF and capex are paired only when both components carry the
+    same ``(period_start, period_end, filed)`` — so every restatement filing
+    yields its own FCF row computed from its own numbers. Only pairs present
+    in the same filing produce a row; a half-computed FCF would silently
+    misread as a real number. As-first-stated selection is a read-layer
+    decision (:func:`query.as_first_stated`), not a derive-layer one.
     """
-    ocf = {
-        (r.period_start, r.period_end): r
-        for r in rows
-        if r.statement == "cashflow" and r.field == "operating_cash_flow"
-    }
     capex = {
-        (r.period_start, r.period_end): r
+        (r.period_start, r.period_end, r.filed): r
         for r in rows
         if r.statement == "cashflow" and r.field == "capex"
     }
+    ocf = sorted(
+        (
+            r
+            for r in rows
+            if r.statement == "cashflow" and r.field == "operating_cash_flow"
+        ),
+        key=lambda r: (r.period_start, r.period_end, r.filed),
+    )
     out: list[FundamentalRow] = []
-    for key, ocf_row in ocf.items():
-        capex_row = capex.get(key)
+    for ocf_row in ocf:
+        capex_row = capex.get((ocf_row.period_start, ocf_row.period_end, ocf_row.filed))
         if capex_row is None:
             continue
         out.append(
@@ -358,9 +363,9 @@ def _free_cash_flow_rows(
                 statement="cashflow",
                 field="free_cash_flow",
                 value=ocf_row.value - abs(capex_row.value),
-                period_start=key[0],
-                period_end=key[1],
-                filed=max(ocf_row.filed, capex_row.filed),
+                period_start=ocf_row.period_start,
+                period_end=ocf_row.period_end,
+                filed=ocf_row.filed,
                 form=ocf_row.form,
             )
         )
