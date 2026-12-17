@@ -20,23 +20,23 @@ sibling script.
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 import sys
 import time
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Literal
 
 from src.data.ibkr.client import IbkrClient, IbkrError, is_authenticated
 from src.data.ibkr.login import TradingMode, login_from_env
+from src.data.venue import venue_for_key
+from src.data.xcal import get_xcal
 from src.db.connection import get_connection
-from src.db.path import resolve_db_path
 
 # ── Config ────────────────────────────────────────────────────────────────
 PY_DIR = Path(__file__).resolve().parents[3]  # .../py
 ROOT = PY_DIR.parent  # repo root
-#: The candle file, resolved by :mod:`src.db.path` (honours ``IBKR_DB_PATH``).
-DB_PATH = resolve_db_path()
 ENV_PATH = PY_DIR / ".env"
 #: Compose file for the gateway stack (podman-compose's default filename,
 #: kept so existing tooling and docs pointing at it stay valid).
@@ -233,15 +233,94 @@ async def ensure_gateway_async() -> None:
         sys.exit(str(exc))
 
 
-def symbols_from_db() -> list[str]:
+def symbols_from_strats(pass_dir: Path = PY_DIR / "strats" / "pass") -> list[str]:
+    """Union of the ``symbols`` lists of every strat config in *pass_dir*.
+
+    A config with no ``symbols`` key (or an empty one) is skipped with a logged
+    warning; malformed JSON is left to raise — a broken config must be visible,
+    never silently dropped. Only ``symbols`` is read: every strat's
+    ``benchmark_symbols`` already sits inside it.
+    """
+    symbols: set[str] = set()
+    for path in sorted(pass_dir.glob("*.json")):
+        data = json.loads(path.read_text())
+        raw = data.get("symbols") if isinstance(data, dict) else None
+        if not raw:
+            log(f"WARNING: {path.name} has no symbols — skipped.")
+            continue
+        symbols.update(raw)
+    if not symbols:
+        sys.exit(f"No symbols found in strat configs under {pass_dir}.")
+    return sorted(symbols)
+
+
+#: How many calendar days back the session-end walk looks before falling back.
+#: 15 covers any real exchange closure without an unbounded loop.
+_MAX_SESSION_WALK = 15
+#: In the weekday-only fallback, a session is assumed open from 09:00 local.
+_FALLBACK_OPEN_HOUR = 9
+
+
+def session_end_for_market(market: str | None, now: datetime | None = None) -> date:
+    """Most recent date that has actually traded on *market*'s exchange.
+
+    ``now`` defaults to the current UTC instant and is treated as tz-aware UTC
+    (a naive value is assumed UTC). Today only counts once that market's own
+    session open has passed, so a pre-open run returns the previous session and
+    a weekend/holiday rolls back to the last session before it. ``market=None``
+    means the default (US) calendar. If the calendar raises (date outside its
+    range, e.g. beyond 2027), a weekday-only fallback runs: today counts only
+    after 09:00 in the market's local timezone (UTC if the calendar failed to
+    load). No logging in the fallback.
+    """
+    now_utc = _as_utc(now)
+    local_tz: tzinfo = UTC
+    try:
+        cal = get_xcal(market)
+        local_tz = cal.tz
+        today_local = now_utc.astimezone(cal.tz).date()
+        for offset in range(_MAX_SESSION_WALK):
+            d = today_local - timedelta(days=offset)
+            if not cal.is_session(d):
+                continue
+            # Today's session only counts once the exchange has opened; a
+            # pre-open run keeps walking back to the previous session.
+            if now_utc >= cal.session_open(d):
+                return d
+        raise LookupError(f"no open session within {_MAX_SESSION_WALK} days")
+    except Exception:  # noqa: BLE001  # calendar out of range / load failure
+        return _weekday_session_end(now_utc, local_tz)
+
+
+def _as_utc(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(UTC)
+    if now.tzinfo is None:
+        return now.replace(tzinfo=UTC)
+    return now.astimezone(UTC)
+
+
+def _weekday_session_end(now_utc: datetime, tz: tzinfo) -> date:
+    """Fallback: latest weekday, counting today only once local hour >= 09:00."""
+    local = now_utc.astimezone(tz)
+    today = local.date()
+    if today.weekday() < 5 and local.hour >= _FALLBACK_OPEN_HOUR:
+        return today
+    for offset in range(1, _MAX_SESSION_WALK):
+        d = today - timedelta(days=offset)
+        if d.weekday() < 5:
+            return d
+    raise AssertionError("7 consecutive days always contain a weekday")
+
+
+def _symbol_markets() -> dict[str, str]:
+    """``ticker -> market`` from the ``symbol`` table (one query)."""
     con = get_connection()
     try:
-        rows = con.execute("SELECT ticker FROM symbol ORDER BY ticker").fetchall()
+        rows = con.execute("SELECT ticker, market FROM symbol").fetchall()
     finally:
         con.close()
-    if not rows:
-        sys.exit(f"No symbols found in {DB_PATH} (symbol table).")
-    return [r[0] for r in rows]
+    return {r[0]: r[1] for r in rows}
 
 
 def download(symbols: list[str], from_d: date, to_d: date) -> None:
@@ -270,9 +349,31 @@ def download(symbols: list[str], from_d: date, to_d: date) -> None:
 
 def main() -> None:
     ensure_gateway()
-    symbols = symbols_from_db()
-    today = date.today()
-    download(symbols, today - timedelta(days=DL_DAYS), today)
+    symbols = symbols_from_strats()
+    markets = _symbol_markets()
+    now = datetime.now(UTC)
+
+    # One calendar walk per market, then group symbols by their clamped end
+    # date so each distinct end date is one download call.
+    end_by_market: dict[str | None, date] = {}
+    groups: dict[date, list[str]] = {}
+    markets_by_end: dict[date, set[str]] = {}
+    for sym in symbols:
+        market = markets.get(sym)
+        if market is None:
+            market = venue_for_key(sym)
+        if market not in end_by_market:
+            end_by_market[market] = session_end_for_market(market, now)
+        end = end_by_market[market]
+        groups.setdefault(end, []).append(sym)
+        markets_by_end.setdefault(end, set()).add(market or "US")
+
+    for end in sorted(groups):
+        log(
+            f"clamped end={end} for markets {sorted(markets_by_end[end])}: "
+            f"{len(groups[end])} symbols."
+        )
+        download(groups[end], end - timedelta(days=DL_DAYS), end)
 
 
 if __name__ == "__main__":
