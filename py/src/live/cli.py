@@ -345,8 +345,10 @@ def live_pf(
 
     Nothing is placed and nothing is written: no lease is taken, no strategy row
     is ensured and no DDL runs (a read of an unwritten db is an empty store, not a
-    creation). The exit code is 0 (report printed), 1 (a config/gateway/read
-    failure) or 2 (usage) — there is no unsafe path here.
+    creation). An adapter with no broker-side read (etoro) is refused rather
+    than read as IBKR. The exit code is 0 (report printed), 1 (a
+    config/gateway/read/unsupported-adapter failure) or 2 (usage) — there is no
+    unsafe path here.
     """
     # Resolved BEFORE the ledger so a ``[live]`` typo is exit 1, not a traceback:
     # one merge feeds the report format AND the adapter the broker read uses.
@@ -499,7 +501,8 @@ def _pf_broker(
     broker. A ``sim`` read is the store's own account book
     (``read_sim_broker``) — no fixture, no gateway. An ``ibkr`` read REUSES the
     session ``ibkr gw`` owns: it resolves the account and reads the book, and
-    never logs in.
+    never logs in. An adapter with no broker-side read (etoro) raises
+    ``BrokerSideUnsupported``.
     """
     resolved = adapter
     if resolved is None:
@@ -1148,7 +1151,8 @@ def live_cancel(config_path: str, scope: str, order_ref: str, dry_run: bool) -> 
     working-orders read (the OPEN-state authority); nothing is recorded
     locally, so the next cycle's report reflects the broker truth. Dry-run
     prints the resolved id and cancels nothing. Sim scopes refuse: sim
-    orders do not rest between cycles.
+    orders do not rest between cycles. eToro scopes refuse too: eToro echoes
+    no client order ref, so a ref cannot resolve to a broker orderId.
     """
     parts = parse_scope(scope)
     if parts is None:

@@ -25,20 +25,10 @@ from src.db.models.broker_symbol import (
     create_broker_symbol_table,
     ensure_broker_symbol_indexes,
 )
-from src.live.adapters.etoro import adapter as etoro_adapter
 from src.live.types import LiveConfig
 
 FIXTURES = Path(__file__).parent / "fixtures"
 BASE = "https://public-api.etoro.com/api/v1"
-
-
-@pytest.fixture(autouse=True)
-def _fast_settle(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Settle poll is GET-only with monkeypatched delays: tests stay instant.
-
-    Poll-specific tests override ``_SETTLE_DELAYS_S`` again on top of this.
-    """
-    monkeypatch.setattr(etoro_adapter, "_SETTLE_DELAYS_S", (0.0, 0.0, 0.0))
 
 
 CFG = LiveConfig(

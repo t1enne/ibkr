@@ -26,7 +26,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 import httpx
 import pandas as pd
@@ -422,9 +422,12 @@ class EtoroClient:
         return await self._request("GET", path, params=params)
 
     async def _write(
-        self, method: str, path: str, payload: Mapping[str, object] | None = None
+        self,
+        method: Literal["POST", "DELETE"],
+        path: str,
+        payload: Mapping[str, object] | None = None,
     ) -> Mapping[str, object]:
-        """The ONE guarded write edge: POST/DELETE only when the profile allows placement."""
+        """The ONE guarded write edge: refuse writes the profile does not allow."""
         if not self.endpoints.placement_allowed:
             raise EtoroError(
                 "rejected", "etoro placement is not proven for this endpoint profile"

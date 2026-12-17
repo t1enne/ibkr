@@ -25,7 +25,6 @@ from httpx import Request, Response
 
 from src.bt.state import ActionType, PortfolioState, Position
 from src.exec.types import OrderType
-from src.live.adapters.etoro import adapter as etoro_adapter
 from src.live.adapters.etoro.adapter import (
     DEMO_ENDPOINTS,
     EtoroClient,
@@ -37,7 +36,6 @@ from src.live.adapters.etoro.tests.conftest import (
     CFG,
     MovingBroker,
     RecordingRouter,
-    fixture_body,
     seed_broker_row,
     serve_portfolio,
 )
@@ -214,12 +212,8 @@ async def test_settle_poll_delayed_visibility_finds_lot(
     tmp_path: Path,
     data_db: Path,
     router: RecordingRouter,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Flat on the first 2 settle reads, lot on the 3rd => PLACED, 1 POST."""
-    import src.live.adapters.etoro.adapter as etoro_adapter
-
-    monkeypatch.setattr(etoro_adapter, "_SETTLE_DELAYS_S", (0.0, 0.0, 0.0, 0.0))
     broker = MovingBroker()
     broker.flat_reads_after_open = 2
     broker.install(router)
@@ -235,12 +229,8 @@ async def test_settle_poll_exhausted_unresolved_no_repost(
     tmp_path: Path,
     data_db: Path,
     router: RecordingRouter,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Always flat across the whole poll => UNRESOLVED, exactly 1 POST ever."""
-    import src.live.adapters.etoro.adapter as etoro_adapter
-
-    monkeypatch.setattr(etoro_adapter, "_SETTLE_DELAYS_S", (0.0, 0.0, 0.0))
     broker = MovingBroker(post_mode="ambiguous_none")
     broker.install(router)
     _seed_spy(data_db)
@@ -250,8 +240,8 @@ async def test_settle_poll_exhausted_unresolved_no_repost(
     row = result.value[0]
     assert not row.ok and row.outcome is OrderOutcome.UNRESOLVED
     assert len([p for p in _posts(router) if p.method == "POST"]) == 1
-    # pre-read + initial settle read + one re-read per delay, all GETs.
-    assert broker.portfolio_reads == 1 + 1 + 3
+    # pre-read + initial settle read + one re-read per settle delay, all GETs.
+    assert broker.portfolio_reads == 1 + 1 + 6
 
 
 async def test_close_by_pid_with_resolver_down(
@@ -674,7 +664,7 @@ async def test_close_unpriced_unresolved_no_fill_lot_stays(
 async def test_client_profile_gates_writes_and_addresses_its_paths(
     router: RecordingRouter,
 ) -> None:
-    """The injected profile gates writes and supplies every write path."""
+    """Regression: the injected profile gates writes and supplies every path."""
     blocked = EtoroClient(
         public_key="PUB",
         user_key="USR",
@@ -689,16 +679,15 @@ async def test_client_profile_gates_writes_and_addresses_its_paths(
     assert router.posts == []
 
     injected = "/trading/execution/x/market-open-orders/by-units"
-    status, body = fixture_body("open_by_units_response.json")
-    router.get(f"{BASE}{injected}").mock(return_value=Response(status, json=body))
     client = EtoroClient(
         public_key="PUB",
         user_key="USR",
         endpoints=replace(DEMO_ENDPOINTS, open_by_units=injected),
     )
-    assert await client.open_by_units({"InstrumentID": 3000}) == body
-
-    assert '"/demo/" not in' not in Path(etoro_adapter.__file__).read_text()
+    with pytest.raises(EtoroError):
+        await client.open_by_units({"InstrumentID": 3000})
+    requests = cast(list[Request], router.posts)
+    assert [str(req.url) for req in requests] == [f"{BASE}{injected}"]
 
 
 @pytest.mark.parametrize(

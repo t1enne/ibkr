@@ -16,10 +16,10 @@ import pandas as pd
 import pytest
 from click.testing import CliRunner
 
+from src.bt.state import ActionType, FillEvent
 from src.data.db import get_connection
-from src.exec.refs import scope_tag
 from src.live import cli as live_cli
-from src.live.cli import _config_report, _legacy_scopes, load_strat_config
+from src.live.cli import _legacy_scopes, load_strat_config
 from src.live.ledger import ExecutionRecord, SqliteLedger
 from src.live.pf import (
     BrokerLot,
@@ -31,7 +31,8 @@ from src.live.pf import (
     render_pf,
     scope_stats,
 )
-from src.live.types import LiveConfig
+from src.live.pure import OrderResult, intent_to_signal
+from src.live.types import LiveConfig, OrderIntent
 
 TS: pd.Timestamp = cast(pd.Timestamp, pd.Timestamp("2024-06-03T15:00:00Z"))
 
@@ -309,6 +310,31 @@ def _cfg(tmp_path: Path, **live_keys: object) -> LiveConfig:
     return load_strat_config(str(target))
 
 
+def _seed_open_lot(ledger: SqliteLedger, scope: str, pid: str = "L1") -> None:
+    """One stored open fill, so the scope holds a lot in its fill fold."""
+    intent = OrderIntent(
+        symbol="AAPL",
+        action=ActionType.long,
+        qty=10.0,
+        ref_price=100.0,
+        reason="seed",
+    )
+    result = OrderResult(
+        intent=intent,
+        fill=FillEvent(
+            signal=intent_to_signal(intent, TS),
+            filled_qty=10.0,
+            executed_price=100.0,
+            commission=0.0,
+            slippage=0.0,
+            timestamp=TS,
+        ),
+        ok=True,
+        position_id=pid,
+    )
+    ledger.record_results(scope, (result,), TS)
+
+
 def test_pf_adapter_flag_selects_the_scope(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -316,130 +342,123 @@ def test_pf_adapter_flag_selects_the_scope(
 
     The bug: the flag only chose the broker to READ, not the scope, so a sim run
     followed by ``pf --adapter sim`` reported the config's default (ibkr) scope.
-    Asserted on the scope handed to ``read_store`` — the only place the choice is
-    observable before any broker read.
+    Driven through the real CLI over a temp ledger (HTTP at the edge only).
     """
-    path = tmp_path / "cfg.json"
-    path.write_text(json.dumps(BASE_CONFIG))  # no adapter key: defaults to ibkr
-    seen: list[str] = []
+    import respx
+    from httpx import Response
 
-    def fake_read(ledger: object, scope: str, **kw: object) -> StoreSide:
-        seen.append(scope)
-        return _store(scope=scope)
-
-    monkeypatch.setattr("src.live.cli.read_store", fake_read)
-    monkeypatch.setattr("src.live.cli._pf_broker", lambda *a, **k: None)
     from src.live.tests.ledgers import live_ledger
 
+    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
+    settings = tmp_path / "config.toml"
+    settings.write_text("")  # no [live] table: the config's adapter defaults to ibkr
+    monkeypatch.setattr("src.config.CONFIG_PATH", settings)
+    monkeypatch.delenv("IBKR_ACCOUNT", raising=False)
+    monkeypatch.delenv("IBKR_GATEWAY_URL", raising=False)
+    path = tmp_path / "cfg.json"
+    path.write_text(json.dumps(BASE_CONFIG))
     ledger = live_ledger(tmp_path / "live.db")
+    _seed_open_lot(ledger, "ibkr_cfg")
+    _seed_open_lot(ledger, "sim_cfg")
 
-    _config_report(ledger, str(path), None)  # no flag: the config's own scope
-    _config_report(ledger, str(path), "sim")  # flag: the sim scope
+    base = "https://localhost:5000/v1/api/"
+    with respx.mock(assert_all_called=False) as router:
+        router.get(f"{base}iserver/accounts").mock(
+            return_value=Response(200, json=["DU1"])
+        )
+        router.get(f"{base}portfolio/DU1/summary").mock(
+            return_value=Response(200, json={})
+        )
+        router.post(f"{base}portfolio/DU1/positions/invalidate").mock(
+            return_value=Response(200, json={})
+        )
+        router.get(f"{base}portfolio/DU1/positions/0").mock(
+            return_value=Response(200, json=[])
+        )
+        router.get(f"{base}iserver/account/orders").mock(
+            return_value=Response(200, json={"orders": []})
+        )
+        runner = CliRunner()
+        by_file = runner.invoke(live_cli.live_pf, [str(path), "-F", "json"])
+        by_flag = runner.invoke(
+            live_cli.live_pf, [str(path), "-F", "json", "--adapter", "sim"]
+        )
 
-    assert seen[0] == "ibkr_cfg"  # filename scope: stem of cfg.json
-    assert seen[1] == "sim_cfg"
+    assert by_file.exit_code == 0, by_file.output
+    assert json.loads(by_file.output)["stores"][0]["scope"] == "ibkr_cfg"
+    assert by_flag.exit_code == 0, by_flag.output
+    assert json.loads(by_flag.output)["stores"][0]["scope"] == "sim_cfg"
 
 
 def test_pf_etoro_refuses_and_never_reads_ibkr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``live pf --adapter etoro`` refuses instead of reading the IBKR book."""
+    """Regression: ``live pf --adapter etoro`` refuses instead of reading IBKR.
+
+    Pinned at the HTTP edge: any IBKR read would hit the catch-all route.
+    """
+    import respx
+    from httpx import Response
+
     monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
-    reads: list[object] = []
-
-    async def record(*args: object, **kwargs: object) -> BrokerSide:
-        reads.append((args, kwargs))
-        raise AssertionError("ibkr reader must never be called for etoro")
-
-    monkeypatch.setattr(live_cli, "_read_ibkr_pf", record)
+    settings = tmp_path / "config.toml"
+    settings.write_text("")
+    monkeypatch.setattr("src.config.CONFIG_PATH", settings)
     path = tmp_path / "cfg.json"
     path.write_text(json.dumps(BASE_CONFIG))
     runner = CliRunner()
-    for argv in (
-        ["--adapter", "etoro"],
-        [str(path), "--adapter", "etoro"],
-    ):
-        result = runner.invoke(live_cli.live_pf, argv)
-        assert result.exit_code == 1
-        assert "etoro" in result.stderr
-    assert reads == []
+    with respx.mock(assert_all_called=False) as router:
+        router.route(url__regex=".*").mock(return_value=Response(500))
+        for argv in (
+            ["--adapter", "etoro"],
+            [str(path), "--adapter", "etoro"],
+        ):
+            result = runner.invoke(live_cli.live_pf, argv)
+            assert result.exit_code == 1
+            assert "etoro" in result.stderr
+        assert len(router.calls) == 0
 
 
-# --- (e) ibkr broker read: ownership by our own ref prefix (INV-5) ------------
+def test_pf_watch_etoro_refuses_and_never_reads_ibkr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: ``live pf --watch --adapter etoro`` refuses before the loop.
+
+    The clock seam records any watch tick: a started watch would sleep and exit 0.
+    """
+    import time
+
+    import respx
+    from httpx import Response
+
+    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
+    settings = tmp_path / "config.toml"
+    settings.write_text("")
+    monkeypatch.setattr("src.config.CONFIG_PATH", settings)
+    slept: list[float] = []
+
+    def fail_sleep(seconds: float) -> None:
+        slept.append(seconds)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(time, "sleep", fail_sleep)
+    path = tmp_path / "cfg.json"
+    path.write_text(json.dumps(BASE_CONFIG))
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        router.route(url__regex=".*").mock(return_value=Response(500))
+        for argv in (
+            ["--watch", "0.01", "--adapter", "etoro"],
+            [str(path), "--watch", "0.01", "--adapter", "etoro"],
+        ):
+            result = runner.invoke(live_cli.live_pf, argv)
+            assert result.exit_code == 1
+            assert "etoro" in result.stderr
+        assert len(router.calls) == 0
+    assert slept == []
 
 
-class _StubClient:
-    """A minimal stand-in for the IBKR client: fixed raw responses, no HTTP."""
-
-    def __init__(self) -> None:
-        self.base_url = "https://localhost:5000/v1/api/"
-        self.summary: dict[str, object] = {
-            "netliquidation": {"amount": 12345.0, "currency": "USD"},
-            "totalcashvalue": {"amount": 6789.0, "currency": "USD"},
-        }
-        # Two rows: one appears at the broker only (not in our store).
-        self.positions: list[dict[str, object]] = [
-            {
-                "acctId": "DU1",
-                "conid": 265598,
-                "contractDesc": "AAPL",
-                "position": 10,
-                "avgCost": 100.0,
-                "mktPrice": 110.0,
-            },
-            {
-                "acctId": "DU1",
-                "conid": 4815,
-                "contractDesc": "MSFT",
-                "position": -3,
-                "avgCost": 50.0,
-                "mktPrice": 55.0,
-            },
-        ]
-        # The captured endpoint's shape: our row carries a cOID in ``order_ref``;
-        # another scope's row carries a different tag; an order placed through the
-        # UI carries NO ``order_ref`` at all and is dropped.
-        self.orders: list[dict[str, object]] = [
-            {
-                "order_ref": f"{scope_tag('S1')}-deadbeef-00",
-                "orderId": 1,
-                "conid": 265598,
-                "ticker": "AAPL",
-                "side": "BUY",
-                "status": "Submitted",
-                "filledQuantity": 4.0,
-            },
-            {
-                "order_ref": f"{scope_tag('S2')}-cafebabe-00",
-                "orderId": 2,
-                "conid": 4815,
-                "ticker": "MSFT",
-                "side": "SELL",
-                "status": "Submitted",
-            },
-            {
-                "orderId": 3,
-                "conid": 4815,
-                "ticker": "MSFT",
-                "side": "SELL",
-                "status": "Cancelled",
-            },
-        ]
-
-    async def portfolio_summary(self, account: str) -> dict[str, object]:
-        return self.summary
-
-    async def positions_all(self, account: str) -> list[dict[str, object]]:
-        return self.positions
-
-    async def positions_invalidate(self, account: str) -> None:
-        return None
-
-    async def open_orders(self) -> list[dict[str, object]]:
-        return self.orders
-
-
-# --- (f) sim broker side reads the store's own account rows -------------------
+# --- (e) sim broker side reads the store's own account rows -------------------
 
 
 def test_legacy_scopes_lists_only_legacy_shape(tmp_path: Path) -> None:

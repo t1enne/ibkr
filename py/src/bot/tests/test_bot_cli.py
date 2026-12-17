@@ -343,7 +343,10 @@ def test_restart_all_after_intent_edit_keeps_filename_scope(
 def test_bot_start_etoro_dry_run_mints_etoro_scope_and_spawns_nothing(
     tmp_path: Path, runner: CliRunner, spawner: StopAwareSpawner
 ) -> None:
-    """An eToro bot mints ``etoro_<stem>``; ``--dry-run`` spawns/writes nothing."""
+    """Characterisation: an eToro bot mints ``etoro_<stem>``.
+
+    ``--dry-run`` spawns nothing and writes no registry row.
+    """
     config = write_config(tmp_path / "bot_test.json", name="bot_test")
     live_options = merge_live_options("etoro", None, read_live_config(), LiveOptions())
     registry = BotRegistry(resolve_live_db_path())
