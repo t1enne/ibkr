@@ -31,6 +31,8 @@ from src.bt.types import StrategyConfig
 
 TS: pd.Timestamp = cast(pd.Timestamp, pd.Timestamp("2025-06-10"))
 TS_PRIOR: pd.Timestamp = cast(pd.Timestamp, pd.Timestamp("2025-06-09"))
+TS_OLDER: pd.Timestamp = cast(pd.Timestamp, pd.Timestamp("2025-06-05"))
+TS_NEWER: pd.Timestamp = cast(pd.Timestamp, pd.Timestamp("2025-06-12"))
 
 
 def _sig(
@@ -93,6 +95,39 @@ def test_per_symbol_freshness_not_shared_feed_max():
     assert by_sym["NVDA"].ts == TS_LATER  # row stamped with its own last bar
 
 
+def test_projection_orders_by_signal_bar_desc_not_score():
+    # ZZZ is fresh on its own older bar (score 1.0); AAA is a retained setup on
+    # a newer bar (score 0.8). Recency must win: AAA before ZZZ despite score.
+    collector = SignalCollector(("ZZZ", "AAA", "FLAT"))
+    collector.on_signal(_sig(ActionType.long, "ZZZ", ts=TS_OLDER))
+    collector.on_signal(_sig(ActionType.long, "AAA", ts=TS_PRIOR))
+    rows = _project(
+        collector,
+        ("ZZZ", "AAA", "FLAT"),
+        Posture(),
+        {"ZZZ": TS_OLDER, "AAA": TS, "FLAT": TS_NEWER},
+    )
+    assert [r.symbol for r in rows] == ["AAA", "ZZZ", "FLAT"]
+    assert rows[0].score < rows[1].score  # order is recency, not score
+    assert rows[-1].sig_ts is None  # signal-less flat row sorts last
+
+
+def test_projection_ties_break_on_score_then_symbol():
+    # Same signal bar: fresh AAA (1.0) leads retained BBB (0.8); equal-score
+    # rows fall back to alphabetical symbol for determinism.
+    collector = SignalCollector(("BBB", "AAA", "CCC"))
+    collector.on_signal(_sig(ActionType.long, "BBB", ts=TS_PRIOR))
+    collector.on_signal(_sig(ActionType.long, "AAA", ts=TS_PRIOR))
+    collector.on_signal(_sig(ActionType.long, "CCC", ts=TS_PRIOR))
+    rows = _project(
+        collector,
+        ("BBB", "AAA", "CCC"),
+        Posture(),
+        {"BBB": TS, "AAA": TS_PRIOR, "CCC": TS},
+    )
+    assert [r.symbol for r in rows] == ["AAA", "BBB", "CCC"]
+
+
 def _row(sym: str, sig_ts: pd.Timestamp | None, ts: pd.Timestamp = TS) -> ScreenRow:
     return ScreenRow(
         symbol=sym,
@@ -144,10 +179,11 @@ def _run(rows: tuple[ScreenRow, ...]) -> ScreenRun:
 def _trade(
     close_reason: TradeExitReason | None,
     sym: str = "AAPL",
+    entry_time: pd.Timestamp = TS,
 ) -> Trade:
     """A closed Trade fixture; only ``close_reason`` distinguishes held lots."""
     return Trade(
-        entry_time=TS,
+        entry_time=entry_time,
         entry_price=100.0,
         exit_time=TS,
         exit_price=101.0,
@@ -175,3 +211,15 @@ def test_held_selection_is_end_flatten_only():
         ),
     )
     assert run.held == (end,)
+
+
+def test_held_trades_order_by_entry_time_desc_not_insertion():
+    # Insertion (fill) order is oldest-first and mixed; held ordering must be
+    # newest entry_time first, tie-break symbol. No score exists on Trade, so
+    # this also proves recency is the sole driver.
+    old = _trade(TradeExitReason.end, "MSFT", entry_time=TS_OLDER)
+    tie_b = _trade(TradeExitReason.end, "NVDA", entry_time=TS_PRIOR)
+    tie_a = _trade(TradeExitReason.end, "AAPL", entry_time=TS_PRIOR)
+    new = _trade(TradeExitReason.end, "TSLA", entry_time=TS_NEWER)
+    held = _held_trades((old, tie_b, tie_a, new))
+    assert [t.symbol for t in held] == ["TSLA", "AAPL", "NVDA", "MSFT"]

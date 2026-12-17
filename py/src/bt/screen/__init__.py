@@ -3,8 +3,9 @@
 The ``screen`` command runs a strategy's own ``on_candle`` through the engine
 (gathering every fresh ``TradeSignal`` via a signal observer before the engine's
 ``_finalize`` flattens the book) and projects each symbol's latest intent into a
-ranked, plain-looking table. There is no separate scoring vocabulary: a screen
-is a strategy config, run for its signals rather than its fills.
+recency-ordered, plain-looking table (newest signal bar first). There is no
+separate scoring vocabulary: a screen is a strategy config, run for its signals
+rather than its fills.
 """
 
 from __future__ import annotations

@@ -4,8 +4,10 @@ its current-bar (manual-trade) intent, including explicit close signals.
 A screen is a backtest whose *intent* is surfaced, not whose fills matter: the
 strategy's own ``on_candle`` runs over the configured feed, the engine's signal
 observer captures every fresh emission before ``_finalize`` discards it, and the
-driver projects per-symbol posture into a ranked table (``text``) or a stable
-machine-readable intent document (``json``) for live-trading consumption.
+driver projects per-symbol posture into a recency-ordered table (``text``) or a
+stable machine-readable intent document (``json``) for live-trading consumption.
+Signals are ordered by signal bar timestamp descending (newest first,
+signal-less rows last), tie-break score descending then symbol.
 
 Held lots are reported FIRST, by default: the lots the engine's ``_finalize``
 flattened at the window's final bar (engine fills, not strategy intent). They
@@ -28,8 +30,10 @@ if TYPE_CHECKING:
 #: Column order for the printed table: the executable fields of the posture-
 #: setting signal, so the row is an order ticket, not a metric sheet. ``date``
 #: is the bar the signal fired on (a stale/retained setup shows an old date).
-#: ``price`` is the signal-time price; ``qty`` absolute shares (0 = engine-
-#: sized); ``sl``/``tp`` blank when the strategy set none.
+#: Rows are ordered newest ``date`` first (no-signal rows last), tie-break
+#: score descending then symbol — not by score. ``price`` is the signal-time
+#: price; ``qty`` absolute shares (0 = engine-sized); ``sl``/``tp`` blank when
+#: the strategy set none.
 TABLE_COLS = [
     "symbol",
     "action",
@@ -45,6 +49,8 @@ TABLE_COLS = [
 #: Column order for the ``--trades`` table AND the always-on held table (the
 #: lots ``_finalize`` flattened at window end). Entry and exit stamps make a lot
 #: visible; the engine's final-bar flatten is why every held exit is present.
+#: Held rows are ordered newest ``entry_time`` first (tie-break symbol);
+#: ``--trades`` rows keep the engine's fill order.
 TRADE_COLS = [
     "symbol",
     "position",
@@ -117,7 +123,9 @@ def screen(
     intent is projected as an action + score (1.0 = fresh on the newest bar,
     0.8 = an older/retained setup). Actions are ``long``/``short`` (open or
     reorient), ``close`` (explicit exit) and ``flat`` (no signal — text only).
-    Ranked by score desc.
+    Signals are ordered by signal bar timestamp descending (newest first,
+    signal-less rows last), tie-break score descending then symbol. Held lots
+    are ordered by ``entry_time`` descending, tie-break symbol.
 
     Each row prints the setting signal's executable fields — signal-time price,
     qty, stop-loss, take-profit, and the bar it fired on — so the table is a
@@ -166,10 +174,12 @@ def screen(
 def _render_text(run: ScreenRun, *, trades: bool) -> list[str]:
     """ScreenRun -> the text output's lines (pure; no ``click.echo`` inside).
 
-    Fixed order: the held table (only when the window ended holding), the
+    Fixed block order: the held table (only when the window ended holding), the
     intent table (or the empty-run notice), then the optional executed-trade
-    table. Split out of :func:`screen` so the held branch is unit-testable
-    without a DB or a live run.
+    table. Row order is inherited from ``run``: held and signals are newest
+    first (see ``ScreenRun``), trades keep the engine's fill order. Split out
+    of :func:`screen` so the held branch is unit-testable without a DB or a
+    live run.
     """
     # Imported here (not module top) to avoid a circular import: src.bt imports
     # the cli, which imports this command, before ``Backtest`` is exported.

@@ -101,7 +101,13 @@ class ResolvedPosture:
 
 @dataclass(frozen=True)
 class ScreenRun:
-    """Full screen run result: ranked rows, post-finalize state, source config."""
+    """Full screen run result: newest-first rows/held, post-finalize state, config.
+
+    ``rows`` (signals) are ordered by ``sig_ts`` descending (``None`` last;
+    tie-break ``-score`` then ``symbol``); ``held`` is ordered by
+    ``Trade.entry_time`` descending (tie-break ``symbol``). ``trades`` keeps
+    the engine's fill order.
+    """
 
     rows: tuple[ScreenRow, ...]
     state: BacktestState
@@ -115,6 +121,7 @@ class ScreenRun:
     # flatten the book, marked ``close_reason is TradeExitReason.end``. ALWAYS
     # populated (independent of ``include_trades``): these are engine fills, not
     # strategy intent, so a live consumer can see what the screen really held.
+    # Ordered by ``Trade.entry_time`` descending (tie-break ``symbol``).
     # Derived from the trade log, so a SEEDED run (``initial_state`` carrying a
     # book lot with no matching open ``Trade``, as ``src/live/signals.py`` does)
     # loses such a lot: ``_finalize`` force-closes it without an ``end`` record.
@@ -152,10 +159,10 @@ def run_screen_from_strategy(
     ``ScreenRun.held`` is ALWAYS populated with the lots ``_finalize`` flattened
     (the engine fills still open when the window ended), never intent.
 
-    Returns a ``ScreenRun``: ranked rows carry the per-symbol posture plus the
-    executable fields of its setting signal, ``state`` is the engine's
-    post-``_finalize`` state (book flattened), and ``config`` is the resolved
-    source config.
+    Returns a ``ScreenRun``: rows carry the per-symbol posture plus the
+    executable fields of its setting signal, ordered newest signal bar first
+    (see ``ScreenRun``); ``state`` is the engine's post-``_finalize`` state
+    (book flattened), and ``config`` is the resolved source config.
     """
     cfg = load_strategy(config_path)
     data_end = _data_end(cfg)
@@ -223,8 +230,16 @@ def _held_trades(trades: tuple[Trade, ...]) -> tuple[Trade, ...]:
 
     ``TradeExitReason.end`` has exactly one producer (``_finalize``), so this is
     a precise marker for "the strategy still held this lot at window end".
+    Ordered by ``Trade.entry_time`` descending, tie-break ``symbol``.
     """
-    return tuple(t for t in trades if t.close_reason is TradeExitReason.end)
+    end = (t for t in trades if t.close_reason is TradeExitReason.end)
+    return tuple(sorted(end, key=_entry_recency_key))
+
+
+def _entry_recency_key(t: Trade) -> tuple[int, str]:
+    """Newest ``entry_time`` first, tie-break ``symbol`` — deterministic."""
+    assert t.entry_time is not None
+    return (-int(t.entry_time.value), t.symbol)
 
 
 def _filter_recent(
@@ -353,11 +368,13 @@ def _project(
     posture: Posture,
     latest_ts: LatestTs,
 ) -> tuple[ScreenRow, ...]:
-    """Derive one ranked row per symbol from its collected intent feed.
+    """Derive one row per symbol from its collected intent feed, newest first.
 
     ``latest_ts`` is a per-symbol freshness bar (preferred — listings end on
     different days) or a single shared timestamp (kept for simple callers).
-    Each row is timestamped by its own symbol's latest bar.
+    Each row is timestamped by its own symbol's latest bar. Rows are ordered
+    by ``sig_ts`` descending (``None`` last), tie-break ``-score`` then
+    ``symbol`` — recency drives order, never score alone.
     """
     rows: list[ScreenRow] = []
     for sym in symbols:
@@ -366,9 +383,18 @@ def _project(
         if rp.action == "flat" and not posture.include_flat:
             continue
         rows.append(_row_from_posture(sym, rp, own))
-    # Ranked by score desc (actionable first), then symbol — deterministic.
-    rows.sort(key=lambda r: (-r.score, r.symbol))
+    rows.sort(key=_signal_recency_key)
     return tuple(rows)
+
+
+def _signal_recency_key(r: ScreenRow) -> tuple[bool, int, float, str]:
+    """Newest ``sig_ts`` first (``None`` last), tie-break ``-score``, symbol."""
+    # Bool flag puts unset (flat) timestamps last; epoch-ns negation orders
+    # timestamps descending because pandas Timestamps do not support unary minus.
+    if r.sig_ts is None:
+        assert r.action == "flat" or r.score == 0.0
+        return (True, 0, -r.score, r.symbol)
+    return (False, -int(r.sig_ts.value), -r.score, r.symbol)
 
 
 def _row_from_posture(
@@ -482,7 +508,12 @@ class ScreenSignalJson(TypedDict):
 
 
 class ScreenJson(TypedDict):
-    """Top-level screen payload — stable shape for live-trading consumption."""
+    """Top-level screen payload — stable shape for live-trading consumption.
+
+    ``signals`` is ordered newest signal bar first (``signal_ts`` descending,
+    tie-break ``-score`` then ``symbol``); ``held`` is ordered newest
+    ``entry_time`` first (tie-break ``symbol``).
+    """
 
     command: str
     strategy: str
@@ -505,7 +536,9 @@ def render_screen_json(
 
     Only ``long``/``short``/``close`` rows are emitted (see ``ACTIONABLE``):
     a live consumer must never mistake a no-signal ``flat`` row for an order
-    to flatten. Rows are already ranked (fresh before retained) by ``_project``.
+    to flatten. ``signals`` keeps ``run.rows``' order (newest ``signal_ts``
+    first); ``held`` keeps ``run.held``'s order (newest ``entry_time`` first),
+    and its key leads ``signals`` in the payload.
     """
     signals: list[ScreenSignalJson] = [
         _signal_json(r) for r in run.rows if r.action in ACTIONABLE

@@ -706,12 +706,16 @@ Runs a strategy's own `on_candle` through the real engine over a trailing
 warm-up window ending at the newest data bar, then surfaces **intent**, not
 fills: each symbol's latest emitted posture as an action + score. Actions are
 `long`/`short` (open or reorient), `close` (explicit exit) and `flat` (no
-signal — text only). Ranked by score desc.
+signal — text only). Rows are ordered by recency of entry, never by score:
+signals by their signal bar timestamp descending (newest first, signal-less
+rows last; tie-break score descending then symbol), held lots by `entry_time`
+descending (tie-break symbol). `--trades` keeps the engine's fill order.
 
 Before the intent report, `bt screen` always prints/reports the **held lots**:
 the positions still open when the window ended, which the engine's `_finalize`
 force-closed at the final bar. They are engine fills, not strategy intent
-(`close_reason == end`), and are reported by default — no flag.
+(`close_reason == end`), and are reported by default — no flag; ordered by
+`entry_time` descending (tie-break symbol).
 
 An explicit `close` on the final bar is `fill_at_next_open=True` under the
 strategy's fill timing, so it stays pending and `_finalize` drops it: that lot
@@ -724,7 +728,7 @@ qty, stop-loss, take-profit, and the bar it fired on. Output is an intent rank
 only — a high score means "the condition fired", never "expected profit".
 
 ```bash
-uv run ibkr bt screen strats/pass/<config>.json            # ranked intent table
+uv run ibkr bt screen strats/pass/<config>.json            # newest-first intent table
 uv run ibkr bt screen strats/pass/<config>.json -F json    # live-consumer payload
 uv run ibkr bt screen strats/pass/<config>.json --trades   # + executed-trade table
 ```
