@@ -14,9 +14,11 @@ from typing import cast
 
 import pandas as pd
 import pytest
+from click.testing import CliRunner
 
 from src.data.db import get_connection
 from src.exec.refs import scope_tag
+from src.live import cli as live_cli
 from src.live.cli import _config_report, _legacy_scopes, load_strat_config
 from src.live.ledger import ExecutionRecord, SqliteLedger
 from src.live.pf import (
@@ -336,6 +338,31 @@ def test_pf_adapter_flag_selects_the_scope(
 
     assert seen[0] == "ibkr_cfg"  # filename scope: stem of cfg.json
     assert seen[1] == "sim_cfg"
+
+
+def test_pf_etoro_refuses_and_never_reads_ibkr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``live pf --adapter etoro`` refuses instead of reading the IBKR book."""
+    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
+    reads: list[object] = []
+
+    async def record(*args: object, **kwargs: object) -> BrokerSide:
+        reads.append((args, kwargs))
+        raise AssertionError("ibkr reader must never be called for etoro")
+
+    monkeypatch.setattr(live_cli, "_read_ibkr_pf", record)
+    path = tmp_path / "cfg.json"
+    path.write_text(json.dumps(BASE_CONFIG))
+    runner = CliRunner()
+    for argv in (
+        ["--adapter", "etoro"],
+        [str(path), "--adapter", "etoro"],
+    ):
+        result = runner.invoke(live_cli.live_pf, argv)
+        assert result.exit_code == 1
+        assert "etoro" in result.stderr
+    assert reads == []
 
 
 # --- (e) ibkr broker read: ownership by our own ref prefix (INV-5) ------------

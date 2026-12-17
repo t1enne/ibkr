@@ -27,9 +27,14 @@ from click.testing import CliRunner
 from src.bot import cli as bot_cli
 from src.bot.cli import bot_group, load_scope
 from src.bot.logs import follow
+from src.bot.loop import BotOptions
+from src.bot.plan import resolve_plan
 from src.bot.registry import BotRegistry, runtime_dir
 from src.bot.spawn import ready_fd_of, run_config_of
+from src.bot.targets import resolve_targets
+from src.config import read_live_config
 from src.db.path import resolve_live_db_path
+from src.live.options import LiveOptions, merge_live_options
 
 BASE_CONFIG = {
     "name": "bot_test",
@@ -333,6 +338,33 @@ def test_restart_all_after_intent_edit_keeps_filename_scope(
     assert keep_after.pid != keep_before.pid
     assert edited_after is not None and edited_after.state == "live"
     assert edited_after.pid != edited_before.pid
+
+
+def test_bot_start_etoro_dry_run_mints_etoro_scope_and_spawns_nothing(
+    tmp_path: Path, runner: CliRunner, spawner: StopAwareSpawner
+) -> None:
+    """An eToro bot mints ``etoro_<stem>``; ``--dry-run`` spawns/writes nothing."""
+    config = write_config(tmp_path / "bot_test.json", name="bot_test")
+    live_options = merge_live_options("etoro", None, read_live_config(), LiveOptions())
+    registry = BotRegistry(resolve_live_db_path())
+    targets = resolve_targets(
+        registry,
+        (config,),
+        mint=lambda p: bot_cli.load_scope(p, live_options)[1],
+    )
+    assert targets[0].scope == "etoro_bot_test"
+    assert targets[0].from_registry is False
+
+    plan = resolve_plan(registry, targets[0], live_options, BotOptions())
+    assert plan.adapter == "etoro"
+    assert plan.target.scope == "etoro_bot_test"
+
+    result = runner.invoke(
+        bot_group, ["start", config, "--adapter", "etoro", "--dry-run"]
+    )
+    assert result.exit_code == 0, result.output
+    assert spawner.calls == 0
+    assert registry.probe("etoro_bot_test") is None
 
 
 # --- logs -------------------------------------------------------------------

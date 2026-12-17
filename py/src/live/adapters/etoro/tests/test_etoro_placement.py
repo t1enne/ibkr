@@ -25,12 +25,19 @@ from httpx import Request, Response
 
 from src.bt.state import ActionType, PortfolioState, Position
 from src.exec.types import OrderType
-from src.live.adapters.etoro.adapter import EtoroClient, EtoroError, build_etoro_adapter
+from src.live.adapters.etoro import adapter as etoro_adapter
+from src.live.adapters.etoro.adapter import (
+    DEMO_ENDPOINTS,
+    EtoroClient,
+    EtoroError,
+    build_etoro_adapter,
+)
 from src.live.adapters.etoro.tests.conftest import (
     BASE,
     CFG,
     MovingBroker,
     RecordingRouter,
+    fixture_body,
     seed_broker_row,
     serve_portfolio,
 )
@@ -664,17 +671,34 @@ async def test_close_unpriced_unresolved_no_fill_lot_stays(
     assert sum(e.cash_delta for e in adapter.ledger.executions_of(SCOPE)) == 0.0
 
 
-async def test_demo_guard_real_path_raises_zero_posts(
+async def test_client_profile_gates_writes_and_addresses_its_paths(
     router: RecordingRouter,
 ) -> None:
-    client = EtoroClient(public_key="PUB", user_key="USR")
+    """The injected profile gates writes and supplies every write path."""
+    blocked = EtoroClient(
+        public_key="PUB",
+        user_key="USR",
+        endpoints=replace(DEMO_ENDPOINTS, placement_allowed=False),
+    )
     with pytest.raises(EtoroError):
-        await client.post_json(
-            "/trading/execution/market-open-orders/by-units", {"InstrumentID": 3000}
-        )
+        await blocked.open_by_units({"InstrumentID": 3000})
     with pytest.raises(EtoroError):
-        await client.delete_json("/trading/execution/market-open-orders/1")
+        await blocked.close_position("910000001", 3000, None)
+    with pytest.raises(EtoroError):
+        await blocked.cancel_market_open("400000001")
     assert router.posts == []
+
+    injected = "/trading/execution/x/market-open-orders/by-units"
+    status, body = fixture_body("open_by_units_response.json")
+    router.get(f"{BASE}{injected}").mock(return_value=Response(status, json=body))
+    client = EtoroClient(
+        public_key="PUB",
+        user_key="USR",
+        endpoints=replace(DEMO_ENDPOINTS, open_by_units=injected),
+    )
+    assert await client.open_by_units({"InstrumentID": 3000}) == body
+
+    assert '"/demo/" not in' not in Path(etoro_adapter.__file__).read_text()
 
 
 @pytest.mark.parametrize(

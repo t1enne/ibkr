@@ -53,10 +53,6 @@ from src.live.types import (
 )
 
 BASE_URL = "https://public-api.etoro.com/api/v1"
-_DEMO_PORTFOLIO = "/trading/info/demo/portfolio"
-_DEMO_OPEN_BY_UNITS = "/trading/execution/demo/market-open-orders/by-units"
-_DEMO_CLOSE_POSITIONS = "/trading/execution/demo/market-close-orders/positions"
-_DEMO_CANCEL_OPEN = "/trading/execution/demo/market-open-orders"
 _SEARCH = "/market-data/search"
 _INSTRUMENTS = "/market-data/instruments"
 _RATES = "/market-data/instruments/rates"
@@ -320,12 +316,39 @@ def parse_instrument_row(
 
 
 @dataclass(frozen=True)
+class EtoroEndpoints:
+    """The account/execution path family one eToro account tier speaks (data).
+
+    Data, never a decision: only ``DEMO_ENDPOINTS`` is constructed in-tree.
+    Which profile a run uses (credential/mode resolution) is resolved ABOVE
+    this edge and injected via ``EtoroClient.endpoints`` — no env/config read
+    of the profile lives here.
+    """
+
+    portfolio: str
+    open_by_units: str
+    close_positions: str  # prefix; the bare pid is appended by the client
+    cancel_open: str  # prefix; the bare broker orderId is appended
+    placement_allowed: bool = False  # fail-closed default
+
+
+DEMO_ENDPOINTS = EtoroEndpoints(
+    portfolio="/trading/info/demo/portfolio",
+    open_by_units="/trading/execution/demo/market-open-orders/by-units",
+    close_positions="/trading/execution/demo/market-close-orders/positions",
+    cancel_open="/trading/execution/demo/market-open-orders",
+    placement_allowed=True,
+)
+
+
+@dataclass(frozen=True)
 class EtoroClient:
     """The httpx edge: demo base URL + skill auth headers (GET/POST/DELETE)."""
 
     public_key: str
     user_key: str
     base_url: str = BASE_URL
+    endpoints: EtoroEndpoints = DEMO_ENDPOINTS
 
     @classmethod
     def from_env(cls) -> EtoroClient:
@@ -398,23 +421,19 @@ class EtoroClient:
         """One authenticated GET; every failure is an ``EtoroError``."""
         return await self._request("GET", path, params=params)
 
-    async def post_json(
-        self, path: str, payload: Mapping[str, object]
+    async def _write(
+        self, method: str, path: str, payload: Mapping[str, object] | None = None
     ) -> Mapping[str, object]:
-        """One authenticated POST (demo paths only — callers pass ``/demo/``)."""
-        if "/demo/" not in path:
-            raise EtoroError("rejected", "etoro placement is demo-only (P2)")
-        return await self._request("POST", path, payload=payload)
-
-    async def delete_json(self, path: str) -> Mapping[str, object]:
-        """One authenticated DELETE (demo paths only)."""
-        if "/demo/" not in path:
-            raise EtoroError("rejected", "etoro cancel is demo-only (P2)")
-        return await self._request("DELETE", path)
+        """The ONE guarded write edge: POST/DELETE only when the profile allows placement."""
+        if not self.endpoints.placement_allowed:
+            raise EtoroError(
+                "rejected", "etoro placement is not proven for this endpoint profile"
+            )
+        return await self._request(method, path, payload=payload)
 
     async def portfolio(self) -> Mapping[str, object]:
         """The demo portfolio (captured shape: ``clientPortfolio.*``)."""
-        return await self.get_json(_DEMO_PORTFOLIO)
+        return await self.get_json(self.endpoints.portfolio)
 
     async def search(self, ticker: str) -> Mapping[str, object]:
         """Search one ticker (``fields`` is required by the API)."""
@@ -431,7 +450,7 @@ class EtoroClient:
 
     async def open_by_units(self, body: Mapping[str, object]) -> Mapping[str, object]:
         """Demo by-units market open (captured: ``{orderForOpen, token}``)."""
-        return await self.post_json(_DEMO_OPEN_BY_UNITS, body)
+        return await self._write("POST", self.endpoints.open_by_units, body)
 
     async def close_position(
         self, bare_pid: str, instrument_id: int, units_to_deduct: float | None
@@ -441,12 +460,14 @@ class EtoroClient:
             "InstrumentId": instrument_id,
             "UnitsToDeduct": units_to_deduct,
         }
-        return await self.post_json(f"{_DEMO_CLOSE_POSITIONS}/{bare_pid}", body)
+        return await self._write(
+            "POST", f"{self.endpoints.close_positions}/{bare_pid}", body
+        )
 
     async def cancel_market_open(self, order_id: str) -> Mapping[str, object]:
         """Demo cancel of a market open order by broker orderId (Q10 proven
         for the market-open kind by live capture; other kinds unproven)."""
-        return await self.delete_json(f"{_DEMO_CANCEL_OPEN}/{order_id}")
+        return await self._write("DELETE", f"{self.endpoints.cancel_open}/{order_id}")
 
 
 def _ro_connect(db_path: Path) -> sqlite3.Connection | None:

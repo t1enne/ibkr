@@ -25,6 +25,7 @@ from src.bt.state import ActionType, PortfolioState
 from src.exec.refs import scope_tag
 from src.live.cli import (
     _config_scope,
+    live_cancel,
     live_group,
     load_strat_config,
 )
@@ -828,3 +829,31 @@ def test_the_ibkr_adapter_wires_the_venue_into_both_edges(tmp_path: Path) -> Non
     assert adapter.broker._venue_of("AAPL") == "BVME"  # the universe default
     assert adapter.broker._symbols.broker_of("ENI.MI") == "ENI"
     assert adapter.source.symbols.key_of("ENI") == "ENI.MI"
+
+
+@pytest.mark.parametrize("adapter", ["sim", "etoro"])
+def test_live_cancel_refuses_non_ibkr_scopes_without_building_a_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, adapter: str
+) -> None:
+    """A non-ibkr ``live cancel`` exits 1 and never builds a backend.
+
+    The etoro case pins the explicit eToro refusal; the sim case is a
+    characterisation guard on the unchanged sim refusal.
+    """
+    cfg = write_config(tmp_path)
+    scope = f"{adapter}_live_config"
+    ref = f"{scope_tag(scope)}-00000000"
+    builds: list[object] = []
+
+    def record(*args: object, **kwargs: object) -> object:
+        builds.append((args, kwargs))
+        raise AssertionError("_build_backend must not run for a refused scope")
+
+    monkeypatch.setattr("src.live.cli._build_backend", record)
+    result = CliRunner().invoke(
+        live_cancel, [cfg, "--scope", scope, "--order-ref", ref]
+    )
+    assert result.exit_code == 1
+    assert builds == []
+    if adapter == "etoro":
+        assert "etoro" in result.stderr

@@ -115,6 +115,23 @@ class SessionNotReady(RuntimeError):
         self.error = error
 
 
+class BrokerSideUnsupported(RuntimeError):
+    """The resolved adapter has no broker-side ``live pf`` read (etoro).
+
+    Raised instead of falling through to the IBKR reader; ``live pf`` maps it to
+    a ClickException (exit 1) like a gateway/config failure.
+    """
+
+
+def _require_pf_broker_read(adapter: AdapterName) -> None:
+    """Refuse an adapter with no broker-side ``live pf`` read (etoro)."""
+    if adapter == "etoro":
+        raise BrokerSideUnsupported(
+            "adapter 'etoro' has no broker-side `live pf` read yet; refusing "
+            "rather than reading the IBKR account — pass --adapter ibkr|sim"
+        )
+
+
 @click.group(name="live")
 def live_group() -> None:
     """Live trading — one-shot reconcile cycles (cron it)."""
@@ -346,20 +363,23 @@ def live_pf(
         raise click.ClickException("--watch cannot be combined with --format json")
     if all_scopes and config_path is not None:
         raise click.ClickException("--all applies to the no-config report only")
-    ledger = SqliteLedger()
-    if watch_seconds is not None:
-        _watch_pf(ledger, config_path, adapter, watch_seconds, all_scopes, show_closed)
-        return
     try:
+        _require_pf_broker_read(adapter)
+        ledger = SqliteLedger()
+        if watch_seconds is not None:
+            _watch_pf(
+                ledger, config_path, adapter, watch_seconds, all_scopes, show_closed
+            )
+            return
         report = (
             _all_scopes_report(ledger, adapter, all_scopes, show_closed)
             if config_path is None
             else _config_report(ledger, config_path, adapter, show_closed)
         )
-    except (SessionNotReady, ValueError, LedgerReadError) as exc:
+        _warn_legacy_scopes(ledger)
+        click.echo(render_pf(report, fmt, _styler(fmt, sys.stdout.isatty())))
+    except (BrokerSideUnsupported, SessionNotReady, ValueError, LedgerReadError) as exc:
         raise click.ClickException(str(exc)) from exc
-    _warn_legacy_scopes(ledger)
-    click.echo(render_pf(report, fmt, _styler(fmt, sys.stdout.isatty())))
 
 
 def _all_scopes_report(
@@ -491,6 +511,7 @@ def _pf_broker(
             scope,
             ledger.owned_ids(scope),
         )
+    _require_pf_broker_read(resolved)
     owned = frozenset(lot.id for store in stores for lot in store.lots)
     return asyncio.run(
         _read_ibkr_pf(
@@ -1134,8 +1155,15 @@ def live_cancel(config_path: str, scope: str, order_ref: str, dry_run: bool) -> 
         raise click.ClickException(f"unparseable scope: {scope!r}")
     if not ref_is_ours(scope, order_ref):
         raise click.ClickException(f"order ref {order_ref!r} is not {scope!r}'s")
-    if parts.adapter != "ibkr":
+    if parts.adapter == "sim":
         raise click.ClickException("cancel is broker-only; sim orders do not rest")
+    if parts.adapter == "etoro":
+        raise click.ClickException(
+            "live cancel does not support etoro scopes: eToro echoes no client "
+            "order ref, so --order-ref cannot resolve to a broker orderId (Q10). "
+            "Cancel market-open orders from the eToro UI; the adapter's "
+            "by-orderId cancel stays internal."
+        )
     cfg = load_strat_config(config_path)
     ledger = SqliteLedger()
     adapter, gateway = _build_backend(cfg, "ibkr", scope, ledger, True)
