@@ -24,7 +24,11 @@ from src.gw.supervise import supervise_gateway
 @click.group(name="gw", invoke_without_command=True)
 @click.pass_context
 def gw_group(ctx: click.Context) -> None:
-    """Client Portal Gateway — bring it up, keep it fresh, or tear it down."""
+    """Client Portal Gateway — bring it up, keep it fresh, or tear it down.
+
+    IBKR-only: this owns the IBKR session lifecycle. eToro authenticates per
+    request with API keys, so an eToro adapter needs no gateway.
+    """
     if ctx.invoked_subcommand is None:
         ctx.invoke(gw_start)
 

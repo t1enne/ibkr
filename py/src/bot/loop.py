@@ -32,7 +32,9 @@ import pandas as pd
 from src.bot.journal import Journal, build_journal
 from src.bot.registry import BotRegistry
 from src.bot.sync import SyncFn, sync_cfg
+from src.live.capabilities import capabilities_of, skipped_sync_warning
 from src.live.cycle import CycleOutcome
+from src.live.scope import parse_scope
 from src.live.types import LiveConfig
 
 #: Exit code for a transient failure (stale data, gateway, config) — retried.
@@ -211,10 +213,31 @@ def run_loop(
             load_cfg,
         )
         log.emit("INFO", "start.ready", {"config": config_path})
+        if not options.no_sync and not _honours_sync(scope):
+            parts = parse_scope(scope)
+            assert parts is not None  # _honours_sync false implies a parsed scope
+            log.emit(
+                "WARN",
+                "sync.skipped",
+                {
+                    "adapter": parts.adapter,
+                    "msg": skipped_sync_warning(parts.adapter),
+                },
+            )
         code = _loop_body(registry, life)
         log.emit("INFO", "bot.exit", {"code": str(code)})
         registry.record_exit_code(scope, code, pid=pid, started_at=started_at)
         return code
+
+
+def _honours_sync(scope: str) -> bool:
+    """Whether *scope*'s adapter can sync candles (unparseable scope: yes).
+
+    An unparseable scope keeps the old fail-closed sync path; a parsed scope
+    consults its adapter capability row rather than a hardcoded adapter name.
+    """
+    parts = parse_scope(scope)
+    return parts is None or capabilities_of(parts.adapter).honours_sync
 
 
 def _journal_for(scope: str, pid: int, registry: BotRegistry) -> Journal:
@@ -280,7 +303,7 @@ def _tick(life: _Life) -> tuple[int, _Life]:
             cfg.bars[0], interval=life.options.interval, max_age=life.options.max_age
         )
         life = replace(life, cfg=cfg, cadence=cadence)
-    if not life.options.no_sync:
+    if not life.options.no_sync and _honours_sync(life.scope):
         try:
             life.sync(life.cfg, today=life.today())
         except Exception as exc:  # sync raise/timeout => exit 1, never a cycle  # noqa: BLE001  # any sync failure is transient; journalled not raised

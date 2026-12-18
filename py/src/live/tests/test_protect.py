@@ -276,6 +276,17 @@ def test_backstop_does_not_flag_a_lot_resting_a_lone_sl() -> None:
     assert unprotected_targets((sl,), scope_tag=TAG, targets=(target,)) == ()
 
 
+def test_a_target_without_a_numeric_conid_is_never_covered() -> None:
+    """An eToro lot whose pid has no numeric tail cannot match a working row."""
+    target = ProtectionTarget(
+        conid=None, symbol="AAPL", position_id="etoro:abc", qty=8.0
+    )
+    assert unprotected_targets((), scope_tag=TAG, targets=(target,)) == (target,)
+    (row,) = unprotected_results((target,), reason="no leg rests")
+    assert "etoro:abc" in row.message
+    assert "0" not in row.message.split("(", 1)[1].split(")", 1)[0]
+
+
 def test_unprotected_results_are_unsafe_and_never_claimed_placed() -> None:
     target = ProtectionTarget(conid=CONID, symbol="AAPL", position_id="265598", qty=8.0)
     (row,) = unprotected_results((target,), reason="no leg rests")

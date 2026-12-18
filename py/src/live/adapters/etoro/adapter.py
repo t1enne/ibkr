@@ -1,7 +1,11 @@
 """eToro adapter (P2): demo-only placement behind capture-proven shapes.
 
 Sim-shape (``owns_book=True``): ``read_book`` is one demo-portfolio GET; it
-never persists, so a dry run writes nothing by construction. P2 capture
+writes no live-book row (so a dry run places nothing). It MAY persist a MISSING
+``broker_symbol`` mapping in the data DB when a position's instrumentID is
+unmapped — resolved through ``client.instruments`` and validated by the seed
+tool before persisting, so no ``ETORO#`` placeholder is ever booked. A dry run
+resolves such an id IN MEMORY only and writes no ``broker_symbol`` row. P2 capture
 (2026-12-13, weekend): by-units POST -> ``{orderForOpen{orderID,...},token}``
 (no positionId; market-closed orders queue in ``ordersForOpen[]`` and a
 market-open DELETE cancels them). Post-P2 capture (2026-12-13) proved
@@ -23,8 +27,9 @@ import math
 import os
 import sqlite3
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
 
@@ -38,7 +43,13 @@ from src.data.ticker import base_of, normalise, require_broker
 from src.db.models.broker_symbol import canonical_broker_id
 from src.db.path import resolve_db_path
 from src.exec.types import OrderType
-from src.live.adapters.etoro.seed import SOURCE_SHAPE
+from src.live.adapters.etoro.seed import (
+    SOURCE_SHAPE,
+    SeedRejected,
+    SeedRow,
+    apply_rows,
+    validate_rows,
+)
 from src.live.identity import OrderOutcome
 from src.live.ledger import SqliteLedger
 from src.live.pure import OrderResult, intent_to_signal, ref_candle, trade_signal
@@ -508,7 +519,7 @@ def _candidate_row(db_path: Path, ticker: str) -> tuple[str, str] | None:
     return (canon, str(found[1])) if canon is not None else None
 
 
-def _reverse_map(db_path: Path) -> dict[str, str]:
+def reverse_map(db_path: Path) -> dict[str, str]:
     """``broker_id -> ticker`` for etoro rows; ``{}`` when the DB is unusable."""
     conn = _ro_connect(db_path)
     if conn is None:
@@ -526,6 +537,186 @@ def _reverse_map(db_path: Path) -> dict[str, str]:
         for ticker, raw_id in rows
         if (canon := canonical_broker_id(raw_id)) is not None
     }
+
+
+def _mapping_source() -> str:
+    """Today's UTC date as the seed-legal ``search:<YYYY-MM-DD>`` source.
+
+    An auto-resolved row is a live API lookup, not a human-reviewed seed and
+    never an executed fill: ``capture:`` gates ``resolve_ticker`` opens, so
+    minting it here would let any portfolio read unlock placement. ``search:``
+    ranks weakest, so a reviewed ``seed``/``capture`` row still outranks it.
+    """
+    return f"search:{datetime.now(UTC).date().isoformat()}"
+
+
+def _position_instrument_ids(body: Mapping[str, object]) -> tuple[str, ...]:
+    """Every canonical instrumentID in the body's raw positions, deduped.
+
+    Reads the body BEFORE :func:`parse_portfolio` so an unmapped id can be
+    resolved and persisted first. A non-object row or missing id is the same
+    ``bad_fixture`` refusal ``parse_position`` would raise.
+    """
+    raw_positions = _pick(_root_book(body), "positions", "Positions")
+    if not isinstance(raw_positions, list):
+        raise EtoroError("bad_fixture", "portfolio missing positions[] or credit")
+    ids: list[str] = []
+    for raw in raw_positions:
+        if not isinstance(raw, Mapping):
+            raise EtoroError("bad_fixture", "portfolio position is not an object")
+        iid = canonical_broker_id(_pick(raw, "instrumentID", "instrumentId"))
+        if iid is None:
+            raise EtoroError("bad_fixture", f"position missing instrumentID: {raw!r}")
+        if iid not in ids:
+            ids.append(iid)
+    return tuple(ids)
+
+
+async def _resolve_symbol(
+    client: EtoroClient, broker_id: str
+) -> tuple[str | None, str]:
+    """Resolve *broker_id*'s ticker via the instruments endpoint, or a reason.
+
+    The ticker is the row's ``symbolFull`` — the same anchor ``resolve_ticker``
+    checks; a missing or blank field is a refusal, never an invented label.
+    """
+    try:
+        body = await client.instruments(broker_id)
+    except EtoroError as exc:
+        return None, exc.message
+    row = parse_instrument_row(body, broker_id)
+    symbol = _pick(row, "symbolFull") if row is not None else None
+    if not isinstance(symbol, str) or not symbol.strip():
+        return None, f"instruments returned no symbolFull for {broker_id}"
+    return symbol, ""
+
+
+def _validate_resolved(
+    conn: sqlite3.Connection, candidates: Sequence[tuple[str, str, str]]
+) -> tuple[tuple[SeedRow, ...], list[str]]:
+    """Validate each (id, ticker, source) with the seed tool; collect failures."""
+    rows: list[SeedRow] = []
+    failures: list[str] = []
+    seen_tickers: dict[str, str] = {}
+    for broker_id, ticker, source in candidates:
+        raw = {
+            "broker": "etoro",
+            "ticker": ticker,
+            "broker_id": broker_id,
+            "source": source,
+        }
+        try:
+            (row,) = validate_rows((raw,), conn)
+        except SeedRejected as exc:
+            failures.append(f"{broker_id}: {exc}")
+            continue
+        prior = seen_tickers.get(row.ticker)
+        if prior is not None:
+            failures.append(
+                f"{broker_id}: ticker {row.ticker} already resolved from {prior}"
+            )
+            continue
+        seen_tickers[row.ticker] = broker_id
+        rows.append(row)
+    return tuple(rows), failures
+
+
+async def _resolve_rows(
+    client: EtoroClient, data_db_path: Path, missing: tuple[str, ...]
+) -> tuple[SeedRow, ...]:
+    """Resolve *missing* ids and validate them, writing nothing (fail closed)."""
+    if not data_db_path.exists():
+        raise EtoroError(
+            "rejected",
+            f"etoro broker_symbol data DB {data_db_path} does not exist; "
+            "cannot resolve position instrument ids",
+        )
+    candidates: list[tuple[str, str, str]] = []
+    failures: list[str] = []
+    source = _mapping_source()
+    for broker_id in missing:
+        symbol, reason = await _resolve_symbol(client, broker_id)
+        if symbol is None:
+            failures.append(f"{broker_id}: {reason}")
+        else:
+            candidates.append((broker_id, symbol, source))
+    try:
+        # Read-only URI: validation is SELECT-only, so a dry run must never take
+        # a write lock or fail on a read-only data DB.
+        conn = sqlite3.connect(f"file:{data_db_path}?mode=ro", uri=True)
+        try:
+            rows, validation_failures = _validate_resolved(conn, candidates)
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise EtoroError(
+            "rejected",
+            f"etoro broker_symbol data DB unusable ({exc}); apply data "
+            "migrations (incl. data_0004 broker_symbol) then retry",
+        ) from exc
+    failures.extend(validation_failures)
+    if failures:
+        raise EtoroError(
+            "rejected",
+            "etoro portfolio instrument mapping failed: " + "; ".join(failures),
+        )
+    return rows
+
+
+def _persist_rows(data_db_path: Path, rows: tuple[SeedRow, ...]) -> None:
+    """Upsert validated mapping rows in the seed tool's ONE transaction."""
+    try:
+        apply_rows(data_db_path, rows)
+    except sqlite3.Error as exc:
+        raise EtoroError(
+            "rejected", f"etoro broker_symbol mapping write failed ({exc})"
+        ) from exc
+
+
+async def ensure_portfolio_mappings(
+    client: EtoroClient,
+    data_db_path: Path,
+    body: Mapping[str, object],
+    *,
+    dry_run: bool = False,
+) -> dict[str, str]:
+    """Resolve missing ``etoro`` mappings; persist ONLY from a live writer.
+
+    Runs BEFORE the body is parsed into positions. Each instrumentID absent from
+    ``broker_symbol`` is looked up through ``client.instruments``, validated
+    exactly as the offline seed tool (:func:`seed.validate_rows` and
+    ``decide_mapping_write``) and — unless *dry_run* — upserted through the seed
+    module's own ONE-transaction path (:func:`seed.apply_rows`). A dry run
+    resolves IN MEMORY only, writing no row, and extends the returned reverse map
+    with the resolved ids so the caller parses identically. Any HTTP error, empty
+    symbol, ticker absent from our universe or mapping conflict raises ONE
+    ``EtoroError`` naming every failed id and its reason and writes nothing.
+    After resolution EVERY position id is re-asserted to map; returns the reverse
+    map so the caller parses only proven mappings.
+
+    Which entry point writes: a live cycle read (``dry_run=self.dry_run``, so only
+    a non-dry cycle) and ``live adopt --yes`` (``dry_run=False``) persist the
+    validated rows; ``live pf``, ``live adopt`` plan-only and any dry cycle pass
+    ``dry_run=True`` and write nothing (so a report can read a read-only DB).
+    """
+    ids = _position_instrument_ids(body)
+    reverse = reverse_map(data_db_path)
+    missing = tuple(i for i in ids if i not in reverse)
+    if missing:
+        rows = await _resolve_rows(client, data_db_path, missing)
+        if dry_run:
+            reverse = {**reverse, **{row.broker_id: row.ticker for row in rows}}
+        else:
+            _persist_rows(data_db_path, rows)
+            reverse = reverse_map(data_db_path)
+    still = tuple(i for i in ids if i not in reverse)
+    if still:
+        raise EtoroError(
+            "rejected",
+            "etoro portfolio positions still unmapped after resolution: "
+            + ", ".join(f"{i}: no etoro broker_symbol row" for i in still),
+        )
+    return reverse
 
 
 def unprotected_rows(
@@ -594,7 +785,7 @@ def _close_ref_price(
     return price if price is not None and price > 0 else None
 
 
-def _mid_price(body: Mapping[str, object], instrument_id: str) -> float | None:
+def mid_price(body: Mapping[str, object], instrument_id: str) -> float | None:
     """Live mid from a rates body; ``None`` when the quote is unusable."""
     row = _rate_row(body, instrument_id)
     if row is None:
@@ -866,12 +1057,21 @@ class EtoroAdapter:
         """One fresh portfolio read mapped to positions + credit cash."""
         try:
             body = await self.client.portfolio()
-            return Ok(parse_portfolio(body, _reverse_map(self.data_db_path)))
+            reverse = await ensure_portfolio_mappings(
+                self.client, self.data_db_path, body, dry_run=self.dry_run
+            )
+            return Ok(parse_portfolio(body, reverse))
         except EtoroError as exc:
             return Err(feed_error(exc.kind, exc.message))
 
     async def read_book(self) -> Result[PortfolioSnapshot, FeedError]:
-        """The account book from one portfolio GET; persists nothing (dry-safe)."""
+        """The account book from one portfolio GET; no live-book write (dry-safe).
+
+        A missing ``broker_symbol`` mapping for a held position is resolved and
+        persisted in the data DB before ``parse_portfolio`` runs (see
+        :func:`ensure_portfolio_mappings`) on a live read; a dry run resolves it
+        in memory only, so the book stays fail-closed and writes nothing.
+        """
         fetched = await self._fetch_positions()
         if isinstance(fetched, Err):
             return Err(cast("FeedError", fetched.error))
@@ -879,8 +1079,8 @@ class EtoroAdapter:
         as_of = pd.Timestamp.now(tz="UTC")
         # Q3 partial-lift: one Position per lot/pid (capture-proven per-trade
         # shape), grouped by ticker like the sim book. SL/TP conservatism
-        # lives in parse_position/_level; unknown instruments already Err'd
-        # in parse_portfolio, so divergence vs the ledger fold stays honest.
+        # lives in parse_position/_level; mappings were ensured above, so
+        # divergence vs the ledger fold stays honest.
         grouped: dict[str, list[Position]] = {}
         for pos in positions:
             grouped.setdefault(pos.ticker, []).append(
@@ -995,7 +1195,10 @@ class EtoroAdapter:
         """One fresh portfolio read: positions + credit + queued opens."""
         try:
             body = await self.client.portfolio()
-            positions, cash = parse_portfolio(body, _reverse_map(self.data_db_path))
+            reverse = await ensure_portfolio_mappings(
+                self.client, self.data_db_path, body, dry_run=self.dry_run
+            )
+            positions, cash = parse_portfolio(body, reverse)
             return Ok((positions, cash, parse_queued_orders(body)))
         except EtoroError as exc:
             return Err(feed_error(exc.kind, exc.message))
@@ -1103,7 +1306,7 @@ class EtoroAdapter:
             )
         price_reason = _price_sanity(
             intent,
-            _mid_price(rates_body, instrument_id),
+            mid_price(rates_body, instrument_id),
             self._types.get(instrument_id),
         )
         if price_reason is not None:
@@ -1425,4 +1628,11 @@ def build_etoro_adapter(
     )
 
 
-__all__ = ["EtoroAdapter", "EtoroClient", "EtoroError", "build_etoro_adapter"]
+__all__ = [
+    "EtoroAdapter",
+    "EtoroClient",
+    "EtoroError",
+    "build_etoro_adapter",
+    "mid_price",
+    "reverse_map",
+]

@@ -250,12 +250,13 @@ def child_ref(
 class ProtectionTarget:
     """One OPEN lot a cycle must find a resting protective leg for (item 2).
 
-    ``conid`` is the wire handle both the book's lot id and the working read key
-    on; ``symbol``/``position_id``/``qty`` only shape the report row a naked lot
-    emits.
+    ``conid`` is the wire handle the working read keys on when the lot id is
+    numeric (an eToro ``etoro:<pid>`` lot projects its pid); ``None`` when the
+    id carries no numeric tail — never a fake ``0``. ``symbol``/``position_id``/
+    ``qty`` shape the report row a naked lot emits.
     """
 
-    conid: int
+    conid: int | None
     symbol: str
     position_id: str
     qty: float
@@ -333,7 +334,8 @@ def unprotected_targets(
     return tuple(
         target
         for target in targets
-        if not resting_legs(working, scope_tag=scope_tag, conid=target.conid)
+        if target.conid is None
+        or not resting_legs(working, scope_tag=scope_tag, conid=target.conid)
     )
 
 
@@ -359,7 +361,7 @@ def unprotected_results(
             ),
             fill=None,
             ok=False,
-            message=f"{target.symbol} (conid {target.conid}): {reason}",
+            message=f"{target.symbol} ({_lot_label(target)}): {reason}",
             position_id=target.position_id,
             outcome=OrderOutcome.UNPROTECTED,
             error_kind="unprotected",
@@ -367,6 +369,13 @@ def unprotected_results(
         )
         for target in targets
     )
+
+
+def _lot_label(target: ProtectionTarget) -> str:
+    """The lot handle an UNPROTECTED row names: its conid, else its position id."""
+    if target.conid is not None:
+        return f"conid {target.conid}"
+    return f"lot {target.position_id}"
 
 
 def kind_of(order: WorkingOrder) -> str:

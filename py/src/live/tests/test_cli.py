@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import tempfile
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -20,8 +21,9 @@ import pytest
 from click.testing import CliRunner
 from click.testing import Result as CliResult
 
-from src.bt.state import ActionType, FillEvent, PortfolioState
+from src.bt.state import ActionType, FillEvent, PortfolioState, Position
 from src.config import read_live_config
+from src.db.models.broker_symbol import BROKER_SYMBOL_DDL
 from src.exec.refs import scope_tag
 from src.live.cli import (
     _config_scope,
@@ -34,6 +36,7 @@ from src.live.divergence import Divergence
 from src.live.identity import OrderOutcome
 from src.live.ledger import SqliteLedger
 from src.live.options import LiveOptions, effective_max_age, merge_live_options
+from src.live.pipeline import _targets_of
 from src.live.pure import OrderResult, intent_to_signal
 from src.live.report import CycleReport
 from src.live.tests.ledgers import live_ledger
@@ -717,3 +720,148 @@ def test_live_cancel_refuses_non_ibkr_scopes_without_building_a_backend(
         assert "etoro" in result.stderr
     else:
         assert "broker-only" in result.stderr
+
+
+def test_attestation_projects_an_etoro_lot_pid_and_never_a_fake_zero() -> None:
+    """Reporting only: ``etoro:<pid>`` projects its pid; a non-numeric id is None."""
+    etoro = Position(
+        symbol="AAPL",
+        qty=1.0,
+        entry_price=100.0,
+        entry_time=TS,
+        stop_loss=90.0,
+        take_profit=None,
+        last_price=100.0,
+        type=ActionType.long,
+        position_id="etoro:910000001",
+    )
+    odd = replace(etoro, symbol="MSFT", position_id="sim:L1")
+    book = PortfolioState(
+        cash=0.0,
+        positions={"AAPL": (etoro,), "MSFT": (odd,)},
+        trades=(),
+        equity_curve=(),
+        initial_capital=0.0,
+    )
+    by_symbol = {target.symbol: target for target in _targets_of(book)}
+    assert by_symbol["AAPL"].conid == 910000001
+    assert by_symbol["AAPL"].position_id == "etoro:910000001"
+    assert by_symbol["MSFT"].conid is None
+    assert by_symbol["MSFT"].position_id == "sim:L1"
+
+
+# --- eToro sync capability gate (P2) ----------------------------------------
+
+_ETORO_PORTFOLIO = "https://public-api.etoro.com/api/v1/trading/info/demo/portfolio"
+
+
+def _etoro_run_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tape_age_days: float,
+) -> str:
+    """Temp live+candle DBs, eToro credentials and a temp config.toml; cfg path.
+
+    The candle DB also holds the real ``broker_symbol`` DDL so the eToro broker
+    read can map the captured portfolio fixture's instrument ids.
+    """
+    live_db = tmp_path / "live.db"
+    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", live_db)
+    live_ledger(live_db)
+    data_db = tmp_path / "data.sqlite"
+    conn = sqlite3.connect(data_db)
+    conn.execute(
+        "CREATE TABLE candle (conid INTEGER NOT NULL, ticker TEXT NOT NULL,"
+        " timestamp INTEGER NOT NULL, open REAL, high REAL, low REAL,"
+        " close REAL, volume REAL)"
+    )
+    conn.execute(BROKER_SYMBOL_DDL)
+    conn.execute(
+        "INSERT INTO candle VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            1,
+            "AAPL",
+            int(time.time() * 1000 - tape_age_days * 86_400_000),
+            100.0,
+            100.0,
+            100.0,
+            100.0,
+            1.0,
+        ),
+    )
+    conn.executemany(
+        "INSERT INTO broker_symbol (broker, ticker, broker_id, updated_at, source)"
+        " VALUES ('etoro', ?, ?, 't', 'capture:2026-01-01')",
+        (("AAPL", "3000"), ("TSLA", "3006")),
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr("src.db.path.DEFAULT_DB_PATH", data_db)
+    monkeypatch.setenv("ETORO_PUBLIC_KEY", "public")
+    monkeypatch.setenv("ETORO_API_KEY", "user")
+    settings = tmp_path / "config.toml"
+    settings.write_text("[live]\nmax_age = 2\n")
+    monkeypatch.setattr("src.config.CONFIG_PATH", settings)
+    return write_config(tmp_path, symbols=["AAPL"])
+
+
+class _SyncSpy:
+    """The ``sync_cfg`` seam: records calls; a call here is the regression."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def __call__(
+        self, cfg: LiveConfig, *, today: object, timeout_s: float = 0.0
+    ) -> None:
+        del cfg, today, timeout_s
+        self.calls += 1
+
+
+def test_etoro_sync_is_skipped_loudly_and_a_stale_tape_still_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Q-D: no eToro download, one warning, and the staleness gate fails closed."""
+    path = _etoro_run_env(tmp_path, monkeypatch, tape_age_days=5.0)
+    spy = _SyncSpy()
+    monkeypatch.setattr("src.live.cli.sync_cfg", spy)
+
+    result = CliRunner().invoke(
+        live_group, ["run", path, "--adapter", "etoro", "--sync"]
+    )
+
+    assert result.exit_code == 1, result.output
+    assert "old (> 2d)" in result.output
+    assert "etoro" in result.stderr
+    assert "NOT synced" in result.stderr
+    assert spy.calls == 0
+
+
+def test_etoro_sync_is_skipped_loudly_and_a_fresh_tape_proceeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Q-D: a fresh tape still proceeds past the gate; the download never runs."""
+    import respx
+    from httpx import Response
+
+    path = _etoro_run_env(tmp_path, monkeypatch, tape_age_days=0.0)
+    spy = _SyncSpy()
+    monkeypatch.setattr("src.live.cli.sync_cfg", spy)
+    fixture = Path(__file__).resolve().parents[1] / "adapters" / "etoro" / "tests"
+    doc = json.loads((fixture / "fixtures" / "portfolio_demo.json").read_text())
+
+    with respx.mock(assert_all_called=False) as router:
+        route = router.get(_ETORO_PORTFOLIO).mock(
+            return_value=Response(int(doc["status"]), json=doc["body"])
+        )
+        result = CliRunner().invoke(
+            live_group, ["run", path, "--adapter", "etoro", "--sync"]
+        )
+
+    assert route.call_count >= 1, result.output
+    assert result.exit_code == 0, result.output
+    assert "old (" not in result.output
+    assert "etoro" in result.stderr
+    assert "NOT synced" in result.stderr
+    assert spy.calls == 0

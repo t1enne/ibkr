@@ -8,6 +8,7 @@ were broken. Rendering, layout and JSON-shape assertions are deliberately absent
 from __future__ import annotations
 
 import json
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -18,6 +19,7 @@ from click.testing import CliRunner
 
 from src.bt.state import ActionType, FillEvent
 from src.data.db import get_connection
+from src.db.models.broker_symbol import BROKER_SYMBOL_DDL
 from src.live import cli as live_cli
 from src.live.cli import _legacy_scopes, load_strat_config
 from src.live.ledger import ExecutionRecord, SqliteLedger
@@ -186,7 +188,7 @@ def test_stats_totals_realized_when_nothing_is_open() -> None:
 
 
 def _broker() -> BrokerSide:
-    """The broker side of a report fixture: one owned lot, one the store lacks."""
+    """The broker side of a report fixture: one owned lot, one foreign."""
     return BrokerSide(
         adapter="sim",
         source="pf.json",
@@ -236,18 +238,19 @@ def _divergence(report: PfReport) -> str:
 
 
 def test_render_pf_text_reports_no_divergence() -> None:
-    """Agreement is SILENT: a matching book reports no divergence (INV-4)."""
-    broker = _broker()
+    """Agreement is SILENT: a matching book reports no divergence (INV-4).
+
+    The broker's unowned lot is foreign (its own row), never a divergence.
+    """
     assert (
-        _divergence(
-            PfReport(
-                as_of=TS,
-                stores=(_store(),),
-                broker=replace(broker, positions=broker.positions[:1], cash=50000.0),
-            )
-        )
-        == "none"
+        _divergence(PfReport(as_of=TS, stores=(_store(),), broker=_broker())) == "none"
     )
+
+
+def test_a_foreign_lot_is_not_a_divergence() -> None:
+    """A broker lot no scope claims is foreign by definition, never a divergence."""
+    report = PfReport(as_of=TS, stores=(_store(),), broker=_broker())
+    assert _divergence(report) == "none"
 
 
 def test_a_store_lot_the_broker_lacks_diverges_by_id() -> None:
@@ -390,72 +393,412 @@ def test_pf_adapter_flag_selects_the_scope(
     assert json.loads(by_flag.output)["stores"][0]["scope"] == "sim_cfg"
 
 
-def test_pf_etoro_refuses_and_never_reads_ibkr(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Regression: ``live pf --adapter etoro`` refuses instead of reading IBKR.
+def _etoro_fixture(name: str) -> tuple[int, object]:
+    """A captured eToro fixture's ``(status, body)`` pair."""
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "adapters"
+        / "etoro"
+        / "tests"
+        / "fixtures"
+        / name
+    )
+    doc = json.loads(path.read_text())
+    return int(doc["status"]), doc["body"]
 
-    Pinned at the HTTP edge: any IBKR read would hit the catch-all route.
+
+_ETORO_PORTFOLIO = "https://public-api.etoro.com/api/v1/trading/info/demo/portfolio"
+_ETORO_INSTRUMENTS = "https://public-api.etoro.com/api/v1/market-data/instruments"
+_ETORO_RATES = "https://public-api.etoro.com/api/v1/market-data/instruments/rates"
+
+
+def _seed_etoro_reverse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mappings: tuple[tuple[str, str], ...] = (("AAPL", "3000"), ("TSLA", "3006")),
+    symbols: tuple[str, ...] = (),
+) -> Path:
+    """Point the data DB at a temp file with the real ``broker_symbol`` DDL.
+
+    *mappings* are pre-bound ``(ticker, broker_id)`` rows; *symbols* seeds
+    ``symbol`` rows so the seed tool's orphan check can accept an auto-resolution.
     """
-    import respx
-    from httpx import Response
+    data_db = tmp_path / "data.sqlite"
+    conn = sqlite3.connect(data_db)
+    conn.execute(
+        "CREATE TABLE symbol (conid INTEGER PRIMARY KEY, ticker TEXT NOT NULL,"
+        " name TEXT, market TEXT NOT NULL, currency TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE candle (conid INTEGER NOT NULL, ticker TEXT NOT NULL,"
+        " timestamp INTEGER NOT NULL, open REAL, high REAL, low REAL,"
+        " close REAL, volume REAL)"
+    )
+    conn.execute(BROKER_SYMBOL_DDL)
+    conn.executemany(
+        "INSERT INTO symbol (conid, ticker, name, market, currency)"
+        " VALUES (?, ?, NULL, 'SMART', 'USD')",
+        [(i, symbol) for i, symbol in enumerate(symbols, start=1)],
+    )
+    conn.executemany(
+        "INSERT INTO broker_symbol (broker, ticker, broker_id, updated_at, source)"
+        " VALUES ('etoro', ?, ?, 't', 'capture:2026-01-01')",
+        mappings,
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr("src.db.path.DEFAULT_DB_PATH", data_db)
+    return data_db
 
+
+def _seed_etoro_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    mappings: tuple[tuple[str, str], ...] = (("AAPL", "3000"), ("TSLA", "3006")),
+    symbols: tuple[str, ...] = (),
+) -> Path:
+    """Temp live/data DBs, eToro credentials and an empty config.toml; cfg path."""
     monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
+    _seed_etoro_reverse(tmp_path, monkeypatch, mappings=mappings, symbols=symbols)
+    monkeypatch.setenv("ETORO_PUBLIC_KEY", "public")
+    monkeypatch.setenv("ETORO_API_KEY", "user")
     settings = tmp_path / "config.toml"
     settings.write_text("")
     monkeypatch.setattr("src.config.CONFIG_PATH", settings)
     path = tmp_path / "cfg.json"
     path.write_text(json.dumps(BASE_CONFIG))
-    runner = CliRunner()
-    with respx.mock(assert_all_called=False) as router:
-        router.route(url__regex=".*").mock(return_value=Response(500))
-        for argv in (
-            ["--adapter", "etoro"],
-            [str(path), "--adapter", "etoro"],
-        ):
-            result = runner.invoke(live_cli.live_pf, argv)
-            assert result.exit_code == 1
-            assert "etoro" in result.stderr
-        assert len(router.calls) == 0
+    return path
 
 
-def test_pf_watch_etoro_refuses_and_never_reads_ibkr(
+def test_pf_etoro_reads_the_portfolio_and_never_reads_ibkr(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Regression: ``live pf --watch --adapter etoro`` refuses before the loop.
+    """Regression: ``live pf --adapter etoro`` reads the demo portfolio, not IBKR.
 
-    The clock seam records any watch tick: a started watch would sleep and exit 0.
+    Pinned over the captured portfolio fixture: the lots come back keyed by their
+    ``etoro:<pid>`` ids, only the lot our fill fold holds is ``owned`` and the
+    other is a foreign row with no divergence line for it. No IBKR route is
+    mocked, so any IBKR read would fail the run at the HTTP edge.
+    """
+    import respx
+    from httpx import Response
+
+    from src.live.tests.ledgers import live_ledger
+
+    path = _seed_etoro_env(tmp_path, monkeypatch)
+    ledger = live_ledger(tmp_path / "live.db")
+    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000001")
+    status, body = _etoro_fixture("portfolio_with_positions.json")
+    rate_status, rate_body = _etoro_fixture("rates.json")
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        route = router.get(_ETORO_PORTFOLIO).mock(
+            return_value=Response(status, json=body)
+        )
+        router.get(_ETORO_RATES).mock(
+            return_value=Response(rate_status, json=rate_body)
+        )
+        result = runner.invoke(
+            live_cli.live_pf, [str(path), "--adapter", "etoro", "-F", "json"]
+        )
+        assert route.call_count == 1
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    broker = report["broker"]
+    assert broker["adapter"] == "etoro"
+    assert broker["cash"] == pytest.approx(129895.04)
+    assert broker["net_liquidation"] is None
+    by_id = {lot["id"]: lot for lot in broker["positions"]}
+    assert set(by_id) == {"etoro:910000001", "etoro:910000002"}
+    assert by_id["etoro:910000001"]["owned"] is True
+    assert by_id["etoro:910000001"]["symbol"] == "AAPL"
+    assert by_id["etoro:910000001"]["qty"] == pytest.approx(1.5)
+    assert by_id["etoro:910000002"]["owned"] is False
+    assert by_id["etoro:910000002"]["side"] == "short"
+    assert not any("etoro:910000002" in line for line in report["divergence"])
+
+
+def _foreign_cells(output: str) -> list[list[str]]:
+    """The rendered ``foreign`` position rows, split into cells."""
+    return [line.split() for line in output.splitlines() if " foreign " in line]
+
+
+def test_pf_all_with_an_empty_store_still_reads_the_broker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: ``live pf --all`` reads the broker even with NO store scope.
+
+    The bug: the broker read was gated on the store yielding scopes, so an empty
+    live store rendered ``positions: none`` / ``divergence: - (broker not read)``
+    and hid the demo account's lots entirely. Pinned over the captured portfolio
+    fixture: the portfolio GET is made, every account lot is a ``foreign`` row
+    with ``owner=none``, nothing diverges, exit 0.
+    """
+    import respx
+    from httpx import Response
+
+    from src.live.tests.ledgers import live_ledger
+
+    _seed_etoro_env(tmp_path, monkeypatch)
+    live_ledger(tmp_path / "live.db")  # migrated schema, ZERO scope rows
+    status, body = _etoro_fixture("portfolio_with_positions.json")
+    rate_status, rate_body = _etoro_fixture("rates.json")
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        route = router.get(_ETORO_PORTFOLIO).mock(
+            return_value=Response(status, json=body)
+        )
+        router.get(_ETORO_RATES).mock(
+            return_value=Response(rate_status, json=rate_body)
+        )
+        result = runner.invoke(live_cli.live_pf, ["--all", "--adapter", "etoro"])
+        assert route.call_count == 1
+
+    assert result.exit_code == 0, result.output
+    assert "broker not read" not in result.output
+    assert "divergence: none" in result.output
+    foreign = _foreign_cells(result.output)
+    assert len(foreign) == 2
+    assert all(cells[-1] == "none" for cells in foreign)
+    assert "adapter=etoro" in result.output
+    assert "net_liq" not in result.output  # eToro states no net liquidation
+
+
+def test_pf_watch_with_an_empty_store_still_renders_the_broker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: a watch tick with no scope still reads + renders the broker.
+
+    Same hole as the one-shot report, on the per-tick ``_store_and_broker``
+    path: the clock seam ends the watch after one tick, which must have made the
+    portfolio GET and printed the foreign rows, exit 0 (Ctrl-C).
     """
     import time
 
     import respx
     from httpx import Response
 
-    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
-    settings = tmp_path / "config.toml"
-    settings.write_text("")
-    monkeypatch.setattr("src.config.CONFIG_PATH", settings)
+    from src.live.tests.ledgers import live_ledger
+
+    _seed_etoro_env(tmp_path, monkeypatch)
+    live_ledger(tmp_path / "live.db")  # migrated schema, ZERO scope rows
     slept: list[float] = []
 
-    def fail_sleep(seconds: float) -> None:
+    def end_sleep(seconds: float) -> None:
         slept.append(seconds)
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(time, "sleep", fail_sleep)
-    path = tmp_path / "cfg.json"
-    path.write_text(json.dumps(BASE_CONFIG))
+    monkeypatch.setattr(time, "sleep", end_sleep)
+    status, body = _etoro_fixture("portfolio_with_positions.json")
+    rate_status, rate_body = _etoro_fixture("rates.json")
     runner = CliRunner()
     with respx.mock(assert_all_called=False) as router:
-        router.route(url__regex=".*").mock(return_value=Response(500))
-        for argv in (
-            ["--watch", "0.01", "--adapter", "etoro"],
+        route = router.get(_ETORO_PORTFOLIO).mock(
+            return_value=Response(status, json=body)
+        )
+        router.get(_ETORO_RATES).mock(
+            return_value=Response(rate_status, json=rate_body)
+        )
+        result = runner.invoke(
+            live_cli.live_pf,
+            ["--all", "--watch", "0.01", "--adapter", "etoro"],
+        )
+        assert route.call_count == 1
+    assert result.exit_code == 0, result.output
+    assert slept == [0.01]
+    assert len(_foreign_cells(result.output)) == 2
+
+
+def test_pf_etoro_failed_read_is_exit_1_not_a_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: an eToro auth refusal is exit 1 with a named message.
+
+    Served from the captured ``error_auth.json`` fixture (401): the CLI must map
+    ``EtoroError`` to the typed session failure, never a Python traceback.
+    """
+    import respx
+    from httpx import Response
+
+    path = _seed_etoro_env(tmp_path, monkeypatch)
+    status, body = _etoro_fixture("error_auth.json")
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(return_value=Response(status, json=body))
+        result = runner.invoke(live_cli.live_pf, [str(path), "--adapter", "etoro"])
+    assert result.exit_code == 1
+    assert "etoro GET /trading/info/demo/portfolio -> 401" in result.stderr
+    assert "Traceback" not in result.output
+
+
+def test_pf_watch_etoro_rereads_the_portfolio_per_tick(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: ``live pf --watch --adapter etoro`` reads the portfolio per tick.
+
+    The clock seam ends the watch after one tick: the portfolio GET must have
+    been made (a watch path that skipped etoro would make none) and the run must
+    exit 0 (Ctrl-C), not the old refusal's exit 1.
+    """
+    import time
+
+    import respx
+    from httpx import Response
+
+    from src.live.tests.ledgers import live_ledger
+
+    path = _seed_etoro_env(tmp_path, monkeypatch)
+    ledger = live_ledger(tmp_path / "live.db")
+    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000001")
+    slept: list[float] = []
+
+    def end_sleep(seconds: float) -> None:
+        slept.append(seconds)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(time, "sleep", end_sleep)
+    status, body = _etoro_fixture("portfolio_with_positions.json")
+    rate_status, rate_body = _etoro_fixture("rates.json")
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        route = router.get(_ETORO_PORTFOLIO).mock(
+            return_value=Response(status, json=body)
+        )
+        router.get(_ETORO_RATES).mock(
+            return_value=Response(rate_status, json=rate_body)
+        )
+        result = runner.invoke(
+            live_cli.live_pf,
             [str(path), "--watch", "0.01", "--adapter", "etoro"],
-        ):
-            result = runner.invoke(live_cli.live_pf, argv)
-            assert result.exit_code == 1
-            assert "etoro" in result.stderr
-        assert len(router.calls) == 0
-    assert slept == []
+        )
+        assert route.call_count == 1
+    assert result.exit_code == 0, result.output
+    assert slept == [0.01]
+    assert "adapter=etoro" in result.output
+
+
+def test_pf_etoro_resolves_unmapped_position_in_memory_without_writing_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B2: pf reports; an unmapped instrumentID resolves in memory, zero rows written."""
+    import respx
+    from httpx import Response
+
+    from src.live.tests.ledgers import live_ledger
+
+    path = _seed_etoro_env(tmp_path, monkeypatch, mappings=(), symbols=("SPY",))
+    ledger = live_ledger(tmp_path / "live.db")
+    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000001")
+    status, body = _etoro_fixture("portfolio_equity_executed.json")
+    inst_status, inst_body = _etoro_fixture("instruments.json")
+    rate_status, rate_body = _etoro_fixture("rates.json")
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(return_value=Response(status, json=body))
+        router.get(_ETORO_INSTRUMENTS).mock(
+            return_value=Response(inst_status, json=inst_body)
+        )
+        router.get(_ETORO_RATES).mock(
+            return_value=Response(rate_status, json=rate_body)
+        )
+        result = runner.invoke(live_cli.live_pf, [str(path), "--adapter", "etoro"])
+    assert result.exit_code == 0, result.output
+    assert "SPY" in result.output
+    assert "etoro:910000001" in result.output
+    assert "ETORO#" not in result.output
+    conn = sqlite3.connect(tmp_path / "data.sqlite")
+    try:
+        rows = conn.execute(
+            "SELECT broker, ticker, broker_id, source FROM broker_symbol"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == []
+
+
+def test_pf_etoro_unmapped_id_with_instruments_401_is_exit_1_no_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: an unmapped id whose instruments lookup 401s fails closed.
+
+    Exit 1 with the id named, no broker_symbol row written and no ``ETORO#``
+    placeholder in the output.
+    """
+    import respx
+    from httpx import Response
+
+    path = _seed_etoro_env(tmp_path, monkeypatch, mappings=(), symbols=("SPY",))
+    status, body = _etoro_fixture("portfolio_equity_executed.json")
+    err_status, err_body = _etoro_fixture("error_auth.json")
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(return_value=Response(status, json=body))
+        router.get(_ETORO_INSTRUMENTS).mock(
+            return_value=Response(err_status, json=err_body)
+        )
+        result = runner.invoke(live_cli.live_pf, [str(path), "--adapter", "etoro"])
+    assert result.exit_code == 1
+    assert "3000" in result.stderr
+    assert "Traceback" not in result.output
+    assert "ETORO#" not in result.output
+    assert "ETORO#" not in result.stderr
+    conn = sqlite3.connect(tmp_path / "data.sqlite")
+    try:
+        count = conn.execute("SELECT COUNT(*) FROM broker_symbol").fetchone()[0]
+    finally:
+        conn.close()
+    assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_etoro_cycle_unresolved_position_read_fails_with_zero_posts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: the cycle reader fails closed before placement — zero POSTs."""
+    import respx
+    from httpx import Response
+
+    from src.bt.state import PortfolioState
+    from src.live.adapters.etoro.adapter import EtoroClient, build_etoro_adapter
+    from src.live.result import Err
+    from src.live.tests.ledgers import live_ledger
+
+    path = _seed_etoro_env(tmp_path, monkeypatch, mappings=(), symbols=("SPY",))
+    status, body = _etoro_fixture("portfolio_equity_executed.json")
+    err_status, err_body = _etoro_fixture("error_auth.json")
+    adapter = build_etoro_adapter(
+        load_strat_config(str(path)),
+        "etoro_cfg",
+        live_ledger(tmp_path / "live.db"),
+        False,
+        lambda _m: None,
+        client=EtoroClient(public_key="public", user_key="user"),
+        data_db_path=tmp_path / "data.sqlite",
+    )
+    book = PortfolioState(
+        cash=10_000.0,
+        positions={},
+        trades=(),
+        equity_curve=(),
+        initial_capital=10_000.0,
+    )
+    intent = OrderIntent(
+        symbol="SPY", action=ActionType.long, qty=1.0, ref_price=500.0, reason="open"
+    )
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(return_value=Response(status, json=body))
+        router.get(_ETORO_INSTRUMENTS).mock(
+            return_value=Response(err_status, json=err_body)
+        )
+        post_route = router.post(url__regex=".*").mock(return_value=Response(599))
+        result = await adapter.place_cohort(book, (intent,))
+        assert post_route.call_count == 0
+    assert isinstance(result, Err)
+    assert "3000" in result.error.message
+    assert "ETORO#" not in result.error.message
 
 
 # --- (e) sim broker side reads the store's own account rows -------------------
@@ -470,3 +813,136 @@ def test_legacy_scopes_lists_only_legacy_shape(tmp_path: Path) -> None:
     ledger.ensure_strategy("h2", "ibkr_strat", "strat", 1000.0)
     ledger.ensure_strategy("h3", "sim_other_cafebabe", "other", 1000.0)
     assert _legacy_scopes(ledger) == ("ibkr_old_deadbeef", "sim_other_cafebabe")
+
+
+# --- (f) eToro marks from rates(), the honest fallback, queued-order warning ---
+
+
+def test_pf_etoro_marks_come_from_the_live_rates_mid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P4: last/market_value/unrealized use the rates mid, not openRate."""
+    import respx
+    from httpx import Response
+
+    from src.live.tests.ledgers import live_ledger
+
+    path = _seed_etoro_env(tmp_path, monkeypatch)
+    ledger = live_ledger(tmp_path / "live.db")
+    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000001")
+    status, body = _etoro_fixture("portfolio_with_positions.json")
+    rate_status, rate_body = _etoro_fixture("rates.json")
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(return_value=Response(status, json=body))
+        router.get(_ETORO_RATES).mock(
+            return_value=Response(rate_status, json=rate_body)
+        )
+        result = runner.invoke(
+            live_cli.live_pf, [str(path), "--adapter", "etoro", "-F", "json"]
+        )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    by_id = {lot["id"]: lot for lot in report["broker"]["positions"]}
+    aapl = by_id["etoro:910000001"]
+    tsla = by_id["etoro:910000002"]
+    assert aapl["last_price"] == pytest.approx(705.355)  # (705.35 + 705.36) / 2
+    assert aapl["market_value"] == pytest.approx(1.5 * 705.355)
+    assert tsla["last_price"] == pytest.approx(640.44)  # (640.4 + 640.48) / 2
+    assert report["broker"]["warnings"] == []
+    (row,) = [r for r in report["positions"] if r["scope"] == "etoro_cfg"]
+    assert row["last"] == pytest.approx(705.355)
+    assert row["unrealized"] == pytest.approx((705.355 - 100.0) * 10.0)
+
+
+def test_pf_etoro_missing_rate_degrades_to_open_rate_and_names_the_lot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lot with no rates row keeps openRate and is named in warnings, never a fake mark."""
+    import respx
+    from httpx import Response
+
+    from src.live.tests.ledgers import live_ledger
+
+    path = _seed_etoro_env(
+        tmp_path,
+        monkeypatch,
+        mappings=(("BTC@etoro", "100000"),),
+    )
+    live_ledger(tmp_path / "live.db")
+    status, body = _etoro_fixture("portfolio_executed_positions.json")
+    rate_status, rate_body = _etoro_fixture("rates.json")
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(return_value=Response(status, json=body))
+        router.get(_ETORO_RATES).mock(
+            return_value=Response(rate_status, json=rate_body)
+        )
+        result = runner.invoke(
+            live_cli.live_pf, [str(path), "--adapter", "etoro", "-F", "json"]
+        )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    by_id = {lot["id"]: lot for lot in report["broker"]["positions"]}
+    assert by_id["etoro:910000001"]["last_price"] == pytest.approx(47957.95)
+    assert by_id["etoro:910000002"]["last_price"] == pytest.approx(47959.21)
+    warnings = report["broker"]["warnings"]
+    assert any("no live rate for BTC@etoro (etoro:910000001)" in w for w in warnings)
+
+
+def test_pf_etoro_failed_rates_read_degrades_every_lot_to_open_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """S1: a failed rates GET is exit 0, every lot keeps open_rate, warning says so."""
+    import respx
+    from httpx import Response
+
+    from src.live.tests.ledgers import live_ledger
+
+    path = _seed_etoro_env(tmp_path, monkeypatch)
+    live_ledger(tmp_path / "live.db")
+    status, body = _etoro_fixture("portfolio_with_positions.json")
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(return_value=Response(status, json=body))
+        router.get(_ETORO_RATES).mock(
+            return_value=Response(500, json={"error": "down"})
+        )
+        result = runner.invoke(
+            live_cli.live_pf, [str(path), "--adapter", "etoro", "-F", "json"]
+        )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    by_id = {lot["id"]: lot for lot in report["broker"]["positions"]}
+    assert by_id["etoro:910000001"]["last_price"] == pytest.approx(500.0)
+    assert by_id["etoro:910000002"]["last_price"] == pytest.approx(10.0)
+    warnings = report["broker"]["warnings"]
+    assert any(
+        "etoro rates read failed" in w and "openRate (entry)" in w for w in warnings
+    )
+    assert "Traceback" not in result.output
+
+
+def test_pf_etoro_queued_orders_stay_a_warning_not_a_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Q-B: queued ordersForOpen rows surface as a warning, never as working orders."""
+    import respx
+    from httpx import Response
+
+    from src.live.tests.ledgers import live_ledger
+
+    path = _seed_etoro_env(tmp_path, monkeypatch)
+    live_ledger(tmp_path / "live.db")
+    status, body = _etoro_fixture("portfolio_orders_for_open.json")
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(return_value=Response(status, json=body))
+        result = runner.invoke(
+            live_cli.live_pf, [str(path), "--adapter", "etoro", "-F", "json"]
+        )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["broker"]["working_orders"] == []
+    assert report["broker"]["ours_orders"] == []
+    assert any("ordersForOpen" in w for w in report["broker"]["warnings"])

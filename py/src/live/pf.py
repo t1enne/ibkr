@@ -2,8 +2,10 @@
 
 ``ibkr live pf`` answers one operator question: do the broker's book and our
 durable sqlite store agree? The two sides are read independently and rendered
-together, so a divergence (a lot we own that the broker does not show, or a lot
-the broker shows that our store does not claim) is visible rather than assumed.
+together, so a divergence — a store lot the broker does not show, a lot both
+books hold at different sizes, or (for ``sim``) a cash figure that moved on one
+side only — is visible rather than assumed. A broker lot no scope claims is not
+a divergence: it is a ``foreign`` row (``state=foreign``, ``owner=none``).
 
 The shapes here are DISPLAY-ONLY: :class:`BrokerSide` for ``ibkr`` carries the
 account summary numbers (net liquidation, cash) purely for the reader — the store
@@ -12,9 +14,12 @@ shared by every strategy. The report's own view of a scope is the MERGED
 :class:`PositionRow` (one row per symbol spanning the open lot, the newest order
 intent and the stored fills) plus the :class:`ScopeStats` headline numbers, so
 the raw lots/orders/trades reads are never rendered as three parallel tables.
-Building a report reads; it never writes a ledger row or places an order. The
-only I/O is the async broker read at the edge (``read_ibkr_broker``); everything
-else is pure.
+Building a report never writes anything: no ledger row, no mapping row, no
+lease, no DDL and no order. The async broker reads at the edge
+(``read_ibkr_broker`` / ``read_etoro_broker``) are the I/O; an unmapped eToro
+instrumentID resolves IN MEMORY only (``ensure_portfolio_mappings(dry_run=True)``)
+— only a live cycle or ``live adopt --yes`` persists a ``broker_symbol`` row.
+Everything else is pure.
 """
 
 from __future__ import annotations
@@ -23,6 +28,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import cast
 
 import pandas as pd
@@ -30,6 +36,16 @@ import pandas as pd
 from src.bt.cmds._shared import _json_default
 from src.bt.table import Col, Table, render
 from src.data.ibkr.client import IbkrClient
+from src.live.adapters.etoro.adapter import (
+    EtoroClient,
+    EtoroError,
+    ParsedPosition,
+    ParsedQueuedOrder,
+    ensure_portfolio_mappings,
+    mid_price,
+    parse_portfolio,
+    parse_queued_orders,
+)
 from src.live.adapters.ibkr.mapping import (
     IbkrPosition,
     num,
@@ -45,10 +61,12 @@ from src.live.adapters.ibkr.stable_positions import (
     read_stable_positions,
 )
 from src.live.adapters.sim.store import SimBookStore
+from src.live.capabilities import capabilities_of
 from src.live.divergence import book_from_executions
 from src.live.identity import WorkingOrder, ref_is_ours
 from src.live.ledger import ExecutionRecord, SqliteLedger, StrategyAudit
 from src.live.result import Err, Result
+from src.live.scope import AdapterName
 from src.shared.style import PLAIN, Role, Styler
 
 #: The side label a signed quantity reduces to; the broker side and the store
@@ -61,9 +79,11 @@ _SHORT = "short"
 class BrokerLot:
     """One broker position, keyed by the id our store would use for it.
 
-    ``id`` is the ``conid`` for ``ibkr`` and the ``position_id`` for ``sim``, so
-    ``owned`` (our store holds an OPEN lot with that id) is a direct comparison.
-    ``side`` reduces the broker's signed quantity; ``qty`` is the ABSOLUTE size.
+    ``id`` is the ``conid`` for ``ibkr`` and the ``position_id`` for ``sim`` and
+    ``etoro``, so ``owned`` (our store holds an OPEN lot with that id) is a direct
+    comparison. ``side`` reduces the broker's signed quantity; ``qty`` is the
+    ABSOLUTE size. ``instrument_id`` is the eToro instrument id a live mark is
+    keyed by (``None`` on adapters whose lot already carries its own mark).
     """
 
     symbol: str
@@ -74,6 +94,7 @@ class BrokerLot:
     last_price: float
     market_value: float
     owned: bool
+    instrument_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -83,7 +104,8 @@ class BrokerSide:
     For ``ibkr`` the ``net_liquidation``/``cash`` figures come from the account
     summary and are DISPLAY-ONLY: they describe the WHOLE account (every strategy
     sharing it), never this scope's cash — the store side owns that. They are
-    ``None`` when the adapter cannot truthfully provide them. ``working_orders``
+    ``None`` when the adapter cannot truthfully provide them (``etoro`` has only
+    the body's ``credit`` cash, never a net-liquidation figure). ``working_orders``
     is every order the broker reports; ``ours_orders`` is the subset whose
     ``order_ref`` carries this scope's tag (``identity.ref_is_ours``).
 
@@ -93,7 +115,7 @@ class BrokerSide:
     divergence list the read cannot support.
     """
 
-    adapter: str
+    adapter: AdapterName
     source: str
     account: str
     net_liquidation: float | None
@@ -257,6 +279,129 @@ def _broker_lots(
             )
         )
     return tuple(lots)
+
+
+async def read_etoro_broker(
+    client: EtoroClient,
+    data_db_path: Path,
+    owned: frozenset[str],
+) -> BrokerSide:
+    """Read the eToro DEMO portfolio once as a ``BrokerSide`` (read-only book).
+
+    One portfolio GET; any unmapped position instrumentID is resolved through the
+    instruments API IN MEMORY only BEFORE ``parse_portfolio`` runs
+    (``ensure_portfolio_mappings(dry_run=True)``) — this REPORT read writes NO
+    ``broker_symbol`` row (only a live cycle or ``live adopt --yes`` persists
+    mappings). Cash is the body's ``credit``; ``net_liquidation`` stays ``None``
+    because the portfolio carries no net-liquidation figure — never invented from
+    credit. A live mark is ONE ``rates()`` GET (mid per instrumentID); a missing
+    rate keeps ``open_rate`` and is named in ``warnings`` (never a fake mark).
+
+    A lot is ``owned`` when its ``position_id`` is in the fill fold's open ids
+    (the same ``etoro:<pid>`` string our store holds). ``working_orders`` and
+    ``ours_orders`` stay EMPTY: eToro echoes no client ref and a queued
+    ``ordersForOpen`` row carries no status, so a ``WorkingOrder`` row would be
+    invented — queued rows surface as a warning instead. A broker/parse/resolve
+    failure propagates as ``EtoroError`` for the CLI to map to ``SessionNotReady``.
+    """
+    body = await client.portfolio()
+    reverse = await ensure_portfolio_mappings(client, data_db_path, body, dry_run=True)
+    positions, cash = parse_portfolio(body, reverse)
+    queued = parse_queued_orders(body)
+    marks, rate_warning = await _etoro_marks(client, positions)
+    missing = (
+        tuple(
+            f"{pos.ticker} ({pos.position_id})"
+            for pos in positions
+            if pos.instrument_id not in marks
+        )
+        if rate_warning is None
+        else ()
+    )
+    return BrokerSide(
+        adapter="etoro",
+        source=f"{client.base_url}{client.endpoints.portfolio}",
+        account="eToro demo (no account id exposed)",
+        net_liquidation=None,
+        cash=cash,
+        positions=tuple(
+            _etoro_lot(pos, owned, marks.get(pos.instrument_id)) for pos in positions
+        ),
+        working_orders=(),
+        ours_orders=(),
+        warnings=_etoro_warnings(missing, rate_warning, queued),
+    )
+
+
+async def _etoro_marks(
+    client: EtoroClient, positions: tuple[ParsedPosition, ...]
+) -> tuple[dict[str, float], str | None]:
+    """Live mid per instrumentID from ONE rates GET; failure is a warning, not fatal.
+
+    Empty when there is no position to mark (no pointless GET). A failed rates
+    read degrades the whole report to entry prices and says so; a single unusable
+    quote degrades only its lot.
+    """
+    if not positions:
+        return {}, None
+    try:
+        body = await client.rates()
+    except EtoroError as exc:
+        return {}, (
+            f"etoro rates read failed ({exc.message}); last/unrealized use "
+            "openRate (entry)"
+        )
+    marks: dict[str, float] = {}
+    for instrument_id in dict.fromkeys(pos.instrument_id for pos in positions):
+        mid = mid_price(body, instrument_id)
+        if mid is not None:
+            marks[instrument_id] = mid
+    return marks, None
+
+
+def _etoro_lot(
+    pos: ParsedPosition, owned: frozenset[str], mark: float | None
+) -> BrokerLot:
+    """One parsed eToro position as a ``BrokerLot``; no mark falls back to entry."""
+    last = pos.open_rate if mark is None else mark
+    return BrokerLot(
+        symbol=pos.ticker,
+        id=pos.position_id,
+        qty=pos.units,
+        side=_LONG if pos.is_buy else _SHORT,
+        avg_cost=pos.open_rate,
+        last_price=last,
+        market_value=pos.units * last,
+        owned=pos.position_id in owned,
+        instrument_id=pos.instrument_id,
+    )
+
+
+def _etoro_warnings(
+    missing: tuple[str, ...],
+    rate_warning: str | None,
+    queued: tuple[ParsedQueuedOrder, ...],
+) -> tuple[str, ...]:
+    """Warn about lots left on their entry price, plus unrenderable queued orders."""
+    if rate_warning is not None:
+        notes: tuple[str, ...] = (rate_warning,)
+    elif missing:
+        notes = (
+            (
+                f"etoro: no live rate for {', '.join(missing)}; "
+                "last/unrealized use openRate (entry)"
+            ),
+        )
+    else:
+        notes = ()
+    if not queued:
+        return notes
+    return notes + (
+        (
+            f"etoro reports {len(queued)} queued open order(s) in ordersForOpen; "
+            "they carry no client ref/status and are not shown as working orders"
+        ),
+    )
 
 
 async def read_ibkr_broker(
@@ -549,7 +694,8 @@ def scope_holds_positions(store: StoreSide) -> bool:
     The ``live pf`` default is to show only scopes that hold exposure: a scope
     whose fills all net to zero has nothing to reconcile against the broker, and
     a book with a long history accumulates one such scope per retired config
-    revision. This is a read of our own fold — never the broker's book.
+    revision. This filter is a read of our own fold — never the broker's book,
+    and never a gate on reading the broker: the account is read either way.
     """
     return bool(store.lots)
 
@@ -756,16 +902,17 @@ def render_pf(report: PfReport, fmt: str, style: Styler = PLAIN) -> str:
 #: The colour of each merged-position state — deliberately sparing: an ordinary
 #: open lot is strong, a closed row is quiet, a broker lot no scope claims is a
 #: caution. There is no durable order state to colour: statuses derive from the
-#: fill fold alone (``open``/``closed``), plus the broker's ``foreign`` rows.
+#: fill fold alone (``open``/``closed``), plus the broker's ``foreign`` rows
+#: (``state=foreign`` is the single signal for a lot no scope claims).
 _STATE_ROLES: Mapping[str, Role] = {
     "open": "strong",
     "closed": "dim",
     "foreign": "warn",
 }
 
-#: The broker's owner marker: a foreign lot on a shared account is a caution, not
-#: an error (usually it is another scope's or the human's).
-_OWNER_ROLES: Mapping[str, Role] = {"ours": "good", "NOT-OURS": "warn"}
+#: Only OUR row is coloured: a foreign row's owner reads plain ``none`` (its
+#: ``state=foreign`` carries the signal), never a warning.
+_OWNER_ROLES: Mapping[str, Role] = {"ours": "good"}
 
 
 _ORDER_COLS = (
@@ -864,7 +1011,8 @@ def _render_text(report: PfReport, style: Styler = PLAIN) -> str:
     each row is a symbol's lot, the newest order for it, the P&L its fills imply
     and, when the broker was read, the matching ACCOUNT lot (``acct_*``/``owner``)
     so the two books sit side by side without a second table. A broker lot no
-    scope claims is appended as its own ``foreign`` row rather than hidden.
+    scope claims is appended as its own ``foreign`` row (its ``state=foreign`` is
+    the signal; ``owner`` stays plain ``none``) rather than hidden.
 
     *style* is applied sparingly and only through named roles (a title, a caution,
     a sign) - see ``src.shared.style``; the default writes no escape byte.
@@ -1030,8 +1178,9 @@ def _position_text_rows(
     Store rows carry the ACCOUNT side of the same symbol (``acct_id``/``acct_qty``/
     ``acct_avg``/``mktvalue``/``owner``) so the two books read as one table. A
     broker lot no scope's book holds is appended as a ``foreign`` row (scope
-    ``-``), so folding the tables never hides exposure another scope or a human
-    opened on the shared account.
+    ``-``) whose ``state=foreign`` is its single signal: ``owner`` is plain
+    ``none`` and it adds no divergence line. Folding the tables never hides
+    exposure another scope or a human opened on the shared account.
     """
     account: dict[str, list[BrokerLot]] = {}
     for lot in broker.positions if broker is not None else ():
@@ -1078,7 +1227,12 @@ def _position_cells(row: PositionRow, lots: tuple[BrokerLot, ...]) -> tuple[str,
 
 
 def _foreign_cells(lot: BrokerLot) -> tuple[str, ...]:
-    """A broker lot no scope claims: shown whole, its account cells the only data."""
+    """A broker lot no scope claims: ``state=foreign`` is the single signal.
+
+    The lot is shown whole (its account cells the only data); ``owner`` names
+    ``ours`` when the lot is in a scope's fill fold and the plain ``none`` marker
+    otherwise — no warning style, and no divergence line.
+    """
     return (
         "-",
         lot.symbol,
@@ -1095,7 +1249,7 @@ def _foreign_cells(lot: BrokerLot) -> tuple[str, ...]:
         f"{lot.qty:g}",
         _opt(lot.avg_cost),
         f"{lot.market_value:.2f}",
-        "ours" if lot.owned else "NOT-OURS",
+        "ours" if lot.owned else "none",
     )
 
 
@@ -1120,32 +1274,29 @@ def _opt(value: float | None) -> str:
 
 
 def _divergence(report: PfReport) -> tuple[str, ...]:
-    """Where the broker and our store disagree: lots both ways, and sim cash.
+    """Where the broker and our store disagree: missing/mismatched lots, sim cash.
 
-    The mismatches a human acts on: a broker lot we do not record, a store lot
-    the broker does not show, and — for ``sim``, whose broker cash IS this
-    scope's cash — a cash figure that moved on one side only. Ownership is the
-    scope's open lots (the fill fold's ``position_id`` space).
+    The mismatches a human acts on: a store lot the broker does not show, a lot
+    both books hold at different sizes, and — for ``sim``, whose broker cash IS
+    this scope's cash — a cash figure that moved on one side only. A broker lot
+    our fold does not own is foreign by definition (shown as a ``foreign`` row,
+    never a divergence). Ownership is the scope's open lots (the fill fold's
+    ``position_id`` space).
 
     Cash is only compared for ``sim``: an IBKR account's cash is shared by every
     strategy on it (and the store's own cash is the authority), so a difference
-    there says nothing about this scope. Without a broker read there is nothing
-    to compare against and the list is empty.
+    there says nothing about this scope. Without a broker read — or with no
+    store to compare against — the list is empty: nothing is claimed, so every
+    broker lot is foreign, not divergent.
     """
     broker = report.broker
     if broker is None or not report.stores:
         return ()
     if broker.snapshot_unstable is not None:
-        # No trusted snapshot: every "not in our store"/"not at the broker" line
-        # would be an artefact of the broken read, so there is nothing to report.
+        # No trusted snapshot: every "not at the broker" line would be an
+        # artefact of the broken read, so there is nothing to report.
         return ()
-    broker_ids = {lot.id for lot in broker.positions}
-    store_ids = {lot.id for store in report.stores for lot in _owned_lots(store)}
-    ours_unmatched = tuple(
-        f"broker lot {lot.id} {lot.symbol} not in our store"
-        for lot in broker.positions
-        if lot.id not in store_ids
-    )
+    broker_qty = {lot.id: lot.qty for lot in broker.positions}
     # Keyed by id so a scope list that names the same lot twice reports it once;
     # the first sighting wins, which is the one carrying the symbol when any does.
     store_lots: dict[str, StoreLot] = {}
@@ -1155,20 +1306,23 @@ def _divergence(report: PfReport) -> tuple[str, ...]:
     store_unmatched = tuple(
         f"store lot {lot.id} {lot.symbol or '-'} not at the broker"
         for lot in store_lots.values()
-        if lot.id not in broker_ids
+        if lot.id not in broker_qty
     )
     # A lot BOTH books hold but size differently: our fill fold says one number,
     # the (possibly hand-edited) broker book another. Keyed by id so it reports
     # once per lot; a tolerance keeps float noise out.
-    broker_qty = {lot.id: lot.qty for lot in broker.positions}
     qty_mismatch = tuple(
         f"qty mismatch {lot.id} {lot.symbol or '-'}: ours={lot.qty} "
         f"account={broker_qty[lot.id]}"
         for lot in store_lots.values()
         if lot.id in broker_qty and abs(lot.qty - broker_qty[lot.id]) > _CASH_TOLERANCE
     )
-    cash = _cash_divergence(broker, report.stores) if broker.adapter == "sim" else ()
-    return ours_unmatched + qty_mismatch + store_unmatched + cash
+    cash = (
+        _cash_divergence(broker, report.stores)
+        if capabilities_of(broker.adapter).pf_cash_divergence
+        else ()
+    )
+    return qty_mismatch + store_unmatched + cash
 
 
 #: Cash differences below this are rounding, not a divergence worth a line.
@@ -1199,6 +1353,7 @@ __all__ = [
     "StoreSide",
     "expected_lots",
     "position_rows",
+    "read_etoro_broker",
     "read_ibkr_broker",
     "read_sim_broker",
     "read_store",

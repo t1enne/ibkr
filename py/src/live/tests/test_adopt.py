@@ -26,27 +26,26 @@ called with values, and the CLI's read seam is replaced by a fake.
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 from typing import cast
 
 import pandas as pd
 import peewee
 import pytest
+import respx
 from click.testing import CliRunner, Result
+from httpx import Response
 
 from src.bot.liveness import bot_lock_path
 from src.bot.registry import BotRegistry, write_pid_row
+from src.db.models.broker_symbol import BROKER_SYMBOL_DDL
 from src.live import cli as live_cli
-from src.live.adapters.ibkr.mapping import IbkrPosition
-from src.live.adapters.ibkr.stable_positions import (
-    ExpectedLot,
-    StableSnapshot,
-    UnstableSnapshot,
-)
-from src.live.adopt import AdoptRow, ConidOwner, Side, plan_adoption
+from src.live.adopt import AdoptRow, BookPosition, LotOwner, Side, plan_adoption
 from src.live.cli import _config_scope
 from src.live.lease import CycleInProgressError
 from src.live.ledger import AdoptConflictError, SqliteLedger
+from src.live.position_book import BookRefusal, PositionBook
 from src.live.result import Ok
 from src.live.result import Result as Outcome
 from src.live.tests.ledgers import live_ledger
@@ -74,16 +73,10 @@ _CONFIG = {
 _UNIVERSE = frozenset({"MPWR", "MU", "SNAP"})
 
 
-def _pos(symbol: str, conid: int, qty: float, avg_cost: float = 100.0) -> IbkrPosition:
-    """One broker position as ``parse_positions`` would return it (qty SIGNED)."""
-    return IbkrPosition(
-        account="DU1",
-        conid=conid,
-        symbol=symbol,
-        qty=qty,
-        avg_cost=avg_cost,
-        currency="USD",
-        mkt_price=avg_cost,
+def _pos(symbol: str, conid: int, qty: float, avg_cost: float = 100.0) -> BookPosition:
+    """One broker position as the planner sees it (qty SIGNED; key = ``str(conid)``)."""
+    return BookPosition(
+        key=str(conid), symbol=symbol, signed_qty=qty, avg_cost=avg_cost
     )
 
 
@@ -92,7 +85,7 @@ def _rows(*specs: tuple[str, int, Side, float, float]) -> tuple[AdoptRow, ...]:
     return tuple(
         AdoptRow(
             symbol=symbol,
-            conid=conid,
+            lot_key=str(conid),
             side=side,
             qty=qty,
             price=price,
@@ -107,21 +100,21 @@ def _rows(*specs: tuple[str, int, Side, float, float]) -> tuple[AdoptRow, ...]:
 
 
 def test_partial_residual_adopts_only_the_difference() -> None:
-    """``broker - ours``: another scope's open lot must not be re-booked."""
+    """``broker - owned`` on the SAME lot key: a partial short adopts the rest."""
     plan = plan_adoption(
         scope=_SCOPE,
         universe=_UNIVERSE,
         positions=(_pos("MPWR", 11, -3.0, 500.0),),
-        owned_net={"MPWR": -1.0},
-        owned_conids={},
+        owned_by_key={"11": -1.0},
+        owned_lots={"11": (LotOwner(scope=_SCOPE, qty=-1.0),)},
         cash=48554.5,
     )
     assert plan.skipped == ()
     assert len(plan.rows) == 1
     row = plan.rows[0]
-    assert (row.symbol, row.conid, row.side, row.qty, row.price) == (
+    assert (row.symbol, row.lot_key, row.side, row.qty, row.price) == (
         "MPWR",
-        11,
+        "11",
         "SELL",
         2.0,
         500.0,
@@ -138,8 +131,8 @@ def test_a_symbol_already_owned_is_skipped() -> None:
         scope=_SCOPE,
         universe=_UNIVERSE,
         positions=(_pos("SNAP", 21, -606.0),),
-        owned_net={"SNAP": -606.0},
-        owned_conids={},
+        owned_by_key={"21": -606.0},
+        owned_lots={"21": (LotOwner(scope=_SCOPE, qty=-606.0),)},
         cash=1000.0,
     )
     assert plan.rows == ()
@@ -153,8 +146,8 @@ def test_a_symbol_outside_the_universe_is_skipped() -> None:
         scope=_SCOPE,
         universe=_UNIVERSE,
         positions=(_pos("TSLA", 31, 4.0),),
-        owned_net={},
-        owned_conids={},
+        owned_by_key={},
+        owned_lots={},
         cash=0.0,
     )
     assert plan.rows == ()
@@ -167,8 +160,8 @@ def test_a_buy_residual_debits_cash() -> None:
         scope=_SCOPE,
         universe=_UNIVERSE,
         positions=(_pos("MU", 41, 2.0, 250.0),),
-        owned_net={},
-        owned_conids={},
+        owned_by_key={},
+        owned_lots={},
         cash=5000.0,
     )
     row = plan.rows[0]
@@ -188,8 +181,8 @@ def test_an_opposing_residual_is_skipped_never_booked() -> None:
         scope=_SCOPE,
         universe=_UNIVERSE,
         positions=(_pos("MU", 41, 3.0),),
-        owned_net={"MU": 10.0},
-        owned_conids={},
+        owned_by_key={"41": 10.0},
+        owned_lots={"41": (LotOwner(scope=_SCOPE, qty=10.0),)},
         cash=1000.0,
     )
     assert plan.rows == ()
@@ -205,8 +198,8 @@ def test_a_same_sign_residual_still_adopts() -> None:
         scope=_SCOPE,
         universe=_UNIVERSE,
         positions=(_pos("MU", 41, 3.0, 250.0),),
-        owned_net={"MU": 1.0},
-        owned_conids={},
+        owned_by_key={"41": 1.0},
+        owned_lots={"41": (LotOwner(scope=_SCOPE, qty=1.0),)},
         cash=1000.0,
     )
     assert plan.skipped == ()
@@ -220,12 +213,14 @@ def test_two_positions_of_one_symbol_are_refused() -> None:
         scope=_SCOPE,
         universe=_UNIVERSE,
         positions=(_pos("MU", 41, 2.0), _pos("MU", 42, 3.0)),
-        owned_net={},
-        owned_conids={},
+        owned_by_key={},
+        owned_lots={},
         cash=0.0,
     )
     assert plan.rows == ()
-    assert plan.skipped == ("MU 2 broker positions for one symbol",)
+    assert plan.skipped == (
+        "MU held as 2 lots — multi-lot symbols are skipped, never netted",
+    )
 
 
 def test_a_conid_open_in_another_scope_at_another_size_is_skipped() -> None:
@@ -239,8 +234,8 @@ def test_a_conid_open_in_another_scope_at_another_size_is_skipped() -> None:
         scope=_SCOPE,
         universe=_UNIVERSE,
         positions=(_pos("MPWR", 11, -46.0, 267.83),),
-        owned_net={"MPWR": -51.0},
-        owned_conids={11: (ConidOwner(scope="ibkr_entropy_85e504ae", qty=-51.0),)},
+        owned_by_key={"11": -51.0},
+        owned_lots={"11": (LotOwner(scope="ibkr_entropy_85e504ae", qty=-51.0),)},
         cash=0.0,
     )
     assert plan.rows == ()
@@ -254,8 +249,8 @@ def test_a_conid_equally_owned_by_another_scope_is_still_already_owned() -> None
         scope=_SCOPE,
         universe=_UNIVERSE,
         positions=(_pos("SNAP", 21, -606.0),),
-        owned_net={"SNAP": -606.0},
-        owned_conids={21: (ConidOwner(scope="ibkr_other_bbbb2222", qty=-606.0),)},
+        owned_by_key={"21": -606.0},
+        owned_lots={"21": (LotOwner(scope="ibkr_other_bbbb2222", qty=-606.0),)},
         cash=1000.0,
     )
     assert plan.rows == ()
@@ -268,12 +263,64 @@ def test_a_conid_open_in_this_same_scope_is_still_adoptable() -> None:
         scope=_SCOPE,
         universe=_UNIVERSE,
         positions=(_pos("SNAP", 21, 4.0),),
-        owned_net={"SNAP": 1.0},
-        owned_conids={21: (ConidOwner(scope=_SCOPE, qty=1.0),)},
+        owned_by_key={"21": 1.0},
+        owned_lots={"21": (LotOwner(scope=_SCOPE, qty=1.0),)},
         cash=0.0,
     )
     assert [(row.side, row.qty) for row in plan.rows] == [("BUY", 3.0)]
     assert plan.skipped == ()
+
+
+def test_an_unbooked_lot_key_is_not_netted_away_by_a_sibling_key() -> None:
+    """B1: our fold holding pid A must not make broker pid B read already owned.
+
+    Both lots share one symbol, so a per-symbol net (2 - 2 = 0) hid B as "already
+    owned" even though B is precisely the lot adoption exists to repair.
+    """
+    plan = plan_adoption(
+        scope="etoro_cfg",
+        universe=frozenset({"BTC@etoro"}),
+        positions=(
+            BookPosition(
+                key="etoro:222",
+                symbol="BTC@etoro",
+                signed_qty=2.0,
+                avg_cost=100.0,
+            ),
+        ),
+        owned_by_key={"etoro:111": 2.0},
+        owned_lots={"etoro:111": (LotOwner(scope="etoro_cfg", qty=2.0),)},
+        cash=1000.0,
+    )
+    assert plan.skipped == ()
+    (row,) = plan.rows
+    assert (row.lot_key, row.execution_id, row.side, row.qty) == (
+        "etoro:222",
+        "adopt-etoro:222",
+        "BUY",
+        2.0,
+    )
+
+
+def test_a_genuinely_booked_lot_key_is_still_skipped_as_already_owned() -> None:
+    """Same key at the same size stays a no-op: the B1 fix must not double-book."""
+    plan = plan_adoption(
+        scope="etoro_cfg",
+        universe=frozenset({"BTC@etoro"}),
+        positions=(
+            BookPosition(
+                key="etoro:222",
+                symbol="BTC@etoro",
+                signed_qty=2.0,
+                avg_cost=100.0,
+            ),
+        ),
+        owned_by_key={"etoro:222": 2.0},
+        owned_lots={"etoro:222": (LotOwner(scope="etoro_cfg", qty=2.0),)},
+        cash=1000.0,
+    )
+    assert plan.rows == ()
+    assert plan.skipped == ("BTC@etoro already owned",)
 
 
 # --- (b) the ledger write: idempotent, and loud on a re-size ------------------
@@ -295,7 +342,7 @@ def test_first_batch_writes_every_row_and_moves_cash(book: SqliteLedger) -> None
     assert book.executions_count_of(_SCOPE) == 2
     assert book.cash_of(_SCOPE) == pytest.approx(50000.0 - 200.0 + 300.0)
     # The point of the repair: each row folds into an OPEN lot keyed by the
-    # broker conid, which is what makes ``live pf`` stop saying "not in our store".
+    # broker conid, which is what makes ``live pf`` stop showing it as foreign.
     assert book.owned_ids(_SCOPE) == frozenset({"11", "12"})
 
 
@@ -355,9 +402,11 @@ def test_the_ownership_scan_covers_every_scope_with_the_right_sign(
     """
     book.adopt_executions("ibkr_alpha_aaaa1111", _rows(("MU", 41, "BUY", 5.0, 100.0)))
     book.adopt_executions("ibkr_beta_bbbb2222", _rows(("SNAP", 51, "SELL", 6.0, 50.0)))
-    net, conids, expected = live_cli._ownership(book, book.scopes_of_store())
-    assert net == {"MU": 5.0, "SNAP": -6.0}
-    assert sorted(conids) == [41, 51]
+    owned_by_key, conids, expected = live_cli._ownership(
+        book, book.scopes_of_store(), "ibkr"
+    )
+    assert owned_by_key == {"41": 5.0, "51": -6.0}
+    assert sorted(conids) == ["41", "51"]
     # The same walk yields the lots the broker MUST show, so an empty broker read
     # can be refused instead of planned from.
     assert sorted((lot.scope, lot.symbol) for lot in expected) == [
@@ -368,8 +417,8 @@ def test_the_ownership_scan_covers_every_scope_with_the_right_sign(
         scope=_SCOPE,
         universe=_UNIVERSE,
         positions=(_pos("MU", 41, 5.0, 100.0), _pos("SNAP", 51, -6.0, 50.0)),
-        owned_net=net,
-        owned_conids=conids,
+        owned_by_key=owned_by_key,
+        owned_lots=conids,
         cash=0.0,
     )
     assert plan.rows == ()
@@ -381,8 +430,10 @@ def test_an_unreadable_scope_is_warned_about_not_silently_dropped(
 ) -> None:
     """A dropped scope reads as unowned — the direction that permits double-booking."""
     book.adopt_executions("junk", _rows(("MU", 41, "BUY", 5.0, 100.0)))
-    net, conids, expected = live_cli._ownership(book, book.scopes_of_store())
-    assert net == {}
+    owned_by_key, conids, expected = live_cli._ownership(
+        book, book.scopes_of_store(), "ibkr"
+    )
+    assert owned_by_key == {}
     assert conids == {}
     assert expected == ()
     assert "junk" in capsys.readouterr().err
@@ -396,12 +447,15 @@ _POSITIONS = (_pos("MU", 11, 2.0, 100.0), _pos("SNAP", 12, -606.0, 20.0))
 #: 606@20 (+12120) = +11920.
 _PLANNED_DELTA = -200.0 + 12120.0
 
-#: The snapshot the fake broker read returns: two reads agreed, on the instant.
-_SNAPSHOT = StableSnapshot(
+#: The position book the fake broker read returns: two reads agreed, on the instant.
+_BOOK = PositionBook(
     positions=_POSITIONS,
-    attempts=_AGREED_READS,
-    read_at=_TS,
+    account="DU1",
     warnings=(),
+    basis=(
+        f"snapshot: 2 positions from {_AGREED_READS} consecutive-agreeing reads, "
+        f"read at {_TS.isoformat()}"
+    ),
 )
 
 
@@ -414,9 +468,7 @@ def wired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[SqliteLedger
     monkeypatch.setattr(live_cli, "resolve_live_db_path", lambda: path)
     monkeypatch.setattr(live_cli, "BotRegistry", lambda db: BotRegistry(db))
 
-    async def fake_read(
-        expected: tuple[ExpectedLot, ...],
-    ) -> tuple[str, Outcome[StableSnapshot, UnstableSnapshot]]:
+    async def fake_read() -> Outcome[PositionBook, BookRefusal]:
         # The lease must ALREADY be held HERE, at broker-read time: the read sits
         # inside it, so a cycle can neither interleave between the read and the
         # write nor free the lease there. Acquiring it succeeding is that hole.
@@ -428,9 +480,11 @@ def wired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[SqliteLedger
                 )
         except CycleInProgressError:
             pass
-        return "DU1", Ok(_SNAPSHOT)
+        return Ok(_BOOK)
 
-    monkeypatch.setattr(live_cli, "_read_positions", fake_read)
+    monkeypatch.setattr(
+        live_cli, "position_book_reader", lambda *_args, **_kwargs: fake_read
+    )
     config = tmp_path / "live_config.json"
     config.write_text(json.dumps(_CONFIG))
     return ledger, str(config)
@@ -490,13 +544,14 @@ def test_a_cycle_holding_the_lease_refuses_the_adoption(
     ledger, config_path = wired
     scope = _scope(config_path)
     reads: list[str] = []
-    inner = live_cli._read_positions
 
-    async def watched() -> tuple[str, Outcome[StableSnapshot, UnstableSnapshot]]:
+    async def watched() -> Outcome[PositionBook, BookRefusal]:
         reads.append("read")
-        return await inner(())
+        return Ok(_BOOK)
 
-    monkeypatch.setattr(live_cli, "_read_positions", watched)
+    monkeypatch.setattr(
+        live_cli, "position_book_reader", lambda *_args, **_kwargs: watched
+    )
     with ledger.cycle_lease(scope):
         result = _adopt(config_path, "--yes")
     assert result.exit_code == 1
@@ -604,3 +659,377 @@ def test_dry_run_plans_from_the_config_seed_and_writes_nothing(
         f"cash: 50000.00 (seed: no strategy row yet) -> {50000.0 + _PLANNED_DELTA:.2f}"
         in result.output
     )
+
+
+# --- (f) eToro adoption: fixture-driven, pid-keyed, single-read caveat --------
+
+_ETORO_PORTFOLIO = "https://public-api.etoro.com/api/v1/trading/info/demo/portfolio"
+_ETORO_RATES = "https://public-api.etoro.com/api/v1/market-data/instruments/rates"
+_ETORO_INSTRUMENTS = "https://public-api.etoro.com/api/v1/market-data/instruments"
+
+
+def _etoro_fixture(name: str) -> tuple[int, object]:
+    """A captured eToro fixture's ``(status, body)`` pair."""
+    path = (
+        Path(__file__).resolve().parents[1]
+        / "adapters"
+        / "etoro"
+        / "tests"
+        / "fixtures"
+        / name
+    )
+    doc = json.loads(path.read_text())
+    return int(doc["status"]), doc["body"]
+
+
+def _etoro_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    symbols: tuple[str, ...],
+    mappings: tuple[tuple[str, str], ...],
+    data_symbols: tuple[str, ...] = (),
+) -> tuple[SqliteLedger, str]:
+    """Temp live/data DBs, eToro credentials and a config whose symbols are *symbols*."""
+    live_path = tmp_path / "live.db"
+    ledger = live_ledger(live_path)
+    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", live_path)
+    data_db = tmp_path / "data.sqlite"
+    conn = sqlite3.connect(data_db)
+    conn.execute(
+        "CREATE TABLE symbol (conid INTEGER PRIMARY KEY, ticker TEXT NOT NULL,"
+        " name TEXT, market TEXT NOT NULL, currency TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE candle (conid INTEGER NOT NULL, ticker TEXT NOT NULL,"
+        " timestamp INTEGER NOT NULL, open REAL, high REAL, low REAL,"
+        " close REAL, volume REAL)"
+    )
+    conn.execute(BROKER_SYMBOL_DDL)
+    conn.executemany(
+        "INSERT INTO symbol (conid, ticker, name, market, currency)"
+        " VALUES (?, ?, NULL, 'SMART', 'USD')",
+        [(i, ticker) for i, ticker in enumerate(data_symbols, start=1)],
+    )
+    conn.executemany(
+        "INSERT INTO broker_symbol (broker, ticker, broker_id, updated_at, source)"
+        " VALUES ('etoro', ?, ?, 't', 'capture:2026-01-01')",
+        mappings,
+    )
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr("src.db.path.DEFAULT_DB_PATH", data_db)
+    monkeypatch.setenv("ETORO_PUBLIC_KEY", "public")
+    monkeypatch.setenv("ETORO_API_KEY", "user")
+    settings = tmp_path / "config.toml"
+    settings.write_text("")
+    monkeypatch.setattr("src.config.CONFIG_PATH", settings)
+    config = tmp_path / "cfg.json"
+    config.write_text(json.dumps({**_CONFIG, "symbols": list(symbols)}))
+    return ledger, str(config)
+
+
+def test_etoro_adopt_dry_plan_uses_pid_keys_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Dry plan: pid-keyed rows, entry cash deltas, the single-read caveat, no writes."""
+    ledger, config_path = _etoro_env(
+        tmp_path,
+        monkeypatch,
+        symbols=("AAPL", "TSLA"),
+        mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+    )
+    status, body = _etoro_fixture("portfolio_with_positions.json")
+    with respx.mock(assert_all_called=False) as router:
+        portfolio = router.get(_ETORO_PORTFOLIO).mock(
+            side_effect=lambda _request: Response(status, json=body)
+        )
+        result = CliRunner().invoke(
+            live_cli.live_adopt, [config_path, "--adapter", "etoro"]
+        )
+    assert result.exit_code == 0, result.output
+    assert portfolio.call_count == 1
+    assert "adopt-etoro:910000001" in result.output
+    assert "etoro:910000001" in result.output
+    assert "conid" not in result.output.lower()
+    assert "from ONE eToro portfolio read" in result.output
+    # AAPL BUY 1.5@500 (-750) + TSLA SELL 2@10 (+20) = -730 off the 50000 seed.
+    assert "cash: 50000.00 (seed: no strategy row yet) -> 49270.00" in result.output
+    scope = _config_scope(config_path, "etoro")
+    assert ledger.executions_count_of(scope) == 0
+    assert ledger.strategies_of(scope) == ()
+
+
+def test_etoro_adopt_yes_writes_the_fold_and_pf_reports_the_lots_as_owned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``--yes`` writes pid-keyed fills; ``live pf`` then pairs them as owner=ours."""
+    ledger, config_path = _etoro_env(
+        tmp_path,
+        monkeypatch,
+        symbols=("AAPL", "TSLA"),
+        mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+    )
+    scope = _config_scope(config_path, "etoro")
+    p_status, p_body = _etoro_fixture("portfolio_with_positions.json")
+    r_status, r_body = _etoro_fixture("rates.json")
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(
+            side_effect=lambda _request: Response(p_status, json=p_body)
+        )
+        adopted = CliRunner().invoke(
+            live_cli.live_adopt, [config_path, "--adapter", "etoro", "--yes"]
+        )
+    assert adopted.exit_code == 0, adopted.output
+    fills = ledger.executions_of(scope)
+    assert sorted((f.execution_id, f.position_id) for f in fills) == [
+        ("adopt-etoro:910000001", "etoro:910000001"),
+        ("adopt-etoro:910000002", "etoro:910000002"),
+    ]
+    assert ledger.cash_of(scope) == pytest.approx(49270.0)
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(
+            side_effect=lambda _request: Response(p_status, json=p_body)
+        )
+        router.get(_ETORO_RATES).mock(
+            side_effect=lambda _request: Response(r_status, json=r_body)
+        )
+        as_json = CliRunner().invoke(
+            live_cli.live_pf, [config_path, "--adapter", "etoro", "-F", "json"]
+        )
+        as_text = CliRunner().invoke(
+            live_cli.live_pf, [config_path, "--adapter", "etoro"]
+        )
+    assert as_json.exit_code == 0, as_json.output
+    report = json.loads(as_json.output)
+    assert [lot["owned"] for lot in report["broker"]["positions"]] == [True, True]
+    assert sorted(lot["id"] for lot in report["stores"][0]["lots"]) == [
+        "etoro:910000001",
+        "etoro:910000002",
+    ]
+    assert report["divergence"] == []
+    assert as_text.exit_code == 0, as_text.output
+    assert "etoro:910000001" in as_text.output
+    assert " foreign " not in as_text.output
+    assert "ours" in as_text.output
+
+
+def test_etoro_adopt_books_an_unbooked_pid_not_netted_by_a_sibling_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B1: a fold lot on pid A must not hide an unbooked broker pid B (same symbol)."""
+    ledger, config_path = _etoro_env(
+        tmp_path,
+        monkeypatch,
+        symbols=("AAPL",),
+        mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+    )
+    scope = _config_scope(config_path, "etoro")
+    ledger.adopt_executions(
+        scope,
+        (
+            AdoptRow(
+                symbol="AAPL",
+                lot_key="etoro:910000999",
+                side="BUY",
+                qty=1.5,
+                price=100.0,
+                cash_delta=-150.0,
+                execution_id="seed-etoro:910000999",
+            ),
+        ),
+    )
+    status, body = _etoro_fixture("portfolio_with_positions.json")
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(
+            side_effect=lambda _request: Response(status, json=body)
+        )
+        result = CliRunner().invoke(
+            live_cli.live_adopt, [config_path, "--adapter", "etoro"]
+        )
+    assert result.exit_code == 0, result.output
+    assert "adopt-etoro:910000001" in result.output
+    assert "etoro:910000001" in result.output
+    assert "AAPL already owned" not in result.output
+
+
+def test_etoro_two_pids_on_one_symbol_are_skipped_never_netted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Q-A: several pids on one symbol are SKIPPED with a named reason, zero rows."""
+    ledger, config_path = _etoro_env(
+        tmp_path,
+        monkeypatch,
+        symbols=("BTC@etoro",),
+        mappings=(("BTC@etoro", "100000"),),
+    )
+    status, body = _etoro_fixture("portfolio_executed_positions.json")
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(
+            side_effect=lambda _request: Response(status, json=body)
+        )
+        result = CliRunner().invoke(
+            live_cli.live_adopt, [config_path, "--adapter", "etoro"]
+        )
+    assert result.exit_code == 0, result.output
+    assert "skipped BTC@etoro held as 2 lots" in result.output
+    assert "never netted" in result.output
+    assert "nothing to adopt" in result.output
+    assert "adopt-etoro:" not in result.output
+    assert ledger.executions_count_of(_config_scope(config_path, "etoro")) == 0
+
+
+def test_etoro_adopt_rerun_on_the_same_scope_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A second identical ``--yes`` plans nothing and never double-books."""
+    ledger, config_path = _etoro_env(
+        tmp_path,
+        monkeypatch,
+        symbols=("AAPL", "TSLA"),
+        mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+    )
+    scope = _config_scope(config_path, "etoro")
+    status, body = _etoro_fixture("portfolio_with_positions.json")
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(
+            side_effect=lambda _request: Response(status, json=body)
+        )
+        first = CliRunner().invoke(
+            live_cli.live_adopt, [config_path, "--adapter", "etoro", "--yes"]
+        )
+        second = CliRunner().invoke(
+            live_cli.live_adopt, [config_path, "--adapter", "etoro", "--yes"]
+        )
+    assert first.exit_code == 0, first.output
+    assert second.exit_code == 0, second.output
+    assert "already owned" in second.output
+    assert "nothing to adopt" in second.output
+    assert ledger.executions_count_of(scope) == 2
+    assert ledger.cash_of(scope) == pytest.approx(49270.0)
+
+
+def test_etoro_adopt_resized_replan_collides_and_never_double_books(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same pid at a new size raises AdoptConflictError and rolls back."""
+    ledger, config_path = _etoro_env(
+        tmp_path,
+        monkeypatch,
+        symbols=("AAPL", "TSLA"),
+        mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+    )
+    scope = _config_scope(config_path, "etoro")
+    first_status, first_body = _etoro_fixture("portfolio_equity_executed.json")
+    second_status, second_body = _etoro_fixture("portfolio_with_positions.json")
+    replies = iter(
+        [
+            Response(first_status, json=first_body),
+            Response(second_status, json=second_body),
+        ]
+    )
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(side_effect=lambda _request: next(replies))
+        first = CliRunner().invoke(
+            live_cli.live_adopt, [config_path, "--adapter", "etoro", "--yes"]
+        )
+        assert first.exit_code == 0, first.output
+        cash_after_first = ledger.cash_of(scope)
+        second = CliRunner().invoke(
+            live_cli.live_adopt, [config_path, "--adapter", "etoro", "--yes"]
+        )
+    assert second.exit_code == 1
+    assert "adopt-etoro:910000001" in second.stderr
+    assert "already booked" in second.stderr
+    assert ledger.executions_count_of(scope) == 1
+    assert ledger.cash_of(scope) == pytest.approx(cash_after_first)
+
+
+def test_etoro_adopt_holds_the_lease_across_the_broker_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The eToro lease spans the portfolio read, and a plan-only run writes nothing."""
+    ledger, config_path = _etoro_env(
+        tmp_path,
+        monkeypatch,
+        symbols=("AAPL", "TSLA"),
+        mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+    )
+    scope = _config_scope(config_path, "etoro")
+    status, body = _etoro_fixture("portfolio_with_positions.json")
+    lease_states: list[str] = []
+
+    def guarded(_request: object) -> Response:
+        try:
+            with ledger.cycle_lease(scope):
+                lease_states.append("free")
+        except CycleInProgressError:
+            lease_states.append("held")
+        return Response(status, json=body)
+
+    with respx.mock(assert_all_called=False) as router:
+        route = router.get(_ETORO_PORTFOLIO).mock(side_effect=guarded)
+        result = CliRunner().invoke(
+            live_cli.live_adopt, [config_path, "--adapter", "etoro"]
+        )
+    assert result.exit_code == 0, result.output
+    assert route.call_count == 1
+    assert lease_states == ["held"]
+    assert ledger.executions_count_of(scope) == 0
+    assert ledger.strategies_of(scope) == ()
+
+
+def test_etoro_adopt_plan_only_resolves_an_unmapped_id_without_writing_a_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A plan-only eToro run writes NO broker_symbol row (wave-1 dry contract)."""
+    ledger, config_path = _etoro_env(
+        tmp_path,
+        monkeypatch,
+        symbols=("SPY",),
+        mappings=(),
+        data_symbols=("SPY",),
+    )
+    p_status, p_body = _etoro_fixture("portfolio_equity_executed.json")
+    i_status, i_body = _etoro_fixture("instruments.json")
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(
+            side_effect=lambda _request: Response(p_status, json=p_body)
+        )
+        router.get(_ETORO_INSTRUMENTS).mock(
+            side_effect=lambda _request: Response(i_status, json=i_body)
+        )
+        result = CliRunner().invoke(
+            live_cli.live_adopt, [config_path, "--adapter", "etoro"]
+        )
+    assert result.exit_code == 0, result.output
+    assert "SPY" in result.output
+    conn = sqlite3.connect(tmp_path / "data.sqlite")
+    try:
+        rows = conn.execute(
+            "SELECT broker, ticker, broker_id FROM broker_symbol"
+        ).fetchall()
+    finally:
+        conn.close()
+    assert rows == []
+    assert ledger.executions_count_of(_config_scope(config_path, "etoro")) == 0
+
+
+def test_ibkr_adoption_still_mints_adopt_conid_and_writes_conid_position_id(
+    book: SqliteLedger,
+) -> None:
+    """Regression: IBKR's execution_id and position_id stay ``adopt-<conid>`` / ``<conid>``."""
+    plan = plan_adoption(
+        scope=_SCOPE,
+        universe=_UNIVERSE,
+        positions=(_pos("MU", 9939, 2.0, 100.0),),
+        owned_by_key={},
+        owned_lots={},
+        cash=0.0,
+    )
+    (row,) = plan.rows
+    assert (row.execution_id, row.lot_key) == ("adopt-9939", "9939")
+    book.adopt_executions(_SCOPE, plan.rows)
+    (stored,) = book.executions_of(_SCOPE)
+    assert (stored.execution_id, stored.position_id) == ("adopt-9939", "9939")
+    assert book.owned_ids(_SCOPE) == frozenset({"9939"})

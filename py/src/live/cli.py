@@ -11,11 +11,11 @@ import asyncio
 import json
 import sys
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TextIO, cast
+from typing import Literal, TextIO
 
 import click
 import pandas as pd
@@ -28,28 +28,32 @@ from src.bot.liveness import bot_pid_path
 # (``run_once``/``cycle``) no longer imports ``src.bot``.
 from src.bot.registry import BotRegistry
 from src.bot.sync import sync_cfg
-from src.bt.state import PortfolioState
+from src.bt.state import ActionType, PortfolioState
 from src.bt.table import Col, Table, render
 from src.config import read_live_config
 from src.data.ibkr.client import IbkrClient, IbkrError
 from src.data.ibkr.gateway import IbkrGateway
-from src.db.path import resolve_live_db_path
+from src.db.path import resolve_db_path, resolve_live_db_path
+from src.live.adapters.etoro.adapter import EtoroClient, EtoroError
 from src.live.adapters.ibkr.adapter import IbkrAdapter
 from src.live.adapters.ibkr.mapping import (
     series_symbols,
 )
 from src.live.adapters.ibkr.stable_positions import (
     ExpectedLot,
-    InvalidateFn,
-    ReadFn,
-    StableSnapshot,
-    UnstableSnapshot,
     WaitFn,
-    read_stable_positions,
 )
 from src.live.adapters.sim.store import SimBookStore, resolve_sim_book_path
-from src.live.adopt import AdoptPlan, AdoptRow, ConidOwner, plan_adoption
+from src.live.adopt import (
+    AdoptPlan,
+    AdoptRow,
+    BookPosition,
+    LotOwner,
+    plan_adoption,
+)
+from src.live.capabilities import capabilities_of
 from src.live.cycle import BotLiveRefusal, CycleSyncError
+from src.live.divergence import book_from_executions
 from src.live.freshness import StaleDataError
 from src.live.identity import ref_is_ours
 from src.live.lease import CycleInProgressError
@@ -65,6 +69,7 @@ from src.live.pf import (
     PfReport,
     StoreSide,
     expected_lots,
+    read_etoro_broker,
     read_ibkr_broker,
     read_sim_broker,
     read_store,
@@ -72,8 +77,9 @@ from src.live.pf import (
     scope_holds_positions,
 )
 from src.live.pipeline import PortfolioFetchError
+from src.live.position_book import BookReader, position_book_reader
 from src.live.pure import manual_close_signals
-from src.live.result import Err, Result
+from src.live.result import Err
 
 # The cycle orchestration lives in ``src.live.run_once`` (plan §3): ``src/bot``
 # imports it directly, so this module is a CONSUMER, never the implementation.
@@ -81,7 +87,6 @@ from src.live.result import Err, Result
 # and their tests, rather than a second copy that would drift.
 from src.live.run_once import (
     _build_backend,
-    _read_json,
     load_strat_config,
     run_once,
 )
@@ -91,7 +96,7 @@ from src.live.scope import (
     parse_scope,
 )
 from src.live.scope import config_hash as intent_config_hash
-from src.live.types import FeedError, LiveConfig, LiveSignal
+from src.live.types import FeedError, LiveConfig, LiveSignal, feed_error
 from src.shared.style import COLOR, PLAIN, Styler
 
 #: Adapters ``--adapter`` accepts, DERIVED from the ONE typing definition
@@ -113,23 +118,6 @@ class SessionNotReady(RuntimeError):
     def __init__(self, error: FeedError) -> None:
         super().__init__(error.message)
         self.error = error
-
-
-class BrokerSideUnsupported(RuntimeError):
-    """The resolved adapter has no broker-side ``live pf`` read (etoro).
-
-    Raised instead of falling through to the IBKR reader; ``live pf`` maps it to
-    a ClickException (exit 1) like a gateway/config failure.
-    """
-
-
-def _require_pf_broker_read(adapter: AdapterName) -> None:
-    """Refuse an adapter with no broker-side ``live pf`` read (etoro)."""
-    if adapter == "etoro":
-        raise BrokerSideUnsupported(
-            "adapter 'etoro' has no broker-side `live pf` read yet; refusing "
-            "rather than reading the IBKR account — pass --adapter ibkr|sim"
-        )
 
 
 @click.group(name="live")
@@ -165,7 +153,7 @@ def live_group() -> None:
     "--adapter",
     type=click.Choice(_ADAPTERS),
     default=None,
-    help=f"Broker adapter to run through ({' | '.join(_ADAPTERS)}). Unset: `[live] adapter`, then `ibkr`.",
+    help=f"Broker adapter to run through ({' | '.join(_ADAPTERS)}). Unset: `[live] adapter`, then the code default.",
 )
 @click.option(
     "--allow-unsafe",
@@ -184,7 +172,8 @@ def live_group() -> None:
     default=None,
     help=(
         "Allow placing BUY/SELL MKT orders outside NYSE trading hours "
-        "(Mon-Fri 9:30-16:00 ET). Unset: `[live] allow_oth`, then refuse and warn."
+        "(Mon-Fri 9:30-16:00 ET). IBKR only: adapters without an off-hours "
+        "gate ignore it. Unset: `[live] allow_oth`, then refuse and warn."
     ),
 )
 @click.option(
@@ -283,8 +272,9 @@ live_group.add_command(live_run)
     "--adapter",
     type=click.Choice(_ADAPTERS),
     default=None,
-    help="Broker to read. Unset: `[live] adapter`. The read REUSES the running "
-    "gateway session (`ibkr gw` owns login) — it never starts one.",
+    help=f"Broker to read ({' | '.join(_ADAPTERS)}). Unset: `[live] adapter`. "
+    "An `ibkr` read REUSES the running gateway session (`ibkr gw` owns login) "
+    "and never starts one; `etoro`/`sim` need no gateway.",
 )
 @click.option(
     "--all",
@@ -322,8 +312,11 @@ def live_pf(
 
     With CONFIG_PATH the report covers that config's scope. WITHOUT it, every
     scope that still holds an OPEN lot (``--all`` widens that to every scope the
-    store knows, including the retired config revisions that hold nothing). Either way each scope renders its own lots,
-    order intents and stored fills — MERGED into one ``positions`` row per
+    store knows, including the retired config revisions that hold nothing);
+    that filter selects the STORE half only — the broker is read whatever is
+    left, and with no scope at all its lots render as ``foreign`` rows. Either
+    way each scope renders its own lots, order intents and stored fills —
+    MERGED into one ``positions`` row per
     symbol (lot, newest order and the P&L its fills imply), so the same order
     ref no longer appears in three tables; a ``stats`` table carries the
     headline P&L (realized / unrealized / total, cost basis, win-loss tally).
@@ -332,7 +325,10 @@ def live_pf(
     flag, then ``config.toml [live]``, then the code default. A broker read is
     not required for that: ``pf`` only ever READS an existing gateway session
     (``ibkr gw`` owns login and keepalive), so resolving ``ibkr`` here can never
-    start one — it fails cleanly if no session is live.
+    start one — it fails cleanly if no session is live. That read is NOT gated
+    on the store holding a scope: a bare ``pf`` on an empty store still hits the
+    adapter (an ``ibkr`` one exits 1 on a down session, an ``etoro`` one reads
+    the demo portfolio).
 
     ``--watch SECONDS`` turns the one-shot report into a polling view: the store
     and broker are re-read and re-rendered every SECONDS until Ctrl-C (exit 0).
@@ -343,12 +339,15 @@ def live_pf(
     byte is written. ``--watch`` with ``--format json`` is refused: a machine
     format has no use for an endless refresh.
 
-    Nothing is placed and nothing is written: no lease is taken, no strategy row
-    is ensured and no DDL runs (a read of an unwritten db is an empty store, not a
-    creation). An adapter with no broker-side read (etoro) is refused rather
-    than read as IBKR. The exit code is 0 (report printed), 1 (a
-    config/gateway/read/unsupported-adapter failure) or 2 (usage) — there is no
-    unsafe path here.
+    Nothing is placed, no lease is taken, no strategy row is ensured, no DDL runs
+    and NOTHING is written anywhere: the live DB is read-only (an unwritten db
+    is an empty store, not a creation), and an ``etoro`` read resolves any
+    unmapped position instrumentID IN MEMORY only through the instruments API
+    (``ensure_portfolio_mappings(dry_run=True)`` — never a ``broker_symbol``
+    write, so ``pf`` works against a read-only/unwritable data DB; only a live
+    cycle or ``live adopt --yes`` persists mappings). An ``ibkr`` read reuses the
+    session ``ibkr gw`` owns. The exit code is 0 (report printed), 1 (a
+    config/gateway/read failure) or 2 (usage) — there is no unsafe path here.
     """
     # Resolved BEFORE the ledger so a ``[live]`` typo is exit 1, not a traceback:
     # one merge feeds the report format AND the adapter the broker read uses.
@@ -366,7 +365,6 @@ def live_pf(
     if all_scopes and config_path is not None:
         raise click.ClickException("--all applies to the no-config report only")
     try:
-        _require_pf_broker_read(adapter)
         ledger = SqliteLedger()
         if watch_seconds is not None:
             _watch_pf(
@@ -380,7 +378,7 @@ def live_pf(
         )
         _warn_legacy_scopes(ledger)
         click.echo(render_pf(report, fmt, _styler(fmt, sys.stdout.isatty())))
-    except (BrokerSideUnsupported, SessionNotReady, ValueError, LedgerReadError) as exc:
+    except (SessionNotReady, ValueError, LedgerReadError) as exc:
         raise click.ClickException(str(exc)) from exc
 
 
@@ -394,14 +392,17 @@ def _all_scopes_report(
 
     The default drops scopes whose fill fold holds no open lot: a retired config
     revision leaves a scope behind that nothing will ever reconcile again, and
-    listing it beside a live book buries the rows that matter. With no scope
-    left there is no broker read either — there is nothing to reconcile.
+    listing it beside a live book buries the rows that matter. The broker is
+    read REGARDLESS of that filter: a lot the account holds that no scope
+    claims is exposure the operator must see, and with an empty store every
+    broker lot renders as a ``foreign`` row (no divergence lines — there is no
+    store book to compare against).
     """
     scopes = ledger.scopes_of_store()
     stores = tuple(read_store(ledger, scope) for scope in scopes)
     if not all_scopes:
         stores = tuple(store for store in stores if scope_holds_positions(store))
-    broker = _pf_broker(ledger, adapter, None, None, stores) if stores else None
+    broker = _read_broker(ledger, adapter, stores)
     return PfReport(
         as_of=pd.Timestamp.now(tz="UTC"),
         stores=stores,
@@ -424,7 +425,6 @@ def _config_report(
     scope AND the sim book).
     """
     cfg = load_strat_config(config_path)
-    raw = _read_json(config_path)
     resolved = merge_live_options(
         adapter, None, read_live_config(), LiveOptions()
     ).adapter
@@ -433,13 +433,7 @@ def _config_report(
         _config_scope(config_path, resolved),
         initial_capital=cfg.initial_capital,
     )
-    broker = _pf_broker(
-        ledger,
-        resolved,
-        raw,
-        cfg,
-        (store,),
-    )
+    broker = _read_broker(ledger, resolved, (store,))
     return PfReport(
         as_of=pd.Timestamp.now(tz="UTC"),
         stores=(store,),
@@ -486,42 +480,47 @@ def _config_scope(config_path: str, resolved_adapter: AdapterName) -> str:
     return filename_scope(config_path, resolved_adapter)
 
 
-def _pf_broker(
+def _owned_ids(stores: tuple[StoreSide, ...]) -> frozenset[str]:
+    """Open lot ids our store holds across *stores* (the ownership compare set)."""
+    return frozenset(lot.id for store in stores for lot in store.lots)
+
+
+def _read_broker(
     ledger: SqliteLedger,
     adapter: AdapterName | None,
-    raw: Mapping[str, object] | None,
-    cfg: LiveConfig | None,
     stores: tuple[StoreSide, ...],
 ) -> BrokerSide | None:
-    """Read the broker *adapter* names, or nothing when there is none.
+    """Read the broker *adapter* names over *stores*, or nothing when ``None``.
 
     *adapter* is ALREADY resolved by the caller (flag > ``[live] adapter`` >
     default); this function never re-reads a flag or the file. ``None`` means
-    store-only, which the watch path still uses for a config that names no
-    broker. A ``sim`` read is the store's own account book
-    (``read_sim_broker``) — no fixture, no gateway. An ``ibkr`` read REUSES the
-    session ``ibkr gw`` owns: it resolves the account and reads the book, and
-    never logs in. An adapter with no broker-side read (etoro) raises
-    ``BrokerSideUnsupported``.
+    store-only. A ``sim`` read is the store's own account book
+    (``read_sim_broker``) — no fixture, no gateway. An ``etoro`` read is one
+    DEMO portfolio GET (``read_etoro_broker``) — no session to hold. An ``ibkr``
+    read REUSES the session ``ibkr gw`` owns: it resolves the account and reads
+    the book, and never logs in; the watch routes ibkr frames to
+    ``_ibkr_watch_session`` before ever reaching here. Callers NEVER gate this
+    on *stores*: the account book is independent of our fill fold, so an empty
+    tuple still reads it (nothing is owned then, so every lot renders foreign).
     """
-    resolved = adapter
-    if resolved is None:
+    if adapter is None:
         return None
-    if resolved == "sim":
-        scope = stores[0].scope if stores else ""
-        return read_sim_broker(
-            SimBookStore(resolve_sim_book_path()),
-            scope,
-            ledger.owned_ids(scope),
+    caps = capabilities_of(adapter)
+    if not caps.pf_broker_read:
+        return None
+    if caps.requires_gateway:
+        return asyncio.run(
+            _read_ibkr_pf(
+                tuple(store.scope for store in stores),
+                _owned_ids(stores),
+                expected_lots(stores),
+            )
         )
-    _require_pf_broker_read(resolved)
-    owned = frozenset(lot.id for store in stores for lot in store.lots)
-    return asyncio.run(
-        _read_ibkr_pf(
-            tuple(store.scope for store in stores),
-            owned,
-            expected_lots(stores),
-        )
+    if caps.book_lot_key == "pid":
+        return asyncio.run(_read_etoro_pf(_owned_ids(stores)))
+    scope = stores[0].scope if stores else ""
+    return read_sim_broker(
+        SimBookStore(resolve_sim_book_path()), scope, ledger.owned_ids(scope)
     )
 
 
@@ -565,6 +564,20 @@ async def _read_ibkr_pf(
         raise SessionNotReady(FeedError(kind=exc.kind, message=str(exc))) from exc
     finally:
         await gateway.aclose()
+
+
+async def _read_etoro_pf(owned: frozenset[str]) -> BrokerSide:
+    """Read the eToro demo portfolio once (nothing to open or close).
+
+    A missing key, auth refusal or transport failure becomes ``SessionNotReady``
+    (exit 1), never a traceback — ``pf`` reports; it does not repair credentials.
+    This is a REPORT read: an unmapped instrumentID resolves in memory only and
+    no mapping row is persisted (only a live cycle or ``live adopt --yes`` writes).
+    """
+    try:
+        return await read_etoro_broker(EtoroClient.from_env(), resolve_db_path(), owned)
+    except EtoroError as exc:
+        raise SessionNotReady(feed_error(exc.kind, exc.message)) from exc
 
 
 #: The alternate-screen + cursor escapes a TTY refresh uses (never a pipe's).
@@ -640,16 +653,16 @@ def _open_watch_session(
     An ``ibkr`` read (with or without a config) holds ONE gateway on ONE
     persistent event loop — only its book is re-read per tick, so the connection
     pool is never rebound to a fresh loop. That gateway is a REUSED session
-    (``ibkr gw`` owns login), never one this process starts. A ``sim`` read
-    needs no session at all (the store is re-read per tick). No lease is taken
-    and no DDL runs: the frame calls the same read helpers the one-shot path
-    uses.
+    (``ibkr gw`` owns login), never one this process starts. A ``sim`` or
+    ``etoro`` read needs no session held: both are re-read per tick (eToro builds
+    a fresh client per tick). No lease is taken and no DDL runs: the frame calls
+    the same read helpers the one-shot path uses.
 
     *adapter* is ALREADY resolved by the caller, so the watch and the one-shot
     report always address the same backend and mint the same scope.
     """
     if config_path is None:
-        if adapter == "ibkr":
+        if capabilities_of(adapter).requires_gateway:
             return _ibkr_watch_session(
                 ledger,
                 _scopes_fn(ledger, all_scopes),
@@ -664,7 +677,7 @@ def _open_watch_session(
             _noop,
         )
     cfg = load_strat_config(config_path)
-    if adapter != "ibkr":
+    if not capabilities_of(adapter).requires_gateway:
         return _WatchSession(
             _store_frame(
                 ledger,
@@ -768,14 +781,14 @@ def _ibkr_watch_session(
 def _store_frame(
     ledger: SqliteLedger,
     cfg: LiveConfig | None,
-    adapter: str | None,
+    adapter: AdapterName | None,
     resolved_adapter: AdapterName,
     style: Styler = PLAIN,
     all_scopes: bool = False,
     show_closed: bool = False,
     config_path: str | None = None,
 ) -> Callable[[], str]:
-    """A store (+ sim broker) frame builder for the scopes a watch covers.
+    """A store (+ sim/etoro broker) frame builder for the scopes a watch covers.
 
     *adapter* is the broker to read per tick; *resolved_adapter* is the scope-
     selecting adapter (the config's own when *cfg* is None and no flag was
@@ -803,17 +816,20 @@ def _store_frame(
 def _store_and_broker(
     ledger: SqliteLedger,
     cfg: LiveConfig | None,
-    adapter: str | None,
+    adapter: AdapterName | None,
     resolved_adapter: AdapterName,
     all_scopes: bool = False,
     config_path: str | None = None,
 ) -> tuple[tuple[StoreSide, ...], BrokerSide | None]:
-    """Re-read the store side and (for ``sim``) the store's account book, per tick.
+    """Re-read the store side, then the broker book via the shared dispatcher.
 
-    Only the store is re-read here — a non-sim broker would need a live session,
-    which the watch holds open itself. Mirrors ``_all_scopes_report``/
-    ``_config_report`` for the store half; a sim read is the same store read
-    (``read_sim_broker``), so a watch never touches a fixture.
+    A ``sim`` read is the store's own account book (``read_sim_broker``), so a
+    watch never touches a fixture; an ``etoro`` read is a fresh DEMO portfolio
+    GET per tick (no session to hold), and a failed read surfaces as the frame's
+    error line. An ``ibkr`` watch holds its own session in
+    ``_ibkr_watch_session`` and never reaches this helper. Mirrors
+    ``_all_scopes_report``/``_config_report`` for the store half, INCLUDING the
+    ungated broker read: a tick with no scope still renders the broker's lots.
     """
     if cfg is None:
         stores = tuple(read_store(ledger, scope) for scope in ledger.scopes_of_store())
@@ -823,12 +839,7 @@ def _store_and_broker(
         assert config_path is not None  # a cfg frame always carries its path
         scope = _config_scope(config_path, resolved_adapter)
         stores = (read_store(ledger, scope, initial_capital=cfg.initial_capital),)
-    if adapter != "sim":
-        return stores, None
-    scope = stores[0].scope if stores else ""
-    return stores, read_sim_broker(
-        SimBookStore(resolve_sim_book_path()), scope, ledger.owned_ids(scope)
-    )
+    return stores, _read_broker(ledger, adapter, stores)
 
 
 def watch_pf_loop(
@@ -920,8 +931,8 @@ def live_rm(scopes: tuple[str, ...], confirmed: bool, force_flat: bool) -> None:
     Verify broker-side before passing ``--force-flat``.
 
     Nothing is placed, cancelled or amended at the broker — run a cycle with
-    ``ibkr live run`` to flatten first. The account book (the shared IBKR
-    account, or the sim JSON) is never touched.
+    ``ibkr live run`` to flatten first. The account book (the broker's own, or
+    the sim JSON) is never touched.
 
     Without ``--yes`` this is a dry run: it prints what would go and exits 0.
     """
@@ -1141,7 +1152,11 @@ live_group.add_command(live_flatten)
 @click.command("cancel")
 @click.argument("config_path", type=click.Path(exists=True, dir_okay=False))
 @click.option("--scope", required=True, help="Owning scope; the ref must be its own.")
-@click.option("--order-ref", required=True, help="Bar-free cOID ref to cancel.")
+@click.option(
+    "--order-ref",
+    required=True,
+    help="Bar-free client order ref to cancel (needs an adapter with cancel-by-ref, i.e. `ibkr`).",
+)
 @click.option("--dry-run", is_flag=True, help="Print the resolved broker order id.")
 def live_cancel(config_path: str, scope: str, order_ref: str, dry_run: bool) -> None:
     """Cancel one working order by ref, under the scope's cycle lease.
@@ -1150,18 +1165,19 @@ def live_cancel(config_path: str, scope: str, order_ref: str, dry_run: bool) -> 
     symbol/side. The ref resolves to a broker order id through the broker's
     working-orders read (the OPEN-state authority); nothing is recorded
     locally, so the next cycle's report reflects the broker truth. Dry-run
-    prints the resolved id and cancels nothing. Sim scopes refuse: sim
-    orders do not rest between cycles. eToro scopes refuse too: eToro echoes
-    no client order ref, so a ref cannot resolve to a broker orderId.
+    prints the resolved id and cancels nothing. Sim scopes refuse: sim orders
+    do not rest between cycles. Any adapter without the ``cancel_by_ref``
+    capability refuses too: eToro echoes no client order ref, so a ref cannot
+    resolve to a broker orderId.
     """
     parts = parse_scope(scope)
     if parts is None:
         raise click.ClickException(f"unparseable scope: {scope!r}")
     if not ref_is_ours(scope, order_ref):
         raise click.ClickException(f"order ref {order_ref!r} is not {scope!r}'s")
-    if parts.adapter == "sim":
-        raise click.ClickException("cancel is broker-only; sim orders do not rest")
-    if parts.adapter == "etoro":
+    if not capabilities_of(parts.adapter).cancel_by_ref:
+        if parts.adapter == "sim":
+            raise click.ClickException("cancel is broker-only; sim orders do not rest")
         raise click.ClickException(
             "live cancel does not support etoro scopes: eToro echoes no client "
             "order ref, so --order-ref cannot resolve to a broker orderId (Q10). "
@@ -1170,7 +1186,7 @@ def live_cancel(config_path: str, scope: str, order_ref: str, dry_run: bool) -> 
         )
     cfg = load_strat_config(config_path)
     ledger = SqliteLedger()
-    adapter, gateway = _build_backend(cfg, "ibkr", scope, ledger, True)
+    adapter, gateway = _build_backend(cfg, parts.adapter, scope, ledger, True)
     try:
         assert isinstance(adapter, IbkrAdapter)  # build guarantees ibkr here
         broker = adapter.broker
@@ -1347,7 +1363,8 @@ live_group.add_command(live_migrate_scope)
     type=click.Choice(_ADAPTERS),
     default=None,
     help="Adapter whose positions are adopted. Unset: `[live] adapter`. Only "
-    "`ibkr` is adoptable: `sim` has no broker position book.",
+    "an adapter with the `adoptable` capability has a position book this CLI "
+    "can adopt from (currently `ibkr` and `etoro`; `sim` refuses).",
 )
 @click.option(
     "--yes",
@@ -1360,10 +1377,12 @@ def live_adopt(config_path: str, adapter: str | None, confirmed: bool) -> None:
 
     A position placed before the fill fold had a record — or before a scope/book
     reset — is invisible to the strategy: `live pf` reports the broker lot as
-    "not in our store" and `reconcile` refuses to close a lot we do not own, so
-    the strategy can never exit it. This books the missing half as ONE opening
-    fill per unbooked position (`adopt-<conid>`, at the position's average
-    cost), which is exactly the record the fold was missing.
+    foreign and `reconcile` refuses to close a lot we do not own, so the
+    strategy can never exit it. This books the missing half as ONE opening
+    fill per unbooked position (`adopt-<lot key>`, at the position's average
+    cost) — the adapter's own durable lot id (`str(conid)` on IBKR, the
+    `etoro:<pid>` lot id on eToro), written as the row's `position_id` so `live
+    pf` stops reporting the lot as foreign and reconcile can close it.
 
     BOOK REPAIR ONLY. It places, amends and cancels nothing at the broker, and it
     changes no order path and no sizing: it HOLDS the scope's cycle lease, so no
@@ -1382,8 +1401,9 @@ def live_adopt(config_path: str, adapter: str | None, confirmed: bool) -> None:
     PARTIAL residual — the broker holds more than we booked — reuses the WHOLE
     position's average cost, so its price and cash delta are an estimate.
 
-    Refused (exit 1) rather than guessed: a non-`ibkr` adapter (there is no
-    broker position book to adopt from), a scope another live cycle holds —
+    Refused (exit 1) rather than guessed: an adapter without the `adoptable`
+    capability (there is no broker position book to adopt from), a scope another
+    live cycle holds —
     whether the bot registry reports LIVE or the cycle lease is already taken (a
     running cycle must never have its book mutated under it), a locked database,
     and an existing adoption row of a different side, size or price. `--yes` is
@@ -1417,15 +1437,13 @@ def _adopt(config_path: str, adapter: str | None, confirmed: bool) -> None:
     resolved = merge_live_options(
         adapter, None, read_live_config(), LiveOptions()
     ).adapter
-    if resolved != "ibkr":
+    if not capabilities_of(resolved).adoptable:
         raise click.ClickException(
             f"adapter {resolved!r} has no broker position book to adopt from; an "
-            "adoption repairs the fold from IBKR's positions, so pass --adapter ibkr"
+            "adoption repairs the fold from the broker's positions, so pass an "
+            "adapter with the `adoptable` capability"
         )
     cfg = load_strat_config(config_path)
-    # The RAW config is the audit hash's input, exactly as `run_once` mints it, so
-    # the seeded row carries the same `strategy_id` the next cycle will write.
-    raw = _read_json(config_path)
     scope = _config_scope(config_path, resolved)
     ledger = SqliteLedger()
     # The lease spans the probe AND the write. `_refuse_live_bot` alone is a
@@ -1433,31 +1451,42 @@ def _adopt(config_path: str, adapter: str | None, confirmed: bool) -> None:
     # registry row still reads 'stale', so a cycle could mutate the book between
     # the check and the write. Holding the lease makes that cycle refuse instead.
     with ledger.cycle_lease(scope):
-        _adopt_locked(ledger, cfg, raw, scope, confirmed)
+        _adopt_locked(ledger, cfg, scope, resolved, confirmed)
 
 
 def _adopt_locked(
     ledger: SqliteLedger,
     cfg: LiveConfig,
-    raw: Mapping[str, object],
     scope: str,
+    adapter: AdapterName,
     confirmed: bool,
 ) -> None:
     """Print one scope's adoption plan, and write it only when *confirmed*.
 
     The caller holds ``ledger.cycle_lease(scope)``: every read below and the one
-    write are inside it. The plan is built ONLY from a STABLE position snapshot —
-    a refusal exits 1 (typed, no traceback) and writes nothing, because a plan
-    drawn from a partial read would book an incomplete book.
+    write are inside it. The plan is built ONLY from a STABLE (IBKR) or
+    single-read (eToro, caveat printed) position book — a refusal exits 1
+    (typed, no traceback) and writes nothing, because a plan drawn from a
+    partial read would book an incomplete book.
     """
     _refuse_live_bot(scope)
     symbols = series_symbols(cfg.symbols)
-    owned_net, owned_conids, expected = _ownership(ledger, ledger.scopes_of_store())
-    account, read = asyncio.run(_read_positions(expected))
+    owned_by_key, owned_lots, expected = _ownership(
+        ledger, ledger.scopes_of_store(), adapter
+    )
+    reader: BookReader = position_book_reader(
+        adapter,
+        cfg,
+        ledger,
+        scope,
+        dry_run=not confirmed,
+        expected=expected,
+    )
+    read = asyncio.run(reader())
     if isinstance(read, Err):
-        raise click.ClickException(cast("UnstableSnapshot", read.error).message)
-    snapshot = read.value
-    for warning in snapshot.warnings:
+        raise click.ClickException(read.error.message)
+    book = read.value
+    for warning in book.warnings:
         click.echo(click.style(f"warning: {warning}", fg="yellow"), err=True)
     # ONE translation, before planning: a series key (``ENI.MI``) and the bare
     # symbol the gateway reports (``ENI``) must not become two symbol spaces.
@@ -1465,18 +1494,15 @@ def _adopt_locked(
     plan = plan_adoption(
         scope=scope,
         universe=frozenset(symbols.by_key),
-        positions=tuple(
-            replace(position, symbol=symbols.key_of(position.symbol))
-            for position in snapshot.positions
-        ),
-        owned_net=owned_net,
-        owned_conids=owned_conids,
+        positions=_series_positions(book.positions, symbols.key_of),
+        owned_by_key=owned_by_key,
+        owned_lots=owned_lots,
         # The live row's seed when it exists, else the config's `initial_capital`:
         # a re-minted scope has no row, and `cash_of`'s 0.0 default would plan a
         # book whose PERMANENT base is zero (see `_cash_base`).
         cash=ledger.cash_of(scope, default_initial=base),
     )
-    click.echo(_plan_text(plan, account, snapshot, base_note))
+    click.echo(_plan_text(plan, book.account, book.basis, base_note))
     if not plan.rows:
         return
     if not confirmed:
@@ -1498,6 +1524,15 @@ def _adopt_locked(
     click.echo(
         f"\nadopted {len(written)} fills into {scope}: "
         f"cash {store.cash:.2f}, {len(store.lots)} open lots"
+    )
+
+
+def _series_positions(
+    positions: tuple[BookPosition, ...], key_of: Callable[[str], str]
+) -> tuple[BookPosition, ...]:
+    """The broker's positions with symbols translated to configured series keys."""
+    return tuple(
+        replace(position, symbol=key_of(position.symbol)) for position in positions
     )
 
 
@@ -1527,48 +1562,76 @@ def _refuse_live_bot(scope: str) -> None:
 
 
 def _ownership(
-    ledger: SqliteLedger, scopes: tuple[str, ...]
-) -> tuple[
-    dict[str, float], dict[int, tuple[ConidOwner, ...]], tuple[ExpectedLot, ...]
-]:
-    """Our OPEN lots across EVERY scope: signed net per symbol, WHOSE conid each is,
-    and the lots the broker must show (one scan, three answers).
+    ledger: SqliteLedger, scopes: tuple[str, ...], adapter: AdapterName
+) -> tuple[dict[str, float], dict[str, tuple[LotOwner, ...]], tuple[ExpectedLot, ...]]:
+    """Our OPEN lots on *adapter*, across EVERY scope: key net, per-lot owners, expected.
 
-    The planner needs the first two to keep a symbol another scope already books
-    from being adopted twice, and to keep another scope's over-booking from being
-    booked as a phantom lot in this one. The third is the stable read's
-    completeness evidence: a lot we hold open MUST exist at the broker, so an
-    empty snapshot contradicts it and an omitted symbol is reported unverified.
+    The planner needs the first two to compute the residual PER LOT KEY (so an
+    unbooked lot is never netted away by a sibling key on the same symbol) and to
+    keep another scope's over-booking from being booked as a phantom lot in this
+    one. The third is the IBKR stable read's completeness evidence: a lot we hold
+    open MUST exist at the broker, so an empty snapshot contradicts it and an
+    omitted symbol is reported unverified.
 
-    All three come from the same walk so they can never disagree. Only ``ibkr``
-    scopes are folded: an adopted row is keyed by a broker conid, and a ``sim``
-    scope's lots are sim ids on a different account book. A scope string
-    ``parse_scope`` cannot read is WARNED about and dropped, never silently: a
-    dropped scope reads as unowned, which is the direction that permits
-    double-booking.
+    All three come from the same walk so they can never disagree, and the walk is
+    keyed PER ADAPTER: only scopes on *adapter* are folded (their lots live on
+    that adapter's account book and lot-id space) and the lot key is the
+    adapter's own (``capabilities.book_lot_key`` — ``str(conid)`` on IBKR,
+    ``etoro:<pid>`` on eToro). A scope string ``parse_scope`` cannot read is
+    WARNED about and dropped, never silently: a dropped scope reads as unowned,
+    which is the direction that permits double-booking.
     """
-    net: dict[str, float] = {}
-    conids: dict[int, list[ConidOwner]] = {}
+    by_key: dict[str, float] = {}
+    lots: dict[str, list[LotOwner]] = {}
     expected: list[ExpectedLot] = []
     for scope in scopes:
         parts = parse_scope(scope)
         if parts is None:
             _warn_unreadable_scope(scope)
             continue
-        if parts.adapter != "ibkr":
+        caps = capabilities_of(parts.adapter)
+        if parts.adapter != adapter:
             continue
-        for row in ledger.load_book(scope).rows:
-            if not row.is_open:
-                continue
-            symbol = row.symbol.strip().upper()
-            signed = row.qty if row.side == "long" else -row.qty
-            net[symbol] = net.get(symbol, 0.0) + signed
-            conids.setdefault(row.conid, []).append(ConidOwner(scope=scope, qty=signed))
-            expected.append(ExpectedLot(scope=scope, symbol=row.symbol.strip()))
+        for key, symbol, signed in _open_lots(ledger, scope, caps.book_lot_key):
+            by_key[key] = by_key.get(key, 0.0) + signed
+            lots.setdefault(key, []).append(LotOwner(scope=scope, qty=signed))
+            expected.append(ExpectedLot(scope=scope, symbol=symbol.strip()))
     return (
-        net,
-        {conid: tuple(owners) for conid, owners in conids.items()},
+        by_key,
+        {key: tuple(owners) for key, owners in lots.items()},
         tuple(expected),
+    )
+
+
+def _open_lots(
+    ledger: SqliteLedger, scope: str, lot_key: Literal["conid", "pid"]
+) -> tuple[tuple[str, str, float], ...]:
+    """One scope's OPEN lots as ``(lot key, symbol, signed qty)`` for the scan.
+
+    A conid-keyed book reads the durable rows (``load_book``); a pid-keyed book
+    folds its executions (``book_from_executions``), because the ``BookRow`` fold
+    is conid-only and a namespaced ``etoro:<pid>`` id is not a conid.
+    """
+    if lot_key == "conid":
+        return tuple(
+            (
+                str(row.conid),
+                row.symbol,
+                row.qty if row.side == "long" else -row.qty,
+            )
+            for row in ledger.load_book(scope).rows
+            if row.is_open
+        )
+    book = book_from_executions(ledger.executions_of(scope))
+    return tuple(
+        (
+            position.position_id,
+            position.symbol,
+            position.qty if position.type is ActionType.long else -position.qty,
+        )
+        for lots in book.positions.values()
+        for position in lots
+        if position.position_id
     )
 
 
@@ -1584,73 +1647,10 @@ def _warn_unreadable_scope(scope: str) -> None:
     )
 
 
-async def _read_positions(
-    expected: tuple[ExpectedLot, ...],
-    *,
-    read: ReadFn | None = None,
-    invalidate: InvalidateFn | None = None,
-    wait: WaitFn | None = None,
-) -> tuple[str, Result[StableSnapshot, UnstableSnapshot]]:
-    """Read a STABLE position snapshot on the EXISTING session (read-only).
-
-    The cache is discarded first, then the book is read until two consecutive
-    reads agree (``read_stable_positions``), which is what keeps a first-read
-    EMPTY/PARTIAL snapshot from becoming a plan. *expected* is our own open book,
-    which the read cross-checks against: an empty result that contradicts it is a
-    refusal, not an empty plan. Nothing is placed, amended or cancelled; the
-    client is closed in the ``finally``.
-
-    *read*, *invalidate* and *wait* are the helper's own seams, forwarded verbatim.
-    An INJECTED *read* IS its own session: no gateway is opened (there is nothing
-    to close) and the account — a display-only label — is empty. That is what lets
-    a test drive THIS body against a fixed sequence of books, instead of keeping a
-    second copy of it that could silently drop *expected* (the whole empty-snapshot
-    refusal) while staying green.
-    """
-    if read is not None:
-        return "", await read_stable_positions(
-            read, invalidate=invalidate, expected=expected, wait=wait
-        )
-    gateway, account = await _open_ibkr_session()
-    try:
-        return account, await read_stable_positions(
-            _positions_reader(gateway, account),
-            invalidate=(
-                invalidate
-                if invalidate is not None
-                else _positions_invalidator(gateway, account)
-            ),
-            expected=expected,
-            wait=wait,
-        )
-    except IbkrError as exc:
-        raise SessionNotReady(FeedError(kind=exc.kind, message=str(exc))) from exc
-    finally:
-        await gateway.aclose()
-
-
-def _positions_reader(gateway: IbkrGateway, account: str) -> ReadFn:
-    """The stable read's positions callable for *account* (the adopt one-shot)."""
-
-    async def read() -> Iterable[object]:
-        return list(await gateway.client.positions_all(account))
-
-    return read
-
-
-def _positions_invalidator(gateway: IbkrGateway, account: str) -> InvalidateFn:
-    """The adopt read's cache-drop callable (``positions/invalidate``)."""
-
-    async def invalidate() -> None:
-        await gateway.client.positions_invalidate(account)
-
-    return invalidate
-
-
 #: The adoption plan's columns: what each row would write into the fold.
 _PLAN_COLUMNS: tuple[Col, ...] = (
     Col("symbol", role="strong"),
-    Col("conid", align=">"),
+    Col("lot", align=">"),
     Col("side"),
     Col("qty", align=">"),
     Col("price", align=">"),
@@ -1659,11 +1659,9 @@ _PLAN_COLUMNS: tuple[Col, ...] = (
 )
 
 
-def _plan_text(
-    plan: AdoptPlan, account: str, snapshot: StableSnapshot, base_note: str
-) -> str:
-    """The plan as text: the snapshot basis, the fills, the skips and the caveats."""
-    lines = [f"scope: {plan.scope}", f"account: {account}", _basis_line(snapshot)]
+def _plan_text(plan: AdoptPlan, account: str, basis: str, base_note: str) -> str:
+    """The plan as text: the read basis, the fills, the skips and the caveats."""
+    lines = [f"scope: {plan.scope}", f"account: {account}", basis]
     if plan.rows:
         lines.extend(
             render(Table(_PLAN_COLUMNS, tuple(_plan_cells(row) for row in plan.rows)))
@@ -1683,23 +1681,11 @@ def _plan_text(
     return "\n".join(lines)
 
 
-def _basis_line(snapshot: StableSnapshot) -> str:
-    """What the plan was built on: row count, read count and read instant.
-
-    Printed because the whole hardening rests on it: a plan is only trustworthy
-    when it came from a snapshot two consecutive reads agreed on.
-    """
-    return (
-        f"snapshot: {len(snapshot.positions)} positions from {snapshot.attempts} "
-        f"consecutive-agreeing reads, read at {snapshot.read_at.isoformat()}"
-    )
-
-
 def _plan_cells(row: AdoptRow) -> tuple[str, ...]:
     """One planned row as table cells (qty/price trimmed, cash at 2 decimals)."""
     return (
         row.symbol,
-        str(row.conid),
+        row.lot_key,
         row.side,
         f"{row.qty:g}",
         f"{row.price:.4f}",

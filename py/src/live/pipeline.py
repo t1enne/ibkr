@@ -278,7 +278,7 @@ def _targets_of(book: PortfolioState) -> tuple[ProtectionTarget, ...]:
     """
     return tuple(
         ProtectionTarget(
-            conid=int(lot.position_id) if str(lot.position_id).isdigit() else 0,
+            conid=_conid_of_lot(str(lot.position_id)),
             symbol=lot.symbol,
             position_id=str(lot.position_id),
             qty=lot.qty,
@@ -289,6 +289,16 @@ def _targets_of(book: PortfolioState) -> tuple[ProtectionTarget, ...]:
         and lot.position_id
         and (lot.stop_loss is not None or lot.take_profit is not None)
     )
+
+
+def _conid_of_lot(position_id: str) -> int | None:
+    """The numeric tail a lot id carries, or ``None`` (never a fake ``0``).
+
+    An eToro ``etoro:<pid>`` lot projects its pid; an IBKR lot id is the conid
+    itself. Reporting only: the wire handle stays ``position_id``.
+    """
+    tail = position_id.removeprefix("etoro:")
+    return int(tail) if tail.isdigit() else None
 
 
 def _lease(

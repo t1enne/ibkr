@@ -18,7 +18,7 @@ aim: pin the loop's ordering, retry bounds, stop semantics and cadence defaults.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pandas as pd
@@ -26,6 +26,7 @@ import pytest
 from click.testing import CliRunner
 
 from src.bot.cli import bot_group, load_scope
+from src.bot.logschema import Level
 from src.bot.loop import BotOptions, Cadence, derive_cadence, run_loop
 from src.bot.registry import BotRegistry
 from src.bot.stop import StopOutcome, stop_one
@@ -117,6 +118,79 @@ class StopOnSleep:
     def __call__(self, seconds: float) -> None:
         self.slept += 1
         self.flag.write_text("")
+
+
+class ReadingOnlyJournal:
+    """A Journal seam capturing ``(level, event, fields)`` without a file."""
+
+    def __init__(self) -> None:
+        self.lines: list[tuple[Level, str, dict[str, str]]] = []
+
+    def emit(self, level: Level, event: str, fields: Mapping[str, str]) -> None:
+        self.lines.append((level, event, dict(fields)))
+
+
+def test_etoro_scope_skips_sync_with_one_loud_warning(tmp_path: Path) -> None:
+    """Q-D: the bot's default sync is skipped for eToro, with ONE WARN naming it.
+
+    The cycle still runs (the skip is not a failure), and the sync seam is never
+    called. The warning must say the tape was NOT synced, so the skip can never
+    look like a silent no-op.
+    """
+    registry = _registry(tmp_path)
+    scope = "etoro_bot_loop"
+    cycle = CycleCounter([0])
+    sync = CountingSync()
+    journal = ReadingOnlyJournal()
+    sleeper = StopOnSleep(registry.stop_flag_path(scope))
+
+    code = run_loop(
+        "/cfg.json",
+        cfg=_mini_cfg(),
+        scope=scope,
+        registry=registry,
+        options=BotOptions(retries=0),
+        run_cycle=cycle,
+        sync=sync,
+        sleep=sleeper,
+        journal=journal,
+    )
+
+    assert code == 0
+    assert sync.calls == 0
+    assert cycle.calls == 1
+    skipped = [line for line in journal.lines if line[1] == "sync.skipped"]
+    assert len(skipped) == 1
+    level, _event, fields = skipped[0]
+    assert level == "WARN"
+    assert fields["adapter"] == "etoro"
+    assert "NOT synced" in fields["msg"]
+
+
+def test_shipped_ibkr_scope_still_runs_the_pre_cycle_sync(tmp_path: Path) -> None:
+    """The identical loop path for a scope whose adapter DOES honour sync."""
+    registry = _registry(tmp_path)
+    scope = "ibkr_bot_loop"
+    cycle = CycleCounter([0])
+    sync = CountingSync()
+    journal = ReadingOnlyJournal()
+    sleeper = StopOnSleep(registry.stop_flag_path(scope))
+
+    code = run_loop(
+        "/cfg.json",
+        cfg=_mini_cfg(),
+        scope=scope,
+        registry=registry,
+        options=BotOptions(retries=0),
+        run_cycle=cycle,
+        sync=sync,
+        sleep=sleeper,
+        journal=journal,
+    )
+
+    assert code == 0
+    assert sync.calls == 1
+    assert [line[1] for line in journal.lines if line[1] == "sync.skipped"] == []
 
 
 def noop_sleep(seconds: float) -> None:

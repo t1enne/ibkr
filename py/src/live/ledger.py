@@ -92,7 +92,7 @@ logger = logging.getLogger(__name__)
 _MODELS = LIVE_MODELS
 
 
-#: Relative/absolute slack when comparing two adoptions of the same conid: an
+#: Relative/absolute slack when comparing two adoptions of the same lot: an
 #: identical re-plan must be a no-op, a re-sized one must be refused.
 _ADOPT_TOLERANCE = 1e-9
 
@@ -100,7 +100,7 @@ _ADOPT_TOLERANCE = 1e-9
 class AdoptConflictError(RuntimeError):
     """A stored adoption row disagrees with the fill that adoption would write.
 
-    Keyed ``(scope, execution_id)``, so the same conid can only ever book one
+    Keyed ``(scope, execution_id)``, so the same lot can only ever book one
     adopted fill. A row already holding a DIFFERENT (qty, price) means the broker
     position moved (or was edited) since the plan was made: overwriting would
     silently rewrite history and ignoring would leave the fold wrong, so the whole
@@ -436,7 +436,8 @@ class BookStore(_SqliteOps):
         identical row already stored is a no-op (an idempotent re-run), and a row
         with the same id but a different (side, qty, price) RAISES
         :class:`AdoptConflictError` — a stale adoption of another size is neither
-        silently overwritten nor silently dropped.
+        silently overwritten nor silently dropped. ``position_id`` is the row's
+        ``lot_key`` — the adapter's own lot id, so ``owned`` and reconcile match.
 
         ``ts`` is the adoption instant: the original fill time is not recoverable
         from the broker's short trades window, and no commission is reconstructed
@@ -457,7 +458,7 @@ class BookStore(_SqliteOps):
                 LiveExecution.insert(
                     scope=scope,
                     execution_id=row.execution_id,
-                    position_id=str(row.conid),
+                    position_id=row.lot_key,
                     symbol=row.symbol,
                     side=row.side,
                     qty=row.qty,

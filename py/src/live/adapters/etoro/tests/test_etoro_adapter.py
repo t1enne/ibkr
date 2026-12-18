@@ -373,7 +373,9 @@ async def test_resolver_miss_and_id_mismatch_refuse(
 async def test_read_and_attest_write_nothing_to_data_db(
     tmp_path: Path, data_db: Path, router: RecordingRouter, dry_run: bool
 ) -> None:
-    """Contents contract (§E): read_book + attest write nothing, dry or not.
+    """Contents contract (§E): read_book + attest write nothing, dry or not,
+    when every position id is already mapped (an unmapped id on a live read
+    persists its resolved ``search:`` row — see the persistence test).
 
     Non-flat hand-built fixture maps lots (Q3 partial-lift) — still zero
     writes, and a QQQ short lot with 0.0 levels reads as unarmed (None).
@@ -389,6 +391,75 @@ async def test_read_and_attest_write_nothing_to_data_db(
     assert set(result.value.portfolio.positions) == {"SPY", "QQQ"}
     await adapter.attest_protection(_armed_book())
     assert broker_rows(data_db) == before
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "non-dry"])
+async def test_unmapped_position_resolves_in_memory_on_dry_run_only_live_persists(
+    tmp_path: Path, data_db: Path, router: RecordingRouter, dry_run: bool
+) -> None:
+    """Durability INV-6: a dry read resolves in memory only; a live read persists.
+
+    An unmapped position instrumentID is resolved from the instruments capture;
+    the dry run parses the resolved ticker while writing NO ``broker_symbol``
+    row, and the live read upserts the validated ``search:`` row.
+    """
+    seed_symbol_row(data_db, "SPY")
+    serve_portfolio(router, "portfolio_equity_executed.json")
+    serve_search_and_instruments(router)
+    before = broker_rows(data_db)
+    result = await _adapter(tmp_path, data_db, dry_run=dry_run).read_book()
+    assert isinstance(result, Ok)
+    (lot,) = result.value.portfolio.positions["SPY"]
+    assert lot.position_id == "etoro:910000001"
+    if dry_run:
+        assert broker_rows(data_db) == before
+    else:
+        rows = broker_rows(data_db)
+        assert [(row[0], row[1], row[2]) for row in rows] == [("etoro", "SPY", "3000")]
+        assert str(rows[0][4]).startswith("search:")
+    assert router.posts == []
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "non-dry"])
+async def test_unresolvable_position_fails_closed_with_no_write_in_both_modes(
+    tmp_path: Path, data_db: Path, router: RecordingRouter, dry_run: bool
+) -> None:
+    """An unresolvable id is the same typed error naming it, dry or not."""
+    seed_symbol_row(data_db, "SPY")
+    serve_portfolio(router, "portfolio_equity_executed.json")
+    status, body = fixture_body("error_auth.json")
+    router.get(f"{BASE}/market-data/instruments").mock(
+        return_value=Response(status, json=body)
+    )
+    before = broker_rows(data_db)
+    result = await _adapter(tmp_path, data_db, dry_run=dry_run).read_book()
+    assert isinstance(result, Err)
+    assert result.error.kind == "rejected"
+    assert "3000" in result.error.message
+    assert "ETORO#" not in result.error.message
+    assert broker_rows(data_db) == before
+    assert router.posts == []
+
+
+async def test_conflicting_stronger_mapping_fails_closed_and_writes_nothing(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """A stored ``capture:`` id for the resolved ticker blocks the weaker
+    ``search:`` auto-resolve: the read fails closed naming the conflict and
+    leaves the stored row untouched."""
+    seed_symbol_row(data_db, "SPY")
+    seed_broker_row(data_db, "etoro", "SPY", "9999", source="capture:2026-12-13")
+    serve_portfolio(router, "portfolio_equity_executed.json")
+    serve_search_and_instruments(router)
+    before = broker_rows(data_db)
+    result = await _adapter(tmp_path, data_db, dry_run=False).read_book()
+    assert isinstance(result, Err)
+    assert result.error.kind == "rejected"
+    assert "3000" in result.error.message
+    assert "9999" in result.error.message
+    assert "SPY" in result.error.message
+    assert broker_rows(data_db) == before
+    assert router.posts == []
 
 
 async def test_client_requests_carry_distinct_wellformed_request_ids(
