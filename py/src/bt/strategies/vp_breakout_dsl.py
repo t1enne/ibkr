@@ -33,6 +33,7 @@ import numpy as np
 from src.bt.size.pure import risk_sized_qty
 from src.bt.state.types import ActionType, Position
 from src.bt.strategies.dsl import StrategyContext, strategy
+from src.bt.strategies.ratio_vol_breakout_dsl import _advance_ratio_state
 from src.bt.strategies.series import SeriesView
 from src.bt.strategies.types import StrategyParams
 from src.bt.strategies.utils import gross_exposure, gross_gate
@@ -44,6 +45,18 @@ STRATEGY_TYPE = "vp_breakout_dsl"
 _VP_KEY = "vp_profiles"  # dict[sym -> OnlineVP]
 _SNAP_KEY = "vp_snaps"  # dict[sym -> VolumeProfileSnapshot] (once/bar)
 _COOLDOWN_KEY = "cooldowns"
+_GATE_KEY = "ratio_vol_gate"  # H1 ratio_vol percentile gate state
+
+
+@dataclass(frozen=True)
+class _GateParams:
+    """Carrier for the H1 ratio-vol predictor fields the shared helper reads."""
+
+    ratio_a: str
+    ratio_b: str
+    window: int
+    predictor: str
+
 
 SizingMode = Literal["risk", "alloc"]
 Direction = Literal["long", "short", "both"]
@@ -81,6 +94,19 @@ class Params(StrategyParams):
     )
     # -- misc --
     cooldown_bars: int = 5
+    # -- trade scope + ratio-vol gate overlay (H1_REFINE P3) ------------------
+    # trade_symbols: empty = every ctx.symbols symbol (original behaviour).
+    # Non-traded ratio legs can then sit in config ``symbols`` as data-only.
+    trade_symbols: tuple[str, ...] = ()
+    # Gate overlay: admit entries only when the trailing percentile ``pct`` of
+    # the H1 ratio_vol predictor >= pct_rank. pct_rank = 0.0 disables the gate
+    # (always open) -> the paired ungated control. Predictor state lives in
+    # ctx.shared and is updated every bar (incl. warmup) via the H1 module's
+    # own ``_advance_ratio_state`` (identical math, no fork).
+    pct_rank: float = 0.0
+    ratio_a: str = "SPMO"
+    ratio_b: str = "RSP"
+    ratio_window: int = 30
 
 
 # ---------------------------------------------------------------------------
@@ -147,11 +173,11 @@ def _regime_ok(ctx: StrategyContext, sym: str, is_long: bool, params: Params) ->
     return er <= -params.regime_er
 
 
-def _refresh_vp(ctx: StrategyContext, params: Params) -> None:
-    """Feed each symbol's online VP once per candle; store the snapshots."""
+def _refresh_vp(ctx: StrategyContext, params: Params, syms: tuple[str, ...]) -> None:
+    """Feed each traded symbol's online VP once per candle; store snapshots."""
     profs = ctx.shared.setdefault(_VP_KEY, {})
     snaps: dict[str, object] = {}
-    for sym in ctx.symbols:
+    for sym in syms:
         prof = profs.get(sym)
         if not isinstance(prof, OnlineVP):
             prof = OnlineVP(
@@ -213,15 +239,39 @@ def on_candle(ctx: StrategyContext):
     params: Params = ctx.params
     shared = ctx.shared
     shared.setdefault(_COOLDOWN_KEY, {})
+    syms = params.trade_symbols or ctx.symbols
 
-    _refresh_vp(ctx, params)
+    _refresh_vp(ctx, params, syms)
+    # Gate predictor state accumulates on every bar (warmup included).
+    gate_state = shared.setdefault(
+        _GATE_KEY,
+        {
+            "ratios": [],
+            "levels": [],
+            "rv": [],
+            "n_a": 0,
+            "n_b": 0,
+            "pct": None,
+            "held": {},
+            "trail": {},
+        },
+    )
+    if params.pct_rank > 0:
+        gate_p = _GateParams(
+            ratio_a=params.ratio_a,
+            ratio_b=params.ratio_b,
+            window=params.ratio_window,
+            predictor="ratio_vol",
+        )
+        _advance_ratio_state(ctx, gate_p, gate_state)
+
     # Warmup bars fill strategy state only — no fill can happen there, so the
     # DSL raises on any entry emitted during them.
     if ctx.phase == "warmup":
         return
 
     # ---- Exits first -------------------------------------------------------
-    for sym in ctx.symbols:
+    for sym in syms:
         pos = ctx.position(sym)
         if pos is None:
             continue
@@ -245,7 +295,13 @@ def on_candle(ctx: StrategyContext):
             shared[_COOLDOWN_KEY][sym] = params.cooldown_bars
 
     # ---- Entries -----------------------------------------------------------
-    for sym in ctx.symbols:
+    # Gate overlay: entries admitted only while pct >= pct_rank (0.0 = off).
+    if params.pct_rank > 0:
+        pct = gate_state.get("pct")
+        if pct is None or pct < params.pct_rank:
+            return
+
+    for sym in syms:
         cd = shared[_COOLDOWN_KEY].get(sym, 0)
         if cd > 0:
             shared[_COOLDOWN_KEY][sym] = cd - 1
