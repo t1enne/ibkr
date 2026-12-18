@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from src.bot.types import BotLiveness, BotRecord
+from src.live.scope import AdapterName, parse_scope
 
 
 class TargetError(ValueError):
@@ -50,18 +51,25 @@ def resolve_targets(
     tokens: Sequence[str],
     *,
     mint: Callable[[str], str],
+    adapter: AdapterName | None = None,
+    adapter_fallback: bool = False,
 ) -> tuple[BotTarget, ...]:
     """Resolve every TARGET token, in the order given, without duplicates.
 
     *mint* is the ONE function that derives a scope from a config on disk
     (``load_scope``); it is called only when no registry row matches a token, so
     a read-only command can never re-mint a scope a live bot does not hold.
+
+    *adapter* restricts row matching to that adapter's scopes, so a row from
+    another adapter never satisfies a target for a different one. With
+    *adapter_fallback* (``inspect`` only) a name/scope with no row on that
+    adapter still resolves to the existing row; a config path never does.
     """
     rows = registry_rows(registry)
     resolved: list[BotTarget] = []
     seen: set[str] = set()
     for token in tokens:
-        target = _resolve_one(token, rows, mint)
+        target = _resolve_one(token, rows, mint, adapter, adapter_fallback)
         if target.scope in seen:
             continue
         seen.add(target.scope)
@@ -75,10 +83,14 @@ def name_of(config_path: str) -> str:
 
 
 def _resolve_one(
-    token: str, rows: Sequence[BotRecord], mint: Callable[[str], str]
+    token: str,
+    rows: Sequence[BotRecord],
+    mint: Callable[[str], str],
+    adapter: AdapterName | None,
+    adapter_fallback: bool,
 ) -> BotTarget:
     """One token: a registry row when any matches, else minted from the config."""
-    matched = _match(token, rows)
+    matched = _match(token, rows, adapter, adapter_fallback)
     if len(matched) == 1:
         row = matched[0]
         return BotTarget(row.config_path, row.scope, True)
@@ -89,7 +101,37 @@ def _resolve_one(
     return BotTarget(token, mint(token), False)
 
 
-def _match(token: str, rows: Sequence[BotRecord]) -> tuple[BotRecord, ...]:
+def _match(
+    token: str,
+    rows: Sequence[BotRecord],
+    adapter: AdapterName | None,
+    adapter_fallback: bool,
+) -> tuple[BotRecord, ...]:
+    """Rows a token names, adapter-restricted when one is given.
+
+    Strict mode (the default) treats a row whose scope names another adapter as
+    no match: a config path with no row for the requested adapter mints that
+    adapter's scope. ``adapter_fallback`` lets a scope/name still reach an
+    existing row, never a config path (which must mint for the requested one).
+    """
+    if adapter is None:
+        return _match_rows(token, rows)
+    scoped = tuple(row for row in rows if _scope_adapter(row.scope) == adapter)
+    found = _match_rows(token, scoped)
+    if found or not adapter_fallback:
+        return found
+    return _match_rows(token, rows, allow_config_path=False)
+
+
+def _scope_adapter(scope: str) -> AdapterName | None:
+    """The adapter a scope names, or ``None`` when it does not parse."""
+    parsed = parse_scope(scope)
+    return parsed.adapter if parsed is not None else None
+
+
+def _match_rows(
+    token: str, rows: Sequence[BotRecord], *, allow_config_path: bool = True
+) -> tuple[BotRecord, ...]:
     """Rows a token names, most specific rule first.
 
     Exact scope, exact config path, exact NAME, then a scope PREFIX. The first
@@ -97,12 +139,11 @@ def _match(token: str, rows: Sequence[BotRecord]) -> tuple[BotRecord, ...]:
     resolve to itself, not to both.
     """
     absolute = _absolute(token)
-    rules: tuple[Callable[[BotRecord], bool], ...] = (
-        lambda row: row.scope == token,
-        lambda row: _absolute(row.config_path) == absolute,
-        lambda row: name_of(row.config_path) == token,
-        lambda row: row.scope.startswith(token),
-    )
+    rules: list[Callable[[BotRecord], bool]] = [lambda row: row.scope == token]
+    if allow_config_path:
+        rules.append(lambda row: _absolute(row.config_path) == absolute)
+    rules.append(lambda row: name_of(row.config_path) == token)
+    rules.append(lambda row: row.scope.startswith(token))
     for rule in rules:
         found = tuple(row for row in rows if rule(row))
         if found:

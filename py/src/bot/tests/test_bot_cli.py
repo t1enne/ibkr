@@ -30,7 +30,7 @@ from src.bot.logs import follow
 from src.bot.loop import BotOptions
 from src.bot.plan import resolve_plan
 from src.bot.registry import BotRegistry, runtime_dir
-from src.bot.spawn import ready_fd_of, run_config_of
+from src.bot.spawn import adapter_flag_of, ready_fd_of, run_config_of
 from src.bot.targets import resolve_targets
 from src.config import read_live_config
 from src.db.path import resolve_live_db_path
@@ -122,7 +122,14 @@ class StopAwareSpawner:
         self.calls += 1
         cfg = run_config_of(argv)
         assert cfg is not None
-        _, scope = load_scope(cfg)
+        # Mirror ``_run``: the child derives its scope from the resolved adapter
+        # its argv carries, never from config.toml's default.
+        adapter = adapter_flag_of(argv)
+        assert adapter is not None, "child argv must carry its resolved --adapter"
+        child_options = merge_live_options(
+            adapter, None, read_live_config(), LiveOptions()
+        )
+        _, scope = load_scope(cfg, child_options)
         assert scope not in self.held, "a second bot spawned over a live one"
         pid = os.getpid() + self.calls
         self.held[scope] = self.registry.acquire_lifetime(scope)
@@ -368,6 +375,211 @@ def test_bot_start_etoro_dry_run_mints_etoro_scope_and_spawns_nothing(
     assert result.exit_code == 0, result.output
     assert spawner.calls == 0
     assert registry.probe("etoro_bot_test") is None
+
+
+def test_start_dry_run_mints_one_scope_per_adapter(
+    tmp_path: Path, runner: CliRunner, spawner: StopAwareSpawner
+) -> None:
+    """One config, three adapters: dry-run prints three distinct ``<adapter>_<stem>`` scopes."""
+    config = write_config(tmp_path / "bot_test.json", name="bot_test")
+    scopes = []
+    for adapter in ("etoro", "ibkr", "sim"):
+        result = runner.invoke(
+            bot_group, ["start", config, "--adapter", adapter, "--dry-run"]
+        )
+        assert result.exit_code == 0, result.output
+        assert f"{adapter}_bot_test" in result.output
+        scopes.append(f"{adapter}_bot_test")
+    assert len(set(scopes)) == 3
+    assert spawner.calls == 0
+
+
+def test_three_adapter_rows_for_one_config_coexist_and_resolve_by_scope(
+    tmp_path: Path, runner: CliRunner
+) -> None:
+    """Characterisation: three rows for one config coexist and resolve by scope.
+
+    Passes on pre-fix HEAD too (``ls`` already matched exact scopes).
+    """
+    config = write_config(tmp_path / "bot_test.json", name="bot_test")
+    scopes = []
+    for adapter in ("etoro", "ibkr", "sim"):
+        options = merge_live_options(adapter, None, read_live_config(), LiveOptions())
+        scope = load_scope(config, options)[1]
+        seed_row(scope, config)
+        scopes.append(scope)
+
+    registry = BotRegistry(resolve_live_db_path())
+    assert {row.scope for row in registry.list_bots()} == set(scopes)
+    for scope in scopes:
+        result = runner.invoke(bot_group, ["ls", "-q", scope])
+        assert result.exit_code == 0, result.output
+        emitted = [line for line in result.output.splitlines() if line]
+        assert emitted == [scope]
+
+
+def test_bare_config_path_with_three_adapter_rows_is_a_usage_error(
+    tmp_path: Path, runner: CliRunner
+) -> None:
+    """Characterisation: without an adapter, a three-row config is ambiguous.
+
+    Passes on pre-fix HEAD because three same-path rows were already ambiguous
+    for these read-only commands.
+    """
+    config = write_config(tmp_path / "bot_test.json", name="bot_test")
+    for adapter in ("etoro", "ibkr", "sim"):
+        options = merge_live_options(adapter, None, read_live_config(), LiveOptions())
+        seed_row(load_scope(config, options)[1], config)
+
+    for command in ("ls", "inspect", "logs"):
+        result = runner.invoke(bot_group, [command, config])
+        assert result.exit_code == 2, (command, result.output)
+        assert "ambiguous" in result.output
+
+
+def test_row_from_another_adapter_does_not_satisfy_adapter_flag(
+    tmp_path: Path, runner: CliRunner, spawner: StopAwareSpawner
+) -> None:
+    """An eToro row never satisfies ``--adapter sim``; the sim scope is minted."""
+    config = write_config(tmp_path / "bot_test.json", name="bot_test")
+    etoro_options = merge_live_options("etoro", None, read_live_config(), LiveOptions())
+    etoro_scope = load_scope(config, etoro_options)[1]
+    seed_row(etoro_scope, config)
+
+    result = runner.invoke(
+        bot_group, ["start", config, "--adapter", "sim", "--dry-run"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "sim_bot_test" in result.output
+    assert etoro_scope not in result.output
+    assert spawner.calls == 0
+    registry = BotRegistry(resolve_live_db_path())
+    assert registry.probe("sim_bot_test") is None
+    assert registry.probe(etoro_scope) is not None
+
+
+def test_restart_scope_token_from_other_adapter_resolves_without_adapter_flag(
+    tmp_path: Path, runner: CliRunner, spawner: StopAwareSpawner
+) -> None:
+    """A scope token reaches its own row when no ``--adapter`` is passed.
+
+    ``sim`` differs from config.toml's default (``etoro``), so scoping matching
+    to the resolved default would bury the sim row and exit 2.
+    """
+    config = write_config(tmp_path / "bot_test.json", name="bot_test")
+    options = merge_live_options("sim", None, read_live_config(), LiveOptions())
+    scope = load_scope(config, options)[1]
+    assert scope == "sim_bot_test"
+    seed_row(scope, config)
+
+    result = runner.invoke(bot_group, ["restart", scope, "--dry-run"])
+
+    assert result.exit_code == 0, result.output
+    assert scope in result.output
+    assert spawner.calls == 0
+
+
+def test_restart_bare_config_path_with_three_adapter_rows_is_a_usage_error(
+    tmp_path: Path, runner: CliRunner
+) -> None:
+    """Without ``--adapter``, a config with three adapter rows is ambiguous."""
+    config = write_config(tmp_path / "bot_test.json", name="bot_test")
+    scopes: list[str] = []
+    for adapter in ("etoro", "ibkr", "sim"):
+        options = merge_live_options(adapter, None, read_live_config(), LiveOptions())
+        scope = load_scope(config, options)[1]
+        seed_row(scope, config)
+        scopes.append(scope)
+
+    result = runner.invoke(bot_group, ["restart", config, "--dry-run"])
+
+    assert result.exit_code == 2, result.output
+    assert "ambiguous" in result.output
+    for scope in scopes:
+        assert scope in result.output
+
+
+def test_start_bare_config_path_with_three_adapter_rows_is_a_usage_error(
+    tmp_path: Path, runner: CliRunner, spawner: StopAwareSpawner
+) -> None:
+    """Without ``--adapter``, ``start`` over three adapter rows is ambiguous."""
+    config = write_config(tmp_path / "bot_test.json", name="bot_test")
+    scopes: list[str] = []
+    for adapter in ("etoro", "ibkr", "sim"):
+        options = merge_live_options(adapter, None, read_live_config(), LiveOptions())
+        scope = load_scope(config, options)[1]
+        seed_row(scope, config)
+        scopes.append(scope)
+
+    result = runner.invoke(bot_group, ["start", config, "--dry-run"])
+
+    assert result.exit_code == 2, result.output
+    assert "ambiguous" in result.output
+    for scope in scopes:
+        assert scope in result.output
+    assert spawner.calls == 0
+
+
+def test_start_under_adapter_flag_spawns_child_on_matching_sim_scope(
+    tmp_path: Path, runner: CliRunner, spawner: StopAwareSpawner
+) -> None:
+    """Parent and child mint the SAME scope (``sim_<stem>``) on a real spawn.
+
+    The fake spawner derives its scope from the child argv's ``--adapter`` as
+    ``_run`` does, so a dropped flag surfaces as no live row on the parent's
+    scope instead of a silent pass.
+    """
+    config = write_config(tmp_path / "bot_test.json", name="bot_test")
+
+    result = runner.invoke(bot_group, ["start", config, "--adapter", "sim"])
+
+    assert result.exit_code == 0, result.output
+    assert "sim_bot_test" in result.output
+    assert spawner.calls == 1
+    live = spawner.registry.probe("sim_bot_test")
+    assert live is not None and live.state == "live"
+    assert live.config_path == str(Path(config).resolve())
+    assert spawner.registry.probe("etoro_bot_test") is None
+    drain(spawner)
+
+
+def test_restart_all_mixed_adapter_rows_spawns_each_with_its_own_adapter(
+    tmp_path: Path, runner: CliRunner, spawner: StopAwareSpawner
+) -> None:
+    """``--all`` over mixed-adapter rows resolves each row's own adapter.
+
+    Rows are seeded dead and no ``--adapter`` is passed (config.toml defaults to
+    eToro), so the sim row can only spawn through ``_options_for_target``;
+    keeping the default adapter would refuse it as a re-mint.
+    """
+    sim_config = write_config(tmp_path / "sim_bot.json", name="bot_sim")
+    etoro_config = write_config(tmp_path / "etoro_bot.json", name="bot_etoro")
+    assert (
+        load_scope(
+            sim_config,
+            merge_live_options("sim", None, read_live_config(), LiveOptions()),
+        )[1]
+        == "sim_sim_bot"
+    )
+    assert (
+        load_scope(
+            etoro_config,
+            merge_live_options("etoro", None, read_live_config(), LiveOptions()),
+        )[1]
+        == "etoro_etoro_bot"
+    )
+    seed_row("sim_sim_bot", sim_config)
+    seed_row("etoro_etoro_bot", etoro_config)
+
+    result = runner.invoke(bot_group, ["restart", "--all"])
+
+    assert result.exit_code == 0, result.output
+    assert spawner.calls == 2
+    for scope in ("sim_sim_bot", "etoro_etoro_bot"):
+        live = spawner.registry.probe(scope)
+        assert live is not None and live.state == "live", scope
+    drain(spawner)
 
 
 # --- logs -------------------------------------------------------------------

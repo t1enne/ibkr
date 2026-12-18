@@ -69,7 +69,7 @@ from src.live.ledger import LedgerReadError
 from src.live.options import LiveOptions, adapter_names, merge_live_options
 from src.live.pipeline import PortfolioFetchError
 from src.live.run_once import load_strat_config
-from src.live.scope import filename_scope
+from src.live.scope import AdapterName, filename_scope, parse_scope
 from src.live.types import LiveConfig
 from src.shared.style import COLOR, PLAIN, Styler
 
@@ -163,11 +163,14 @@ def bot_start(
         accept_intent_change=accept_intent_change,
     )
     live_options = _resolve_live_options(adapter)
+    # Matching is adapter-scoped only when --adapter was explicit; a fresh mint
+    # still uses the merged adapter (flag or config.toml default).
+    match_adapter = live_options.adapter if adapter is not None else None
     registry = _build_registry()
     spawner = _build_spawner()
     outcomes: list[StartOutcome] = []
     for config in configs:
-        token = _target_of_config(registry, config)
+        token = _target_of_config(registry, config, live_options, match_adapter)
         outcomes.append(
             start_one(registry, spawner, token, live_options, dry_run, options)
         )
@@ -219,14 +222,22 @@ def _bot_options_of(
     )
 
 
-def _target_of_config(registry: BotLiveness, config: str) -> BotTarget:
+def _target_of_config(
+    registry: BotLiveness,
+    config: str,
+    live_options: LiveOptions,
+    match_adapter: AdapterName | None,
+) -> BotTarget:
     """One config path as a resolved target (``start`` always names a config).
 
-    Registry-row-first, exactly like every other command: a config whose row
-    already exists addresses the scope that bot holds, so a scheduler re-running
-    ``start`` over a live bot can never mint a second scope for it.
+    Registry-row-first, scoped to *match_adapter* only when ``--adapter`` was
+    explicit: a config with several adapter rows and no flag is ambiguous, never
+    default-picked, while a config with no rows mints the merged adapter's scope
+    so a scheduler re-running ``start`` over a live bot mints nothing new.
     """
-    return _one_target(registry, config)
+    return _targets(
+        registry, (config,), live_options=live_options, adapter=match_adapter
+    )[0]
 
 
 # --- ls ---------------------------------------------------------------------
@@ -304,11 +315,18 @@ def bot_inspect(
     """
     registry = _build_registry()
     live_options = _resolve_live_options(adapter)
+    match_adapter = live_options.adapter if adapter is not None else None
     plans = [
         resolve_plan(
             registry, target, live_options, _bot_options_of(None, None, False, None)
         )
-        for target in _targets(registry, tokens)
+        for target in _targets(
+            registry,
+            tokens,
+            live_options=live_options,
+            adapter=match_adapter,
+            adapter_fallback=True,
+        )
     ]
     click.echo("\n".join(render_inspect(plan, fmt) for plan in plans))
 
@@ -644,7 +662,18 @@ def bot_restart(
     )
     registry = _build_registry()
     spawner = _build_spawner()
-    targets = _all_as_targets(registry) if all_bots else _targets(registry, tokens)
+    targets = (
+        _all_as_targets(registry)
+        if all_bots
+        else _targets(
+            registry,
+            tokens,
+            live_options=live_options,
+            # Token matching is adapter-scoped only on an explicit --adapter;
+            # --all still resolves each row through _options_for_target.
+            adapter=live_options.adapter if adapter is not None else None,
+        )
+    )
     outcomes = [
         restart_one(registry, spawner, target, live_options, dry_run, wait_s, options)
         for target in targets
@@ -669,11 +698,12 @@ def restart_one(
     would mean two writers on a live book. A dead target goes straight to
     :func:`start_one`, whose claim and ready byte make the start idempotent.
     """
+    resolved = _options_for_target(target, _merged_live_options(live_options))
     if not Path(target.config_path).is_file():
         return RestartOutcome(
             target.config_path, target.scope, False, False, "config path missing"
         )
-    conflict = scope_conflict(target)
+    conflict = scope_conflict(target, resolved)
     if conflict is not None:
         return RestartOutcome(target.config_path, target.scope, False, False, conflict)
     if dry_run:  # after the divergence check: a dry run REPORTS it, writes nothing
@@ -688,7 +718,7 @@ def restart_one(
             return RestartOutcome(
                 target.config_path, target.scope, False, False, stop.message
             )
-    start = start_one(registry, spawner, target, live_options, dry_run, options)
+    start = start_one(registry, spawner, target, resolved, dry_run, options)
     message = (
         f"stopped, then {start.message}" if was_live else f"not live; {start.message}"
     )
@@ -812,19 +842,28 @@ def _run_cycle_fn(
 # --- shared pieces ----------------------------------------------------------
 
 
-def _one_target(registry: BotLiveness, token: str) -> BotTarget:
-    """One TARGET token resolved, with a usage error when it names no bot."""
-    return _targets(registry, (token,))[0]
-
-
-def _targets(registry: BotLiveness, tokens: Sequence[str]) -> tuple[BotTarget, ...]:
+def _targets(
+    registry: BotLiveness,
+    tokens: Sequence[str],
+    *,
+    live_options: LiveOptions | None = None,
+    adapter: AdapterName | None = None,
+    adapter_fallback: bool = False,
+) -> tuple[BotTarget, ...]:
     """Every token resolved; ambiguity/missing is exit 2, never a guess."""
     if not tokens:
         raise click.UsageError(
             "give one or more TARGETs (name, scope or config), or --all"
         )
+    resolved = live_options if live_options is not None else _resolve_live_options(None)
     try:
-        return resolve_targets(registry, tokens, mint=_mint)
+        return resolve_targets(
+            registry,
+            tokens,
+            mint=lambda path: _mint(path, resolved),
+            adapter=adapter,
+            adapter_fallback=adapter_fallback,
+        )
     except _TARGET_ERRORS as exc:
         raise click.UsageError(str(exc)) from exc
 
@@ -836,9 +875,13 @@ def _all_as_targets(registry: BotLiveness) -> tuple[BotTarget, ...]:
     )
 
 
-def _mint(config_path: str) -> str:
-    """The ONE scope derivation from a config on disk (``load_scope``)."""
-    return load_scope(config_path)[1]
+def _mint(config_path: str, live_options: LiveOptions) -> str:
+    """The ONE scope derivation from a config on disk (``load_scope``).
+
+    *live_options* carries the merged adapter, so the parent mints the same
+    scope the child derives from its ``--adapter`` flag.
+    """
+    return load_scope(config_path, live_options)[1]
 
 
 def load_scope(
@@ -883,14 +926,10 @@ def start_one(
     A target whose config no longer mints the scope its row holds is REFUSED
     before any claim, spawn or stop-flag clear: see :func:`scope_conflict`.
     """
-    resolved = (
-        live_options
-        if live_options is not None
-        else merge_live_options(None, None, read_live_config(), LiveOptions())
-    )
+    resolved = _options_for_target(target, _merged_live_options(live_options))
     opts = options if options is not None else BotOptions()
     scope = target.scope
-    conflict = scope_conflict(target)
+    conflict = scope_conflict(target, resolved)
     if conflict is not None:
         return StartOutcome(target.config_path, scope, False, False, conflict)
     if dry_run:
@@ -913,13 +952,13 @@ def start_one(
         return StartOutcome(target.config_path, scope, False, False, str(exc))
 
 
-def scope_conflict(target: BotTarget) -> str | None:
+def scope_conflict(target: BotTarget, live_options: LiveOptions) -> str | None:
     """The refusal text when a target's config re-mints away from its row.
 
     The parent claims and reports ``target.scope`` (the registry row) while the
-    child mints its OWN scope from the config. After a strategy-intent edit those
-    differ, so the claim would protect a scope nobody is spawning while the child
-    trades another — the double-exposure hazard AGENTS.md §Live trading names.
+    child mints its OWN scope from the config and *live_options*. They must
+    agree: the same adapter is merged on both sides, so a different adapter's
+    row is never mistaken for a re-mint and a real one is still refused.
 
     A config that no longer mints its row's scope is therefore never spawned
     under either identity: the operator stops it while flat and starts fresh, so
@@ -928,7 +967,7 @@ def scope_conflict(target: BotTarget) -> str | None:
     """
     if not target.from_registry:
         return None
-    minted = _minted_scope(target.config_path)
+    minted = _minted_scope(target.config_path, live_options)
     if minted is None or minted == target.scope:
         return None
     return (
@@ -938,17 +977,38 @@ def scope_conflict(target: BotTarget) -> str | None:
     )
 
 
-def _minted_scope(config_path: str) -> str | None:
-    """What *config_path* mints now, or ``None`` when it no longer loads.
+def _minted_scope(config_path: str, live_options: LiveOptions) -> str | None:
+    """What *config_path* mints now under *live_options*, or ``None`` if unloadable.
 
-    The adapter comes from the same resolution a spawn uses when no ``--adapter``
-    was given, so the compare is not poisoned by a flag. A config that raises is
-    not a re-mint — it is a broken config, and the start reports that on its own.
+    A config that raises is not a re-mint — it is a broken config, and the start
+    reports that on its own.
     """
     try:
-        return _mint(config_path)
+        return _mint(config_path, live_options)
     except ValueError:
         return None
+
+
+def _merged_live_options(live_options: LiveOptions | None) -> LiveOptions:
+    """The given resolved options, or the merged ``[live]`` defaults."""
+    if live_options is not None:
+        return live_options
+    return merge_live_options(None, None, read_live_config(), LiveOptions())
+
+
+def _options_for_target(target: BotTarget, live_options: LiveOptions) -> LiveOptions:
+    """The merged options with the adapter the target's SCOPE names.
+
+    A registry row's scope encodes its adapter, so ``restart --all`` across
+    adapters spawns each child with its OWN adapter; a fresh target keeps the
+    merged adapter it was minted from.
+    """
+    if not target.from_registry:
+        return live_options
+    parsed = parse_scope(target.scope)
+    if parsed is None or parsed.adapter == live_options.adapter:
+        return live_options
+    return replace(live_options, adapter=parsed.adapter)
 
 
 def _spawn_claimed(
