@@ -55,6 +55,7 @@
 		"CRNT",
 		"CRS",
 		"CRSP",
+		"CRWD",
 		"CRWV",
 		"CSTL",
 		"DASH",
@@ -83,6 +84,8 @@
 		"INMD",
 		"IONS",
 		"IOVA",
-		"IRDM"
+		"IRDM",
+		"PANW",
+		"ZS"
 	]
 }
