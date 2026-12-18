@@ -8,8 +8,8 @@ pid-namespacing, and a happy open->ledger->close->flat round trip on a
 temp sqlite ledger. The fake mutates served portfolio on POST (moving
 state) and serves the P2-captured open-response shape; the fake's
 metadata rows carry legacy tradability fields the redesigned Q5 gate no
-longer consults (capture: seed + live anchors decide — pinned against the
-real captured instruments.json in the adapter tests).
+longer consults (a seed-legal stored source + live anchors decide — pinned
+against the real captured instruments.json in the adapter tests).
 """
 
 from __future__ import annotations
@@ -91,8 +91,8 @@ def _posts(router: RecordingRouter) -> list[Request]:
 
 
 def _seed_spy(data_db: Path) -> None:
-    # Q5 capture gate (§D.7): fake opens need capture:-source rows; the live
-    # captured-metadata test below seeds a search: row instead (still gated).
+    # Q5 gate (§D.7): any seed-legal stored source passes when live anchors
+    # agree; the live captured-metadata test below pins an anchor mismatch.
     seed_broker_row(data_db, "etoro", "SPY", "3000", source="capture:2026-12-13")
     seed_broker_row(data_db, "etoro", "QQQ", "3006", source="capture:2026-12-13")
 
@@ -100,8 +100,9 @@ def _seed_spy(data_db: Path) -> None:
 async def test_live_captured_metadata_opens_fail_closed_no_post(
     tmp_path: Path, data_db: Path, router: RecordingRouter
 ) -> None:
-    """Search:-source seed (no capture) => open Err at the Q5 gate, 0 POSTs."""
-    seed_broker_row(data_db, "etoro", "SPY", "3000", source="search:2026-12-13")
+    """Stored id disagrees with the live captured search => open Err at the
+    Q5 gate, 0 POSTs."""
+    seed_broker_row(data_db, "etoro", "SPY", "999", source="search:2026-12-13")
     seed_broker_row(data_db, "etoro", "QQQ", "3006", source="capture:2026-12-13")
     serve_portfolio(router)
     from src.live.adapters.etoro.tests.conftest import serve_search_and_instruments
@@ -111,6 +112,7 @@ async def test_live_captured_metadata_opens_fail_closed_no_post(
     result = await adapter.place_cohort(_book(), (_open(),))
     assert isinstance(result, Ok)
     assert result.value[0].ok is False
+    assert result.value[0].error_kind == "rejected"
     assert router.posts == []
 
 

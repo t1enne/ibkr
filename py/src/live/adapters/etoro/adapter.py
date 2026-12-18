@@ -16,9 +16,10 @@ per-trade lots on demo BTC, so ``read_book`` maps lots per pid with a
 conservative SL/TP guard (Q3 partial-lift: wrong-side/>50%-away levels map
 to ``None``; armed mismatches stay UNPROTECTED). Q5 was redesigned around
 that capture: no metadata currency/tradability field exists (capture-
-proven absent), so the resolver accepts iff the stored row's source is
-``capture:<date>`` AND live search/instruments triple-anchor agrees (§D.7).
-Per-ticker only — ETH/equities stay Err-gated until their own captures.
+proven absent), so the resolver accepts iff the stored row's source is a
+seed-legal shape AND live search/instruments triple-anchor agrees (§D.7).
+A ticker with no stored mapping row stays Err-gated; a live cycle may
+auto-mint only those verified `search:<date>` rows.
 Closes resolve by pid only and never consult the resolver. The HTTP edge raises
 :class:`EtoroError` only; adapter methods convert it at the boundary.
 """
@@ -595,9 +596,8 @@ def _mapping_source() -> str:
     """Today's UTC date as the seed-legal ``search:<YYYY-MM-DD>`` source.
 
     An auto-resolved row is a live API lookup, not a human-reviewed seed and
-    never an executed fill: ``capture:`` gates ``resolve_ticker`` opens, so
-    minting it here would let any portfolio read unlock placement. ``search:``
-    ranks weakest, so a reviewed ``seed``/``capture`` row still outranks it.
+    never an executed fill. ``search:`` ranks weakest, so a reviewed
+    ``seed``/``capture`` row still outranks it.
     """
     return f"search:{datetime.now(UTC).date().isoformat()}"
 
@@ -1401,14 +1401,14 @@ class EtoroAdapter:
         return Ok(())
 
     async def resolve_ticker(self, ticker: str) -> Result[str, FeedError]:
-        """Read-only resolver for OPENS: capture-seeded row + live triple-anchor.
+        """Read-only resolver for OPENS: stored mapping row + live triple-anchor.
 
         Q5 redesign (§D.7): accept iff the stored ``(etoro, ticker)`` row's
-        source is ``capture:<date>`` (an executed demo fill anchors that
-        id, per-ticker — no class generalization) AND live search returns
-        exactly one ``internalSymbolFull == ticker`` whose canonical id
-        equals the stored id AND the instruments row shares id+symbolFull.
-        No metadata currency/tradability field is required (capture-proven
+        source is a seed-legal shape AND live search returns exactly one
+        ``internalSymbolFull == ticker`` (or its single ``<TICKER>.US``
+        listing variant) whose canonical id equals the stored id AND the
+        instruments row's ``symbolFull`` equals that search label. No
+        metadata currency/tradability field is required (capture-proven
         absent). Any miss is ``Err(rejected)`` with NO fallback to the
         stored id alone and NO data-DB write. Closes/attest never call
         this (pid-only resolution, §D.7).
@@ -1430,13 +1430,11 @@ class EtoroAdapter:
         if stored is None:
             return Err(feed_error("rejected", f"no etoro mapping row for {key}", key))
         candidate, source = stored
-        # Same date-shape regex as the seed tool (seed.SOURCE_SHAPE):
-        # a hand-edited ``capture:x`` row must not open the gate.
-        if not (source.startswith("capture:") and SOURCE_SHAPE.fullmatch(source)):
+        # Same shape regex as the seed tool (seed.SOURCE_SHAPE): a hand-edited
+        # ``capture:x`` or garbage source row must not pass the resolver.
+        if SOURCE_SHAPE.fullmatch(source) is None:
             return Err(
-                feed_error(
-                    "rejected", f"etoro capture-source seed unproven for {key}", key
-                )
+                feed_error("rejected", f"etoro mapping source unproven for {key}", key)
             )
         try:
             found, label = search_match(await self.client.search(query), query)
@@ -1495,8 +1493,8 @@ class EtoroAdapter:
         read gates the whole batch (Err => Err, zero POSTs); a failed close
         drops every open it funded; an ambiguous POST settles by a bounded
         GET-only poll (~12s, §B.8) to PLACED/UNRESOLVED and is never
-        re-POSTed this cycle. Live opens pass the resolver only under the
-        Q5 capture gate (§D.7; per-ticker ``capture:`` seed + live anchors).
+        re-POSTed this cycle. Live opens pass the resolver's Q5 gate (§D.7;
+        seed-legal stored source + live search/instruments anchors).
         """
         if self.dry_run:
             return Err(feed_error("rejected", "etoro dry-run: refusing placement"))

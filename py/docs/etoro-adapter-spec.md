@@ -392,8 +392,9 @@ Flattening lives at this definition (plain `get_args(AdapterName)` in
 3. New adapter implementation (its own package under `src/live/adapters/`,
    sim-shape if it can own its book).
 4. Seed rows: offline seed tool (§D.7) after P0-style fixtures prove ids;
-   rows carry `source='seed'`/`'search:<date>'` (or `'capture:<date>'` for
-   the Q5 executed-fill anchor — the only source the etoro resolver accepts).
+   rows carry `source='seed'`/`'search:<date>'`/`'capture:<date>'`; the
+   etoro resolver accepts any seed-legal source shape (`seed` |
+   `search:<date>` | `capture:<date>`) with the live triple-anchor.
    **No migration** (no CHECK
    to rebuild, no per-broker column) — this is the payoff of decision (i).
 5. Tests: scope parse, dispatch, seed-tool vocab acceptance for the new
@@ -478,11 +479,10 @@ signal/strategy ticker (UPPERCASE series key, closed 1h bar — §B.15)
   2. Verify against live sources **this cycle** (Q5 redesigned — reviewer
      gate, capture-proven: no metadata currency/tradability/by-units field
      exists on search/instruments/rates/exchanges, fixtures README):
-     > Resolver accepts iff stored `(etoro,ticker)→id` has `source=capture:<date>` (executed demo fill for that id) AND live search returns exactly one `internalSymbolFull==ticker` with canonical id == stored id AND instruments row id+`symbolFull` match. No metadata currency/tradability field required (API-proven absent); any miss ⇒ Err, opens only.
-     Per-ticker only: a BTC capture does not license ETH/equities — each
-     ticker needs its own executed capture (equities in live hours). The
-     triple-anchor replaces secdef's restricted/venue checks for etoro;
-     performed fresh per cycle, no row written.
+     > Resolver accepts iff stored `(etoro,ticker)→id` source matches the seed-legal SOURCE_SHAPE (`capture:<date>` | `seed` | `search:<date>`) AND live search returns exactly one `internalSymbolFull==ticker` (or sole `<TICKER>.US` variant) with canonical id == stored id AND instruments row id+`symbolFull` match. No metadata currency/tradability field required (API-proven absent); any miss ⇒ Err, opens only.
+     The triple-anchor replaces secdef's restricted/venue checks for etoro;
+     performed fresh per cycle, zero row writes. `capture:` stays the highest
+     seed-write rank only (source strength) — not a resolver gate.
   3. Miss / zero / multiple exact matches / id mismatch / stale row /
      metadata unproven / live read failure ⇒ `Err(rejected)` **for opens and
      flip's open-leg only**, **no fallback to the stored id alone, no row
@@ -691,7 +691,7 @@ Verify: `uv run pytest src/live/tests/test_cli.py src/live/tests/test_pf.py -q`,
 | Q2 | Open-POST response: `positionId`? units/price? | **Proven-partial**: executed shape = queued shape (`orderID` only; no positionId/price/filled units) — settle-read attribution stands |
 | Q3 | Portfolio shape + net-vs-per-trade positions; `orders[]` semantics | **Partial-lifted** (2026-12-13 capture): per-trade lots proven, `read_book` maps one Position per lot/pid; SL/TP conservative (`_level` guard: wrong-side/>50%-away ⇒ `None`), unknown-instrument Err stays. `portfolio_with_positions.json` remains hand-built/non-authoritative |
 | Q4 | History shape/pagination (captured P0, unused MVP) | Post-MVP fallback only |
-| Q5 | Metadata: tradable, shortable, min units, fractional, quote ccy; futures-variant exact-match proof | **Redesigned** (§D.7): metadata fields capture-proven absent everywhere hunted; gate = `capture:<date>`-source seed (per-ticker executed fill) + live search/instruments triple-anchor. Shorts still refused (no shortable proof); ETH/equities gated until own captures |
+| Q5 | Metadata: tradable, shortable, min units, fractional, quote ccy; futures-variant exact-match proof | **Redesigned** (§D.7): metadata fields capture-proven absent everywhere hunted; gate = seed-legal source shape (`capture:<date>` / `seed` / `search:<date>`) + live search/instruments triple-anchor; `capture:` is the highest seed-write rank only. Shorts still refused (no shortable proof) |
 | Q6 | Market-closed POST at a closed **1h** bar: reject vs queue? | P2 |
 | Q7 | Error bodies → `auth/rate_limit/transport/rejected` map (401/403/429 fixtures) | P1 client |
 | Q8 | Rate limits; portfolio pagination (single-shot assumed) | P1 client |

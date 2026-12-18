@@ -4,8 +4,9 @@ Pinned behaviours (spec §E P1, live-critical categories only): a captured
 flat portfolio reads as a funded empty book; captured non-flat portfolios
 map per-lot/per-pid in ``read_book`` (Q3 partial-lift) while hand-built
 shapes pin only the ``etoro:``-pid namespacing identity invariant; a 401
-is an auth ``Err``; the resolver is read-only behind the Q5 capture gate
-(``capture:`` seed + live anchors, no tradability metadata); placement
+is an auth ``Err``; the resolver is read-only behind the Q5 gate (a
+seed-legal stored source + live triple-anchor, no tradability metadata);
+placement
 methods refuse under dry-run with ZERO POSTs (P2 placement exercised in
 ``test_etoro_placement.py``); attest agrees/disagrees on attached SL/TP
 and never consults the resolver (pid-only).
@@ -368,22 +369,48 @@ async def test_placement_methods_refuse_with_zero_posts(
 
 @pytest.mark.parametrize(
     "source",
-    ["search:2026-12-13", "seed", "capture:x"],
-    ids=["search-date", "seed", "capture-no-date"],
+    ["search:2026-12-13", "seed", "capture:2026-12-13"],
+    ids=["search-date", "seed", "capture-date"],
 )
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "non-dry"])
-async def test_resolver_bad_source_fails_closed_zero_writes(
+async def test_resolver_seed_legal_sources_pass_on_captured_metadata(
     tmp_path: Path,
     data_db: Path,
     router: RecordingRouter,
     dry_run: bool,
     source: str,
 ) -> None:
-    """Q5 gate: non-``capture:<date>`` source never resolves, even when live.
+    """Q5 gate: any seed-legal stored source resolves when the live
+    triple-anchor agrees on the captured field-free metadata, zero DB
+    writes, zero POSTs, in BOTH modes (§E gate).
+    """
+    seed_broker_row(data_db, "etoro", "SPY", "3000", source=source)
+    serve_search_and_instruments(router)
+    before = broker_rows(data_db)
+    result = await _adapter(tmp_path, data_db, dry_run=dry_run).resolve_ticker("SPY")
+    assert isinstance(result, Ok)
+    assert result.value == "3000"
+    assert broker_rows(data_db) == before
+    assert router.posts == []
 
-    Search+instruments agree with the stored id, but the row lacks a
-    ``capture:<date>`` source (per-ticker executed-fill anchor; ``capture:x``
-    without the date shape is equally rejected) => Err(rejected), and the
+
+@pytest.mark.parametrize(
+    "source",
+    ["capture:x", "garbage", ""],
+    ids=["capture-no-date", "garbage", "empty"],
+)
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "non-dry"])
+async def test_resolver_malformed_source_fails_closed_zero_writes(
+    tmp_path: Path,
+    data_db: Path,
+    router: RecordingRouter,
+    dry_run: bool,
+    source: str,
+) -> None:
+    """Q5 gate: a source outside SOURCE_SHAPE never resolves, even when live.
+
+    Search+instruments agree with the stored id, but the row's source is not
+    ``seed``/``search:<date>``/``capture:<date>`` => Err(rejected), and the
     data DB is identical afterwards in BOTH modes (§E gate).
     """
     seed_broker_row(data_db, "etoro", "SPY", "3000", source=source)
@@ -392,22 +419,7 @@ async def test_resolver_bad_source_fails_closed_zero_writes(
     result = await _adapter(tmp_path, data_db, dry_run=dry_run).resolve_ticker("SPY")
     assert isinstance(result, Err)
     assert result.error.kind == "rejected"
-    assert "capture-source" in result.error.message
-    assert broker_rows(data_db) == before
-    assert router.posts == []
-
-
-async def test_resolver_capture_seed_passes_on_real_captured_metadata(
-    tmp_path: Path, data_db: Path, router: RecordingRouter
-) -> None:
-    """Q5 redesigned pass: capture: seed + captured search/instruments (which
-    carry NO tradability fields) resolve Ok with zero DB writes."""
-    seed_broker_row(data_db, "etoro", "SPY", "3000", source="capture:2026-12-13")
-    serve_search_and_instruments(router)
-    before = broker_rows(data_db)
-    result = await _adapter(tmp_path, data_db).resolve_ticker("SPY")
-    assert isinstance(result, Ok)
-    assert result.value == "3000"
+    assert "source unproven" in result.error.message
     assert broker_rows(data_db) == before
     assert router.posts == []
 
@@ -417,7 +429,7 @@ async def test_resolver_accepts_dot_us_listing_label(
 ) -> None:
     """``<TICKER>.US`` is a naming variant of the same listing: when no bare
     item exists and both anchors carry the ``.US`` label, the open resolves."""
-    seed_broker_row(data_db, "etoro", "ADI", "4264", source="capture:2026-12-18")
+    seed_broker_row(data_db, "etoro", "ADI", "4264", source="seed")
     router.get(f"{BASE}/market-data/search", params={"internalSymbolFull": "ADI"}).mock(
         return_value=Response(
             200,
@@ -512,9 +524,67 @@ async def test_resolver_miss_and_id_mismatch_refuse(
     adapter = _adapter(tmp_path, data_db)
     missing = await adapter.resolve_ticker("SPY")
     assert isinstance(missing, Err) and missing.error.kind == "rejected"
-    seed_broker_row(data_db, "etoro", "SPY", "999", source="capture:2026-12-13")
+    assert "no etoro mapping row" in missing.error.message
+    seed_broker_row(data_db, "etoro", "SPY", "999", source="search:2026-12-13")
+    before = broker_rows(data_db)
     mismatched = await adapter.resolve_ticker("SPY")
     assert isinstance(mismatched, Err) and mismatched.error.kind == "rejected"
+    assert broker_rows(data_db) == before
+    assert router.posts == []
+
+
+async def test_resolver_instruments_symbolfull_mismatch_refuses(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """Search id+label agree, but the instruments row's ``symbolFull`` does
+    not match the search label => Err(rejected), zero writes."""
+    seed_broker_row(data_db, "etoro", "SPY", "3000", source="search:2026-12-13")
+    router.get(f"{BASE}/market-data/search", params={"internalSymbolFull": "SPY"}).mock(
+        return_value=Response(
+            200,
+            json={"items": [{"internalSymbolFull": "SPY", "instrumentId": 3000}]},
+        )
+    )
+    router.get(f"{BASE}/market-data/instruments").mock(
+        return_value=Response(
+            200,
+            json={
+                "instrumentDisplayDatas": [
+                    {"instrumentID": 3000, "symbolFull": "SPY.RTH"}
+                ]
+            },
+        )
+    )
+    before = broker_rows(data_db)
+    result = await _adapter(tmp_path, data_db).resolve_ticker("SPY")
+    assert isinstance(result, Err)
+    assert result.error.kind == "rejected"
+    assert broker_rows(data_db) == before
+    assert router.posts == []
+
+
+async def test_resolver_ambiguous_search_refuses(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """Two exact ``internalSymbolFull == ticker`` items are ambiguous =>
+    Err(rejected), even when one carries the stored id."""
+    seed_broker_row(data_db, "etoro", "SPY", "3000", source="seed")
+    router.get(f"{BASE}/market-data/search", params={"internalSymbolFull": "SPY"}).mock(
+        return_value=Response(
+            200,
+            json={
+                "items": [
+                    {"internalSymbolFull": "SPY", "instrumentId": 3000},
+                    {"internalSymbolFull": "SPY", "instrumentId": 3001},
+                ]
+            },
+        )
+    )
+    before = broker_rows(data_db)
+    result = await _adapter(tmp_path, data_db).resolve_ticker("SPY")
+    assert isinstance(result, Err)
+    assert result.error.kind == "rejected"
+    assert broker_rows(data_db) == before
     assert router.posts == []
 
 
