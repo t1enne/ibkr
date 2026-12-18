@@ -130,21 +130,16 @@ class ReadingOnlyJournal:
         self.lines.append((level, event, dict(fields)))
 
 
-def test_etoro_scope_runs_the_pre_cycle_sync(tmp_path: Path) -> None:
-    """An eToro-adapter scope syncs the IBKR-sourced candle DB like any other.
-
-    The candle tape is a DATA-layer concern regardless of the order adapter, so
-    the adapter gate is gone: sync runs once and no ``sync.skipped`` line exists.
-    """
+def _run_scope_sync(config_path: str, scope: str, tmp_path: Path) -> tuple[int, CountingSync, CycleCounter, ReadingOnlyJournal]:
+    """Run one clean loop tick for *scope*; report the seams it touched."""
     registry = _registry(tmp_path)
-    scope = "etoro_bot_loop"
     cycle = CycleCounter([0])
     sync = CountingSync()
     journal = ReadingOnlyJournal()
     sleeper = StopOnSleep(registry.stop_flag_path(scope))
 
     code = run_loop(
-        "/cfg.json",
+        config_path,
         cfg=_mini_cfg(),
         scope=scope,
         registry=registry,
@@ -153,6 +148,20 @@ def test_etoro_scope_runs_the_pre_cycle_sync(tmp_path: Path) -> None:
         sync=sync,
         sleep=sleeper,
         journal=journal,
+    )
+    return code, sync, cycle, journal
+
+
+@pytest.mark.parametrize("adapter", ["etoro", "ibkr", "sim"])
+def test_pre_cycle_sync_runs_on_every_adapter(tmp_path: Path, adapter: str) -> None:
+    """Every adapter's scope syncs the IBKR-sourced candle DB before its cycle.
+
+    The candle tape is a DATA-layer concern regardless of the order adapter, so
+    the adapter is never consulted and no ``sync.skipped`` line exists.
+    """
+    name = "bot_loop"
+    code, sync, cycle, journal = _run_scope_sync(
+        "/cfg.json", f"{adapter}_{name}", tmp_path
     )
 
     assert code == 0
@@ -161,13 +170,12 @@ def test_etoro_scope_runs_the_pre_cycle_sync(tmp_path: Path) -> None:
     assert [line[1] for line in journal.lines if line[1] == "sync.skipped"] == []
 
 
-def test_shipped_ibkr_scope_runs_the_pre_cycle_sync(tmp_path: Path) -> None:
-    """The same loop path for an IBKR-adapter scope."""
+def test_no_sync_skips_the_pre_cycle_sync(tmp_path: Path) -> None:
+    """``--no-sync`` is the ONLY thing that suppresses the pre-cycle refresh."""
     registry = _registry(tmp_path)
-    scope = "ibkr_bot_loop"
+    scope = "sim_bot_loop_deadbeef"
     cycle = CycleCounter([0])
     sync = CountingSync()
-    journal = ReadingOnlyJournal()
     sleeper = StopOnSleep(registry.stop_flag_path(scope))
 
     code = run_loop(
@@ -175,16 +183,15 @@ def test_shipped_ibkr_scope_runs_the_pre_cycle_sync(tmp_path: Path) -> None:
         cfg=_mini_cfg(),
         scope=scope,
         registry=registry,
-        options=BotOptions(retries=0),
+        options=BotOptions(no_sync=True, retries=0),
         run_cycle=cycle,
         sync=sync,
         sleep=sleeper,
-        journal=journal,
     )
 
     assert code == 0
-    assert sync.calls == 1
-    assert [line[1] for line in journal.lines if line[1] == "sync.skipped"] == []
+    assert sync.calls == 0  # the refresh is skipped, not the cycle
+    assert cycle.calls == 1
 
 
 def noop_sleep(seconds: float) -> None:
