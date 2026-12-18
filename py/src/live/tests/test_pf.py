@@ -1269,3 +1269,79 @@ def test_pf_all_etoro_claims_no_ibkr_conid(
     by_id = {lot["id"]: lot for lot in report["broker"]["positions"]}
     assert by_id["etoro:910000001"]["owned"] is True
     assert by_id["etoro:910000002"]["owned"] is False
+
+
+def test_pf_all_covers_only_the_resolved_adapters_own_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``pf --all --adapter sim`` never shows another adapter's scope or book.
+
+    One report covers ONE adapter's lot-id space: an eToro scope's lots are a
+    different broker's, so they neither render as store rows beside the sim
+    book nor enter its divergence comparison.
+    """
+    from src.live.adapters.sim.store import SimBook, SimBookStore
+    from src.live.tests.ledgers import live_ledger
+
+    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
+    monkeypatch.setenv("IBKR_SIM_BROKER_PATH", str(tmp_path / "sim.json"))
+    settings = tmp_path / "config.toml"
+    settings.write_text("")
+    monkeypatch.setattr("src.config.CONFIG_PATH", settings)
+    ledger = live_ledger(tmp_path / "live.db")
+    _seed_open_lot(ledger, "sim_a", pid="LOTSIM", symbol="AAPL", qty=10.0)
+    _seed_open_lot(ledger, "etoro_b", pid="etoro:910000001", symbol="AAPL", qty=1.5)
+    SimBookStore(tmp_path / "sim.json").write(
+        "sim_a",
+        SimBook(
+            account="SIM",
+            summary={"totalcashvalue": {"amount": ledger.cash_of("sim_a", 0.0)}},
+            positions=(
+                {
+                    "conid": 1,
+                    "position_id": "LOTSIM",
+                    "contractDesc": "AAPL",
+                    "position": 10.0,
+                    "avgCost": 100.0,
+                    "mktPrice": 100.0,
+                    "side": "long",
+                },
+            ),
+        ),
+    )
+    result = CliRunner().invoke(
+        live_cli.live_pf, ["--all", "--adapter", "sim", "-F", "json"]
+    )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert [row["scope"] for row in report["stores"]] == ["sim_a"]
+    assert report["divergence"] == []
+
+
+def test_pf_all_sim_with_no_sim_scope_still_reads_the_book(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no sim scope the sim broker read still happens (flat file).
+
+    A store holding only eToro scopes leaves sim with nothing to compare, but
+    the read is never gated on the store: the JSON book is read flat, claims no
+    divergence and prints no warning about the other adapter's lots.
+    """
+    from src.live.tests.ledgers import live_ledger
+
+    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
+    monkeypatch.setenv("IBKR_SIM_BROKER_PATH", str(tmp_path / "sim.json"))
+    settings = tmp_path / "config.toml"
+    settings.write_text("")
+    monkeypatch.setattr("src.config.CONFIG_PATH", settings)
+    ledger = live_ledger(tmp_path / "live.db")
+    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000001", symbol="AAPL", qty=1.5)
+    result = CliRunner().invoke(
+        live_cli.live_pf, ["--all", "--adapter", "sim", "-F", "json"]
+    )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["stores"] == []
+    assert report["broker"]["adapter"] == "sim"
+    assert report["broker"]["warnings"] == []
+    assert report["divergence"] == []

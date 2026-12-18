@@ -75,6 +75,27 @@ class SimBookStore:
             return SimBook()
         return _book_of(body)
 
+    def read_all(self) -> tuple[tuple[str, SimBook], ...]:
+        """Every scope body in the file, in file order (empty when absent/malformed).
+
+        NEVER creates the file: it is the flat view a scope-less report reads, so
+        a hand-written lot no scope claims still surfaces as a foreign row.
+        """
+        try:
+            raw = json.loads(self.path.read_text())
+        except OSError, ValueError:
+            return ()
+        if not isinstance(raw, Mapping):
+            return ()
+        scopes = raw.get("scopes")
+        if not isinstance(scopes, Mapping):
+            return ()
+        return tuple(
+            (str(scope), _book_of(cast("Mapping[str, object]", body)))
+            for scope, body in scopes.items()
+            if isinstance(body, Mapping)
+        )
+
     def write(self, scope: str, book: SimBook) -> None:
         """Upsert *scope*'s book atomically (tmp file in the same dir, ``os.replace``)."""
         existing: Mapping[str, object] = {}

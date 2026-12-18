@@ -50,7 +50,7 @@ from src.live.adapters.ibkr.stable_positions import (
     ExpectedLot,
     WaitFn,
 )
-from src.live.adapters.sim.adapter import read_sim_account
+from src.live.adapters.sim.adapter import read_sim_account, read_sim_account_flat
 from src.live.adapters.sim.store import SimBookStore, resolve_sim_book_path
 from src.live.adopt import (
     AdoptPlan,
@@ -402,18 +402,18 @@ def _all_scopes_report(
 ) -> PfReport:
     """Every scope that holds exposure (or every scope, with *all_scopes*).
 
-    The default drops scopes whose fill fold holds no open lot: a retired config
-    revision leaves a scope behind that nothing will ever reconcile again, and
-    listing it beside a live book buries the rows that matter. The broker is
-    read REGARDLESS of that filter: a lot the account holds that no scope
-    claims is exposure the operator must see, and with an empty store every
-    broker lot renders as a ``foreign`` row (no divergence lines — there is no
-    store book to compare against).
+    Only the resolved adapter's OWN scopes: another adapter's book is a
+    different broker's lot-id space, so it is never rendered (nor compared)
+    beside this adapter's read. The default drops scopes whose fill fold holds
+    no open lot: a retired config revision leaves a scope behind that nothing
+    will ever reconcile again, and listing it beside a live book buries the rows
+    that matter. The broker is read REGARDLESS of that filter: a lot the account
+    holds that no scope claims is exposure the operator must see, and with an
+    empty store every broker lot renders as a ``foreign`` row (no divergence
+    lines — there is no store book to compare against).
     """
-    scopes = ledger.scopes_of_store()
+    scopes = _store_scopes(ledger, adapter, all_scopes)
     stores = tuple(read_store(ledger, scope) for scope in scopes)
-    if not all_scopes:
-        stores = tuple(store for store in stores if scope_holds_positions(store))
     reads = _read_broker(ledger, adapter, stores)
     return PfReport(
         as_of=pd.Timestamp.now(tz="UTC"),
@@ -492,6 +492,31 @@ def _config_scope(config_path: str, resolved_adapter: AdapterName) -> str:
     return filename_scope(config_path, resolved_adapter)
 
 
+def _store_scopes(
+    ledger: SqliteLedger, adapter: AdapterName | None, all_scopes: bool = False
+) -> tuple[str, ...]:
+    """The no-config store scopes a report covers, in ONE adapter's lot space.
+
+    A resolved *adapter* keeps only the scopes minted on it (:func:`parse_scope`):
+    another adapter's lots are not this broker's to answer for, so they neither
+    render beside its book nor enter a divergence comparison. ``None`` means
+    store-only and keeps every scope. Without *all_scopes*, scopes holding no
+    open lot are dropped (retired config revisions).
+    """
+    scopes = ledger.scopes_of_store()
+    if adapter is not None:
+        scopes = tuple(
+            scope
+            for scope in scopes
+            if (parts := parse_scope(scope)) is not None and parts.adapter == adapter
+        )
+    if all_scopes:
+        return scopes
+    return tuple(
+        scope for scope in scopes if scope_holds_positions(read_store(ledger, scope))
+    )
+
+
 def _adapter_scopes(
     stores: tuple[StoreSide, ...], adapter: AdapterName
 ) -> tuple[str, ...]:
@@ -528,7 +553,8 @@ def _read_broker(
     *adapter* is ALREADY resolved by the caller (flag > ``[live] adapter`` >
     default); this function never re-reads a flag or the file. ``None`` means
     store-only. A ``sim`` read is one ``AccountBook`` per sim scope (the store's
-    own JSON book). An ``etoro`` read is one DEMO portfolio GET, shared by its
+    own JSON book) — or the whole file flat when no sim scope exists. An
+    ``etoro`` read is one DEMO portfolio GET, shared by its
     scopes. An ``ibkr`` read REUSES the session ``ibkr gw`` owns: it resolves the
     account and reads the book, never logs in. Ownership and lot ids are filtered
     to *adapter* so two adapters' lot-id spaces never mix.
@@ -537,7 +563,7 @@ def _read_broker(
         return ()
     scopes = _adapter_scopes(stores, adapter)
     if adapter == "sim":
-        return tuple(_sim_broker_read(ledger, scope) for scope in scopes)
+        return _sim_broker_reads(ledger, scopes)
     owned = adapter_ownership(ledger, adapter, scopes)
     account = (
         asyncio.run(_read_ibkr_pf(owned.expected))
@@ -545,6 +571,22 @@ def _read_broker(
         else asyncio.run(_read_etoro_pf())
     )
     return (_broker_read(ledger, account, scopes, owned),)
+
+
+def _sim_broker_reads(
+    ledger: SqliteLedger, scopes: tuple[str, ...]
+) -> tuple[BrokerRead, ...]:
+    """One read per sim scope (its own JSON book), else the one flat file read.
+
+    A sim ACCOUNT book is the per-scope JSON, so a report that owns no sim scope
+    yet still reads the file flat: the read is never gated on the store holding
+    a scope, and the file's lots render as ``foreign`` rows no scope claims.
+    """
+    if scopes:
+        return tuple(_sim_broker_read(ledger, scope) for scope in scopes)
+    owned = adapter_ownership(ledger, "sim", ())
+    account = read_sim_account_flat(SimBookStore(resolve_sim_book_path()))
+    return (_broker_read(ledger, account, (), owned),)
 
 
 def _sim_broker_read(ledger: SqliteLedger, scope: str) -> BrokerRead:
@@ -711,7 +753,7 @@ def _open_watch_session(
         if capabilities_of(adapter).requires_gateway:
             return _ibkr_watch_session(
                 ledger,
-                _scopes_fn(ledger, all_scopes),
+                _scopes_fn(ledger, adapter, all_scopes),
                 0.0,
                 style,
                 show_closed=show_closed,
@@ -746,20 +788,18 @@ def _open_watch_session(
     )
 
 
-def _scopes_fn(ledger: SqliteLedger, all_scopes: bool) -> Callable[[], tuple[str, ...]]:
+def _scopes_fn(
+    ledger: SqliteLedger, adapter: AdapterName | None, all_scopes: bool
+) -> Callable[[], tuple[str, ...]]:
     """Per-tick scope list for the no-config watch: exposure only by default.
 
     Re-evaluated every tick, so a scope that opens or retires mid-watch joins or
-    leaves the report without restarting it.
+    leaves the report without restarting it. Filtered to *adapter*'s own scopes
+    by :func:`_store_scopes`, so a tick never shows another adapter's book.
     """
 
     def scopes() -> tuple[str, ...]:
-        every = ledger.scopes_of_store()
-        if all_scopes:
-            return every
-        return tuple(
-            scope for scope in every if scope_holds_positions(read_store(ledger, scope))
-        )
+        return _store_scopes(ledger, adapter, all_scopes)
 
     return scopes
 
@@ -872,9 +912,10 @@ def _store_and_broker(
     renders the broker's lots.
     """
     if cfg is None:
-        stores = tuple(read_store(ledger, scope) for scope in ledger.scopes_of_store())
-        if not all_scopes:
-            stores = tuple(store for store in stores if scope_holds_positions(store))
+        stores = tuple(
+            read_store(ledger, scope)
+            for scope in _store_scopes(ledger, resolved_adapter, all_scopes)
+        )
     else:
         assert config_path is not None  # a cfg frame always carries its path
         scope = _config_scope(config_path, resolved_adapter)

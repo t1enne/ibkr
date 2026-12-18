@@ -340,6 +340,31 @@ def read_sim_account(store: SimBookStore, scope: str) -> AccountBook:
     )
 
 
+def read_sim_account_flat(store: SimBookStore) -> AccountBook:
+    """The whole sim JSON file as one flat account book (no scope to address).
+
+    The sim ACCOUNT book IS this file, so a report with no sim scope (nothing
+    written yet) still reads it instead of claiming a broker it never
+    consulted. Every scope's lots keep their own ``position_id`` key, so a
+    hand-written lot surfaces as a ``foreign`` row; ``cash`` is ``None`` —
+    per-scope cash has no single sum to report.
+    """
+    return AccountBook(
+        adapter="sim",
+        account="",
+        source=str(store.path),
+        as_of=pd.Timestamp.now(tz="UTC"),
+        lots=tuple(
+            lot
+            for _, book in store.read_all()
+            for row in book.positions
+            if (lot := _account_lot(row)) is not None
+        ),
+        cash=None,
+        net_liquidation=None,
+    )
+
+
 def build_account_book(
     store: SimBookStore, ledger: SqliteLedger, scope: str, config: LiveConfig
 ) -> PortfolioState:
@@ -700,4 +725,5 @@ __all__ = [
     "build_account_book",
     "build_sim_adapter",
     "read_sim_account",
+    "read_sim_account_flat",
 ]
