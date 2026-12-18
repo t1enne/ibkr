@@ -9,7 +9,7 @@
 
 [live]
 # The adapter a live cycle trades through. One of "ibkr" | "sim" | "etoro". Default: ibkr.
-adapter = "ibkr"
+adapter = "etoro"
 # Allow BUY/SELL MKT orders outside regular trading hours
 allow_oth = true
 # Staleness gate
