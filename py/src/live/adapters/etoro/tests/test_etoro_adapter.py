@@ -355,6 +355,98 @@ async def test_resolver_capture_seed_passes_on_real_captured_metadata(
     assert router.posts == []
 
 
+async def test_resolver_accepts_dot_us_listing_label(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """``<TICKER>.US`` is a naming variant of the same listing: when no bare
+    item exists and both anchors carry the ``.US`` label, the open resolves."""
+    seed_broker_row(data_db, "etoro", "ADI", "4264", source="capture:2026-12-18")
+    router.get(f"{BASE}/market-data/search", params={"internalSymbolFull": "ADI"}).mock(
+        return_value=Response(
+            200,
+            json={
+                "page": 1,
+                "pageSize": 20,
+                "totalItems": 2,
+                "items": [
+                    {
+                        "displayname": "Analog Devices Inc",
+                        "internalSymbolFull": "ADI.US",
+                        "instrumentId": 4264,
+                    },
+                    {
+                        "displayname": "Analog Devices Inc",
+                        "internalSymbolFull": "ADI.RTH",
+                        "instrumentId": 14755,
+                    },
+                ],
+            },
+        )
+    )
+    router.get(f"{BASE}/market-data/instruments").mock(
+        return_value=Response(
+            200,
+            json={
+                "instrumentDisplayDatas": [
+                    {
+                        "instrumentID": 4264,
+                        "symbolFull": "ADI.US",
+                        "instrumentDisplayName": "Analog Devices Inc",
+                    }
+                ]
+            },
+        )
+    )
+    before = broker_rows(data_db)
+    result = await _adapter(tmp_path, data_db).resolve_ticker("ADI")
+    assert isinstance(result, Ok)
+    assert result.value == "4264"
+    assert broker_rows(data_db) == before
+    assert router.posts == []
+
+
+async def test_resolver_refuses_rth_only_listing_label(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """A ``.RTH`` (extended-hours) variant is still NOT the instrument."""
+    seed_broker_row(data_db, "etoro", "ADI", "14755", source="capture:2026-12-18")
+    router.get(f"{BASE}/market-data/search", params={"internalSymbolFull": "ADI"}).mock(
+        return_value=Response(
+            200,
+            json={
+                "page": 1,
+                "pageSize": 20,
+                "totalItems": 1,
+                "items": [
+                    {
+                        "displayname": "Analog Devices Inc",
+                        "internalSymbolFull": "ADI.RTH",
+                        "instrumentId": 14755,
+                    }
+                ],
+            },
+        )
+    )
+    router.get(f"{BASE}/market-data/instruments").mock(
+        return_value=Response(
+            200,
+            json={
+                "instrumentDisplayDatas": [
+                    {
+                        "instrumentID": 14755,
+                        "symbolFull": "ADI.RTH",
+                        "instrumentDisplayName": "Analog Devices Inc",
+                    }
+                ]
+            },
+        )
+    )
+    result = await _adapter(tmp_path, data_db).resolve_ticker("ADI")
+    assert isinstance(result, Err)
+    assert result.error.kind == "rejected"
+    assert router.posts == []
+
+
 async def test_resolver_miss_and_id_mismatch_refuse(
     tmp_path: Path, data_db: Path, router: RecordingRouter
 ) -> None:

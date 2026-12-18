@@ -84,6 +84,11 @@ class BrokerLot:
     comparison. ``side`` reduces the broker's signed quantity; ``qty`` is the
     ABSOLUTE size. ``instrument_id`` is the eToro instrument id a live mark is
     keyed by (``None`` on adapters whose lot already carries its own mark).
+
+    ``stop_loss``/``take_profit`` are the broker's ATTACHED protective levels
+    (eToro position rows), already through the adapter's fail-closed ``_level``
+    sanity; ``None`` means the broker reports none or the level was rejected as
+    a sentinel/wrong-side/too-far — never a guess and never store-derived.
     """
 
     symbol: str
@@ -95,6 +100,8 @@ class BrokerLot:
     market_value: float
     owned: bool
     instrument_id: str | None = None
+    stop_loss: float | None = None
+    take_profit: float | None = None
 
 
 @dataclass(frozen=True)
@@ -296,6 +303,11 @@ async def read_etoro_broker(
     because the portfolio carries no net-liquidation figure — never invented from
     credit. A live mark is ONE ``rates()`` GET (mid per instrumentID); a missing
     rate keeps ``open_rate`` and is named in ``warnings`` (never a fake mark).
+    Each lot also carries the position's broker-reported ``stopLossRate`` /
+    ``takeProfitRate`` after the adapter's fail-closed ``_level`` sanity, so a
+    sentinel (0.01/0.21) or wrong-side level reaches the report as ``None``.
+    The portfolio exposes no realized PnL or closed-position history (spec Q4),
+    so a warning states that realized stays our stored fill fold only.
 
     A lot is ``owned`` when its ``position_id`` is in the fill fold's open ids
     (the same ``etoro:<pid>`` string our store holds). ``working_orders`` and
@@ -362,7 +374,12 @@ async def _etoro_marks(
 def _etoro_lot(
     pos: ParsedPosition, owned: frozenset[str], mark: float | None
 ) -> BrokerLot:
-    """One parsed eToro position as a ``BrokerLot``; no mark falls back to entry."""
+    """One parsed eToro position as a ``BrokerLot``; no mark falls back to entry.
+
+    ``stop_loss``/``take_profit`` arrive already through ``parse_position``'s
+    ``_level`` fail-closed sanity and are passed through unchanged — pf never
+    re-reads the raw ``stopLossRate``/``takeProfitRate`` fields.
+    """
     last = pos.open_rate if mark is None else mark
     return BrokerLot(
         symbol=pos.ticker,
@@ -374,7 +391,19 @@ def _etoro_lot(
         market_value=pos.units * last,
         owned=pos.position_id in owned,
         instrument_id=pos.instrument_id,
+        stop_loss=pos.stop_loss,
+        take_profit=pos.take_profit,
     )
+
+
+#: eToro's portfolio GET lists OPEN positions only — no realized PnL field, no
+#: closed-position history, and no attributable history endpoint (spec Q4).
+#: The report's realized figure is our stored fill fold; this warning keeps a
+#: reader from mistaking it for a broker-reported number.
+_ETORO_REALIZED_GAP = (
+    "etoro portfolio exposes no realized PnL or closed-position history; "
+    "realized is our stored fill fold only (not broker-reported)"
+)
 
 
 def _etoro_warnings(
@@ -382,7 +411,7 @@ def _etoro_warnings(
     rate_warning: str | None,
     queued: tuple[ParsedQueuedOrder, ...],
 ) -> tuple[str, ...]:
-    """Warn about lots left on their entry price, plus unrenderable queued orders."""
+    """Warn about degraded marks, unrenderable queued orders, and the realized gap."""
     if rate_warning is not None:
         notes: tuple[str, ...] = (rate_warning,)
     elif missing:
@@ -394,14 +423,15 @@ def _etoro_warnings(
         )
     else:
         notes = ()
-    if not queued:
-        return notes
-    return notes + (
-        (
-            f"etoro reports {len(queued)} queued open order(s) in ordersForOpen; "
-            "they carry no client ref/status and are not shown as working orders"
-        ),
-    )
+    tail: tuple[str, ...] = (_ETORO_REALIZED_GAP,)
+    if queued:
+        tail += (
+            (
+                f"etoro reports {len(queued)} queued open order(s) in ordersForOpen; "
+                "they carry no client ref/status and are not shown as working orders"
+            ),
+        )
+    return notes + tail
 
 
 async def read_ibkr_broker(
@@ -590,7 +620,10 @@ class PositionRow:
     ``unrealized`` is BROKER-MARKED: it is ``None`` when no mark for that symbol
     was read, never a guess re-derived from our own fills. ``realized`` is the
     stored cash flow plus the cost basis still open, so it covers everything
-    already round-tripped.
+    already round-tripped; it is NEVER broker-sourced (no adapter's ``pf`` read
+    supplies a realized figure — eToro exposes none and warns about the gap).
+    ``stop_loss``/``take_profit`` favour the broker lot's reported levels over
+    our lot's when the broker reports them (broker-authoritative protection).
     """
 
     scope: str
@@ -611,7 +644,8 @@ class ScopeStats:
     """A scope's headline numbers: cash, cost basis and realized/unrealized P&L.
 
     ``realized_pnl`` is the stored cash flows plus the cost basis of what is still
-    open, so it is the P&L of everything already round-tripped. ``unrealized_pnl``
+    open, so it is the P&L of everything already round-tripped — store-sourced,
+    never a broker-reported number. ``unrealized_pnl``
     is ``None`` unless EVERY open position carries a broker mark (never a partial
     sum); ``total_pnl`` and ``total_return`` follow it, and a scope with nothing
     open totals its realized P&L without any broker read.
@@ -719,8 +753,10 @@ def _open_views(
     symbol too. A symbol our book already covers is never re-added from the
     broker (the two adapters key lots differently).
     """
+    account = {lot.id: lot for lot in broker.positions} if broker is not None else {}
     views = {
-        symbol: _lot_view(lots) for symbol, lots in _lots_by_symbol(store.lots).items()
+        symbol: _lot_view(lots, account)
+        for symbol, lots in _lots_by_symbol(store.lots).items()
     }
     symbols = sorted(set(views) | {trade.symbol or "-" for trade in store.trades})
     return views, symbols
@@ -739,17 +775,36 @@ def _lots_by_symbol(lots: tuple[StoreLot, ...]) -> dict[str, tuple[StoreLot, ...
     return {symbol: tuple(rows) for symbol, rows in grouped.items()}
 
 
-def _lot_view(lots: tuple[StoreLot, ...]) -> _LotView:
-    """One symbol's lots collapsed: summed size, weighted entry, first stops set."""
+def _lot_view(lots: tuple[StoreLot, ...], account: Mapping[str, BrokerLot]) -> _LotView:
+    """One symbol's lots collapsed: summed size, weighted entry, first stops set.
+
+    Protective levels prefer the matching broker lot's reported value over our
+    own (keyed by lot id, never by symbol); IBKR/sim report none, so their rows
+    are unchanged.
+    """
     qty = sum(lot.qty for lot in lots)
     cost = sum(lot.qty * lot.entry_price for lot in lots)
+    levels = tuple(_lot_levels(lot, account) for lot in lots)
     return _LotView(
         qty=qty,
         entry=cost / qty if qty else lots[0].entry_price,
         side=lots[0].side,
-        stop_loss=_first(lot.stop_loss for lot in lots),
-        take_profit=_first(lot.take_profit for lot in lots),
+        stop_loss=_first(stop for stop, _ in levels),
+        take_profit=_first(take for _, take in levels),
         order_ref=_first(lot.order_ref or None for lot in lots) or "",
+    )
+
+
+def _lot_levels(
+    lot: StoreLot, account: Mapping[str, BrokerLot]
+) -> tuple[float | None, float | None]:
+    """One store lot's ``(stop_loss, take_profit)``, broker lot's level winning."""
+    acct = account.get(lot.id)
+    if acct is None:
+        return lot.stop_loss, lot.take_profit
+    return (
+        lot.stop_loss if acct.stop_loss is None else acct.stop_loss,
+        lot.take_profit if acct.take_profit is None else acct.take_profit,
     )
 
 
@@ -1229,7 +1284,8 @@ def _position_cells(row: PositionRow, lots: tuple[BrokerLot, ...]) -> tuple[str,
 def _foreign_cells(lot: BrokerLot) -> tuple[str, ...]:
     """A broker lot no scope claims: ``state=foreign`` is the single signal.
 
-    The lot is shown whole (its account cells the only data); ``owner`` names
+    The lot is shown whole (its broker cells, including any reported protective
+    levels, are the only data); ``owner`` names
     ``ours`` when the lot is in a scope's fill fold and the plain ``none`` marker
     otherwise — no warning style, and no divergence line.
     """
@@ -1243,8 +1299,8 @@ def _foreign_cells(lot: BrokerLot) -> tuple[str, ...]:
         _opt(lot.last_price),
         "-",
         "-",
-        "-",
-        "-",
+        _opt(lot.stop_loss),
+        _opt(lot.take_profit),
         lot.id,
         f"{lot.qty:g}",
         _opt(lot.avg_cost),

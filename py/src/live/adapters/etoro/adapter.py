@@ -309,6 +309,39 @@ def parse_search_exact(body: Mapping[str, object], ticker: str) -> str | None:
     return exact[0] if len(exact) == 1 else None
 
 
+def search_match(
+    body: Mapping[str, object], ticker: str
+) -> tuple[str | None, str | None]:
+    """``(id, label)`` for *ticker*'s eToro search body, else ``(None, None)``.
+
+    A US listing is labelled either bare (``SPY``) or with the ``.US`` suffix
+    (``ADI.US``) — the suffix is a naming variant only, so when no bare match
+    exists accept exactly one ``internalSymbolFull == "<ticker>.US"`` item and
+    return that label for the instruments anchor. Other listing variants
+    (``.RTH``/``.EUR``/``.24-7``) are never accepted, and a dotted ticker gets
+    no ``.US`` fallback (its own suffix is part of the name, e.g. ``A2A.MI``).
+    """
+    found = parse_search_exact(body, ticker)
+    if found is not None:
+        return found, ticker
+    if "." in ticker:
+        return None, None
+    want = f"{ticker}.US"
+    items = _pick(body, "items", "Items")
+    if not isinstance(items, list):
+        return None, None
+    exact = [
+        canonical_broker_id(_pick(item, "instrumentId", "instrumentID", "instrumentID"))
+        for item in items
+        if isinstance(item, Mapping)
+        and _pick(item, "internalSymbolFull", "InternalSymbolFull") == want
+    ]
+    hits = [bid for bid in exact if bid is not None]
+    if len(exact) == 1 and hits:
+        return hits[0], want
+    return None, None
+
+
 def parse_instrument_row(
     body: Mapping[str, object], broker_id: str
 ) -> Mapping[str, object] | None:
@@ -1151,7 +1184,7 @@ class EtoroAdapter:
                 )
             )
         try:
-            found = parse_search_exact(await self.client.search(query), query)
+            found, label = search_match(await self.client.search(query), query)
             row = (
                 parse_instrument_row(
                     await self.client.instruments(candidate), candidate
@@ -1163,8 +1196,9 @@ class EtoroAdapter:
             return Err(feed_error(exc.kind, exc.message, key))
         # Verbatim spec gate: instruments anchor is symbolFull ONLY
         # (internalSymbolFull is the search anchor, not interchangeable).
+        # ``label`` is the ticker or its ``<TICKER>.US`` listing variant.
         symbol = _pick(row, "symbolFull") if row else None
-        if found != candidate or row is None or symbol != query:
+        if found != candidate or row is None or label is None or symbol != label:
             return Err(
                 feed_error("rejected", f"etoro verification failed for {key}", key)
             )

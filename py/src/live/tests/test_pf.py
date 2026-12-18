@@ -313,10 +313,12 @@ def _cfg(tmp_path: Path, **live_keys: object) -> LiveConfig:
     return load_strat_config(str(target))
 
 
-def _seed_open_lot(ledger: SqliteLedger, scope: str, pid: str = "L1") -> None:
+def _seed_open_lot(
+    ledger: SqliteLedger, scope: str, pid: str = "L1", symbol: str = "AAPL"
+) -> None:
     """One stored open fill, so the scope holds a lot in its fill fold."""
     intent = OrderIntent(
-        symbol="AAPL",
+        symbol=symbol,
         action=ActionType.long,
         qty=10.0,
         ref_price=100.0,
@@ -849,7 +851,7 @@ def test_pf_etoro_marks_come_from_the_live_rates_mid(
     assert aapl["last_price"] == pytest.approx(705.355)  # (705.35 + 705.36) / 2
     assert aapl["market_value"] == pytest.approx(1.5 * 705.355)
     assert tsla["last_price"] == pytest.approx(640.44)  # (640.4 + 640.48) / 2
-    assert report["broker"]["warnings"] == []
+    assert not any("openRate" in w for w in report["broker"]["warnings"])
     (row,) = [r for r in report["positions"] if r["scope"] == "etoro_cfg"]
     assert row["last"] == pytest.approx(705.355)
     assert row["unrealized"] == pytest.approx((705.355 - 100.0) * 10.0)
@@ -946,3 +948,105 @@ def test_pf_etoro_queued_orders_stay_a_warning_not_a_table(
     assert report["broker"]["working_orders"] == []
     assert report["broker"]["ours_orders"] == []
     assert any("ordersForOpen" in w for w in report["broker"]["warnings"])
+
+
+def test_pf_etoro_armed_stop_loss_and_take_profit_reach_the_display(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: live pf now carries the eToro portfolio's attached SL/TP.
+
+    Over the captured armed portfolio fixture (stopLossRate 43170.44,
+    takeProfitRate 48447.1 on openRate 47967.44) the broker lot AND the matching
+    store position row both expose the broker's levels — previously
+    ``_etoro_lot`` dropped them so the ``sl``/``tp`` cells were always empty.
+    """
+    import respx
+    from httpx import Response
+
+    from src.live.tests.ledgers import live_ledger
+
+    path = _seed_etoro_env(tmp_path, monkeypatch, mappings=(("BTC@etoro", "100000"),))
+    ledger = live_ledger(tmp_path / "live.db")
+    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000003", symbol="BTC@etoro")
+    status, body = _etoro_fixture("portfolio_executed_armed.json")
+    rate_status, rate_body = _etoro_fixture("rates.json")
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(return_value=Response(status, json=body))
+        router.get(_ETORO_RATES).mock(
+            return_value=Response(rate_status, json=rate_body)
+        )
+        result = runner.invoke(
+            live_cli.live_pf, [str(path), "--adapter", "etoro", "-F", "json"]
+        )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    (lot,) = report["broker"]["positions"]
+    assert lot["stop_loss"] == pytest.approx(43170.44)
+    assert lot["take_profit"] == pytest.approx(48447.1)
+    (row,) = report["positions"]
+    assert row["symbol"] == "BTC@etoro"
+    assert row["stop_loss"] == pytest.approx(43170.44)
+    assert row["take_profit"] == pytest.approx(48447.1)
+
+
+def test_pf_etoro_sentinel_stop_loss_and_take_profit_stay_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fail-closed: captured near-zero SL sentinels (0.01/0.21) never display as levels."""
+    import respx
+    from httpx import Response
+
+    from src.live.tests.ledgers import live_ledger
+
+    path = _seed_etoro_env(tmp_path, monkeypatch, mappings=(("BTC@etoro", "100000"),))
+    live_ledger(tmp_path / "live.db")
+    status, body = _etoro_fixture("portfolio_executed_positions.json")
+    rate_status, rate_body = _etoro_fixture("rates.json")
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(return_value=Response(status, json=body))
+        router.get(_ETORO_RATES).mock(
+            return_value=Response(rate_status, json=rate_body)
+        )
+        result = runner.invoke(
+            live_cli.live_pf, [str(path), "--adapter", "etoro", "-F", "json"]
+        )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["broker"]["positions"]
+    assert all(
+        lot["stop_loss"] is None and lot["take_profit"] is None
+        for lot in report["broker"]["positions"]
+    )
+
+
+def test_pf_etoro_warns_that_realized_pnl_is_not_broker_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Realized stays our fill fold; eToro exposes no realized PnL and says so.
+
+    The captured demo portfolio carries open positions only (no realized field,
+    no closed-position history), so the report must not let its store-derived
+    realized figure look broker-sourced.
+    """
+    import respx
+    from httpx import Response
+
+    from src.live.tests.ledgers import live_ledger
+
+    _seed_etoro_env(tmp_path, monkeypatch)
+    live_ledger(tmp_path / "live.db")
+    status, body = _etoro_fixture("portfolio_demo.json")
+    runner = CliRunner()
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(return_value=Response(status, json=body))
+        result = runner.invoke(
+            live_cli.live_pf, ["--all", "--adapter", "etoro", "-F", "json"]
+        )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert any(
+        "realized" in w and "not broker-reported" in w
+        for w in report["broker"]["warnings"]
+    )
