@@ -256,11 +256,12 @@ def load_runs(
 def load_benchmark(symbol: str, frame: pd.DataFrame) -> Benchmark:
     """The benchmark's daily closes over the common window, loaded from the candle DB.
 
-    Closes are REINDEXED to the legs' daily dates, never forward-filled: a date
-    the benchmark did not trade stays NaN, ``pct_change`` drops it, so beta and
-    correlation are computed on the identical intersection of daily returns. A
-    symbol with no data, too few aligned returns or a flat price aborts here —
-    never a silent zero beta.
+    Returns are taken on the benchmark's OWN daily grid, then reindexed onto the
+    legs' daily dates and intersected: the first frame date's return uses the
+    benchmark's prior-day close, and a date the benchmark did not trade stays
+    NaN and drops out (never forward-filled), so beta and correlation use the
+    identical intersection of daily returns. A symbol with no data, too few
+    aligned returns or a flat price aborts here — never a silent zero beta.
     """
     start = frame.index.min().date()
     end = frame.index.max().date()
@@ -268,10 +269,16 @@ def load_benchmark(symbol: str, frame: pd.DataFrame) -> Benchmark:
     # are real dates, so the NaT arm is unreachable.
     start_ts = cast(pd.Timestamp, pd.Timestamp(start))
     end_ts = cast(pd.Timestamp, pd.Timestamp(end))
+    # Warm-up/tail margin so the benchmark has its own close before the first
+    # frame date and on the last one; without it the edge returns vanish.
+    pad = pd.Timedelta(days=10)
+    # The stubs type Timestamp arithmetic as ``Timestamp | NaTType`` too.
+    warm_start = cast(pd.Timestamp, start_ts - pad)
+    tail_end = cast(pd.Timestamp, end_ts + pad)
     loaded = load_candles(
         [symbol],
-        start_ts,
-        end_ts,
+        warm_start,
+        tail_end,
         "1d",
         # A benchmark holiday hole must not veto the report; the alignment below
         # is what drops the missing dates.
@@ -291,7 +298,7 @@ def load_benchmark(symbol: str, frame: pd.DataFrame) -> Benchmark:
         )
     )
     aligned = closes.reindex(frame.index)
-    returns = aligned.pct_change().dropna()
+    returns = closes.pct_change().reindex(frame.index).dropna()
     if len(returns) < 2 or float(np.var(returns)) == 0.0:
         raise SystemExit(
             f"benchmark {symbol}: {len(returns)} daily return(s) align with the legs' "
