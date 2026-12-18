@@ -95,9 +95,14 @@ class Styler:
 
 
 def _as_float(text: str) -> float | None:
-    """The number *text* holds, or ``None`` when it holds no number."""
+    """The number *text* holds, or ``None`` when it holds no number.
+
+    Accepts the cells a report formats: a bare float, an optional leading ``+``,
+    thousands commas, and a trailing ``%`` (``"+12.34%"``, ``"-1,234.50"``).
+    """
+    cleaned = text.strip().replace(",", "").removesuffix("%")
     try:
-        return float(text.strip())
+        return float(cleaned)
     except ValueError:
         return None
 

@@ -20,7 +20,12 @@ class Col:
     ``role`` names the styling role of every cell in the column; ``roles`` maps a
     cell's own text to a role instead, for a column whose meaning depends on its
     value (a state, an owner marker). ``sign`` colours a numeric cell by its own
-    sign. All three are applied AFTER padding, so a code can never shift a column.
+    sign; ``sign_after`` narrows that to the cell's TAIL: only the substring
+    after the LAST occurrence of that separator is sign-styled (a ``"SR / ret"``
+    cell colours the return, not the SR prefix), and a cell without the
+    separator stays unstyled. A ``sign_after`` on a column without ``sign=True``
+    is ignored, so the separator alone never styles a cell. All of these are
+    applied AFTER padding, so a code can never shift a column.
     """
 
     label: str
@@ -29,6 +34,7 @@ class Col:
     role: Role | None = None
     roles: Mapping[str, Role] = _NO_ROLES
     sign: bool = False
+    sign_after: str | None = None
 
 
 @dataclass(frozen=True)
@@ -106,9 +112,20 @@ def render(table: Table, *, sep: str = "  ", styler: Styler = PLAIN) -> list[str
 def _paint(col: Col, text: str, styler: Styler) -> str:
     """Style ONE already-padded cell (post-pad, so widths cannot drift)."""
     if col.sign:
-        return styler.signed(text)
+        return _sign(col, text, styler)
     role = col.roles.get(text.strip(), col.role) if col.roles else col.role
     return styler.role(text, role) if role is not None else text
+
+
+def _sign(col: Col, text: str, styler: Styler) -> str:
+    """Sign-style a padded cell, or only its tail after ``col.sign_after``."""
+    if col.sign_after is None:
+        return styler.signed(text)
+    cut_at = text.rfind(col.sign_after)
+    if cut_at < 0:
+        return text
+    cut = cut_at + len(col.sign_after)
+    return text[:cut] + styler.signed(text[cut:])
 
 
 def render_from_dicts(
