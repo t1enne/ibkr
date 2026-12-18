@@ -598,11 +598,11 @@ def on_candle(ctx):
 
 All CLI groups under the `py` root command — also callable via `make run <subcommand> <args>`:
 
-| Group  | Commands                                      | Description                                                                  |
-| ------ | --------------------------------------------- | ---------------------------------------------------------------------------- |
-| `data` | `dl`, `query`, `preview`                    | Sync/download OHLCV from IBKR **and** SEC EDGAR fundamentals (one `dl`), query local DB |
-| `bt`   | `run`, `sweep`, `split`, `optimize`, `screen` | Backtesting engine, hyperparam sweep, IS/OOS validation, walk-forward tuning, live-intent screening |
-| `live` | `run`, `abandon`                              | One-shot reconcile cycle against the IBKR account (paper or live); see README § Live Trading |
+| Group  | Commands                                               | Description                                                                                                                      |
+| ------ | ------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| `data` | `dl`, `query`, `preview`                               | Sync/download OHLCV from IBKR **and** SEC EDGAR fundamentals (one `dl`), query local DB                                          |
+| `bt`   | `run`, `sweep`, `split`, `optimize`, `screen`, `combo` | Backtesting engine, hyperparam sweep, IS/OOS validation, walk-forward tuning, live-intent screening, multi-strategy blend report |
+| `live` | `run`, `abandon`                                       | One-shot reconcile cycle against the IBKR account (paper or live); see README § Live Trading                                     |
 
 ### `bt sweep` — hyperparameter sweep
 
@@ -757,6 +757,35 @@ The run flattens its book at the final bar, so the last fills are `_finalize`,
 signals to act on. Off by default, so text output is unchanged unless
 `--trades` asks for the table; the JSON payload always carries `held`
 regardless (that key is not gated by the flag).
+
+### `bt combo` — blend several strategies into one portfolio report
+
+Blends reported equity curves — legs are `bt run -F json` payloads and/or
+strategy configs, in argument order — over their common date window into one
+weighted portfolio report: each leg beside the blend and the benchmark, so a
+combination is judged as one book instead of as separate backtests.
+
+```bash
+uv run ibkr bt combo run_a.json run_b.json                          # equal weight
+uv run ibkr bt combo strat_a.json strat_b.json --weights "0.6,0.4"  # one blend
+uv run ibkr bt combo strat_a.json strat_b.json --weights "0.6,0.4;0.5,0.5"
+uv run ibkr bt combo run_a.json run_b.json --start 2020-01-01 --end 2024-12-31
+```
+
+`--weights "w1,w2;w3,w4"` matches the legs in order; each `;`-separated group
+adds a blend row (omit for equal weights). `--start`/`--end` override the common
+window bounds, `--workers N` re-runs config legs concurrently, and
+`--benchmark SYMBOL` (default `SPY`) picks the regression/correlation leg.
+
+Report sections: **Performance** (one row per leg, blend and benchmark),
+**daily-return correlation** (legs + benchmark), **per-year SR and return**, and
+**monthly return**. Monthly and yearly figures are additive plain sums of the
+month's returns, never compounded.
+
+Sign colouring (red/green) touches return figures only — Performance
+`Ann`/`MaxDD`/`Tot`, the return tail of a per-year `SR / return` cell, and every
+monthly column — and only when stdout is a TTY: piped output is plain text with
+no escape codes.
 
 ### Live consumption (`ibkr live run`)
 
