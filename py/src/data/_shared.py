@@ -16,7 +16,7 @@ import pandas as pd
 from src.data.db import query_candles
 from src.data.symbols import load_universe_config, market_for_ticker
 from src.data.ticker import normalise
-from src.data.types import PreviewResult, SymbolRequest
+from src.data.types import PreviewResult, SymbolRequest, UniverseConf
 from src.data.xcal import is_non_trading_day
 from src.timestamps import to_optional_ts
 
@@ -147,13 +147,33 @@ def read_ohlcv_stdin() -> pd.DataFrame:
     return df
 
 
-def resolve_symbol_list(
-    symbols: tuple[str, ...], universe: str | None
-) -> SymbolRequest:
-    """Resolve CLI symbol args to the tickers to load and their venue.
+def _is_path_like(arg: str) -> bool:
+    """Whether a positional CLI token names a universe/strategy file."""
+    return arg.endswith(".json") or "/" in arg
 
-    An inline list carries no venue, so it takes the historical US path; a
-    universe file may declare one (``"exchange": "BVME"``).
+
+def _conf_arg(path: str) -> UniverseConf:
+    """Load the universe/strategy file at *path*, or fail as a usage error."""
+    try:
+        return load_universe_config(path)
+    except (FileNotFoundError, ValueError) as exc:
+        raise click.UsageError(str(exc)) from None
+
+
+def resolve_symbol_list(
+    symbols: tuple[str, ...], universes: tuple[str, ...] = ()
+) -> SymbolRequest:
+    """Resolve CLI symbol args and universe files to tickers plus one venue.
+
+    Order rule: every ``-U`` file first (in the order given), then every
+    path-like positional (``*.json`` or containing ``/``, in the order given),
+    then the remaining bare ticker positionals; duplicates are dropped keeping
+    the first occurrence. A path-like token must load as a universe/strategy
+    file — it is never reinterpreted as a ticker.
+
+    Venue rule: the loaded files must agree. Zero exchange fields means the
+    historical US path; one distinct non-None value is the venue; two or more
+    are a usage error naming the conflicting files (a run has one venue).
 
     Every inline ticker is normalised through the grammar — base folded, broker
     qualifier kept EXACTLY as typed — because a qualified tape is a legitimate
@@ -162,14 +182,29 @@ def resolve_symbol_list(
     deep in the query path.
 
     Raises:
-        click.UsageError: an inline ticker is not a valid series key.
+        click.UsageError: unknown argument shape, unreadable file, conflicting
+            exchanges, or an inline ticker outside the grammar.
     """
-    if universe:
-        conf = load_universe_config(universe)
-        return SymbolRequest(tickers=tuple(conf.symbols), exchange=conf.exchange)
-    if symbols:
-        return SymbolRequest(tickers=tuple(_ticker_arg(sym) for sym in symbols))
-    raise click.UsageError("provide SYMBOLS or --universe/-U")
+    paths = (*universes, *(s for s in symbols if _is_path_like(s)))
+    bare = tuple(s for s in symbols if not _is_path_like(s))
+    if not paths and not bare:
+        raise click.UsageError("provide SYMBOLS or --universe/-U")
+
+    loaded = tuple((path, _conf_arg(path)) for path in paths)
+    venues = tuple(
+        (conf.exchange, path) for path, conf in loaded if conf.exchange is not None
+    )
+    if len({exchange for exchange, _ in venues}) > 1:
+        detail = ", ".join(f"{path} ({exchange})" for exchange, path in venues)
+        raise click.UsageError(f"conflicting exchanges across universe files: {detail}")
+
+    tickers = tuple(sym for _, conf in loaded for sym in conf.symbols) + tuple(
+        _ticker_arg(sym) for sym in bare
+    )
+    return SymbolRequest(
+        tickers=tuple(dict.fromkeys(tickers)),
+        exchange=venues[0][0] if venues else None,
+    )
 
 
 def _ticker_arg(raw: str) -> str:

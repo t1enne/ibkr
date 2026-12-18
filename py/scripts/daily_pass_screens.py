@@ -6,7 +6,8 @@ Flow:
      ``ibkr gw start`` supervisor detached if it is not already running, then
      waits for an authenticated /tickle session).
   2. Refresh candles via the repo-root ``sync_market_data.py``.
-  3. Run ``ibkr bt screen`` for every config in ``strats/pass/*.json``.
+  3. Run one variadic ``ibkr bt screen`` over every config in
+     ``strats/pass/*.json`` (argument order = sorted filename order).
 
 Scheduled daily at 10:00 via cron. Writes no report files — every result is
 printed to stdout and nothing is persisted.
@@ -182,23 +183,19 @@ def main() -> int:
         log("ERROR: no strat configs found in strats/pass/")
         return 1
 
-    ok: list[str] = []
-    failed: list[str] = []
-    for cfg in configs:
-        log(f"--- bt screen: {cfg.name} ---")
-        rc = run_logged([UV, "run", "ibkr", "bt", "screen", str(cfg)])
-        if rc == 0:
-            ok.append(cfg.name)
-        else:
-            failed.append(cfg.name)
-            log(f"ERROR: bt screen failed for {cfg.name} (exit {rc})")
+    log(f"--- bt screen: {', '.join(c.name for c in configs)} ---")
+    rc = run_logged([UV, "run", "ibkr", "bt", "screen", *(str(c) for c in configs)])
+    if rc != 0:
+        log(
+            f"ERROR: bt screen failed (exit {rc}) — see the output above for the "
+            "strategy that raised"
+        )
+        log("done")
+        return 1
 
-    log(
-        f"Summary: {len(ok)}/{len(configs)} screens OK"
-        + (f", failed: {', '.join(failed)}" if failed else "")
-    )
+    log(f"Summary: {len(configs)} screens OK")
     log("done")
-    return 1 if failed else 0
+    return 0
 
 
 if __name__ == "__main__":

@@ -10,6 +10,8 @@ the qualifier as transparent.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from src.data.ticker import (
@@ -22,6 +24,7 @@ from src.data.ticker import (
     require_broker,
     split,
 )
+from src.data.types import SymbolRequest
 from src.data.venue import bare_ticker, series_key, venue_of
 from src.shared.brokers import BROKERS
 
@@ -96,9 +99,9 @@ def test_a_cli_argument_folds_only_the_base() -> None:
     """
     from src.data._shared import resolve_symbol_list
 
-    assert resolve_symbol_list(("btc@ibkr",), None).tickers == ("BTC@ibkr",)
-    assert resolve_symbol_list(("eni.mi",), None).tickers == ("ENI.MI",)
-    assert resolve_symbol_list(("aapl", "btc@ibkr"), None).tickers == (
+    assert resolve_symbol_list(("btc@ibkr",), ()).tickers == ("BTC@ibkr",)
+    assert resolve_symbol_list(("eni.mi",), ()).tickers == ("ENI.MI",)
+    assert resolve_symbol_list(("aapl", "btc@ibkr"), ()).tickers == (
         "AAPL",
         "BTC@ibkr",
     )
@@ -111,4 +114,86 @@ def test_a_cli_argument_with_an_unknown_broker_is_a_usage_error() -> None:
     from src.data._shared import resolve_symbol_list
 
     with pytest.raises(click.UsageError, match="unknown broker 'ETORO'"):
-        resolve_symbol_list(("BTC@ETORO",), None)
+        resolve_symbol_list(("BTC@ETORO",), ())
+
+
+def _universe_file(tmp_path, name: str, payload: dict) -> str:
+    path = tmp_path / name
+    path.write_text(json.dumps(payload))
+    return str(path)
+
+
+def test_universe_files_merge_and_dedupe(tmp_path) -> None:
+    """Glob expansion passes several strategy configs; overlaps collapse once.
+
+    Rule: -U files first, then path-like positionals, then bare tickers, each in
+    the order given, de-duplicated keeping the first occurrence.
+    """
+    from src.data._shared import resolve_symbol_list
+
+    first = _universe_file(tmp_path, "a.json", {"symbols": ["AAPL", "MSFT"]})
+    second = _universe_file(tmp_path, "b.json", {"symbols": ["MSFT", "NVDA"]})
+
+    assert resolve_symbol_list((), (first, second)) == SymbolRequest(
+        tickers=("AAPL", "MSFT", "NVDA"), exchange=None
+    )
+    assert resolve_symbol_list((first, second), ()) == SymbolRequest(
+        tickers=("AAPL", "MSFT", "NVDA"), exchange=None
+    )
+    assert resolve_symbol_list(("nvda", first), ()) == SymbolRequest(
+        tickers=("AAPL", "MSFT", "NVDA"), exchange=None
+    )
+
+
+def test_a_single_universe_file_is_unchanged(tmp_path) -> None:
+    from src.data._shared import resolve_symbol_list
+
+    only = _universe_file(
+        tmp_path, "one.json", {"symbols": ["eni.mi"], "exchange": "bvme"}
+    )
+    assert resolve_symbol_list((), (only,)) == SymbolRequest(
+        tickers=("ENI.MI",), exchange="BVME"
+    )
+
+
+@pytest.mark.parametrize("bad", ["missing.json", "strats/nope.json"])
+def test_a_path_like_token_must_load_as_a_universe(tmp_path, bad) -> None:
+    """A nonexistent path is a usage error naming it, never a ticker lookup."""
+    import click
+
+    from src.data._shared import resolve_symbol_list
+
+    path = str(tmp_path / bad)
+    with pytest.raises(click.UsageError, match=path.replace("/", r"/")):
+        resolve_symbol_list((path,), ())
+    with pytest.raises(click.UsageError, match=path.replace("/", r"/")):
+        resolve_symbol_list((), (path,))
+
+
+def test_conflicting_exchanges_across_files_are_a_usage_error(tmp_path) -> None:
+    """One run has one venue: two files disagreeing must be refused by name."""
+    import click
+
+    from src.data._shared import resolve_symbol_list
+
+    mi = _universe_file(
+        tmp_path, "mi.json", {"symbols": ["eni.mi"], "exchange": "BVME"}
+    )
+    lon = _universe_file(
+        tmp_path, "lon.json", {"symbols": ["vod.l"], "exchange": "LSE"}
+    )
+    with pytest.raises(click.UsageError, match="conflicting exchanges") as excinfo:
+        resolve_symbol_list((mi, lon), ())
+    assert mi in str(excinfo.value)
+    assert lon in str(excinfo.value)
+    assert "BVME" in str(excinfo.value)
+    assert "LSE" in str(excinfo.value)
+
+
+def test_no_symbols_and_no_universe_is_a_usage_error() -> None:
+    import click
+
+    from src.data._shared import resolve_symbol_list
+
+    with pytest.raises(click.UsageError, match="provide SYMBOLS or --universe"):
+        resolve_symbol_list((), ())

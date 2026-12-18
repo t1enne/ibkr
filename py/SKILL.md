@@ -731,7 +731,14 @@ only — a high score means "the condition fired", never "expected profit".
 uv run ibkr bt screen strats/pass/<config>.json            # newest-first intent table
 uv run ibkr bt screen strats/pass/<config>.json -F json    # live-consumer payload
 uv run ibkr bt screen strats/pass/<config>.json --trades   # + executed-trade table
+uv run ibkr bt screen strats/pass/*.json                   # several configs, in argument order
 ```
+
+`STRATEGY_FILE` takes one or more configs (shell globs expand). One file prints
+exactly as above. Several files run in argument order: text puts a
+`strategy: <path>` header before each table with one blank line between files;
+`-F json` emits an **array** of the same per-run payload objects (each already
+carries `strategy`), so a consumer indexes them.
 
 `-F json` emits only actionable (`long`/`short`/`close`) rows under `signals`
 (with `position_id`/`tag`), so a live layer can act without replaying the

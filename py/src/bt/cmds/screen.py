@@ -65,7 +65,12 @@ TRADE_COLS = [
 
 
 @click.command(name="screen")
-@click.argument("strategy_file", type=click.Path(exists=True, dir_okay=False))
+@click.argument(
+    "strategy_file",
+    type=click.Path(exists=True, dir_okay=False),
+    nargs=-1,
+    required=True,
+)
 @click.option(
     "--warmup",
     "-w",
@@ -109,7 +114,7 @@ TRADE_COLS = [
     help="Include the run's executed trades (open -> close); default off.",
 )
 def screen(
-    strategy_file: str,
+    strategy_file: tuple[str, ...],
     warmup: int | None,
     max_age: int,
     fmt: str,
@@ -118,7 +123,12 @@ def screen(
 ) -> None:
     """Run a strategy and surface its current-bar intent (opens AND closes).
 
-    STRATEGY_FILE: the same JSON strategy config a ``bt run`` consumes. The
+    STRATEGY_FILE: one or more of the same JSON strategy config a ``bt run``
+    consumes (shell globs like ``strats/pass/*.json`` work). A single file
+    prints exactly one table / one flat json payload; several files are run in
+    argument order — text prefixes each table with a ``strategy: <path>``
+    header and a blank line between files, json emits an array of those same
+    per-run payload objects (each already carries ``strategy``). The
     strategy module runs over its configured feed; each symbol's latest emitted
     intent is projected as an action + score (1.0 = fresh on the newest bar,
     0.8 = an older/retained setup). Actions are ``long``/``short`` (open or
@@ -144,31 +154,63 @@ def screen(
     payload. The screen runs the real engine, so these are its fills — the
     final-bar ``_finalize`` flatten included, not strategy intent.
     """
-    from src.bt.output import trade_json
-    from src.bt.screen.run_strategy import (
-        render_screen_json,
-        run_screen_from_strategy,
-    )
+    from src.bt.screen.run_strategy import run_screen_from_strategy
 
-    run = run_screen_from_strategy(
-        strategy_file,
-        max_age_days=max_age or None,
-        include_trades=trades,
-        warmup_days=warmup,
-        max_gap=parse_max_gap(max_gap),
-    )
+    gap = parse_max_gap(max_gap)
+    runs = [
+        (
+            path,
+            run_screen_from_strategy(
+                path,
+                max_age_days=max_age or None,
+                include_trades=trades,
+                warmup_days=warmup,
+                max_gap=gap,
+            ),
+        )
+        for path in strategy_file
+    ]
+
+    payloads = [_screen_payload(path, run, trades=trades) for path, run in runs]
 
     if fmt == "json":
-        payload: dict[str, object] = dict(
-            render_screen_json(run, strategy=strategy_file)
-        )
-        if trades:
-            payload["trades"] = [trade_json(t) for t in run.trades]
-        click.echo(json.dumps(payload, indent=2, default=_json_default))
+        # One file keeps the flat object; several become an array of the same
+        # per-run payloads so a consumer indexes them in argument order.
+        doc: object = payloads[0] if len(payloads) == 1 else payloads
+        click.echo(json.dumps(doc, indent=2, default=_json_default))
         return
 
-    for line in _render_text(run, trades=trades):
+    lines = (
+        _render_text(runs[0][1], trades=trades)
+        if len(runs) == 1
+        else _render_text_many(runs, trades=trades)
+    )
+    for line in lines:
         click.echo(line)
+
+
+def _screen_payload(
+    strategy_file: str, run: ScreenRun, *, trades: bool
+) -> dict[str, object]:
+    """One run -> the json payload object (flat, ``strategy`` already inside)."""
+    from src.bt.output import trade_json
+    from src.bt.screen.run_strategy import render_screen_json
+
+    payload: dict[str, object] = dict(render_screen_json(run, strategy=strategy_file))
+    if trades:
+        payload["trades"] = [trade_json(t) for t in run.trades]
+    return payload
+
+
+def _render_text_many(runs: list[tuple[str, ScreenRun]], *, trades: bool) -> list[str]:
+    """Multi-file text: ``strategy: <path>`` header per file, blank line between."""
+    lines: list[str] = []
+    for index, (path, run) in enumerate(runs):
+        if index:
+            lines.append("")
+        lines.append(f"strategy: {path}")
+        lines.extend(_render_text(run, trades=trades))
+    return lines
 
 
 def _render_text(run: ScreenRun, *, trades: bool) -> list[str]:

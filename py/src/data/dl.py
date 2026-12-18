@@ -297,7 +297,8 @@ async def run_fundamentals(
 @click.option(
     "--universe",
     "-U",
-    help="Universe file PATH (e.g. 'universes/nsdq.json'). Overrides positional SYMBOLS.",
+    multiple=True,
+    help="Universe/strategy file PATH (repeatable, or as a *.json positional).",
 )
 @click.option(
     "--from", "-f", "from_date", required=True, help="Start date (YYYY-MM-DD)"
@@ -329,7 +330,7 @@ async def run_fundamentals(
 )
 def dl_cmd(
     symbols: tuple[str, ...],
-    universe: str | None,
+    universe: tuple[str, ...],
     from_date: str,
     to_date: str | None,
     bar: str,

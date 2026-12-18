@@ -12,14 +12,15 @@ from src.data._shared import print_recap, resolve_symbol_list
 @click.option(
     "--universe",
     "-U",
-    help="Universe file name (e.g. 'nsdq', 'sector'). Overrides positional SYMBOLS.",
+    multiple=True,
+    help="Universe/strategy file PATH (repeatable, or as a *.json positional).",
 )
 @click.option("--from", "-f", "from_date", help="Start date (YYYY-MM-DD)")
 @click.option("--to", "-t", "to_date", help="End date (YYYY-MM-DD)")
 @click.option("--bar", default="1h", help="Bar size (1h, 1d, etc.)")
 def query_cmd(
     symbols: tuple[str, ...],
-    universe: str | None,
+    universe: tuple[str, ...],
     from_date: str | None,
     to_date: str | None,
     bar: str,

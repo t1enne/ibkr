@@ -14,7 +14,7 @@ from typing import cast
 
 import pandas as pd
 
-from src.bt.cmds.screen import _render_text
+from src.bt.cmds.screen import _render_text, _render_text_many
 from src.bt.screen.run_strategy import (
     Posture,
     ScreenRow,
@@ -127,3 +127,17 @@ def test_json_keeps_held_before_signals_and_recency_order() -> None:
     assert keys.index("held") < keys.index("signals")
     assert [t["symbol"] for t in payload["held"]] == ["HOLD_NEW", "HOLD_OLD"]
     assert [s["symbol"] for s in payload["signals"]] == ["SIG_NEW", "SIG_OLD"]
+
+
+def test_multi_file_text_names_each_strategy_and_separates_blocks() -> None:
+    runs = [("a.json", _run()), ("b.json", _run())]
+    lines = _render_text_many(runs, trades=False)
+    # Each file gets its own header naming the path, in argument order.
+    headers = [i for i, line in enumerate(lines) if line.startswith("strategy: ")]
+    assert [lines[i] for i in headers] == ["strategy: a.json", "strategy: b.json"]
+    # First header opens the output; exactly one blank line separates the blocks.
+    assert headers[0] == 0
+    assert lines[headers[1] - 1] == ""
+    assert lines[headers[1] - 2] != ""
+    # Second block's rows follow its header.
+    assert _line_index(lines[headers[1] :], "SIG_NEW") > 0
