@@ -40,6 +40,7 @@ from src.live.identity import (
     intent_key,
     order_ref,
     ref_is_ours,
+    ref_is_tag,
     ref_prefix,
 )
 from src.live.pure import intent_to_signal, ref_candle
@@ -519,6 +520,19 @@ def test_match_working_prefers_the_exact_ref_else_the_first_match() -> None:
     assert by_prefer is not None and by_prefer.order_id == "1"
     plain = match_working((legacy, exact), prefix)
     assert plain is not None and plain.order_id == "0"  # first entry wins
+
+
+def test_ref_is_tag_matches_only_the_exact_scope_segment() -> None:
+    """R: the ONE ``ours`` predicate matches ``tag-token`` and nothing longer.
+
+    Mutation: revert ``ref_is_tag`` to a ``startswith(f"{tag}-")`` prefix test
+    and ``tag`` wrongly claims ``tag-abc-def`` (a multi-segment tail), which is
+    how a sibling scope's ref used to read as ours.
+    """
+    assert ref_is_tag("tag-abc", "tag") is True
+    assert ref_is_tag("tag-abc-def", "tag") is False
+    assert ref_is_tag("tag", "tag") is False
+    assert ref_is_tag("tag-abc", "tag-x") is False
 
 
 def test_ref_is_ours_attributes_only_this_scope_s_pure_ref() -> None:

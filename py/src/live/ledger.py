@@ -50,6 +50,8 @@ from peewee import SqliteDatabase, fn
 
 from src.db.path import resolve_live_db_path
 from src.exec.refs import scope_tag
+from src.live.book import LotId, ScopeOwnership
+from src.live.book import ownership_of as book_ownership_of
 from src.live.lease import file_lease
 from src.live.ledger_base import (
     LedgerReadError,
@@ -406,23 +408,14 @@ class BookStore(_SqliteOps):
         )
         return tuple(_model_to_execution(row) for row in rows)
 
-    def owned_ids(self, scope: str) -> frozenset[str]:
-        """The lot ids this scope currently owns (from the fill fold, empty if unwritten).
+    def ownership_of(self, scope: str) -> ScopeOwnership:
+        """The lot ids this scope owns, from its fill fold (empty if unwritten).
 
-        The ids of the OPEN lots our fills account for. This scopes a close to lots
-        the strategy actually opened, so a hand-edited JSON account book never
-        makes a close target a lot we do not own.
+        THE ownership producer: delegates to :func:`src.live.book.ownership_of`
+        over this scope's stored fills, so every consumer (cycle close scoping,
+        pf, adopt) reads the same open-lot set.
         """
-        #: Deferred import: see :meth:`load_book` for the cycle reason.
-        from src.live.divergence import book_from_executions
-
-        book = book_from_executions(self.executions_of(scope))
-        return frozenset(
-            position.position_id
-            for positions in book.positions.values()
-            for position in positions
-            if position.position_id
-        )
+        return book_ownership_of(scope, self.executions_of(scope))
 
     def adopt_executions(
         self, scope: str, rows: Sequence[AdoptRow]
@@ -531,20 +524,21 @@ class CashStore(_SqliteOps):
         )
         return float(row.initial_capital) if row is not None else 0.0
 
-    def net_exposure(self, conid: int) -> float:
-        """Signed net quantity the book holds on *conid*, summed over ALL scopes.
+    def booked_net(self, lot: LotId) -> float:
+        """Signed net quantity the book holds on *lot*, summed over ALL scopes.
 
-        The executions fold is keyed by ``str(conid)``, so the lot's conid IS its
-        ``position_id`` and the fold here is arithmetic over our own fills: a BUY
-        adds, a SELL subtracts, and a lot nets out at zero. A missing table reads
-        as a flat (0.0) book — the dry-run case; a genuine read failure still
-        raises (:class:`LedgerReadError`), never a silent zero.
+        The lot id is the stored ``position_id`` in the adapter's own lot space
+        (a conid such as ``"265598"`` or an eToro ``"etoro:<pid>"``), so one
+        method serves every adapter. A BUY adds, a SELL subtracts, and a lot
+        nets out at zero. A missing table reads as a flat (0.0) book — the
+        dry-run case; a genuine read failure still raises
+        (:class:`LedgerReadError`), never a silent zero.
         """
         rows = _read(
             self._database,
             lambda: (
                 LiveExecution.select(LiveExecution.side, LiveExecution.qty)
-                .where(LiveExecution.position_id == str(conid))
+                .where(LiveExecution.position_id == lot)
                 .execute()
             ),
             (),

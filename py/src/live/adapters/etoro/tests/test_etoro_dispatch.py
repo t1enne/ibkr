@@ -50,7 +50,7 @@ def test_etoro_code_never_touches_ibkr_exposure_fold() -> None:
     """§D.8 pin: no etoro code path may call the conid exposure fold."""
     here = Path(__file__).parents[1]
     for path in (here / "adapter.py", here / "seed.py"):
-        assert "net_exposure" not in path.read_text()
+        assert "booked_net" not in path.read_text()
 
 
 def test_exactly_one_brokername_literal_in_src() -> None:

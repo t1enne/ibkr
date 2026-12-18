@@ -32,6 +32,7 @@ from src.data.ibkr.client import IbkrClient
 from src.live.adapters.etoro.adapter import EtoroClient, build_etoro_adapter
 from src.live.adapters.ibkr.adapter import build_ibkr_adapter
 from src.live.adapters.sim.adapter import build_sim_adapter
+from src.live.book import BookOwnership
 from src.live.ledger import SqliteLedger
 from src.live.pure import OrderResult
 from src.live.result import Result
@@ -43,9 +44,9 @@ class LiveAdapter(Protocol):
     """The backend one cycle trades through: read the book, place, reconcile.
 
     ``scope`` is the ownership key this adapter's ledger rows are keyed by;
-    ``owns_book`` says how a close is scoped (``True``: only lots the scope is
-    recorded as owning are closable; ``False``: the book ALREADY holds only this
-    scope's lots, so every lot in it is ours).
+    ``ownership`` names how a scope's book relates to the broker account —
+    whether the account read is the book, how a close is scoped, and whether
+    placement results advance the durable book (:class:`BookOwnership`).
 
     ``read_book`` builds a fresh snapshot per call — never a cache. It is the
     cycle's BOOK ADVANCE, not a pure read: an adapter whose book is DERIVED from
@@ -59,7 +60,7 @@ class LiveAdapter(Protocol):
     ``resync`` reconciles the backend's durable OPEN-order state at cycle start
     (genuinely empty for sim). ``close`` releases whatever the adapter opened.
 
-    ``scope``/``owns_book`` are read-only properties, not writable attributes: a
+    ``scope``/``ownership`` are read-only properties, not writable attributes: a
     conforming adapter is a frozen dataclass, which cannot accept a write.
     """
 
@@ -67,7 +68,7 @@ class LiveAdapter(Protocol):
     def scope(self) -> str: ...
 
     @property
-    def owns_book(self) -> bool: ...
+    def ownership(self) -> BookOwnership: ...
 
     async def read_book(self) -> Result[PortfolioSnapshot, FeedError]:
         """The cycle's book advance; an ADVANCING adapter persists rows here."""

@@ -11,29 +11,36 @@ import json
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Literal, cast
 
 import pandas as pd
 import pytest
+import respx
 from click.testing import CliRunner
+from httpx import Response
 
 from src.bt.state import ActionType, FillEvent
 from src.data.db import get_connection
 from src.db.models.broker_symbol import BROKER_SYMBOL_DDL
 from src.live import cli as live_cli
+from src.live.book import (
+    AccountBook,
+    AccountLot,
+    OpenLot,
+    ScopeOwnership,
+)
 from src.live.cli import _legacy_scopes, load_strat_config
 from src.live.ledger import ExecutionRecord, SqliteLedger
 from src.live.pf import (
-    BrokerLot,
-    BrokerSide,
+    BrokerRead,
     PfReport,
-    StoreLot,
     StoreSide,
     position_rows,
     render_pf,
     scope_stats,
 )
 from src.live.pure import OrderResult, intent_to_signal
+from src.live.scope import AdapterName
 from src.live.types import LiveConfig, OrderIntent
 
 TS: pd.Timestamp = cast(pd.Timestamp, pd.Timestamp("2024-06-03T15:00:00Z"))
@@ -108,7 +115,7 @@ def _fill(
 
 
 def _side(
-    lots: tuple[StoreLot, ...] = (),
+    lots: tuple[OpenLot, ...] = (),
     trades: tuple[ExecutionRecord, ...] = (),
     cash: float = 50000.0,
 ) -> StoreSide:
@@ -124,23 +131,12 @@ def _side(
     )
 
 
-def _lot(side: str = "long", qty: float = 10.0, entry: float = 100.0) -> StoreLot:
-    return StoreLot("AAPL", "AAPL", side, qty, entry, None, None, "", "r1")
-
-
-def _mark(symbol: str, price: float) -> BrokerSide:
-    """A broker side carrying nothing but a last price for *symbol*."""
-    return BrokerSide(
-        adapter="sim",
-        source="pf.json",
-        account="",
-        net_liquidation=None,
-        cash=None,
-        positions=(BrokerLot(symbol, symbol, 10.0, "long", 0.0, price, 0.0, True),),
-        working_orders=(),
-        ours_orders=(),
-        warnings=(),
-    )
+def _lot(
+    side: Literal["long", "short"] = "long",
+    qty: float = 10.0,
+    entry: float = 100.0,
+) -> OpenLot:
+    return OpenLot("AAPL", "AAPL", side, qty, entry, None, None, "", "r1")
 
 
 def test_position_rows_round_trip_realizes_the_pnl() -> None:
@@ -187,21 +183,65 @@ def test_stats_totals_realized_when_nothing_is_open() -> None:
 # --- (c) divergence: the report's whole reason to exist -----------------------
 
 
-def _broker() -> BrokerSide:
-    """The broker side of a report fixture: one owned lot, one foreign."""
-    return BrokerSide(
-        adapter="sim",
-        source="pf.json",
+def _acct(
+    key: str,
+    symbol: str,
+    *,
+    side: Literal["long", "short"] = "long",
+    qty: float = 10.0,
+    avg_cost: float = 100.0,
+    last_price: float | None = 110.0,
+    market_value: float = 1100.0,
+) -> AccountLot:
+    """One account lot for the report fixtures."""
+    return AccountLot(
+        key=key,
+        symbol=symbol,
+        side=side,
+        qty=qty,
+        avg_cost=avg_cost,
+        last_price=last_price,
+        market_value=market_value,
+    )
+
+
+def _account(
+    lots: tuple[AccountLot, ...],
+    *,
+    adapter: AdapterName = "sim",
+    cash: float | None = 50000.0,
+) -> AccountBook:
+    """One account book for the report fixtures."""
+    return AccountBook(
+        adapter=adapter,
         account="",
+        source="pf.json",
+        as_of=TS,
+        lots=lots,
+        cash=cash,
         net_liquidation=None,
-        cash=50000.0,
-        positions=(
-            BrokerLot("AAPL", "AAPL_1", 10.0, "long", 100.0, 110.0, 1100.0, True),
-            BrokerLot("TSLA", "TSLA_9", 5.0, "short", 200.0, 190.0, 950.0, False),
+    )
+
+
+def _broker() -> BrokerRead:
+    """One account read: one owned lot, one foreign; S1 claims AAPL_1."""
+    return BrokerRead(
+        account=_account(
+            (
+                _acct("AAPL_1", "AAPL"),
+                _acct(
+                    "TSLA_9",
+                    "TSLA",
+                    side="short",
+                    qty=5.0,
+                    avg_cost=200.0,
+                    last_price=190.0,
+                    market_value=950.0,
+                ),
+            )
         ),
-        working_orders=(),
-        ours_orders=(),
-        warnings=(),
+        ownership=(ScopeOwnership(scope="S1", lot_ids=frozenset({"AAPL_1"})),),
+        adapter_net={"AAPL_1": 10.0},
     )
 
 
@@ -213,7 +253,7 @@ def _store(scope: str = "S1") -> StoreSide:
         strategy_rows=(),
         cash=50000.0,
         initial_capital=50000.0,
-        lots=(StoreLot("AAPL_1", "AAPL", "long", 10.0, 100.0, None, None, "", "r1"),),
+        lots=(OpenLot("AAPL_1", "AAPL", "long", 10.0, 100.0, None, None, "", "r1"),),
         trades=(
             ExecutionRecord(
                 scope=scope,
@@ -243,13 +283,14 @@ def test_render_pf_text_reports_no_divergence() -> None:
     The broker's unowned lot is foreign (its own row), never a divergence.
     """
     assert (
-        _divergence(PfReport(as_of=TS, stores=(_store(),), broker=_broker())) == "none"
+        _divergence(PfReport(as_of=TS, stores=(_store(),), reads=(_broker(),)))
+        == "none"
     )
 
 
 def test_a_foreign_lot_is_not_a_divergence() -> None:
     """A broker lot no scope claims is foreign by definition, never a divergence."""
-    report = PfReport(as_of=TS, stores=(_store(),), broker=_broker())
+    report = PfReport(as_of=TS, stores=(_store(),), reads=(_broker(),))
     assert _divergence(report) == "none"
 
 
@@ -257,50 +298,49 @@ def test_a_store_lot_the_broker_lacks_diverges_by_id() -> None:
     """A store lot the broker does not carry diverges by id, so it is not lost."""
     store = replace(
         _store(),
-        lots=(StoreLot("LEGACY_1", "AAPL", "long", 10.0, 100.0, None, None, "", ""),),
+        lots=(OpenLot("LEGACY_1", "AAPL", "long", 10.0, 100.0, None, None, "", ""),),
     )
-    diverged = _divergence(
-        PfReport(as_of=TS, stores=(store,), broker=replace(_broker(), positions=()))
+    read = BrokerRead(
+        account=_account(()),
+        ownership=(ScopeOwnership(scope="S1", lot_ids=frozenset({"LEGACY_1"})),),
+        adapter_net={"LEGACY_1": 10.0},
     )
+    diverged = _divergence(PfReport(as_of=TS, stores=(store,), reads=(read,)))
     assert "LEGACY_1" in diverged
 
 
 def test_a_qty_edited_broker_lot_diverges_by_size() -> None:
     """A lot both books hold at different sizes is a qty divergence, not silence."""
-    broker = replace(
-        _broker(),
-        positions=(
-            BrokerLot("AAPL", "AAPL_1", 99.0, "long", 100.0, 110.0, 1100.0, True),
+    read = _broker()
+    edited = replace(
+        read,
+        account=replace(
+            read.account,
+            lots=(_acct("AAPL_1", "AAPL", qty=99.0),),
         ),
     )
-    diverged = _divergence(PfReport(as_of=TS, stores=(_store(),), broker=broker))
+    diverged = _divergence(PfReport(as_of=TS, stores=(_store(),), reads=(edited,)))
     assert "qty mismatch" in diverged and "99" in diverged
 
 
 def test_an_edited_fixture_cash_is_reported_as_a_divergence() -> None:
     """The sim broker's cash IS this scope's cash, so a mismatch is a divergence."""
-    diverged = _divergence(
-        PfReport(
-            as_of=TS,
-            stores=(_store(),),
-            broker=replace(_broker(), positions=(), cash=49000.0),
-        )
-    )
+    read = _broker()
+    edited = replace(read, account=replace(read.account, lots=(), cash=49000.0))
+    diverged = _divergence(PfReport(as_of=TS, stores=(_store(),), reads=(edited,)))
     assert "49000" in diverged and "50000" in diverged
 
 
 def test_an_ibkr_scope_never_reports_a_cash_divergence() -> None:
     """The account's cash is shared by every strategy, so it is not comparable."""
-    broker = _broker()
-    diverged = _divergence(
-        PfReport(
-            as_of=TS,
-            stores=(_store(),),
-            broker=replace(
-                broker, adapter="ibkr", positions=broker.positions[:1], cash=123.0
-            ),
-        )
+    read = _broker()
+    edited = replace(
+        read,
+        account=replace(
+            read.account, adapter="ibkr", lots=read.account.lots[:1], cash=123.0
+        ),
     )
+    diverged = _divergence(PfReport(as_of=TS, stores=(_store(),), reads=(edited,)))
     assert diverged == "none"
 
 
@@ -314,22 +354,28 @@ def _cfg(tmp_path: Path, **live_keys: object) -> LiveConfig:
 
 
 def _seed_open_lot(
-    ledger: SqliteLedger, scope: str, pid: str = "L1", symbol: str = "AAPL"
+    ledger: SqliteLedger,
+    scope: str,
+    pid: str = "L1",
+    symbol: str = "AAPL",
+    *,
+    qty: float = 10.0,
+    price: float = 100.0,
 ) -> None:
     """One stored open fill, so the scope holds a lot in its fill fold."""
     intent = OrderIntent(
         symbol=symbol,
         action=ActionType.long,
-        qty=10.0,
-        ref_price=100.0,
+        qty=qty,
+        ref_price=price,
         reason="seed",
     )
     result = OrderResult(
         intent=intent,
         fill=FillEvent(
             signal=intent_to_signal(intent, TS),
-            filled_qty=10.0,
-            executed_price=100.0,
+            filled_qty=qty,
+            executed_price=price,
             commission=0.0,
             slippage=0.0,
             timestamp=TS,
@@ -957,8 +1003,8 @@ def test_pf_etoro_armed_stop_loss_and_take_profit_reach_the_display(
 
     Over the captured armed portfolio fixture (stopLossRate 43170.44,
     takeProfitRate 48447.1 on openRate 47967.44) the broker lot AND the matching
-    store position row both expose the broker's levels — previously
-    ``_etoro_lot`` dropped them so the ``sl``/``tp`` cells were always empty.
+    store position row both expose the broker's levels — previously the pf
+    reader dropped them so the ``sl``/``tp`` cells were always empty.
     """
     import respx
     from httpx import Response
@@ -1050,3 +1096,176 @@ def test_pf_etoro_warns_that_realized_pnl_is_not_broker_reported(
         "realized" in w and "not broker-reported" in w
         for w in report["broker"]["warnings"]
     )
+
+
+def _seed_ibkr_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SqliteLedger:
+    """Temp live DB + config path with no IBKR env, for a CLI pf report."""
+    from src.live.tests.ledgers import live_ledger
+
+    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
+    settings = tmp_path / "config.toml"
+    settings.write_text("")
+    monkeypatch.setattr("src.config.CONFIG_PATH", settings)
+    monkeypatch.delenv("IBKR_ACCOUNT", raising=False)
+    monkeypatch.delenv("IBKR_GATEWAY_URL", raising=False)
+    return live_ledger(tmp_path / "live.db")
+
+
+def _mock_ibkr_routes(
+    router: respx.MockRouter, positions: list[dict[str, object]]
+) -> None:
+    """Mock the gateway routes one IBKR account read touches."""
+    base = "https://localhost:5000/v1/api/"
+    router.get(f"{base}iserver/accounts").mock(return_value=Response(200, json=["DU1"]))
+    router.get(f"{base}portfolio/DU1/summary").mock(return_value=Response(200, json={}))
+    router.post(f"{base}portfolio/DU1/positions/invalidate").mock(
+        return_value=Response(200, json={})
+    )
+    router.get(f"{base}portfolio/DU1/positions/0").mock(
+        return_value=Response(200, json=positions)
+    )
+    router.get(f"{base}iserver/account/orders").mock(
+        return_value=Response(200, json={"orders": []})
+    )
+
+
+# --- (g) P3: AccountBook reads, per-scope sim reads, adapter-filtered ids ------
+
+
+def test_pf_all_compares_each_sim_scope_to_its_own_book(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R: two sim scopes each compare to their own JSON book, never stores[0].
+
+    The old read took stores[0]'s scope and compared every store against that
+    one book and one cash figure; distinct per-scope books must agree cleanly.
+    """
+    from src.live.adapters.sim.store import SimBook, SimBookStore
+    from src.live.tests.ledgers import live_ledger
+
+    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
+    book_path = tmp_path / "sim.json"
+    monkeypatch.setenv("IBKR_SIM_BROKER_PATH", str(book_path))
+    settings = tmp_path / "config.toml"
+    settings.write_text("")
+    monkeypatch.setattr("src.config.CONFIG_PATH", settings)
+    ledger = live_ledger(tmp_path / "live.db")
+    books = (
+        ("sim_a", "LOTA", "AAPL", 10.0, 100.0),
+        ("sim_b", "LOTB", "MSFT", 2.0, 100.0),
+    )
+    store = SimBookStore(book_path)
+    for scope, pid, symbol, qty, price in books:
+        _seed_open_lot(ledger, scope, pid=pid, symbol=symbol, qty=qty, price=price)
+        store.write(
+            scope,
+            SimBook(
+                account="SIM",
+                summary={"totalcashvalue": {"amount": ledger.cash_of(scope, 0.0)}},
+                positions=(
+                    {
+                        "conid": 1,
+                        "position_id": pid,
+                        "contractDesc": symbol,
+                        "position": qty,
+                        "avgCost": price,
+                        "mktPrice": price,
+                        "side": "long",
+                    },
+                ),
+            ),
+        )
+    result = CliRunner().invoke(
+        live_cli.live_pf, ["--all", "--adapter", "sim", "-F", "json"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["divergence"] == []
+
+
+def test_two_ibkr_scopes_sharing_a_conid_agree_with_the_account_sum(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R: a shared conid nets across scopes, so the account holding the sum agrees."""
+    ledger = _seed_ibkr_env(tmp_path, monkeypatch)
+    _seed_open_lot(ledger, "ibkr_a", pid="265598", symbol="AAPL", qty=10.0)
+    _seed_open_lot(ledger, "ibkr_b", pid="265598", symbol="AAPL", qty=10.0)
+    with respx.mock(assert_all_called=False) as router:
+        _mock_ibkr_routes(
+            router,
+            [
+                {
+                    "acctId": "DU1",
+                    "conid": 265598,
+                    "contractDesc": "AAPL",
+                    "position": 20,
+                    "avgCost": 100.0,
+                    "mktPrice": 110.0,
+                    "currency": "USD",
+                }
+            ],
+        )
+        result = CliRunner().invoke(
+            live_cli.live_pf, ["--all", "--adapter", "ibkr", "-F", "json"]
+        )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.output)["divergence"] == []
+
+
+def test_ibkr_foreign_symbol_store_row_pairs_account_lot_by_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R: a non-US store row (ENI.MI) pairs the ENI account lot by conid."""
+    ledger = _seed_ibkr_env(tmp_path, monkeypatch)
+    _seed_open_lot(ledger, "ibkr_cfg", pid="200", symbol="ENI.MI")
+    with respx.mock(assert_all_called=False) as router:
+        _mock_ibkr_routes(
+            router,
+            [
+                {
+                    "acctId": "DU1",
+                    "conid": 200,
+                    "contractDesc": "ENI",
+                    "position": 10,
+                    "avgCost": 100.0,
+                    "mktPrice": 101.0,
+                    "currency": "EUR",
+                }
+            ],
+        )
+        result = CliRunner().invoke(live_cli.live_pf, ["--all", "--adapter", "ibkr"])
+    assert result.exit_code == 0, result.output
+    (line,) = [text for text in result.output.splitlines() if "ENI.MI" in text]
+    cells = line.split()
+    assert "200" in cells  # acct_id pairs by lot id, not symbol
+    assert "ours" in cells
+
+
+def test_pf_all_etoro_claims_no_ibkr_conid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R: ``pf --all --adapter etoro`` filters ownership to eToro's lot space."""
+    import respx
+    from httpx import Response
+
+    from src.live.tests.ledgers import live_ledger
+
+    _seed_etoro_env(tmp_path, monkeypatch)
+    ledger = live_ledger(tmp_path / "live.db")
+    _seed_open_lot(ledger, "ibkr_a", pid="265598", symbol="AAPL", qty=10.0)
+    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000001", symbol="AAPL", qty=1.5)
+    status, body = _etoro_fixture("portfolio_with_positions.json")
+    rate_status, rate_body = _etoro_fixture("rates.json")
+    with respx.mock(assert_all_called=False) as router:
+        router.get(_ETORO_PORTFOLIO).mock(return_value=Response(status, json=body))
+        router.get(_ETORO_RATES).mock(
+            return_value=Response(rate_status, json=rate_body)
+        )
+        result = CliRunner().invoke(
+            live_cli.live_pf, ["--all", "--adapter", "etoro", "-F", "json"]
+        )
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["divergence"] == []
+    by_id = {lot["id"]: lot for lot in report["broker"]["positions"]}
+    assert by_id["etoro:910000001"]["owned"] is True
+    assert by_id["etoro:910000002"]["owned"] is False

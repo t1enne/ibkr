@@ -12,7 +12,8 @@ here persists a level, stamps a column or keeps an intent row.
   of the same pair, anchored on the lot's OWN open/fill time (never the decision
   bar, never the clock).
 - :func:`resting_legs` — OUR resting protective legs on a conid, ANY count
-  (0..n), ours-by-prefix + conid + a resting status (:func:`is_resting_status`)
+  (0..n), ours-by-tag (:func:`src.live.identity.ref_is_tag`) + conid + a
+  resting status (:func:`is_resting_status`)
   + known kind, all agreeing on the wire side. A lone ``sl`` is protection, so a
   strategy arming only a stop is never read as naked (item 4).
 - :func:`resting_bracket` — the PAIR view of the same rule; ``None`` when either
@@ -38,7 +39,7 @@ import pandas as pd
 
 from src.bt.state import ActionType, PortfolioView, Position, TradeSignal
 from src.exec.types import OrderType
-from src.live.identity import OrderOutcome, WorkingOrder
+from src.live.identity import OrderOutcome, WorkingOrder, ref_is_tag
 from src.live.pure import OrderResult
 from src.live.types import FLAT_QTY_EPS, OrderIntent, synthetic_conid
 
@@ -283,7 +284,7 @@ def resting_legs(
     ours = [
         o
         for o in working
-        if _is_ours(o.order_ref, scope_tag)
+        if ref_is_tag(o.order_ref, scope_tag)
         and o.conid == conid
         and is_resting_status(o.status)
         and kind_of(o) in _LEVEL_KINDS
@@ -390,12 +391,6 @@ def kind_of(order: WorkingOrder) -> str:
     if upper in ("LIMIT", "LMT"):
         return TakeKind
     return ""
-
-
-def _is_ours(order_ref: str, scope_tag: str) -> bool:
-    """Exact-prefix attribution: our refs are ``scope_tag-token``; the tag itself
-    carries a crc tail, so a foreign scope sharing the slug cannot match."""
-    return order_ref.startswith(f"{scope_tag}-")
 
 
 # -- level diff (arm / tighten / ratchet / flat-drop) ------------------------

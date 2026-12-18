@@ -25,6 +25,7 @@ import pandas as pd
 from src.bt.exchange import execute_signal
 from src.bt.state import PortfolioState
 from src.live.adapter import LiveAdapter
+from src.live.book import ScopeOwnership, closes_scoped_by_owned, records_results
 from src.live.divergence import Divergence, book_from_executions, guard_divergence
 from src.live.freshness import StaleDataError, assert_data_fresh
 from src.live.ledger import ExecutionRecord
@@ -77,7 +78,7 @@ class CycleLedger(Protocol):
 
     ``cycle_lease(scope)`` is the PER-SCOPE concurrency guard (two adapters run
     concurrently; two cycles on one scope do not). ``executions_of`` is our
-    fill-derived book, the divergence guard's "ours" side. ``owned_ids`` scopes
+    fill-derived book, the divergence guard's "ours" side. ``ownership_of`` scopes
     a close to the lots the scope is recorded as owning. ``record_results`` is the
     ONE write point for placement outcomes, and ``touch_cycle`` is the audit
     stamp. There is no intents housekeeping: no durable open-order store exists
@@ -88,7 +89,7 @@ class CycleLedger(Protocol):
 
     def touch_cycle(self, scope: str, at: pd.Timestamp) -> None: ...
 
-    def owned_ids(self, scope: str) -> frozenset[str]: ...
+    def ownership_of(self, scope: str) -> ScopeOwnership: ...
 
     def executions_of(self, scope: str) -> tuple[ExecutionRecord, ...]: ...
 
@@ -147,7 +148,11 @@ async def run_cycle(
         attested = await _attest(adapter, pf.portfolio, dry_run)
         resync_results, resync_error = await _resync(adapter, dry_run)
         divergences = _divergences(ledger, scope, pf.portfolio)
-        owned = ledger.owned_ids(scope) if adapter.owns_book else None
+        owned = (
+            ledger.ownership_of(scope).lot_ids
+            if closes_scoped_by_owned(adapter.ownership)
+            else None
+        )
         intents = diff_intents(signals, pf.portfolio, config, owned, pricing)
         placed = await execute_cohort(adapter, pf.portfolio, intents, dry_run)
         results, placement_error = _merge(resync_results + attested, placed)
@@ -351,16 +356,17 @@ def _record(
     results: tuple[OrderResult, ...],
     now_ts: pd.Timestamp,
 ) -> None:
-    """Record the cycle's result set — only when the scope owns the book.
+    """Record the cycle's result set — only when the adapter records results.
 
     An IBKR scope's book advances from the broker's own execution stream (the
     broker persists it), so recording placement results there would double-book;
-    the sim account book has no such stream, so its results ARE the book's next
-    state. A cohort-level placement error is handled by the CALLER: the merged
-    ``results`` then carries only the resync-fired fills (each a known fill),
-    never an unknown placement row.
+    the sim/eToro account books have no such stream, so their results ARE the
+    book's next state (``records_results(adapter.ownership)``). A cohort-level
+    placement error is handled by the CALLER: the merged ``results`` then carries
+    only the resync-fired fills (each a known fill), never an unknown placement
+    row.
     """
-    if not adapter.owns_book:
+    if not records_results(adapter.ownership):
         return
     ledger.record_results(scope, results, now_ts)
 

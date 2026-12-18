@@ -5,17 +5,32 @@ config's candles through the SAME ``data dl`` primitive an operator uses. This
 module owns the DERIVATION (which symbols/bar/start date the config implies)
 and the TIMEOUT (``download`` has none, and an unbounded one would wedge a
 cycle forever). The seam is :class:`SyncFn`.
+
+It also owns the HOST-WIDE sync lock. Concurrent bot processes (one per config)
+sync overlapping symbols at once, so both would hammer the IBKR gateway and
+duplicate the same download. One ``flock`` per candle DB serializes them: the
+waiter proceeds when the holder's download finishes, and then finds no
+remaining gaps. The lock is BLOCKING (unlike :func:`src.live.lease.file_lease`,
+which is per-scope and refuses) because a queued download replays the same
+idempotent work; the holder is bounded by ``SYNC_TIMEOUT_S`` and the kernel drops
+the lock on crash, so blocking cannot wedge a bot. Held only around the download,
+never for the bot's life.
 """
 
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import math
+import os
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import date, timedelta
 from typing import Protocol
 
 from src.bt.warmup import parse_warmup_days
 from src.data.dl import download
+from src.db.path import resolve_db_path
 from src.live.types import LiveConfig
 
 #: How long one sync may take before the bot gives up and retries. Deliberately
@@ -42,6 +57,32 @@ def derive_from_date(cfg: LiveConfig, today: date) -> date:
     return today - timedelta(days=math.ceil(days))
 
 
+def sync_lock_path() -> str:
+    """The host-wide candle-sync lock file: ``<candle db>.sync.lock``.
+
+    Keyed on the candle DB, not the live DB and not any scope, so every bot
+    process on the host that writes that DB resolves the SAME path — that shared
+    path, not the file's existence, is what makes the lock mutual (the lock is
+    the open fd).
+    """
+    return f"{resolve_db_path()}.sync.lock"
+
+
+@contextmanager
+def _exclusive_sync_lock() -> Generator[None]:
+    """Blocking exclusive ``flock`` serializing bot candle syncs host-wide."""
+    lock_path = sync_lock_path()
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 async def _download(
     symbols: list[str], from_date: date, bar: str, timeout_s: float
 ) -> None:
@@ -62,7 +103,8 @@ def sync_cfg(
     """
     bar = cfg.bars[0]
     from_date = derive_from_date(cfg, today)
-    asyncio.run(_download(list(cfg.symbols), from_date, bar, timeout_s))
+    with _exclusive_sync_lock():
+        asyncio.run(_download(list(cfg.symbols), from_date, bar, timeout_s))
 
 
 __all__ = [
@@ -70,4 +112,5 @@ __all__ = [
     "SyncFn",
     "derive_from_date",
     "sync_cfg",
+    "sync_lock_path",
 ]

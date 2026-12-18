@@ -39,6 +39,7 @@ import pandas as pd
 from src.data.ibkr.client import IbkrError
 from src.data.venue import bare_ticker
 from src.live.adapters.ibkr.mapping import IbkrPosition, parse_positions
+from src.live.book import ExpectedLot
 from src.live.result import Err, Ok, Result
 
 #: Consecutive reads that must agree before a snapshot may be trusted.
@@ -63,19 +64,6 @@ InvalidateFn = Callable[[], Awaitable[None]]
 WaitFn = Callable[[float], Awaitable[None]]
 #: The read-instant seam.
 NowFn = Callable[[], pd.Timestamp]
-
-
-@dataclass(frozen=True)
-class ExpectedLot:
-    """One OPEN lot our store claims: the broker has to show it.
-
-    ``symbol`` stays in the STORE's own spelling (a series key such as ``ENI.MI``),
-    because it is the name an operator reads in ``live pf``; the comparison
-    normalizes it to the gateway's bare symbol.
-    """
-
-    scope: str
-    symbol: str
 
 
 @dataclass(frozen=True)

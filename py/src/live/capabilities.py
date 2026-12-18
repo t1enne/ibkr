@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, assert_never
 
+from src.live.book import BookOwnership, ownership_table
 from src.live.scope import AdapterName
 from src.shared.brokers import BrokerName
 
@@ -32,8 +33,7 @@ class AdapterCapabilities:
     ``pf_marks``: that read carries a live mark, not merely the entry price.
     ``pf_cash_divergence``: broker cash is this scope's cash (divergence oracle).
     ``honours_allow_oth``: ``--allow-oth`` changes this adapter's placement gate.
-    ``honours_sync``: ``--sync``/bot pre-cycle sync can download this tape.
-    ``book_lot_key``: the lot id space (``"conid"`` on IBKR, ``"pid"`` eToro).
+    ``book_ownership``: how this adapter's scope book relates to the account book.
     """
 
     name: AdapterName
@@ -45,11 +45,10 @@ class AdapterCapabilities:
     pf_marks: bool
     pf_cash_divergence: bool
     honours_allow_oth: bool
-    honours_sync: bool
-    book_lot_key: Literal["conid", "pid"]
+    book_ownership: BookOwnership
 
 
-#: IBKR: gateway session, client cOID ref, conid-keyed book, broker-exact book.
+#: IBKR: gateway session, client cOID ref, fold-derived book, broker-exact book.
 #: ``pf_cash_divergence`` is False because the account's cash is shared by every
 #: strategy and is not comparable to one scope's store cash (pinned by test_pf).
 _IBKR = AdapterCapabilities(
@@ -62,11 +61,10 @@ _IBKR = AdapterCapabilities(
     pf_marks=True,
     pf_cash_divergence=False,
     honours_allow_oth=True,
-    honours_sync=True,
-    book_lot_key="conid",
+    book_ownership=ownership_table("ibkr"),
 )
 
-#: eToro: stateless API-key auth, pid-keyed lots, no client ref/candle tape.
+#: eToro: stateless API-key auth, pid-keyed account book, no client ref.
 #: ``adoptable`` is a single demo-portfolio read and ``pf_marks`` a live mid from
 #: ``rates()``; working orders stay capped (queued rows carry no client ref).
 _ETORO = AdapterCapabilities(
@@ -79,13 +77,11 @@ _ETORO = AdapterCapabilities(
     pf_marks=True,
     pf_cash_divergence=False,
     honours_allow_oth=False,
-    honours_sync=False,
-    book_lot_key="pid",
+    book_ownership=ownership_table("etoro"),
 )
 
 #: Sim: the JSON account book is the scope's own book (cash divergence is real);
-#: it has no gateway, no client ref, no adoptable broker book and a conid-keyed
-#: fill fold (synthetic conids from the symbol).
+#: it has no gateway, no client ref and no adoptable broker book.
 _SIM = AdapterCapabilities(
     name="sim",
     requires_gateway=False,
@@ -96,8 +92,7 @@ _SIM = AdapterCapabilities(
     pf_marks=True,
     pf_cash_divergence=True,
     honours_allow_oth=False,
-    honours_sync=True,
-    book_lot_key="conid",
+    book_ownership=ownership_table("sim"),
 )
 
 
@@ -120,16 +115,4 @@ def capabilities_of(name: AdapterName) -> AdapterCapabilities:
             assert_never(known)
 
 
-def skipped_sync_warning(name: AdapterName) -> str:
-    """The ONE warning line a skipped pre-cycle sync emits (live + bot share it).
-
-    An adapter without candle sync (eToro) must never look like a silent no-op:
-    the tape is NOT refreshed, and the staleness gate still fails closed on it.
-    """
-    return (
-        f"adapter {name!r} does not honour candle sync; the tape was NOT "
-        "synced — the staleness gate still applies"
-    )
-
-
-__all__ = ["AdapterCapabilities", "capabilities_of", "skipped_sync_warning"]
+__all__ = ["AdapterCapabilities", "capabilities_of"]

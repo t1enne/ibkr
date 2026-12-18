@@ -170,21 +170,22 @@ class StrategyBook:
 def is_ours(scope: str, execution: Execution) -> bool:
     """Ownership: the ref's scope segment equals ``scope_tag(scope)`` exactly.
 
-    Delegates to :func:`identity.ref_is_ours` — the SINGLE ownership predicate
-    the broker adoption and the pf report also use — so the trades attribution
-    (this book-advancing seam) can never drift from the identity layer that
-    mints the refs. The live ref is ``{scope_tag}-{token}`` (no attempt tail),
-    the token is dashless, so an exact match on the whole tag keeps scope
-    ``momentum`` from claiming refs minted by ``momentum-v2`` / ``momentum-2``,
-    and the non-collapsing tag keeps ``momentum_v2`` from claiming
-    ``momentum-v2``'s.
+    Delegates to :func:`identity.ref_is_tag` — the SINGLE ownership predicate
+    the broker adoption, the protective legs and the pf report also use — so the
+    trades attribution (this book-advancing seam) can never drift from the
+    identity layer that mints the refs. The live ref is ``{scope_tag}-{token}``
+    (no attempt tail), the token is dashless, so an exact match on the whole tag
+    keeps scope ``momentum`` from claiming refs minted by ``momentum-v2`` /
+    ``momentum-2``, and the non-collapsing tag keeps ``momentum_v2`` from
+    claiming ``momentum-v2``'s.
 
     The import is deferred to call time: ``identity`` imports ``OrderIntent``
     from this module, so a top-level import here would close a cycle.
     """
-    from src.live.identity import ref_is_ours
+    from src.exec.refs import scope_tag
+    from src.live.identity import ref_is_tag
 
-    return ref_is_ours(scope, execution.order_ref)
+    return ref_is_tag(execution.order_ref, scope_tag(scope))
 
 
 @dataclass(frozen=True)

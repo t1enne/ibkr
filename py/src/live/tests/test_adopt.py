@@ -42,6 +42,7 @@ from src.bot.registry import BotRegistry, write_pid_row
 from src.db.models.broker_symbol import BROKER_SYMBOL_DDL
 from src.live import cli as live_cli
 from src.live.adopt import AdoptRow, BookPosition, LotOwner, Side, plan_adoption
+from src.live.book import ExpectedLot, adapter_ownership, net_by_lot
 from src.live.cli import _config_scope
 from src.live.lease import CycleInProgressError
 from src.live.ledger import AdoptConflictError, SqliteLedger
@@ -343,7 +344,7 @@ def test_first_batch_writes_every_row_and_moves_cash(book: SqliteLedger) -> None
     assert book.cash_of(_SCOPE) == pytest.approx(50000.0 - 200.0 + 300.0)
     # The point of the repair: each row folds into an OPEN lot keyed by the
     # broker conid, which is what makes ``live pf`` stop showing it as foreign.
-    assert book.owned_ids(_SCOPE) == frozenset({"11", "12"})
+    assert book.ownership_of(_SCOPE).lot_ids == frozenset({"11", "12"})
 
 
 def test_second_identical_batch_writes_nothing(book: SqliteLedger) -> None:
@@ -383,7 +384,7 @@ def test_a_batch_conflict_rolls_the_whole_batch_back(book: SqliteLedger) -> None
             _SCOPE,
             _rows(("SNAP", 12, "BUY", 1.0, 50.0), ("MU", 11, "BUY", 3.0, 100.0)),
         )
-    assert book.owned_ids(_SCOPE) == frozenset({"11"})
+    assert book.ownership_of(_SCOPE).lot_ids == frozenset({"11"})
     assert book.executions_count_of(_SCOPE) == 1
     assert book.cash_of(_SCOPE) == pytest.approx(50000.0 - 200.0)
 
@@ -396,20 +397,20 @@ def test_the_ownership_scan_covers_every_scope_with_the_right_sign(
 ) -> None:
     """Two scopes, one OPEN lot each: the planner sees both — a sign bug cannot hide.
 
-    ``_ownership`` is the only thing standing between the broker's book and the
-    residual arithmetic, so it is pinned end-to-end: its two halves feed the
+    ``adapter_ownership`` is the only thing standing between the broker's book and
+    the residual arithmetic, so it is pinned end-to-end: its two halves feed the
     planner, which must answer "already owned" for both symbols.
     """
     book.adopt_executions("ibkr_alpha_aaaa1111", _rows(("MU", 41, "BUY", 5.0, 100.0)))
     book.adopt_executions("ibkr_beta_bbbb2222", _rows(("SNAP", 51, "SELL", 6.0, 50.0)))
-    owned_by_key, conids, expected = live_cli._ownership(
-        book, book.scopes_of_store(), "ibkr"
-    )
+    owned = adapter_ownership(book, "ibkr", book.scopes_of_store())
+    owned_by_key = net_by_lot(owned)
+    conids = live_cli._lot_owners(owned)
     assert owned_by_key == {"41": 5.0, "51": -6.0}
     assert sorted(conids) == ["41", "51"]
     # The same walk yields the lots the broker MUST show, so an empty broker read
     # can be refused instead of planned from.
-    assert sorted((lot.scope, lot.symbol) for lot in expected) == [
+    assert sorted((lot.scope, lot.symbol) for lot in owned.expected) == [
         ("ibkr_alpha_aaaa1111", "MU"),
         ("ibkr_beta_bbbb2222", "SNAP"),
     ]
@@ -425,18 +426,72 @@ def test_the_ownership_scan_covers_every_scope_with_the_right_sign(
     assert plan.skipped == ("MU already owned", "SNAP already owned")
 
 
+def test_adapter_ownership_expected_contains_only_the_adapters_lots(
+    book: SqliteLedger,
+) -> None:
+    """R: ``expected``/``by_lot``/``symbols`` cover ONE adapter, never a foreign id.
+
+    Mutation: drop the per-adapter scope filter and the eToro pid lands in an IBKR
+    stable read's completeness evidence, where the broker can never show it.
+    """
+    book.adopt_executions("ibkr_alpha_aaaa1111", _rows(("MU", 41, "BUY", 5.0, 100.0)))
+    book.adopt_executions(
+        "etoro_beta_bbbb2222",
+        (
+            AdoptRow(
+                symbol="AAPL",
+                lot_key="etoro:910000001",
+                side="BUY",
+                qty=1.5,
+                price=100.0,
+                cash_delta=-150.0,
+                execution_id="seed-etoro:910000001",
+            ),
+        ),
+    )
+    owned = adapter_ownership(book, "ibkr", book.scopes_of_store())
+    assert net_by_lot(owned) == {"41": 5.0}
+    assert sorted(owned.by_lot) == ["41"]
+    assert dict(owned.symbols) == {"41": "MU"}
+    assert owned.expected == (ExpectedLot(scope="ibkr_alpha_aaaa1111", symbol="MU"),)
+
+
+def test_adopt_on_a_shared_account_plans_only_the_residual(
+    wired: tuple[SqliteLedger, str],
+) -> None:
+    """R: the shared account's sibling lots are owned; only OUR residual is planned.
+
+    A sibling IBKR scope already books SNAP (conid 12), so the account's SNAP lot is
+    owned and never adopted into this scope; the target scope's MU lot is planned.
+    Dropping the per-adapter scope filter counts the SIM scope's ``11`` lot and
+    hides MU as already owned; scanning only the target scope would plan SNAP.
+    """
+    ledger, config_path = wired
+    ledger.adopt_executions(
+        "ibkr_sibling_bbbb2222", _rows(("SNAP", 12, "SELL", 606.0, 20.0))
+    )
+    ledger.adopt_executions("sim_other", _rows(("MU", 11, "BUY", 2.0, 100.0)))
+
+    result = _adopt(config_path)
+
+    assert result.exit_code == 0, result.output
+    assert "adopt-11" in result.output
+    assert "adopt-12" not in result.output
+    assert "skipped SNAP already owned" in result.output
+    assert ledger.executions_count_of(_scope(config_path)) == 0
+
+
 def test_an_unreadable_scope_is_warned_about_not_silently_dropped(
-    book: SqliteLedger, capsys: pytest.CaptureFixture[str]
+    wired: tuple[SqliteLedger, str],
 ) -> None:
     """A dropped scope reads as unowned — the direction that permits double-booking."""
-    book.adopt_executions("junk", _rows(("MU", 41, "BUY", 5.0, 100.0)))
-    owned_by_key, conids, expected = live_cli._ownership(
-        book, book.scopes_of_store(), "ibkr"
-    )
-    assert owned_by_key == {}
-    assert conids == {}
-    assert expected == ()
-    assert "junk" in capsys.readouterr().err
+    ledger, config_path = wired
+    ledger.adopt_executions("junk", _rows(("MU", 41, "BUY", 5.0, 100.0)))
+
+    result = _adopt(config_path)
+
+    assert result.exit_code == 0, result.output
+    assert "junk" in result.stderr
 
 
 # --- (d) the CLI posture: dry by default, refuse a live bot -------------------
@@ -1032,4 +1087,4 @@ def test_ibkr_adoption_still_mints_adopt_conid_and_writes_conid_position_id(
     book.adopt_executions(_SCOPE, plan.rows)
     (stored,) = book.executions_of(_SCOPE)
     assert (stored.execution_id, stored.position_id) == ("adopt-9939", "9939")
-    assert book.owned_ids(_SCOPE) == frozenset({"9939"})
+    assert book.ownership_of(_SCOPE).lot_ids == frozenset({"9939"})

@@ -27,9 +27,9 @@ import pytest
 from src.bt.state import PortfolioState
 from src.data.db import get_connection
 from src.live.adapters.ibkr.mapping import num, opt_str
-from src.live.adapters.sim.adapter import build_sim_adapter
+from src.live.adapters.sim.adapter import build_sim_adapter, read_sim_account
 from src.live.adapters.sim.store import SimBook, SimBookStore
-from src.live.pf import read_sim_broker
+from src.live.cycle import exit_code_of
 from src.live.pipeline import run_cycle
 from src.live.tests.ledgers import live_ledger
 from src.live.types import LiveConfig, LiveSignal, SignalAction
@@ -244,8 +244,8 @@ def test_two_lots_of_one_symbol_stay_distinct(tmp_path: Path) -> None:
             ),
         ),
     )
-    broker = read_sim_broker(store, "s1", frozenset({"P1", "P2"}))
-    assert {lot.id for lot in broker.positions} == {"P1", "P2"}
+    broker = read_sim_account(store, "s1")
+    assert {lot.key for lot in broker.lots} == {"P1", "P2"}
 
 
 # --- (c) hand-edit -> divergence + unsafe -----------------------------------
@@ -271,6 +271,45 @@ async def test_a_hand_edit_diverges_and_is_unsafe(tmp_path: Path) -> None:
     edited = await _run(ledger, scope, store, LONG_10)
     assert edited.divergences != ()
     assert edited.is_unsafe()
+
+
+@pytest.mark.asyncio
+async def test_a_hand_added_lot_is_missing_ours_and_exits_three(tmp_path: Path) -> None:
+    """A hand-added JSON lot is `missing_ours` and an unsafe (exit 3) cycle.
+
+    The edit has NO fill behind it, so it can only surface as `missing_ours`; a
+    dropped JSON lot would instead read as `missing_account` (or nothing), which
+    is why the kind and the exit code are both pinned.
+    """
+    db = tmp_path / "c.sqlite"
+    _make_candle_db(db, "AAPL", TS)
+    ledger = live_ledger(tmp_path / "l.sqlite")
+    scope = "sim_x_1"
+    store = SimBookStore(tmp_path / "sim.json")
+    store.write(
+        scope,
+        SimBook(
+            account="SIM",
+            positions=(
+                {
+                    "conid": 265598,
+                    "position_id": "HAND_1",
+                    "contractDesc": "AAPL",
+                    "position": 5.0,
+                    "avgCost": 100.0,
+                    "mktPrice": 100.0,
+                    "currency": "USD",
+                },
+            ),
+        ),
+    )
+
+    report = await _run(ledger, scope, store, CLOSE)
+
+    assert [(d.position_id, d.kind) for d in report.divergences] == [
+        ("HAND_1", "missing_ours")
+    ]
+    assert exit_code_of(report, allow_unsafe=False) == 3
 
 
 # --- (d) dry run writes no JSON ---------------------------------------------

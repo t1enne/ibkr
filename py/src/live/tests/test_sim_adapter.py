@@ -28,8 +28,14 @@ from src.bt.state import (
     PortfolioState,
     Position,
 )
-from src.live.adapters.sim.adapter import SimAdapter, build_sim_adapter
-from src.live.adapters.sim.store import SimBookStore
+from src.live.adapters.sim.adapter import (
+    SimAdapter,
+    build_sim_adapter,
+    read_sim_account,
+)
+from src.live.adapters.sim.store import SimBook, SimBookStore
+from src.live.adopt import AdoptRow
+from src.live.book import scope_lots
 from src.live.identity import OrderOutcome
 from src.live.ledger import SqliteLedger
 from src.live.pure import OrderResult, intent_to_signal, sim_place_cohort
@@ -165,7 +171,7 @@ async def test_close_without_position_id_is_rejected_not_raised(
 async def test_open_position_id_round_trips_to_close(ledger: SqliteLedger) -> None:
     # BUG-1 regression: the reported open id must equal the settled lot id, so
     # the ledger owns a REACHABLE lot and a later cycle can close it. A phantom
-    # ``SYM_{ts}`` id (settlement mints ``SYM_{ts}_{seq}``) makes ``_owned_ids``
+    # ``SYM_{ts}`` id (settlement mints ``SYM_{ts}_{seq}``) makes ownership
     # filter every real lot out, so a close targeting our lot is never emitted
     # and the position is silently unclosable.
     book = _book()
@@ -191,7 +197,7 @@ async def test_open_position_id_round_trips_to_close(ledger: SqliteLedger) -> No
         price=100.0,
         qty=0.0,
     )
-    # Ownership scoping (the ledger ``_owned_ids`` view) sees the lot, so a
+    # Ownership scoping (the ledger ``ownership_of`` view) sees the lot, so a
     # close intent targeting it is emitted.
     (close_intent,) = reconcile(
         (close_sig,), settled, _config(), owned=frozenset({pid})
@@ -331,3 +337,78 @@ async def test_place_propagates_a_cohort_err_without_relying_on_an_assert(
     result = await adapter.place(_book(), _open_intent())
     assert isinstance(result, Err)
     assert cast("FeedError", result.error).message == "cohort refused"
+
+
+@pytest.mark.asyncio
+async def test_read_book_and_read_account_scope_lots_agree(
+    ledger: SqliteLedger, tmp_path: Path
+) -> None:
+    """P2 R: ``read_book`` IS ``book_to_state(read_sim_account(...))``.
+
+    Two JSON lots share one symbol but carry distinct ``position_id`` keys; the
+    scope owns both. Keying lots by symbol would collapse them into one and
+    fail; the per-lot key must match the cycle book's lot set exactly.
+    """
+    store = SimBookStore(tmp_path / "sim.json")
+    store.write(
+        "sim_t_x",
+        SimBook(
+            account="SIM",
+            summary={"totalcashvalue": {"amount": 99_000.0, "currency": "USD"}},
+            positions=(
+                {
+                    "conid": 1,
+                    "position_id": "P1",
+                    "contractDesc": "AAPL",
+                    "position": 10.0,
+                    "avgCost": 100.0,
+                    "mktPrice": 100.0,
+                },
+                {
+                    "conid": 1,
+                    "position_id": "P2",
+                    "contractDesc": "AAPL",
+                    "position": 5.0,
+                    "avgCost": 101.0,
+                    "mktPrice": 101.0,
+                },
+            ),
+        ),
+    )
+    ledger.adopt_executions(
+        "sim_t_x",
+        (
+            AdoptRow(
+                symbol="AAPL",
+                lot_key="P1",
+                side="BUY",
+                qty=10.0,
+                price=100.0,
+                cash_delta=-1000.0,
+                execution_id="adopt-P1",
+            ),
+            AdoptRow(
+                symbol="AAPL",
+                lot_key="P2",
+                side="BUY",
+                qty=5.0,
+                price=101.0,
+                cash_delta=-505.0,
+                execution_id="adopt-P2",
+            ),
+        ),
+    )
+    adapter = replace(_adapter(ledger), store=store)
+
+    book = await adapter.read_book()
+    account = read_sim_account(store, "sim_t_x")
+
+    assert isinstance(book, Ok)
+    owned = ledger.ownership_of("sim_t_x")
+    from_reader = {(lot.key, lot.symbol) for lot in scope_lots(account, owned)}
+    from_book = {
+        (position.position_id, symbol)
+        for symbol, positions in book.value.portfolio.positions.items()
+        for position in positions
+    }
+    assert from_reader == from_book == {("P1", "AAPL"), ("P2", "AAPL")}

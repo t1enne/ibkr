@@ -5,13 +5,20 @@ from __future__ import annotations
 from pathlib import Path
 from typing import cast
 
+import httpx
 import pandas as pd
 import pytest
+import respx
 
 from src.bt.state import ActionType, FillEvent, PortfolioState, Position
 from src.data.db import get_connection
+from src.data.ibkr.client import IbkrClient
+from src.exec.refs import scope_tag
+from src.live.adapters.ibkr.adapter import build_ibkr_adapter
 from src.live.adapters.sim.adapter import SimAdapter, build_sim_adapter
 from src.live.adapters.sim.store import SimBook, SimBookStore
+from src.live.book import BookOwnership, ownership_table
+from src.live.divergence import book_from_executions, guard_divergence
 from src.live.lease import CycleInProgressError
 from src.live.ledger import SqliteLedger
 from src.live.pipeline import (
@@ -33,6 +40,9 @@ TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03"))
 OLD = cast("pd.Timestamp", pd.Timestamp("2020-01-01"))
 
 FetchResult = Ok[PortfolioSnapshot, FeedError] | Err[PortfolioSnapshot, FeedError]
+
+#: The default FakeAdapter ownership: IBKR-style fold-derived book.
+_FOLD_OWNERSHIP = BookOwnership(kind="fold")
 PlaceResult = Ok[OrderResult, FeedError] | Err[OrderResult, FeedError]
 
 CFG = LiveConfig(
@@ -111,22 +121,23 @@ def _open_result(pid: str) -> OrderResult:
 class FakeAdapter:
     """A ``LiveAdapter`` double: scripted book, recorded placements, no real edge.
 
-    ``owns_book=False`` models the IBKR replay (the book is already only our
-    lots); ``True`` models the sim account book (which may hold lots we never
-    opened, so closes are ledger-scoped).
+    ``ownership`` defaults to ``fold`` (the IBKR replay: the book is already
+    only our lots); ``ownership_table("sim")`` models the sim account book (which
+    may hold lots we never opened, so closes are ledger-scoped and results are
+    recorded).
     """
 
     def __init__(
         self,
         book: PortfolioState,
         *,
-        owns_book: bool = False,
+        ownership: BookOwnership = _FOLD_OWNERSHIP,
         reject: bool = False,
         open_pid: str | None = "L1",
         scope: str = "S1",
     ) -> None:
         self._book = book
-        self.owns_book = owns_book
+        self.ownership = ownership
         self.scope = scope
         self.seeded: PortfolioState | None = None
         self.placed: list[OrderIntent] = []
@@ -254,7 +265,7 @@ async def test_sim_ownership_survives_a_config_hash_change(tmp_path: Path) -> No
 
     report = await run_cycle(
         CFG,
-        adapter=FakeAdapter(book(lot("L1")), owns_book=True),
+        adapter=FakeAdapter(book(lot("L1")), ownership=ownership_table("sim")),
         ledger=ledger,
         strategy_id="hash-after-edit",
         scope="momentum",
@@ -359,7 +370,7 @@ async def test_sim_unnamed_open_records_nothing(tmp_path: Path) -> None:
 
     report = await run_cycle(
         CFG,
-        adapter=FakeAdapter(book(), owns_book=True, open_pid=None),
+        adapter=FakeAdapter(book(), ownership=ownership_table("sim"), open_pid=None),
         ledger=ledger,
         strategy_id="S1",
         scope="S1",
@@ -370,7 +381,95 @@ async def test_sim_unnamed_open_records_nothing(tmp_path: Path) -> None:
     )
 
     assert report.results[0].ok
-    assert ledger.owned_ids("S1") == frozenset()
+    assert ledger.ownership_of("S1").lot_ids == frozenset()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_ibkr_cycle_book_is_fold_derived_not_the_account_book(
+    tmp_path: Path,
+) -> None:
+    """IBKR's cycle book is our fill fold; the account positions are not the book.
+
+    The account here holds a DIFFERENT size on our conid plus a foreign lot, so
+    feeding the account book into the cycle would change both the symbol set and
+    our lot size. The read must return only the fold's AAPL lot, agreeing with
+    the stored fills.
+    """
+    base = "https://localhost:5000/v1/api/"
+    scope = "ibkr_cycle_fold_aaaa1111"
+    respx.get(f"{base}portfolio/DU1/summary").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "netliquidation": {"amount": 50000.0},
+                "totalcashvalue": {"amount": 40000.0},
+            },
+        )
+    )
+    respx.post(f"{base}portfolio/DU1/positions/invalidate").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    respx.get(f"{base}portfolio/DU1/positions/0").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "acctId": "DU1",
+                    "conid": 265598,
+                    "contractDesc": "AAPL",
+                    "position": 4,
+                    "avgCost": 99.0,
+                    "mktPrice": 101.0,
+                    "currency": "USD",
+                },
+                {
+                    "acctId": "DU1",
+                    "conid": 999,
+                    "contractDesc": "GOOG",
+                    "position": 20,
+                    "avgCost": 50.0,
+                    "mktPrice": 51.0,
+                    "currency": "USD",
+                },
+            ],
+        )
+    )
+    respx.get(f"{base}iserver/account/trades").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "execution_id": "e1",
+                    "order_id": "o1",
+                    "order_ref": f"{scope_tag(scope)}-1a2b3c4d",
+                    "conid": 265598,
+                    "symbol": "AAPL",
+                    "side": "B",
+                    "size": 10,
+                    "price": 100.0,
+                    "commission": 1.0,
+                    "trade_time_r": 1704191400000,
+                }
+            ],
+        )
+    )
+    ledger = live_ledger(tmp_path / "l.sqlite")
+    client = IbkrClient(base_url=base, account="DU1")
+    adapter = build_ibkr_adapter(CFG, scope, ledger, client, False, lambda _m: None)
+    try:
+        fetched = await adapter.read_book()
+    finally:
+        await client.aclose()
+
+    assert isinstance(fetched, Ok)
+    snapshot = cast("PortfolioSnapshot", fetched.value)
+    assert list(snapshot.portfolio.positions) == ["AAPL"]
+    (position,) = snapshot.portfolio.positions["AAPL"]
+    assert (position.position_id, position.qty) == ("265598", 10.0)
+    assert "GOOG" not in snapshot.portfolio.positions
+    ours = book_from_executions(ledger.executions_of(scope))
+    assert guard_divergence(ours, snapshot.portfolio) == ()
 
 
 @pytest.mark.asyncio
@@ -383,7 +482,9 @@ async def test_sim_rejected_close_records_nothing(tmp_path: Path) -> None:
 
     await run_cycle(
         CFG,
-        adapter=FakeAdapter(book(lot("L1")), owns_book=True, reject=True),
+        adapter=FakeAdapter(
+            book(lot("L1")), ownership=ownership_table("sim"), reject=True
+        ),
         ledger=ledger,
         strategy_id="S1",
         scope="S1",
@@ -393,7 +494,7 @@ async def test_sim_rejected_close_records_nothing(tmp_path: Path) -> None:
         signal_source=_source_fn(CLOSE),
     )
 
-    assert ledger.owned_ids("S1") == frozenset({"L1"})
+    assert ledger.ownership_of("S1").lot_ids == frozenset({"L1"})
 
 
 @pytest.mark.asyncio
@@ -518,7 +619,7 @@ async def test_a_sim_close_settles_and_leaves_the_book_flat(tmp_path: Path) -> N
         db_path=db,
         signal_source=_source_fn(LONG_10),
     )
-    assert ledger.owned_ids(scope) != frozenset()
+    assert ledger.ownership_of(scope).lot_ids != frozenset()
 
     closed = await run_cycle(
         CFG,
@@ -534,7 +635,7 @@ async def test_a_sim_close_settles_and_leaves_the_book_flat(tmp_path: Path) -> N
 
     assert [i.action for i in closed.intents] == [ActionType.close]
     assert [r.ok for r in closed.results] == [True]
-    assert ledger.owned_ids(scope) == frozenset()
+    assert ledger.ownership_of(scope).lot_ids == frozenset()
 
 
 @pytest.mark.asyncio

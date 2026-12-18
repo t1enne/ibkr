@@ -750,7 +750,7 @@ def test_attestation_projects_an_etoro_lot_pid_and_never_a_fake_zero() -> None:
     assert by_symbol["MSFT"].position_id == "sim:L1"
 
 
-# --- eToro sync capability gate (P2) ----------------------------------------
+# --- eToro --sync runs like any other adapter (P2) --------------------------
 
 _ETORO_PORTFOLIO = "https://public-api.etoro.com/api/v1/trading/info/demo/portfolio"
 
@@ -819,10 +819,10 @@ class _SyncSpy:
         self.calls += 1
 
 
-def test_etoro_sync_is_skipped_loudly_and_a_stale_tape_still_refuses(
+def test_etoro_sync_runs_and_a_stale_tape_still_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Q-D: no eToro download, one warning, and the staleness gate fails closed."""
+    """Q-D: --sync runs for eToro, and the staleness gate still fails closed."""
     path = _etoro_run_env(tmp_path, monkeypatch, tape_age_days=5.0)
     spy = _SyncSpy()
     monkeypatch.setattr("src.live.cli.sync_cfg", spy)
@@ -833,15 +833,14 @@ def test_etoro_sync_is_skipped_loudly_and_a_stale_tape_still_refuses(
 
     assert result.exit_code == 1, result.output
     assert "old (> 2d)" in result.output
-    assert "etoro" in result.stderr
-    assert "NOT synced" in result.stderr
-    assert spy.calls == 0
+    assert "NOT synced" not in result.stderr
+    assert spy.calls == 1
 
 
-def test_etoro_sync_is_skipped_loudly_and_a_fresh_tape_proceeds(
+def test_etoro_sync_runs_and_a_fresh_tape_proceeds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Q-D: a fresh tape still proceeds past the gate; the download never runs."""
+    """Q-D: a fresh tape proceeds past the gate after the download runs."""
     import respx
     from httpx import Response
 
@@ -862,6 +861,5 @@ def test_etoro_sync_is_skipped_loudly_and_a_fresh_tape_proceeds(
     assert route.call_count >= 1, result.output
     assert result.exit_code == 0, result.output
     assert "old (" not in result.output
-    assert "etoro" in result.stderr
-    assert "NOT synced" in result.stderr
-    assert spy.calls == 0
+    assert "NOT synced" not in result.stderr
+    assert spy.calls == 1

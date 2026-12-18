@@ -14,12 +14,13 @@ import respx
 from src.data.ibkr.client import IbkrClient
 from src.exec.refs import scope_tag
 from src.exec.types import OrderSide
-from src.live.adapters.ibkr.mapping import IbkrPosition, series_symbols
+from src.live.adapters.ibkr.mapping import series_symbols
 from src.live.adapters.ibkr.portfolio_source import (
     IbkrPortfolioSource,
     build_snapshot,
 )
 from src.live.adapters.ibkr.trades import BookRow, Execution, StrategyBook, reconcile
+from src.live.book import AccountBook, AccountLot
 from src.live.divergence import book_from_executions, guard_divergence
 from src.live.ledger import SqliteLedger
 from src.live.result import Ok
@@ -49,6 +50,32 @@ def _row() -> BookRow:
     return row
 
 
+def _account(*lots: AccountLot) -> AccountBook:
+    """The account read the snapshot builder consumes (display-only summary fields)."""
+    return AccountBook(
+        adapter="ibkr",
+        account="DU1",
+        source=BASE,
+        as_of=AS_OF,
+        lots=lots,
+        cash=0.0,
+        net_liquidation=0.0,
+    )
+
+
+def _lot(conid: int, symbol: str, qty: float) -> AccountLot:
+    """One account lot at *qty* (signed) with a mark, as the read returns it."""
+    return AccountLot(
+        key=str(conid),
+        symbol=symbol,
+        side="long" if qty > 0 else "short",
+        qty=abs(qty),
+        avg_cost=100.0,
+        last_price=100.0,
+        market_value=qty * 100.0,
+    )
+
+
 def test_build_snapshot_warns_only_for_our_own_conid_net_mismatch() -> None:
     """The account's net is the read-only truth for a conid WE hold.
 
@@ -57,21 +84,13 @@ def test_build_snapshot_warns_only_for_our_own_conid_net_mismatch() -> None:
     (Item 8: the fold-vs-own-rows oracle cannot see this, only /positions can.)
     """
     row = _row()  # AAPL conid 1, long 10 -> ours +10
-    foreign = IbkrPosition(
-        account="DU1", conid=99, symbol="GOOG", qty=20.0, avg_cost=500.0
-    )
+    foreign = _lot(99, "GOOG", 20.0)
 
     mismatch = build_snapshot(
         (row,),
-        marks={1: 100.0},
         cash=10000.0,
         initial_capital=50000.0,
-        positions=(
-            IbkrPosition(
-                account="DU1", conid=1, symbol="AAPL", qty=4.0, avg_cost=100.0
-            ),
-            foreign,
-        ),
+        account=_account(_lot(1, "AAPL", 4.0), foreign),
         warnings=(),
         as_of=AS_OF,
     )
@@ -79,15 +98,9 @@ def test_build_snapshot_warns_only_for_our_own_conid_net_mismatch() -> None:
 
     agree = build_snapshot(
         (row,),
-        marks={1: 100.0},
         cash=10000.0,
         initial_capital=50000.0,
-        positions=(
-            IbkrPosition(
-                account="DU1", conid=1, symbol="AAPL", qty=10.0, avg_cost=100.0
-            ),
-            foreign,
-        ),
+        account=_account(_lot(1, "AAPL", 10.0), foreign),
         warnings=(),
         as_of=AS_OF,
     )
@@ -139,6 +152,9 @@ def _mock_reads(
 ) -> None:
     respx.get(f"{BASE}portfolio/DU1/summary").mock(
         return_value=httpx.Response(200, json=summary)
+    )
+    respx.post(f"{BASE}portfolio/DU1/positions/invalidate").mock(
+        return_value=httpx.Response(200, json={})
     )
     respx.get(f"{BASE}portfolio/DU1/positions/0").mock(
         return_value=httpx.Response(200, json=positions)

@@ -27,6 +27,7 @@ from src.live.adapters.etoro.adapter import (
     EtoroClient,
     build_etoro_adapter,
     parse_position,
+    read_etoro_account,
 )
 from src.live.adapters.etoro.tests.conftest import (
     BASE,
@@ -40,11 +41,18 @@ from src.live.adapters.etoro.tests.conftest import (
     serve_portfolio,
     serve_search_and_instruments,
 )
+from src.live.adopt import AdoptRow
+from src.live.book import filters_by_owned, scope_lots
+from src.live.divergence import book_from_executions, guard_divergence
+from src.live.ledger import SqliteLedger
 from src.live.result import Err, Ok
 from src.live.tests.ledgers import live_ledger
 from src.live.types import OrderIntent
 
 pytestmark = pytest.mark.asyncio
+
+#: The scope every fixture adapter trades; ``read_book`` returns ONLY its lots.
+SCOPE = "etoro_momo_breadth_div_us"
 
 
 def _adapter(
@@ -53,16 +61,40 @@ def _adapter(
     client: EtoroClient | None = None,
     *,
     dry_run: bool = True,
+    ledger: SqliteLedger | None = None,
 ) -> EtoroAdapter:
     """An etoro adapter over temp ledger/data DBs (demo client, fake keys)."""
     return build_etoro_adapter(
         CFG,
-        "etoro_momo_breadth_div_us",
-        live_ledger(tmp_path / "ledger.sqlite"),
+        SCOPE,
+        ledger if ledger is not None else live_ledger(tmp_path / "ledger.sqlite"),
         dry_run,
         lambda _msg: None,
         client=client or EtoroClient(public_key="PUB", user_key="USR"),
         data_db_path=data_db,
+    )
+
+
+def _own(ledger: SqliteLedger, *lots: tuple[str, str, float, float]) -> None:
+    """Book one opening fill per ``(symbol, lot pid, qty, price)`` into the fold.
+
+    Ownership IS the fill fold: a lot belongs to the scope whose fills hold it,
+    so a test that expects a lot back from ``read_book`` books it here.
+    """
+    ledger.adopt_executions(
+        SCOPE,
+        tuple(
+            AdoptRow(
+                symbol=symbol,
+                lot_key=pid,
+                side="BUY",
+                qty=qty,
+                price=price,
+                cash_delta=-qty * price,
+                execution_id=f"adopt-{pid}",
+            )
+            for symbol, pid, qty, price in lots
+        ),
     )
 
 
@@ -91,13 +123,14 @@ def _armed_book() -> PortfolioState:
 async def test_captured_flat_portfolio_reads_as_empty_book(
     tmp_path: Path, data_db: Path, router: RecordingRouter
 ) -> None:
-    """The P0 capture: credit cash, no lots, sim-shape owns_book=True."""
+    """The P0 capture: credit cash, no lots, account_filtered ownership."""
     serve_portfolio(router)
     adapter = _adapter(tmp_path, data_db)
     snap = await adapter.read_book()
     assert isinstance(snap, Ok)
     doc = json.loads((FIXTURES / "portfolio_demo.json").read_text())
-    assert adapter.owns_book is True
+    assert adapter.ownership.kind == "account_filtered"
+    assert filters_by_owned(adapter.ownership) is True
     assert snap.value.portfolio.cash == doc["body"]["clientPortfolio"]["credit"]
     assert snap.value.portfolio.positions == {}
     assert router.posts == []
@@ -147,24 +180,46 @@ async def test_read_book_captured_two_lots_per_trade_sentinel_levels_dropped(
     Position per lot; sentinel SL 0.01/0.21 and TP 0.0 map to ``None``."""
     seed_broker_row(data_db, "etoro", "BTC", "100000", source="capture:2026-12-13")
     serve_portfolio(router, "portfolio_executed_positions.json")
-    result = await _adapter(tmp_path, data_db).read_book()
+    ledger = live_ledger(tmp_path / "ledger.sqlite")
+    _own(
+        ledger,
+        ("BTC", "etoro:910000001", 0.01, 47957.95),
+        ("BTC", "etoro:910000002", 0.01, 47959.21),
+    )
+    result = await _adapter(tmp_path, data_db, ledger=ledger).read_book()
     assert isinstance(result, Ok)
     lots = result.value.portfolio.positions["BTC"]
     assert [lot.position_id for lot in lots] == ["etoro:910000001", "etoro:910000002"]
     assert [lot.qty for lot in lots] == [0.01, 0.01]
     assert all(lot.stop_loss is None and lot.take_profit is None for lot in lots)
     assert all(lot.type is ActionType.long for lot in lots)
-    # Divergence-only assert: broker net (0.02) vs an EMPTY ledger fold (0)
-    # must disagree (held lots visible, never dropped). This alone passes
-    # even if grouping were wrong — the pid/qty asserts above carry the
-    # real per-lot grouping signal.
-    from src.live.divergence import book_from_executions
+    assert router.posts == []
 
-    ledger_book = book_from_executions(())
-    broker_net = sum(lot.qty for lot in lots)
-    book_net = sum(lot.qty for lot in ledger_book.positions.get("BTC", ()))
-    assert broker_net == pytest.approx(0.02)
-    assert broker_net != book_net
+
+async def test_read_book_returns_only_owned_lots_and_never_diverges_on_foreign(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """A shared demo account's foreign lot is NOT this scope's book.
+
+    The captured fixture holds two BTC lots; the scope's fill fold owns one and
+    the other is foreign (another scope on the same demo account, or a manual
+    position). Before the ownership filter both appeared in the book, so
+    ``guard_divergence`` reported the foreign pid as ``missing_ours`` and every
+    cycle exited 3 on DIVERGENCE. The owned lot alone must read back AND agree
+    with the fill fold the cycle compares against.
+    """
+    seed_broker_row(data_db, "etoro", "BTC", "100000", source="capture:2026-12-13")
+    serve_portfolio(router, "portfolio_executed_positions.json")
+    ledger = live_ledger(tmp_path / "ledger.sqlite")
+    _own(ledger, ("BTC", "etoro:910000001", 0.01, 47957.95))
+    result = await _adapter(tmp_path, data_db, ledger=ledger).read_book()
+    assert isinstance(result, Ok)
+    book = result.value.portfolio
+    assert [lot.position_id for lot in book.positions["BTC"]] == ["etoro:910000001"]
+    seen = {lot.position_id for lots in book.positions.values() for lot in lots}
+    assert "etoro:910000002" not in seen
+    ours = book_from_executions(ledger.executions_of(SCOPE))
+    assert guard_divergence(ours, book) == ()
     assert router.posts == []
 
 
@@ -175,7 +230,9 @@ async def test_read_book_captured_armed_tp_exact_sl_clamped_kept(
     verbatim (semantics truth beyond the fixture is NOT asserted)."""
     seed_broker_row(data_db, "etoro", "BTC", "100000", source="capture:2026-12-13")
     serve_portfolio(router, "portfolio_executed_armed.json")
-    result = await _adapter(tmp_path, data_db).read_book()
+    ledger = live_ledger(tmp_path / "ledger.sqlite")
+    _own(ledger, ("BTC", "etoro:910000003", 0.01, 47967.44))
+    result = await _adapter(tmp_path, data_db, ledger=ledger).read_book()
     assert isinstance(result, Ok)
     (lot,) = result.value.portfolio.positions["BTC"]
     assert lot.position_id == "etoro:910000003"
@@ -477,7 +534,13 @@ async def test_read_and_attest_write_nothing_to_data_db(
     seed_symbol_row(data_db, "SPY")
     serve_portfolio(router, "portfolio_with_positions.json")
     before = broker_rows(data_db)
-    adapter = _adapter(tmp_path, data_db, dry_run=dry_run)
+    ledger = live_ledger(tmp_path / "ledger.sqlite")
+    _own(
+        ledger,
+        ("SPY", "etoro:910000001", 1.5, 500.0),
+        ("QQQ", "etoro:910000002", 2.0, 10.0),
+    )
+    adapter = _adapter(tmp_path, data_db, dry_run=dry_run, ledger=ledger)
     result = await adapter.read_book()
     assert isinstance(result, Ok)
     assert set(result.value.portfolio.positions) == {"SPY", "QQQ"}
@@ -499,7 +562,11 @@ async def test_unmapped_position_resolves_in_memory_on_dry_run_only_live_persist
     serve_portfolio(router, "portfolio_equity_executed.json")
     serve_search_and_instruments(router)
     before = broker_rows(data_db)
-    result = await _adapter(tmp_path, data_db, dry_run=dry_run).read_book()
+    ledger = live_ledger(tmp_path / "ledger.sqlite")
+    _own(ledger, ("SPY", "etoro:910000001", 1.0, 708.9))
+    result = await _adapter(
+        tmp_path, data_db, dry_run=dry_run, ledger=ledger
+    ).read_book()
     assert isinstance(result, Ok)
     (lot,) = result.value.portfolio.positions["SPY"]
     assert lot.position_id == "etoro:910000001"
@@ -574,3 +641,38 @@ async def test_client_requests_carry_distinct_wellformed_request_ids(
     assert len(set(seen[:2])) == 2
     for header in seen[:2]:
         assert str(uuid.UUID(header)) == header
+
+
+async def test_read_book_and_read_account_scope_lots_agree(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """P2 R: ``read_book`` IS ``read_etoro_account`` -> ``scope_lots``.
+
+    The captured portfolio holds two BTC lots and the scope owns one. The
+    account read + the pure owned filter must yield the same single lot the
+    cycle book returns; dropping the owned filter in ``scope_lots`` returns the
+    foreign pid too and fails. ``marks=False`` is the cycle read, so no lot
+    carries a guessed mark (``book_to_state`` falls back to the entry price).
+    """
+    seed_broker_row(data_db, "etoro", "BTC", "100000", source="capture:2026-12-13")
+    serve_portfolio(router, "portfolio_executed_positions.json")
+    ledger = live_ledger(tmp_path / "ledger.sqlite")
+    _own(ledger, ("BTC", "etoro:910000001", 0.01, 47957.95))
+    adapter = _adapter(tmp_path, data_db, ledger=ledger)
+
+    book = await adapter.read_book()
+    account = await read_etoro_account(
+        adapter.client, data_db, dry_run=True, marks=False
+    )
+
+    assert isinstance(book, Ok) and isinstance(account, Ok)
+    owned = ledger.ownership_of(SCOPE)
+    from_reader = {(lot.key, lot.symbol) for lot in scope_lots(account.value, owned)}
+    from_book = {
+        (position.position_id, symbol)
+        for symbol, positions in book.value.portfolio.positions.items()
+        for position in positions
+    }
+    assert from_reader == from_book == {("etoro:910000001", "BTC")}
+    assert all(lot.last_price is None for lot in account.value.lots)
+    assert router.posts == []

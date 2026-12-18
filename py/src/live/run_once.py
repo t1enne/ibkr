@@ -31,7 +31,7 @@ from src.bt.types import StrategyConfig
 from src.data.ibkr.client import IbkrClient
 from src.data.ibkr.gateway import IbkrGateway
 from src.live.adapter import LiveAdapter, resolve_adapter
-from src.live.capabilities import capabilities_of, skipped_sync_warning
+from src.live.capabilities import capabilities_of
 from src.live.console import console_log
 from src.live.cycle import (
     UNSAFE_EXIT_CODE,
@@ -169,17 +169,11 @@ def _run_cycle_core(req: CycleRequest) -> CycleOutcome:
     )
     if refusal is not None:  # dry previews the refusal too (same exit 3)
         return CycleOutcome(UNSAFE_EXIT_CODE, None, scope, refusal)
-    if req.sync is not None:
-        if not capabilities_of(resolved).honours_sync:
-            click.echo(
-                click.style(f"warning: {skipped_sync_warning(resolved)}", fg="yellow"),
-                err=True,
-            )
-        elif not dry_run:
-            try:
-                req.sync(cfg, today=date.today())
-            except Exception as exc:  # a failed sync never reaches the cycle
-                raise CycleSyncError(str(exc)) from exc
+    if req.sync is not None and not dry_run:
+        try:
+            req.sync(cfg, today=date.today())
+        except Exception as exc:  # a failed sync never reaches the cycle
+            raise CycleSyncError(str(exc)) from exc
     strategy = _strategy_config(req.config_path, raw)
     manual: _ManualRun | None = None
     if not dry_run:  # a dry run writes nothing (not even the strategy row)

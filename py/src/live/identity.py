@@ -81,16 +81,26 @@ def order_ref(key: IntentKey) -> str:
     return f"{scope_tag(key.scope)}-{key.token()}"
 
 
+def ref_is_tag(order_ref: str, tag: str) -> bool:
+    """Whether *order_ref* carries *tag* as its exact scope segment.
+
+    A live ref is ``tag-token`` with ONE dashless token tail, so the scope
+    segment is the ref with that single tail removed. A multi-dash tail never
+    matches (tag ``abc`` does not claim ``abc-xyz-1``) and a bare tag with no
+    token is not a ref either. This is THE "ours" predicate every caller uses.
+    """
+    head, sep, tail = order_ref.rpartition("-")
+    return sep == "-" and bool(tail) and head == tag
+
+
 def ref_is_ours(scope: str, coid: str) -> bool:
     """Whether *coid* was minted by *scope* (its scope segment equals the tag).
 
-    A pure ref is ``scope_tag-token``; the token is the ONE dashless crc32 tail,
-    so the scope segment is the ref with that single tail removed. Matching the
-    whole ``scope_tag`` exactly keeps scope ``momentum`` from claiming
-    ``momentum-v2``'s refs, and the non-collapsing ``scope_tag`` keeps two scopes
-    that share a ``slug`` distinct.
+    Delegates to :func:`ref_is_tag` over :func:`scope_tag`, so the non-collapsing
+    tag keeps two scopes that share a ``slug`` distinct and a sibling ``momentum``
+    cannot claim ``momentum-v2``'s refs.
     """
-    return coid.rsplit("-", 1)[0] == scope_tag(scope)
+    return ref_is_tag(coid, scope_tag(scope))
 
 
 @dataclass(frozen=True)
@@ -152,5 +162,6 @@ __all__ = [
     "intent_key",
     "order_ref",
     "ref_is_ours",
+    "ref_is_tag",
     "ref_prefix",
 ]

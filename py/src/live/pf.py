@@ -7,65 +7,44 @@ books hold at different sizes, or (for ``sim``) a cash figure that moved on one
 side only — is visible rather than assumed. A broker lot no scope claims is not
 a divergence: it is a ``foreign`` row (``state=foreign``, ``owner=none``).
 
-The shapes here are DISPLAY-ONLY: :class:`BrokerSide` for ``ibkr`` carries the
-account summary numbers (net liquidation, cash) purely for the reader — the store
+The shapes here are DISPLAY-ONLY: the account summary numbers (net liquidation,
+cash on the :class:`~src.live.book.AccountBook`) are for the reader — the store
 side is the authority on per-scope cash, and the summary is the whole account's,
 shared by every strategy. The report's own view of a scope is the MERGED
 :class:`PositionRow` (one row per symbol spanning the open lot, the newest order
 intent and the stored fills) plus the :class:`ScopeStats` headline numbers, so
 the raw lots/orders/trades reads are never rendered as three parallel tables.
 Building a report never writes anything: no ledger row, no mapping row, no
-lease, no DDL and no order. The async broker reads at the edge
-(``read_ibkr_broker`` / ``read_etoro_broker``) are the I/O; an unmapped eToro
-instrumentID resolves IN MEMORY only (``ensure_portfolio_mappings(dry_run=True)``)
-— only a live cycle or ``live adopt --yes`` persists a ``broker_symbol`` row.
-Everything else is pure.
+lease, no DDL and no order. The async account reads at the edge live in the
+adapters and are supplied by the CLI; everything here is pure.
 """
 
 from __future__ import annotations
 
-import asyncio
 import json
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
-from pathlib import Path
 from typing import cast
 
 import pandas as pd
 
 from src.bt.cmds._shared import _json_default
 from src.bt.table import Col, Table, render
-from src.data.ibkr.client import IbkrClient
-from src.live.adapters.etoro.adapter import (
-    EtoroClient,
-    EtoroError,
-    ParsedPosition,
-    ParsedQueuedOrder,
-    ensure_portfolio_mappings,
-    mid_price,
-    parse_portfolio,
-    parse_queued_orders,
+from src.exec.refs import scope_tag
+from src.live.book import (
+    AccountBook,
+    AccountLot,
+    LotId,
+    OpenLot,
+    ScopeOwnership,
+    foreign_lots,
+    marks_by_symbol,
+    open_lots,
+    residuals,
 )
-from src.live.adapters.ibkr.mapping import (
-    IbkrPosition,
-    num,
-    opt_str,
-    parse_summary,
-)
-from src.live.adapters.ibkr.orders import parse_working_order
-from src.live.adapters.ibkr.stable_positions import (
-    ExpectedLot,
-    StableSnapshot,
-    UnstableSnapshot,
-    WaitFn,
-    read_stable_positions,
-)
-from src.live.adapters.sim.store import SimBookStore
 from src.live.capabilities import capabilities_of
-from src.live.divergence import book_from_executions
-from src.live.identity import WorkingOrder, ref_is_ours
+from src.live.identity import WorkingOrder, ref_is_tag
 from src.live.ledger import ExecutionRecord, SqliteLedger, StrategyAudit
-from src.live.result import Err, Result
 from src.live.scope import AdapterName
 from src.shared.style import PLAIN, Role, Styler
 
@@ -76,77 +55,18 @@ _SHORT = "short"
 
 
 @dataclass(frozen=True)
-class BrokerLot:
-    """One broker position, keyed by the id our store would use for it.
+class BrokerRead:
+    """One account read and the scopes it answers for.
 
-    ``id`` is the ``conid`` for ``ibkr`` and the ``position_id`` for ``sim`` and
-    ``etoro``, so ``owned`` (our store holds an OPEN lot with that id) is a direct
-    comparison. ``side`` reduces the broker's signed quantity; ``qty`` is the
-    ABSOLUTE size. ``instrument_id`` is the eToro instrument id a live mark is
-    keyed by (``None`` on adapters whose lot already carries its own mark).
-
-    ``stop_loss``/``take_profit`` are the broker's ATTACHED protective levels
-    (eToro position rows), already through the adapter's fail-closed ``_level``
-    sanity; ``None`` means the broker reports none or the level was rejected as
-    a sentinel/wrong-side/too-far — never a guess and never store-derived.
+    ``account`` is the raw broker account read; ``ownership`` names the scopes
+    this read answers for (filtered to the adapter's lot-id space);
+    ``adapter_net`` is their signed booked net per lot id — the counterpart
+    ``residuals`` compares the account's lots against.
     """
 
-    symbol: str
-    id: str
-    qty: float
-    side: str
-    avg_cost: float
-    last_price: float
-    market_value: float
-    owned: bool
-    instrument_id: str | None = None
-    stop_loss: float | None = None
-    take_profit: float | None = None
-
-
-@dataclass(frozen=True)
-class BrokerSide:
-    """The broker's book as read for the report (display-only numbers).
-
-    For ``ibkr`` the ``net_liquidation``/``cash`` figures come from the account
-    summary and are DISPLAY-ONLY: they describe the WHOLE account (every strategy
-    sharing it), never this scope's cash — the store side owns that. They are
-    ``None`` when the adapter cannot truthfully provide them (``etoro`` has only
-    the body's ``credit`` cash, never a net-liquidation figure). ``working_orders``
-    is every order the broker reports; ``ours_orders`` is the subset whose
-    ``order_ref`` carries this scope's tag (``identity.ref_is_ours``).
-
-    ``snapshot_unstable`` is set when the positions read could not be proven
-    stable: ``positions`` is then EMPTY by construction and no divergence is
-    computable, so the report names the unverified lots instead of printing a
-    divergence list the read cannot support.
-    """
-
-    adapter: AdapterName
-    source: str
-    account: str
-    net_liquidation: float | None
-    cash: float | None
-    positions: tuple[BrokerLot, ...]
-    working_orders: tuple[WorkingOrder, ...]
-    ours_orders: tuple[WorkingOrder, ...]
-    warnings: tuple[str, ...]
-    snapshot_unstable: str | None = None
-
-
-@dataclass(frozen=True)
-class StoreLot:
-    """One OPEN lot from our durable book (``BookRow`` projected for display)."""
-
-    id: str
-    symbol: str
-    side: str
-    qty: float
-    entry_price: float
-    stop_loss: float | None
-    take_profit: float | None
-    tag: str
-    order_ref: str
+    account: AccountBook
+    ownership: tuple[ScopeOwnership, ...]
+    adapter_net: Mapping[LotId, float]
 
 
 @dataclass(frozen=True)
@@ -156,10 +76,10 @@ class StoreSide:
     ``db_path`` is the resolved sqlite file; ``strategy_rows`` is the scope's single
     audit row (the merged per-scope table) so the report can name the latest
     revision and its cycle. ``lots`` are the OPEN lots from the fill fold
-    (``book_from_executions``) — there is no durable open-order store to read, so
-    the fill fold and the broker reads are the whole picture; ``trades`` is every
-    stored fill (oldest first). Both the IBKR reconcile book and the sim path
-    report the same way.
+    (``book.open_lots`` / ``OpenLot``) — there is no durable open-order store to
+    read, so the fill fold and the broker reads are the whole picture; ``trades``
+    is every stored fill (oldest first). Both the IBKR reconcile book and the sim
+    path report the same way.
     """
 
     scope: str
@@ -167,23 +87,23 @@ class StoreSide:
     strategy_rows: tuple[StrategyAudit, ...]
     cash: float
     initial_capital: float
-    lots: tuple[StoreLot, ...]
+    lots: tuple[OpenLot, ...]
     trades: tuple[ExecutionRecord, ...]
 
 
 @dataclass(frozen=True)
 class PfReport:
-    """One read: the store scopes asked for, plus the broker side when one ran.
+    """One read: the store scopes asked for, plus one read per account book.
 
-    ``broker`` is ``None`` when no config was given — there is no adapter to
-    resolve and no account to read, so the report covers the local store alone.
-    ``stores`` holds one entry per scope: the config's scope, or every scope the
-    store knows about.
+    ``reads`` is empty when no adapter was resolved (store-only report): one
+    read for a shared account answering for every adapter scope, or one read per
+    scope for sim's per-scope JSON books. ``stores`` holds one entry per scope:
+    the config's scope, or every scope the store knows about.
     """
 
     as_of: pd.Timestamp
     stores: tuple[StoreSide, ...]
-    broker: BrokerSide | None = None
+    reads: tuple[BrokerRead, ...] = ()
     #: Render rows the fills already round-tripped (``qty == 0``). Off by
     #: default: a closed symbol is history, not exposure, and on a book with
     #: many round-trips it drowns the handful of rows that are still open.
@@ -203,196 +123,14 @@ def read_store(
     config invents no number).
     """
     executions = ledger.executions_of(scope)
-    book = book_from_executions(executions)
-    open_lots = tuple(
-        StoreLot(
-            id=position.position_id,
-            symbol=position.symbol,
-            side=position.type.value,
-            qty=position.qty,
-            entry_price=position.entry_price,
-            stop_loss=position.stop_loss,
-            take_profit=position.take_profit,
-            tag=position.tag,
-            order_ref="",
-        )
-        for lots in book.positions.values()
-        for position in lots
-    )
     return StoreSide(
         scope=scope,
         db_path=ledger.db_path,
         strategy_rows=ledger.strategies_of(scope),
         cash=ledger.cash_of(scope, initial_capital),
         initial_capital=ledger.initial_capital_of(scope) or initial_capital,
-        lots=open_lots,
+        lots=open_lots(executions),
         trades=executions,
-    )
-
-
-def read_sim_broker(
-    store: SimBookStore, scope: str, owned: frozenset[str]
-) -> BrokerSide:
-    """Read the sim ACCOUNT book from the JSON store (no fixture, no network).
-
-    The JSON book is the human-editable side of the sim account; a lot is
-    ``owned`` when its ``position_id`` is in the fill fold's open ids. ``source``
-    names the JSON file path. The summary's cash/net-liquidation are display-only
-    (the operator edits them to create a divergence).
-    """
-    book = store.read(scope)
-    summary, _ = parse_summary(book.summary)
-    return BrokerSide(
-        adapter="sim",
-        source=str(store.path),
-        account=book.account,
-        net_liquidation=summary.net_liquidation or None,
-        cash=summary.total_cash,
-        positions=_broker_lots(book.positions, owned),
-        working_orders=(),
-        ours_orders=(),
-        warnings=(),
-    )
-
-
-def _broker_lots(
-    rows: tuple[Mapping[str, object], ...], owned: frozenset[str]
-) -> tuple[BrokerLot, ...]:
-    """One broker lot per JSON position row, keyed by its ``position_id``.
-
-    The rows are read DIRECTLY rather than through ``parse_positions``: the sim
-    book is per-lot, and two lots of one symbol share the synthetic ``conid``, so
-    a conid-keyed map would silently collapse them into one.
-    """
-    lots: list[BrokerLot] = []
-    for row in rows:
-        symbol = opt_str(row.get("contractDesc") or row.get("symbol"))
-        pid = opt_str(row.get("position_id"))
-        qty = num(row.get("position"))
-        if not symbol or qty == 0.0:
-            continue
-        side = opt_str(row.get("side")) or (_LONG if qty > 0 else _SHORT)
-        avg_cost = num(row.get("avgCost"))
-        lots.append(
-            BrokerLot(
-                symbol=symbol,
-                id=pid,
-                qty=abs(qty),
-                side=side,
-                avg_cost=avg_cost,
-                last_price=num(row.get("mktPrice")) or avg_cost,
-                market_value=qty * avg_cost,
-                owned=pid in owned,
-            )
-        )
-    return tuple(lots)
-
-
-async def read_etoro_broker(
-    client: EtoroClient,
-    data_db_path: Path,
-    owned: frozenset[str],
-) -> BrokerSide:
-    """Read the eToro DEMO portfolio once as a ``BrokerSide`` (read-only book).
-
-    One portfolio GET; any unmapped position instrumentID is resolved through the
-    instruments API IN MEMORY only BEFORE ``parse_portfolio`` runs
-    (``ensure_portfolio_mappings(dry_run=True)``) — this REPORT read writes NO
-    ``broker_symbol`` row (only a live cycle or ``live adopt --yes`` persists
-    mappings). Cash is the body's ``credit``; ``net_liquidation`` stays ``None``
-    because the portfolio carries no net-liquidation figure — never invented from
-    credit. A live mark is ONE ``rates()`` GET (mid per instrumentID); a missing
-    rate keeps ``open_rate`` and is named in ``warnings`` (never a fake mark).
-    Each lot also carries the position's broker-reported ``stopLossRate`` /
-    ``takeProfitRate`` after the adapter's fail-closed ``_level`` sanity, so a
-    sentinel (0.01/0.21) or wrong-side level reaches the report as ``None``.
-    The portfolio exposes no realized PnL or closed-position history (spec Q4),
-    so a warning states that realized stays our stored fill fold only.
-
-    A lot is ``owned`` when its ``position_id`` is in the fill fold's open ids
-    (the same ``etoro:<pid>`` string our store holds). ``working_orders`` and
-    ``ours_orders`` stay EMPTY: eToro echoes no client ref and a queued
-    ``ordersForOpen`` row carries no status, so a ``WorkingOrder`` row would be
-    invented — queued rows surface as a warning instead. A broker/parse/resolve
-    failure propagates as ``EtoroError`` for the CLI to map to ``SessionNotReady``.
-    """
-    body = await client.portfolio()
-    reverse = await ensure_portfolio_mappings(client, data_db_path, body, dry_run=True)
-    positions, cash = parse_portfolio(body, reverse)
-    queued = parse_queued_orders(body)
-    marks, rate_warning = await _etoro_marks(client, positions)
-    missing = (
-        tuple(
-            f"{pos.ticker} ({pos.position_id})"
-            for pos in positions
-            if pos.instrument_id not in marks
-        )
-        if rate_warning is None
-        else ()
-    )
-    return BrokerSide(
-        adapter="etoro",
-        source=f"{client.base_url}{client.endpoints.portfolio}",
-        account="eToro demo (no account id exposed)",
-        net_liquidation=None,
-        cash=cash,
-        positions=tuple(
-            _etoro_lot(pos, owned, marks.get(pos.instrument_id)) for pos in positions
-        ),
-        working_orders=(),
-        ours_orders=(),
-        warnings=_etoro_warnings(missing, rate_warning, queued),
-    )
-
-
-async def _etoro_marks(
-    client: EtoroClient, positions: tuple[ParsedPosition, ...]
-) -> tuple[dict[str, float], str | None]:
-    """Live mid per instrumentID from ONE rates GET; failure is a warning, not fatal.
-
-    Empty when there is no position to mark (no pointless GET). A failed rates
-    read degrades the whole report to entry prices and says so; a single unusable
-    quote degrades only its lot.
-    """
-    if not positions:
-        return {}, None
-    try:
-        body = await client.rates()
-    except EtoroError as exc:
-        return {}, (
-            f"etoro rates read failed ({exc.message}); last/unrealized use "
-            "openRate (entry)"
-        )
-    marks: dict[str, float] = {}
-    for instrument_id in dict.fromkeys(pos.instrument_id for pos in positions):
-        mid = mid_price(body, instrument_id)
-        if mid is not None:
-            marks[instrument_id] = mid
-    return marks, None
-
-
-def _etoro_lot(
-    pos: ParsedPosition, owned: frozenset[str], mark: float | None
-) -> BrokerLot:
-    """One parsed eToro position as a ``BrokerLot``; no mark falls back to entry.
-
-    ``stop_loss``/``take_profit`` arrive already through ``parse_position``'s
-    ``_level`` fail-closed sanity and are passed through unchanged — pf never
-    re-reads the raw ``stopLossRate``/``takeProfitRate`` fields.
-    """
-    last = pos.open_rate if mark is None else mark
-    return BrokerLot(
-        symbol=pos.ticker,
-        id=pos.position_id,
-        qty=pos.units,
-        side=_LONG if pos.is_buy else _SHORT,
-        avg_cost=pos.open_rate,
-        last_price=last,
-        market_value=pos.units * last,
-        owned=pos.position_id in owned,
-        instrument_id=pos.instrument_id,
-        stop_loss=pos.stop_loss,
-        take_profit=pos.take_profit,
     )
 
 
@@ -406,168 +144,16 @@ _ETORO_REALIZED_GAP = (
 )
 
 
-def _etoro_warnings(
-    missing: tuple[str, ...],
-    rate_warning: str | None,
-    queued: tuple[ParsedQueuedOrder, ...],
-) -> tuple[str, ...]:
-    """Warn about degraded marks, unrenderable queued orders, and the realized gap."""
-    if rate_warning is not None:
-        notes: tuple[str, ...] = (rate_warning,)
-    elif missing:
-        notes = (
-            (
-                f"etoro: no live rate for {', '.join(missing)}; "
-                "last/unrealized use openRate (entry)"
-            ),
-        )
-    else:
-        notes = ()
-    tail: tuple[str, ...] = (_ETORO_REALIZED_GAP,)
-    if queued:
-        tail += (
-            (
-                f"etoro reports {len(queued)} queued open order(s) in ordersForOpen; "
-                "they carry no client ref/status and are not shown as working orders"
-            ),
-        )
-    return notes + tail
-
-
-async def read_ibkr_broker(
-    client: IbkrClient,
-    account: str,
-    scopes: tuple[str, ...],
-    owned_conids: frozenset[str],
-    expected: tuple[ExpectedLot, ...] = (),
-    wait: WaitFn | None = None,
-) -> BrokerSide:
-    """Read the IBKR account's summary, positions and working orders (read-only).
-
-    The summary numbers are DISPLAY-ONLY (the whole account, shared by every
-    strategy). Parser warnings — a skipped position, a missing summary field, a
-    row with no ``order_ref`` — are carried, never raised: one unreadable row
-    must not blank the report. ``ours_orders`` is the working orders minted by
-    ANY of *scopes* (``identity.ref_is_ours``, the cycle's own predicate).
-
-    The positions come from :func:`read_stable_positions`: the gateway serves
-    them from a snapshot it regenerates on its own cadence, so the cache is
-    discarded FIRST and the book is trusted only once two consecutive reads
-    agree. *expected* is our own open book, which that read cross-checks against.
-
-    ``pf`` is a REPORT: an unstable read is rendered (``snapshot_unstable`` plus
-    a warning naming the unverified lots), never raised — one flaky snapshot must
-    not blank the report, and a divergence list drawn from it would be fiction.
-    *wait* is the retry pause seam, so a test drives a sequence without sleeping.
-    """
-    summary_res, orders_res = await asyncio.gather(
-        client.portfolio_summary(account), client.open_orders()
-    )
-    summary, summary_warnings = parse_summary(summary_res, account)
-    working = _working_orders(orders_res)
-    read = await read_stable_positions(
-        _positions_reader(client, account),
-        invalidate=_cache_dropper(client, account),
-        expected=expected,
-        wait=wait,
-    )
-    positions, position_warnings, unstable = _snapshot_side(read)
-    return BrokerSide(
-        adapter="ibkr",
-        source=client.base_url,
-        account=account,
-        net_liquidation=summary.net_liquidation,
-        cash=summary.total_cash,
-        positions=tuple(_ibkr_lot(pos, owned_conids) for pos in positions),
-        working_orders=working,
-        ours_orders=_ours_orders(working, scopes),
-        warnings=summary_warnings + position_warnings,
-        snapshot_unstable=unstable,
-    )
-
-
-def _ours_orders(
-    working: tuple[WorkingOrder, ...], scopes: tuple[str, ...]
-) -> tuple[WorkingOrder, ...]:
-    """The working orders whose ref carries ANY of *scopes* (``ref_is_ours``)."""
-    return tuple(
-        order
-        for order in working
-        if any(ref_is_ours(s, order.order_ref) for s in scopes)
-    )
-
-
-def _positions_reader(
-    client: IbkrClient, account: str
-) -> Callable[[], Awaitable[list[object]]]:
-    """The stable read's page-walking positions callable for *account*."""
-
-    async def read() -> list[object]:
-        return list(await client.positions_all(account))
-
-    return read
-
-
-def _cache_dropper(client: IbkrClient, account: str) -> Callable[[], Awaitable[None]]:
-    """The stable read's cache-drop callable (``positions/invalidate``)."""
-
-    async def drop() -> None:
-        await client.positions_invalidate(account)
-
-    return drop
-
-
-def _snapshot_side(
-    read: Result[StableSnapshot, UnstableSnapshot],
-) -> tuple[tuple[IbkrPosition, ...], tuple[str, ...], str | None]:
-    """A stable read split for the report: its positions, notes, and refusal text.
-
-    A refusal is a REPORTABLE state here: no positions means no divergence is
-    computable, so the report carries the refusal message (which names the lots
-    it could not verify) instead of a divergence list it cannot support.
-    """
-    if isinstance(read, Err):
-        refusal = cast("UnstableSnapshot", read.error)
-        return (), (refusal.message,), refusal.message
-    snapshot = read.value
-    return snapshot.positions, snapshot.warnings, None
-
-
-def expected_lots(stores: tuple[StoreSide, ...]) -> tuple[ExpectedLot, ...]:
-    """The OPEN lots our store claims, in our own symbol spelling.
-
-    This is the cross-check's evidence for what the account MUST hold: an empty
-    snapshot contradicts it, and a symbol it omits is reported as unverified.
-    """
-    return tuple(
-        ExpectedLot(scope=store.scope, symbol=lot.symbol)
-        for store in stores
-        for lot in store.lots
-    )
-
-
-def _working_orders(entries: list[dict[str, object]]) -> tuple[WorkingOrder, ...]:
-    """Parse the open-orders rows, dropping the ones with no ``order_ref``.
-
-    A foreign order (another client, or the UI) carries no ``order_ref`` at all —
-    measured against the captured endpoint — so it can never be mistaken for ours.
-    """
-    return tuple(
-        order for entry in entries if (order := parse_working_order(entry)) is not None
-    )
-
-
-def _ibkr_lot(pos: IbkrPosition, owned_conids: frozenset[str]) -> BrokerLot:
-    """One IBKR position as a ``BrokerLot``; the summary net is never the lot."""
-    return BrokerLot(
-        symbol=pos.symbol,
-        id=str(pos.conid),
-        qty=abs(pos.qty),
-        side=_LONG if pos.qty > 0 else _SHORT,
-        avg_cost=pos.avg_cost,
-        last_price=pos.mkt_price,
-        market_value=pos.qty * pos.mkt_price,
-        owned=str(pos.conid) in owned_conids,
+def _etoro_report_warnings(queued: int) -> tuple[str, ...]:
+    """The report-only notes: the realized gap and the unrenderable queued rows."""
+    gap: tuple[str, ...] = (_ETORO_REALIZED_GAP,)
+    if not queued:
+        return gap
+    return gap + (
+        (
+            f"etoro reports {queued} queued open order(s) in ordersForOpen; "
+            "they carry no client ref/status and are not shown as working orders"
+        ),
     )
 
 
@@ -667,17 +253,17 @@ class ScopeStats:
 
 
 def position_rows(
-    store: StoreSide, broker: BrokerSide | None = None
+    store: StoreSide, account: AccountBook | None = None
 ) -> tuple[PositionRow, ...]:
-    """Every symbol *store* traded, merged into one row (broker marks optional).
+    """Every symbol *store* traded, merged into one row (account marks optional).
 
     The symbol set is the UNION of the open lots and the stored fills — the fill
     fold is the only durable record, so a symbol with no fill has no row. There
-    is no order-intent table to read. *broker* is read for last prices only.
+    is no order-intent table to read. *account* is read for last prices only.
     """
-    views, symbols = _open_views(store, broker)
+    views, symbols = _open_views(store, account)
     flows = _flows(store.trades)
-    marks = _marks(broker)
+    marks = marks_by_symbol(store.lots, account)
     return tuple(
         _position_row(
             store.scope,
@@ -690,13 +276,13 @@ def position_rows(
     )
 
 
-def scope_stats(store: StoreSide, broker: BrokerSide | None = None) -> ScopeStats:
-    """The scope's headline numbers, from its own rows plus the broker's marks.
+def scope_stats(store: StoreSide, account: AccountBook | None = None) -> ScopeStats:
+    """The scope's headline numbers, from its own rows plus the account's marks.
 
     Every figure is summed from :func:`position_rows`, so the stats table and the
     positions table can never disagree about what is open or what was made.
     """
-    rows = position_rows(store, broker)
+    rows = position_rows(store, account)
     realized = sum(row.realized for row in rows)
     unrealized = _aggregate_unrealized(rows)
     total = None if unrealized is None else realized + unrealized
@@ -735,50 +321,47 @@ def scope_holds_positions(store: StoreSide) -> bool:
 
 
 def _visible_rows(
-    store: StoreSide, broker: BrokerSide | None, show_closed: bool
+    store: StoreSide, account: AccountBook | None, show_closed: bool
 ) -> tuple[PositionRow, ...]:
     """The store's merged rows, with the round-tripped ones dropped by default."""
-    rows = position_rows(store, broker)
+    rows = position_rows(store, account)
     if show_closed:
         return rows
     return tuple(row for row in rows if row.qty != 0.0)
 
 
 def _open_views(
-    store: StoreSide, broker: BrokerSide | None
+    store: StoreSide, account: AccountBook | None
 ) -> tuple[dict[str, _LotView], list[str]]:
     """Open exposure per symbol, plus the deterministic list of symbols to show.
 
     Our book rows become views (collapsed per symbol); every stored fill names a
     symbol too. A symbol our book already covers is never re-added from the
-    broker (the two adapters key lots differently).
+    account (the two adapters key lots differently).
     """
-    account = {lot.id: lot for lot in broker.positions} if broker is not None else {}
+    by_key = {lot.key: lot for lot in account.lots} if account is not None else {}
     views = {
-        symbol: _lot_view(lots, account)
+        symbol: _lot_view(lots, by_key)
         for symbol, lots in _lots_by_symbol(store.lots).items()
     }
     symbols = sorted(set(views) | {trade.symbol or "-" for trade in store.trades})
     return views, symbols
 
 
-def _owned_lots(store: StoreSide) -> tuple[StoreLot, ...]:
-    """The lots we own: the fill fold's open lots (``store.lots``)."""
-    return store.lots
-
-
-def _lots_by_symbol(lots: tuple[StoreLot, ...]) -> dict[str, tuple[StoreLot, ...]]:
+def _lots_by_symbol(lots: tuple[OpenLot, ...]) -> dict[str, tuple[OpenLot, ...]]:
     """Group our open book rows by symbol (one symbol may hold several lots)."""
-    grouped: dict[str, list[StoreLot]] = {}
+    grouped: dict[str, list[OpenLot]] = {}
     for lot in lots:
         grouped.setdefault(lot.symbol, []).append(lot)
     return {symbol: tuple(rows) for symbol, rows in grouped.items()}
 
 
-def _lot_view(lots: tuple[StoreLot, ...], account: Mapping[str, BrokerLot]) -> _LotView:
+def _lot_view(
+    lots: tuple[OpenLot, ...], account: Mapping[LotId, AccountLot]
+) -> _LotView:
     """One symbol's lots collapsed: summed size, weighted entry, first stops set.
 
-    Protective levels prefer the matching broker lot's reported value over our
+    Protective levels prefer the matching account lot's reported value over our
     own (keyed by lot id, never by symbol); IBKR/sim report none, so their rows
     are unchanged.
     """
@@ -796,10 +379,10 @@ def _lot_view(lots: tuple[StoreLot, ...], account: Mapping[str, BrokerLot]) -> _
 
 
 def _lot_levels(
-    lot: StoreLot, account: Mapping[str, BrokerLot]
+    lot: OpenLot, account: Mapping[LotId, AccountLot]
 ) -> tuple[float | None, float | None]:
-    """One store lot's ``(stop_loss, take_profit)``, broker lot's level winning."""
-    acct = account.get(lot.id)
+    """One store lot's ``(stop_loss, take_profit)``, account lot's level winning."""
+    acct = account.get(lot.key)
     if acct is None:
         return lot.stop_loss, lot.take_profit
     return (
@@ -832,13 +415,6 @@ def _flows(trades: tuple[ExecutionRecord, ...]) -> dict[str, _Flows]:
             cash=prev.cash + trade.cash_delta,
         )
     return flows
-
-
-def _marks(broker: BrokerSide | None) -> dict[str, float]:
-    """The broker's last price per symbol (empty without a broker read)."""
-    if broker is None:
-        return {}
-    return {lot.symbol: lot.last_price for lot in broker.positions if lot.last_price}
 
 
 def _position_row(
@@ -1022,6 +598,83 @@ _POSITION_COLS = (
 )
 
 
+def _accounts_by_scope(reads: tuple[BrokerRead, ...]) -> dict[str, AccountBook]:
+    """Map every scope a read answers for to its account book."""
+    return {own.scope: read.account for read in reads for own in read.ownership}
+
+
+def _claimed_ids(read: BrokerRead) -> frozenset[LotId]:
+    """Every lot id any scope this read answers for owns."""
+    return frozenset(lot for own in read.ownership for lot in own.lot_ids)
+
+
+def _owned_working_orders(read: BrokerRead) -> tuple[WorkingOrder, ...]:
+    """Working orders whose ref carries any scope this read answers for."""
+    return tuple(
+        order
+        for order in read.account.working_orders
+        if any(
+            ref_is_tag(order.order_ref, scope_tag(own.scope)) for own in read.ownership
+        )
+    )
+
+
+def _broker_warnings(read: BrokerRead) -> tuple[str, ...]:
+    """The account warnings plus the report-only eToro notes when applicable."""
+    warnings = read.account.warnings
+    if read.account.adapter == "etoro":
+        return warnings + _etoro_report_warnings(len(read.account.pending_orders))
+    return warnings
+
+
+def _display_last_price(lot: AccountLot, adapter: AdapterName) -> float:
+    """The lot's display mark: its mark, else its entry price where honest."""
+    if lot.last_price is not None:
+        return lot.last_price
+    return lot.avg_cost if adapter in ("etoro", "sim") else 0.0
+
+
+def _broker_dict(read: BrokerRead) -> dict[str, object]:
+    """One read as the report's display-only broker mapping."""
+    account = read.account
+    claimed = _claimed_ids(read)
+    return {
+        "adapter": account.adapter,
+        "source": account.source,
+        "account": account.account,
+        "net_liquidation": account.net_liquidation,
+        "cash": account.cash,
+        "positions": [
+            {
+                "symbol": lot.symbol,
+                "id": lot.key,
+                "qty": lot.qty,
+                "side": lot.side,
+                "avg_cost": lot.avg_cost,
+                "last_price": _display_last_price(lot, account.adapter),
+                "market_value": lot.market_value,
+                "owned": lot.key in claimed,
+                "instrument_id": lot.instrument_id,
+                "stop_loss": lot.stop_loss,
+                "take_profit": lot.take_profit,
+            }
+            for lot in account.lots
+        ],
+        "working_orders": [asdict(order) for order in account.working_orders],
+        "ours_orders": [asdict(order) for order in _owned_working_orders(read)],
+        "warnings": list(_broker_warnings(read)),
+        "snapshot_unstable": account.snapshot_unstable,
+    }
+
+
+def _broker_json(reads: tuple[BrokerRead, ...]) -> object:
+    """One read as a mapping, several reads as a list, none as ``None``."""
+    views = [_broker_dict(read) for read in reads]
+    if not views:
+        return None
+    return views[0] if len(views) == 1 else views
+
+
 def _render_json(report: PfReport) -> str:
     """JSON at the edge — reuse the shared encoder for Timestamps/Enums.
 
@@ -1029,19 +682,40 @@ def _render_json(report: PfReport) -> str:
     consumer wants the rows, not the merge), while ``stats`` and ``positions``
     carry the same derived numbers the text view renders.
     """
+    accounts = _accounts_by_scope(report.reads)
     doc = {
         "as_of": report.as_of,
-        "broker": asdict(report.broker) if report.broker is not None else None,
+        "broker": _broker_json(report.reads),
         "stores": [_store_dict(store) for store in report.stores],
-        "stats": [asdict(scope_stats(store, report.broker)) for store in report.stores],
+        "stats": [
+            asdict(scope_stats(store, accounts.get(store.scope)))
+            for store in report.stores
+        ],
         "positions": [
             asdict(row)
             for store in report.stores
-            for row in _visible_rows(store, report.broker, report.show_closed)
+            for row in _visible_rows(
+                store, accounts.get(store.scope), report.show_closed
+            )
         ],
         "divergence": list(_divergence(report)),
     }
     return json.dumps(doc, default=_json_default, indent=2)
+
+
+def _store_lot_dict(lot: OpenLot) -> dict[str, object]:
+    """One open lot in the store's JSON shape (``id`` keeps the report contract)."""
+    return {
+        "id": lot.key,
+        "symbol": lot.symbol,
+        "side": lot.side,
+        "qty": lot.qty,
+        "entry_price": lot.entry_price,
+        "stop_loss": lot.stop_loss,
+        "take_profit": lot.take_profit,
+        "tag": lot.tag,
+        "order_ref": lot.order_ref,
+    }
 
 
 def _store_dict(store: StoreSide) -> dict[str, object]:
@@ -1052,7 +726,7 @@ def _store_dict(store: StoreSide) -> dict[str, object]:
         "strategies": [asdict(row) for row in store.strategy_rows],
         "cash": store.cash,
         "initial_capital": store.initial_capital,
-        "lots": [asdict(lot) for lot in store.lots],
+        "lots": [_store_lot_dict(lot) for lot in store.lots],
         "trades": [asdict(trade) for trade in store.trades],
     }
 
@@ -1072,6 +746,7 @@ def _render_text(report: PfReport, style: Styler = PLAIN) -> str:
     *style* is applied sparingly and only through named roles (a title, a caution,
     a sign) - see ``src.shared.style``; the default writes no escape byte.
     """
+    accounts = _accounts_by_scope(report.reads)
     blocks: list[list[str]] = [[style.role(f"as_of: {report.as_of}", "note")]]
     if report.stores:
         blocks.append(_table("scopes", _SCOPE_COLS, _scope_rows(report.stores), style))
@@ -1079,7 +754,7 @@ def _render_text(report: PfReport, style: Styler = PLAIN) -> str:
             _table(
                 "stats",
                 _STATS_COLS,
-                _stats_rows(report.stores, report.broker),
+                _stats_rows(report.stores, accounts),
                 style,
             )
         )
@@ -1087,12 +762,12 @@ def _render_text(report: PfReport, style: Styler = PLAIN) -> str:
         _table(
             "positions",
             _POSITION_COLS,
-            _position_text_rows(report.stores, report.broker, report.show_closed),
+            _position_text_rows(report.stores, report.reads, report.show_closed),
             style,
         )
     )
-    if report.broker is not None:
-        blocks.append(_broker_lines(report.broker, style))
+    for read in report.reads:
+        blocks.append(_broker_lines(read, style))
     blocks.append(_divergence_block(report, _divergence(report), style))
     return "\n\n".join("\n".join(block) for block in blocks)
 
@@ -1106,10 +781,10 @@ def _divergence_block(
     and "none" would then claim agreement the read never established, so the
     block says it is unverified and points at the warning that names the lots.
     """
-    broker = report.broker
-    if broker is None:
+    broker = report.reads
+    if not broker:
         return [style.role("divergence: - (broker not read)", "note")]
-    if broker.snapshot_unstable is not None:
+    if any(read.account.snapshot_unstable is not None for read in broker):
         return [
             style.role(
                 "divergence: unverified — the position snapshot was unstable "
@@ -1136,21 +811,23 @@ def _table(
     ]
 
 
-def _broker_lines(broker: BrokerSide, style: Styler = PLAIN) -> list[str]:
+def _broker_lines(read: BrokerRead, style: Styler = PLAIN) -> list[str]:
     """The broker block: one scalar line, then its working orders and warnings.
 
     The account's positions are NOT repeated here - they are folded into the
     ``positions`` table, where each store row carries its matching ``acct_*``
     cells and any lot no scope claims appears as its own ``foreign`` row.
     """
-    scalars = [f"adapter={broker.adapter}", f"source={broker.source or '-'}"]
-    if broker.account:
-        scalars.append(f"account={broker.account}")
-    if broker.net_liquidation is not None:
-        scalars.append(f"net_liq={broker.net_liquidation:.2f}")
-    if broker.cash is not None:
-        scalars.append(f"cash={broker.cash:.2f}")
+    account = read.account
+    scalars = [f"adapter={account.adapter}", f"source={account.source or '-'}"]
+    if account.account:
+        scalars.append(f"account={account.account}")
+    if account.net_liquidation is not None:
+        scalars.append(f"net_liq={account.net_liquidation:.2f}")
+    if account.cash is not None:
+        scalars.append(f"cash={account.cash:.2f}")
     lines = [style.role("broker:", "title") + "  " + "  ".join(scalars)]
+    ours = _owned_working_orders(read)
     lines.extend(
         _table(
             "working orders",
@@ -1163,14 +840,14 @@ def _broker_lines(broker: BrokerSide, style: Styler = PLAIN) -> list[str]:
                     f"{order.filled_qty:g}",
                     order.status,
                     order.order_ref,
-                    "ours" if order in broker.ours_orders else "foreign",
+                    "ours" if order in ours else "foreign",
                 )
-                for order in broker.working_orders
+                for order in account.working_orders
             ),
             style,
         )
     )
-    lines.extend(style.role(f"warning: {w}", "warn") for w in broker.warnings)
+    lines.extend(style.role(f"warning: {w}", "warn") for w in _broker_warnings(read))
     return lines
 
 
@@ -1198,10 +875,12 @@ def _scope_row(store: StoreSide) -> tuple[str, ...]:
 
 
 def _stats_rows(
-    stores: tuple[StoreSide, ...], broker: BrokerSide | None
+    stores: tuple[StoreSide, ...], accounts: Mapping[str, AccountBook]
 ) -> tuple[tuple[str, ...], ...]:
-    """One P&L row per scope, derived from the store plus the broker's marks."""
-    return tuple(_stats_row(scope_stats(store, broker)) for store in stores)
+    """One P&L row per scope, derived from the store plus its account's marks."""
+    return tuple(
+        _stats_row(scope_stats(store, accounts.get(store.scope))) for store in stores
+    )
 
 
 def _stats_row(stats: ScopeStats) -> tuple[str, ...]:
@@ -1225,39 +904,49 @@ def _stats_row(stats: ScopeStats) -> tuple[str, ...]:
 
 def _position_text_rows(
     stores: tuple[StoreSide, ...],
-    broker: BrokerSide | None,
+    reads: tuple[BrokerRead, ...],
     show_closed: bool = False,
 ) -> tuple[tuple[str, ...], ...]:
     """Every scope's merged position rows, each with its matching account cells.
 
-    Store rows carry the ACCOUNT side of the same symbol (``acct_id``/``acct_qty``/
-    ``acct_avg``/``mktvalue``/``owner``) so the two books read as one table. A
-    broker lot no scope's book holds is appended as a ``foreign`` row (scope
-    ``-``) whose ``state=foreign`` is its single signal: ``owner`` is plain
-    ``none`` and it adds no divergence line. Folding the tables never hides
-    exposure another scope or a human opened on the shared account.
+    Store rows pair with the ACCOUNT lots of their own read BY LOT ID (never by
+    symbol), so a non-US store symbol still pairs the same conid. Store rows
+    carry the ACCOUNT side (``acct_id``/``acct_qty``/``acct_avg``/``mktvalue``/
+    ``owner``); an unclaimed account lot is appended as a ``foreign`` row whose
+    ``state=foreign`` is its single signal, with no divergence line.
     """
-    account: dict[str, list[BrokerLot]] = {}
-    for lot in broker.positions if broker is not None else ():
-        account.setdefault(lot.symbol, []).append(lot)
-    owned_ids = {lot.id for store in stores for lot in _owned_lots(store)}
+    accounts = _accounts_by_scope(reads)
     rows: list[tuple[str, ...]] = []
-    matched: set[str] = set()
     for store in stores:
-        for row in _visible_rows(store, broker, show_closed):
-            lots = tuple(
-                lot for lot in account.get(row.symbol, ()) if lot.id in owned_ids
-            )
-            matched.update(lot.id for lot in lots)
-            rows.append(_position_cells(row, lots))
-    for lots in account.values():
-        for lot in lots:
-            if lot.id not in matched:
-                rows.append(_foreign_cells(lot))
+        rows.extend(_store_text_rows(store, accounts.get(store.scope), show_closed))
+    for read in reads:
+        claimed = _claimed_ids(read)
+        rows.extend(
+            _foreign_cells(lot, read.account.adapter)
+            for lot in foreign_lots(read.account, claimed)
+        )
     return tuple(rows)
 
 
-def _position_cells(row: PositionRow, lots: tuple[BrokerLot, ...]) -> tuple[str, ...]:
+def _store_text_rows(
+    store: StoreSide, account: AccountBook | None, show_closed: bool
+) -> list[tuple[str, ...]]:
+    """One store's visible rows paired to its account lots by lot id."""
+    by_key = {lot.key: lot for lot in account.lots} if account is not None else {}
+    out: list[tuple[str, ...]] = []
+    for row in _visible_rows(store, account, show_closed):
+        keys = sorted(
+            {
+                lot.key
+                for lot in store.lots
+                if lot.symbol == row.symbol and lot.key in by_key
+            }
+        )
+        out.append(_position_cells(row, tuple(by_key[key] for key in keys)))
+    return out
+
+
+def _position_cells(row: PositionRow, lots: tuple[AccountLot, ...]) -> tuple[str, ...]:
     """A store row plus the ACCOUNT lot(s) our book pairs it with (``-`` if none)."""
     qty = sum(lot.qty for lot in lots)
     avg = sum(lot.qty * lot.avg_cost for lot in lots) / qty if qty else None
@@ -1273,7 +962,7 @@ def _position_cells(row: PositionRow, lots: tuple[BrokerLot, ...]) -> tuple[str,
         f"{row.realized:.2f}",
         _opt(row.stop_loss),
         _opt(row.take_profit),
-        lots[0].id if lots else "-",
+        lots[0].key if lots else "-",
         f"{qty:g}" if lots else "-",
         _opt(avg),
         f"{sum(lot.market_value for lot in lots):.2f}" if lots else "-",
@@ -1281,14 +970,14 @@ def _position_cells(row: PositionRow, lots: tuple[BrokerLot, ...]) -> tuple[str,
     )
 
 
-def _foreign_cells(lot: BrokerLot) -> tuple[str, ...]:
+def _foreign_cells(lot: AccountLot, adapter: AdapterName) -> tuple[str, ...]:
     """A broker lot no scope claims: ``state=foreign`` is the single signal.
 
     The lot is shown whole (its broker cells, including any reported protective
-    levels, are the only data); ``owner`` names
-    ``ours`` when the lot is in a scope's fill fold and the plain ``none`` marker
-    otherwise — no warning style, and no divergence line.
+    levels, are the only data); ``owner`` is the plain ``none`` marker — no
+    warning style, and no divergence line.
     """
+    last = _display_last_price(lot, adapter)
     return (
         "-",
         lot.symbol,
@@ -1296,16 +985,16 @@ def _foreign_cells(lot: BrokerLot) -> tuple[str, ...]:
         "foreign",
         f"{lot.qty:g}",
         _opt(lot.avg_cost),
-        _opt(lot.last_price),
+        _opt(last),
         "-",
         "-",
         _opt(lot.stop_loss),
         _opt(lot.take_profit),
-        lot.id,
+        lot.key,
         f"{lot.qty:g}",
         _opt(lot.avg_cost),
         f"{lot.market_value:.2f}",
-        "ours" if lot.owned else "none",
+        "none",
     )
 
 
@@ -1330,55 +1019,47 @@ def _opt(value: float | None) -> str:
 
 
 def _divergence(report: PfReport) -> tuple[str, ...]:
-    """Where the broker and our store disagree: missing/mismatched lots, sim cash.
+    """Where the account and our booked folds disagree: residuals, sim cash.
 
-    The mismatches a human acts on: a store lot the broker does not show, a lot
-    both books hold at different sizes, and — for ``sim``, whose broker cash IS
-    this scope's cash — a cash figure that moved on one side only. A broker lot
-    our fold does not own is foreign by definition (shown as a ``foreign`` row,
-    never a divergence). Ownership is the scope's open lots (the fill fold's
-    ``position_id`` space).
-
-    Cash is only compared for ``sim``: an IBKR account's cash is shared by every
-    strategy on it (and the store's own cash is the authority), so a difference
-    there says nothing about this scope. Without a broker read — or with no
-    store to compare against — the list is empty: nothing is claimed, so every
-    broker lot is foreign, not divergent.
+    Each account read's ``residuals(account, adapter_net)`` supplies the booked
+    lot discrepancies; an account lot no scope claims is ``unbooked`` and is a
+    ``foreign`` row, never a divergence. Cash is compared only where
+    ``pf_cash_divergence`` is honest (sim: per-scope JSON book), against the
+    scope(s) that read answers for. Without a read or a store there is no claim
+    to compare, so the list is empty.
     """
-    broker = report.broker
-    if broker is None or not report.stores:
+    if not report.reads or not report.stores:
         return ()
-    if broker.snapshot_unstable is not None:
-        # No trusted snapshot: every "not at the broker" line would be an
-        # artefact of the broken read, so there is nothing to report.
+    if any(read.account.snapshot_unstable is not None for read in report.reads):
         return ()
-    broker_qty = {lot.id: lot.qty for lot in broker.positions}
-    # Keyed by id so a scope list that names the same lot twice reports it once;
-    # the first sighting wins, which is the one carrying the symbol when any does.
-    store_lots: dict[str, StoreLot] = {}
-    for store in report.stores:
-        for lot in _owned_lots(store):
-            store_lots.setdefault(lot.id, lot)
-    store_unmatched = tuple(
-        f"store lot {lot.id} {lot.symbol or '-'} not at the broker"
-        for lot in store_lots.values()
-        if lot.id not in broker_qty
-    )
-    # A lot BOTH books hold but size differently: our fill fold says one number,
-    # the (possibly hand-edited) broker book another. Keyed by id so it reports
-    # once per lot; a tolerance keeps float noise out.
-    qty_mismatch = tuple(
-        f"qty mismatch {lot.id} {lot.symbol or '-'}: ours={lot.qty} "
-        f"account={broker_qty[lot.id]}"
-        for lot in store_lots.values()
-        if lot.id in broker_qty and abs(lot.qty - broker_qty[lot.id]) > _CASH_TOLERANCE
-    )
-    cash = (
-        _cash_divergence(broker, report.stores)
-        if capabilities_of(broker.adapter).pf_cash_divergence
-        else ()
-    )
-    return qty_mismatch + store_unmatched + cash
+    store_symbols = {
+        lot.key: lot.symbol for store in report.stores for lot in store.lots
+    }
+    lines: list[str] = []
+    for read in report.reads:
+        lines.extend(_residual_lines(read, store_symbols))
+        if capabilities_of(read.account.adapter).pf_cash_divergence:
+            lines.extend(_cash_divergence(read, report.stores))
+    return tuple(lines)
+
+
+def _residual_lines(
+    read: BrokerRead, store_symbols: Mapping[LotId, str]
+) -> tuple[str, ...]:
+    """Render one read's non-foreign lot residuals in the report's wording."""
+    found: list[str] = []
+    for residual in residuals(read.account, read.adapter_net):
+        if residual.kind == "unbooked":
+            continue
+        symbol = residual.symbol or store_symbols.get(residual.lot, "-")
+        if residual.kind == "missing_account":
+            found.append(f"store lot {residual.lot} {symbol or '-'} not at the broker")
+        else:
+            found.append(
+                f"qty mismatch {residual.lot} {symbol or '-'}: "
+                f"ours={residual.booked_qty} account={residual.account_qty}"
+            )
+    return tuple(found)
 
 
 #: Cash differences below this are rounding, not a divergence worth a line.
@@ -1386,33 +1067,30 @@ _CASH_TOLERANCE = 0.01
 
 
 def _cash_divergence(
-    broker: BrokerSide, stores: tuple[StoreSide, ...]
+    read: BrokerRead, stores: tuple[StoreSide, ...]
 ) -> tuple[str, ...]:
-    """Cash the sim broker's book and our store disagree on, per scope."""
-    if broker.cash is None:
+    """Cash the sim account book and the store disagree on, per answered scope."""
+    cash = read.account.cash
+    if cash is None:
         return ()
+    scopes = frozenset(own.scope for own in read.ownership)
     return tuple(
-        f"cash: broker {broker.cash:.2f} vs store {store.cash:.2f} for "
+        f"cash: broker {cash:.2f} vs store {store.cash:.2f} for "
         f"{store.scope} (edited fixture, or a cycle that did not settle)"
         for store in stores
-        if abs(broker.cash - store.cash) > _CASH_TOLERANCE
+        if store.scope in scopes and abs(cash - store.cash) > _CASH_TOLERANCE
     )
 
 
 __all__ = [
-    "BrokerLot",
-    "BrokerSide",
+    "BrokerRead",
     "PfReport",
     "PositionRow",
     "ScopeStats",
-    "StoreLot",
     "StoreSide",
-    "expected_lots",
     "position_rows",
-    "read_etoro_broker",
-    "read_ibkr_broker",
-    "read_sim_broker",
     "read_store",
     "render_pf",
+    "scope_holds_positions",
     "scope_stats",
 ]

@@ -124,7 +124,7 @@ class FakeExposure:
     def __init__(self, net: float = 0.0) -> None:
         self._net = net
 
-    def net_exposure(self, conid: int) -> float:
+    def booked_net(self, lot: str) -> float:
         return self._net
 
 

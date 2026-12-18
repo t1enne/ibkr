@@ -39,8 +39,10 @@ from src.live.adapters.etoro.tests.conftest import (
     seed_broker_row,
     serve_portfolio,
 )
+from src.live.adopt import AdoptRow
 from src.live.divergence import book_from_executions
 from src.live.identity import OrderOutcome
+from src.live.ledger import SqliteLedger
 from src.live.result import Err, Ok
 from src.live.tests.ledgers import live_ledger
 from src.live.types import OrderIntent
@@ -446,6 +448,71 @@ def _broker_pos(pid: int, units: float = 2.0, iid: int = 3000) -> dict[str, obje
 
 def _posts_only(router: RecordingRouter) -> list[Request]:
     return [p for p in _posts(router) if p.method == "POST"]
+
+
+def _seed_lot(ledger: SqliteLedger, scope: str, lot_key: str, qty: float = 2.0) -> None:
+    """Book one OPEN SPY lot into *scope*'s fill fold (the guard's booked side)."""
+    ledger.adopt_executions(
+        scope,
+        (
+            AdoptRow(
+                symbol="SPY",
+                lot_key=lot_key,
+                side="BUY",
+                qty=qty,
+                price=500.0,
+                cash_delta=-qty * 500.0,
+                execution_id=f"seed-{scope}-{lot_key}",
+            ),
+        ),
+    )
+
+
+async def test_open_guard_accounts_for_a_sibling_scopes_lot(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """R: two eToro scopes on one instrument, account net == sum -> the open lands.
+
+    Mutation: sum only THIS scope's booked lots (or compare the account against
+    the scope's own book) -> the sibling's lot reads as unexplained and the open
+    is refused with DIVERGENCE.
+    """
+    broker = MovingBroker()
+    broker.install(router)
+    _seed_spy(data_db)
+    broker.positions.extend((_broker_pos(910000001), _broker_pos(910000002)))
+    adapter = _adapter(tmp_path, data_db)
+    _seed_lot(adapter.ledger, SCOPE, "etoro:910000001")
+    _seed_lot(adapter.ledger, "etoro_sibling_bbbb2222", "etoro:910000002")
+
+    result = await adapter.place_cohort(_book(), (_open(),))
+
+    assert isinstance(result, Ok)
+    assert result.value[0].ok, result.value[0].message
+    assert len(_posts_only(router)) == 1
+
+
+async def test_open_guard_refuses_a_humans_extra_lot_on_the_same_instrument(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """R: our booked lot is explained, a human's extra pid on SPY is not.
+
+    The account holds our pid AND a manual one, so the residual is the human's
+    lot: the open must still refuse with DIVERGENCE and POST nothing.
+    Mutation: drop the residual check and the open is sent on top of it.
+    """
+    broker = MovingBroker()
+    broker.install(router)
+    _seed_spy(data_db)
+    broker.positions.extend((_broker_pos(910000001), _broker_pos(910000099)))
+    adapter = _adapter(tmp_path, data_db)
+    _seed_lot(adapter.ledger, SCOPE, "etoro:910000001")
+
+    result = await adapter.place_cohort(_book(), (_open(),))
+
+    assert isinstance(result, Ok)
+    assert result.value[0].outcome is OrderOutcome.DIVERGENCE
+    assert _posts_only(router) == []
 
 
 async def test_open_guard_divergence_refuses_zero_posts(

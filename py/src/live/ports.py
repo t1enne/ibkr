@@ -21,6 +21,7 @@ from typing import Literal, Protocol
 
 import pandas as pd
 
+from src.live.book import LotId
 from src.live.types import LiveConfig
 
 #: A bot record's reportable state (``live`` = its lifetime lock is held).
@@ -93,12 +94,12 @@ class BookExposure(Protocol):
     """What the ledger can account for on one conid, across ALL scopes.
 
     The IBKR edge reads it to cross-check an account net it did not derive from
-    our own book: an OPEN is refused when the two disagree (``net_exposure`` is
+    our own book: an OPEN is refused when the two disagree (``booked_net`` is
     our durable rows; the account is the broker's truth). A read that cannot
     answer is a failure the caller treats as "unknown" and fails closed on, never
     a zero book — a zero book reads as "flat" and would re-open everything.
     """
 
-    def net_exposure(self, conid: int) -> float:
-        """Signed net quantity the ledger books on *conid* across every scope."""
+    def booked_net(self, lot: LotId) -> float:
+        """Signed net quantity the ledger books on *lot* across every scope."""
         ...

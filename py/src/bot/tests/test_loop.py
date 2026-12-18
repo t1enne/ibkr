@@ -130,12 +130,11 @@ class ReadingOnlyJournal:
         self.lines.append((level, event, dict(fields)))
 
 
-def test_etoro_scope_skips_sync_with_one_loud_warning(tmp_path: Path) -> None:
-    """Q-D: the bot's default sync is skipped for eToro, with ONE WARN naming it.
+def test_etoro_scope_runs_the_pre_cycle_sync(tmp_path: Path) -> None:
+    """An eToro-adapter scope syncs the IBKR-sourced candle DB like any other.
 
-    The cycle still runs (the skip is not a failure), and the sync seam is never
-    called. The warning must say the tape was NOT synced, so the skip can never
-    look like a silent no-op.
+    The candle tape is a DATA-layer concern regardless of the order adapter, so
+    the adapter gate is gone: sync runs once and no ``sync.skipped`` line exists.
     """
     registry = _registry(tmp_path)
     scope = "etoro_bot_loop"
@@ -157,18 +156,13 @@ def test_etoro_scope_skips_sync_with_one_loud_warning(tmp_path: Path) -> None:
     )
 
     assert code == 0
-    assert sync.calls == 0
+    assert sync.calls == 1
     assert cycle.calls == 1
-    skipped = [line for line in journal.lines if line[1] == "sync.skipped"]
-    assert len(skipped) == 1
-    level, _event, fields = skipped[0]
-    assert level == "WARN"
-    assert fields["adapter"] == "etoro"
-    assert "NOT synced" in fields["msg"]
+    assert [line[1] for line in journal.lines if line[1] == "sync.skipped"] == []
 
 
-def test_shipped_ibkr_scope_still_runs_the_pre_cycle_sync(tmp_path: Path) -> None:
-    """The identical loop path for a scope whose adapter DOES honour sync."""
+def test_shipped_ibkr_scope_runs_the_pre_cycle_sync(tmp_path: Path) -> None:
+    """The same loop path for an IBKR-adapter scope."""
     registry = _registry(tmp_path)
     scope = "ibkr_bot_loop"
     cycle = CycleCounter([0])

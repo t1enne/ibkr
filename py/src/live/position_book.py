@@ -5,13 +5,16 @@ the planner's neutral :class:`~src.live.adopt.BookPosition` shape?" for whicheve
 adapter is being adopted, so the CLI's plan/write path never branches on an
 adapter name:
 
-- ``ibkr`` — the STABLE position read: discard the gateway's cached snapshot,
-  then trust the book only once two consecutive reads agree, cross-checked
-  against our own open book (``read_stable_positions``).
+- ``ibkr`` — the adapter's own ``read_ibkr_account``: the consecutive-agreeing
+  STABLE read, cross-checked against our own open book (``expected``).
 - ``etoro`` — ONE demo portfolio GET through the adapter's own read path
-  (``EtoroAdapter._fetch_positions``, which runs ``ensure_portfolio_mappings``
-  with the caller's ``dry_run``) — there is no snapshot cache to invalidate and
-  no stability retry, so the returned ``basis`` line says so.
+  (``read_etoro_account``, which runs ``ensure_portfolio_mappings`` with the
+  caller's ``dry_run`` and ``marks=False``) — there is no snapshot cache to
+  invalidate and no stability retry, so the returned ``basis`` line says so.
+
+Both paths translate the SAME :class:`~src.live.book.AccountLot` shape into
+:class:`BookPosition` through ONE function, so a second projection of an account
+book cannot drift from the first.
 
 Read-only: this module places, amends and cancels nothing and writes no live-book
 row. A refusal (an unstable IBKR snapshot, an eToro read failure) comes back as a
@@ -23,29 +26,21 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 
-import pandas as pd
-
 from src.data.ibkr.client import IbkrClient, IbkrError
 from src.data.ibkr.gateway import IbkrGateway
 from src.live.adapters.etoro.adapter import (
-    ParsedPosition,
     build_etoro_adapter,
+    read_etoro_account,
 )
-from src.live.adapters.ibkr.stable_positions import (
-    ExpectedLot,
-    InvalidateFn,
-    ReadFn,
-    StableSnapshot,
-    read_stable_positions,
-)
+from src.live.adapters.ibkr.account import read_ibkr_account
+from src.live.adapters.ibkr.mapping import SeriesSymbols
+from src.live.adapters.ibkr.stable_positions import ExpectedLot
 from src.live.adopt import BookPosition
+from src.live.book import AccountBook, AccountLot
 from src.live.ledger import SqliteLedger
 from src.live.result import Err, Ok, Result
 from src.live.scope import AdapterName
 from src.live.types import LiveConfig
-
-#: The label an eToro portfolio read carries (the API exposes no account id).
-_ETORO_ACCOUNT = "eToro demo (no account id exposed)"
 
 
 @dataclass(frozen=True)
@@ -105,14 +100,16 @@ async def _read_ibkr_book(
 
     The session client is ALWAYS closed; nothing is placed. An unstable snapshot
     (the read bound spent) or a gateway error is a typed refusal, so a plan drawn
-    from a partial read is never built.
+    from a partial read is never built. Symbols stay in the broker's spelling
+    (identity map): the caller translates to series keys once, before planning.
     """
     gateway = IbkrGateway(IbkrClient())
     try:
         account = await gateway.client.resolve_account()
-        read = await read_stable_positions(
-            _positions_reader(gateway, account),
-            invalidate=_positions_invalidator(gateway, account),
+        read = await read_ibkr_account(
+            gateway.client,
+            account,
+            symbols=SeriesSymbols(),
             expected=expected,
         )
     except IbkrError as exc:
@@ -121,22 +118,15 @@ async def _read_ibkr_book(
         await gateway.aclose()
     if isinstance(read, Err):
         return Err(BookRefusal(message=read.error.message))
-    snapshot = read.value
-    positions = tuple(
-        BookPosition(
-            key=str(position.conid),
-            symbol=position.symbol,
-            signed_qty=position.qty,
-            avg_cost=position.avg_cost,
-        )
-        for position in snapshot.positions
-    )
+    book = read.value
+    if book.snapshot_unstable is not None:
+        return Err(BookRefusal(message=book.snapshot_unstable))
     return Ok(
         PositionBook(
-            positions=positions,
-            account=account,
-            warnings=snapshot.warnings,
-            basis=_snapshot_basis(snapshot),
+            positions=_book_positions(book.lots),
+            account=book.account,
+            warnings=book.warnings,
+            basis=_snapshot_basis(book),
         )
     )
 
@@ -151,63 +141,50 @@ async def _read_etoro_book(
     the single read.
     """
     adapter = build_etoro_adapter(cfg, scope, ledger, dry_run, _no_log)
-    fetched = await adapter._fetch_positions()
-    if isinstance(fetched, Err):
-        return Err(BookRefusal(message=fetched.error.message))
-    positions, _cash = fetched.value
+    read = await read_etoro_account(
+        adapter.client, adapter.data_db_path, dry_run=dry_run, marks=False
+    )
+    if isinstance(read, Err):
+        return Err(BookRefusal(message=read.error.message))
+    book = read.value
     return Ok(
         PositionBook(
-            positions=tuple(_etoro_position(position) for position in positions),
-            account=_ETORO_ACCOUNT,
-            warnings=(),
-            basis=_etoro_basis(positions),
+            positions=_book_positions(book.lots),
+            account=book.account,
+            warnings=book.warnings,
+            basis=_etoro_basis(book),
         )
     )
 
 
-def _etoro_position(position: ParsedPosition) -> BookPosition:
-    """One parsed eToro lot as a :class:`BookPosition` keyed by its ``etoro:<pid>``."""
-    return BookPosition(
-        key=position.position_id,
-        symbol=position.ticker,
-        signed_qty=position.units if position.is_buy else -position.units,
-        avg_cost=position.open_rate,
+def _book_positions(lots: Iterable[AccountLot]) -> tuple[BookPosition, ...]:
+    """THE translation: account lots -> the planner's neutral position shape."""
+    return tuple(
+        BookPosition(
+            key=lot.key,
+            symbol=lot.symbol,
+            signed_qty=lot.qty if lot.side == "long" else -lot.qty,
+            avg_cost=lot.avg_cost,
+        )
+        for lot in lots
     )
 
 
-def _snapshot_basis(snapshot: StableSnapshot) -> str:
-    """The IBKR plan's evidence line: count, agreeing reads and read instant."""
+def _snapshot_basis(account: AccountBook) -> str:
+    """The IBKR plan's evidence line: count and read instant."""
     return (
-        f"snapshot: {len(snapshot.positions)} positions from {snapshot.attempts} "
-        f"consecutive-agreeing reads, read at {snapshot.read_at.isoformat()}"
+        f"snapshot: {len(account.lots)} positions from consecutive-agreeing "
+        f"reads, read at {account.as_of.isoformat()}"
     )
 
 
-def _etoro_basis(positions: tuple[ParsedPosition, ...]) -> str:
+def _etoro_basis(account: AccountBook) -> str:
     """The eToro plan's evidence line: ONE read, and that is the whole caveat."""
     return (
-        f"snapshot: {len(positions)} positions from ONE eToro portfolio read at "
-        f"{pd.Timestamp.now(tz='UTC').isoformat()} — eToro has no stability "
-        "cross-check, so a lagging read is possible"
+        f"snapshot: {len(account.lots)} positions from ONE eToro portfolio read "
+        f"at {account.as_of.isoformat()} — eToro has no stability cross-check, "
+        "so a lagging read is possible"
     )
-
-
-def _positions_reader(gateway: IbkrGateway, account: str) -> ReadFn:
-    """The stable read's positions callable for *account* (the adopt one-shot)."""
-
-    async def read() -> Iterable[object]:
-        return list(await gateway.client.positions_all(account))
-
-    return read
-
-
-def _positions_invalidator(gateway: IbkrGateway, account: str) -> InvalidateFn:
-    """The adopt read's cache-drop callable (``positions/invalidate``)."""
-
-    async def invalidate() -> None:
-        await gateway.client.positions_invalidate(account)
-
-    return invalidate
 
 
 def _no_log(_message: str) -> None:

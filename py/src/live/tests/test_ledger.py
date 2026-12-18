@@ -307,7 +307,7 @@ def test_record_results_applies_every_write_of_a_cycle_atomically(
     with pytest.raises(peewee.IntegrityError):
         ledger.record_results("S1", (_open_result("L2"), _close_result("L2")), TS)
     monkeypatch.undo()
-    assert ledger.owned_ids("S1") == frozenset({"L1"})
+    assert ledger.ownership_of("S1").lot_ids == frozenset({"L1"})
     assert {r.execution_id for r in ledger.executions_of("S1")} == {"L1:open"}
 
 
@@ -324,9 +324,23 @@ def test_re_running_the_same_results_changes_nothing(ledger: SqliteLedger) -> No
 def test_a_round_trip_leaves_one_closed_book_row(ledger: SqliteLedger) -> None:
     """The derived book keeps ONE row for a round trip, at net zero and closed."""
     ledger.record_results("S1", (_open_result("265598"),), TS)
-    assert ledger.owned_ids("S1") == frozenset({"265598"})
+    assert ledger.ownership_of("S1").lot_ids == frozenset({"265598"})
     ledger.record_results("S1", (_close_result("265598"),), TS)
 
-    assert ledger.owned_ids("S1") == frozenset()
+    assert ledger.ownership_of("S1").lot_ids == frozenset()
     (row,) = ledger.load_book("S1").rows
     assert row.qty == 0.0 and row.closed_at is not None
+
+
+def test_booked_net_serves_conids_and_etoro_pids_across_scopes(
+    ledger: SqliteLedger,
+) -> None:
+    """One lot-id method sums signed fills over every scope, no int conversion."""
+    ledger.record_results(
+        "S1", (_open_result("265598"), _open_result("etoro:910000001")), TS
+    )
+    ledger.record_results("S2", (_open_result("265598"),), TS)
+
+    assert ledger.booked_net("265598") == 20.0
+    assert ledger.booked_net("etoro:910000001") == 10.0
+    assert ledger.booked_net("absent") == 0.0

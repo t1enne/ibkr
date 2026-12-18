@@ -57,10 +57,10 @@ from src.data.venue import UnmappedVenueError, bare_ticker, series_key, venue_fo
 from src.db.models.broker_symbol import IBKR, broker_id_for, canonical_broker_id
 from src.exec.refs import scope_tag
 from src.exec.types import Fill, OrderSide, OrderState
+from src.live.adapters.ibkr.account import positions_book
 from src.live.adapters.ibkr.mapping import (
     SeriesSymbols,
     parse_executions,
-    parse_positions,
 )
 from src.live.adapters.ibkr.orders import (
     OrderMappingError,
@@ -84,13 +84,14 @@ from src.live.adapters.ibkr.orders import (
 )
 from src.live.adapters.ibkr.protect import BracketProtectionMixin
 from src.live.adapters.ibkr.trades import Execution
+from src.live.book import AccountBook, unexplained
 from src.live.identity import (
     IntentKey,
     OrderOutcome,
     WorkingOrder,
     intent_key,
     order_ref,
-    ref_is_ours,
+    ref_is_tag,
     ref_prefix,
 )
 from src.live.ledger_base import LedgerReadError
@@ -124,14 +125,6 @@ _FLAT_EPS = 1e-9
 #: fill. A material over-deployment (an explicit-qty strategy, or a stale intent)
 #: still trips it.
 _OPEN_CASH_TOLERANCE = 0.02
-
-#: Slack allowed between the account net and the ledger's booked net on a conid
-#: before an OPEN is refused as a divergence. Our book and the account derive from
-#: the SAME fill quantities, so a true mismatch is at least a whole (or a
-#: fractional) share; only binary-float representation differs. This is a shares
-#: tolerance, kept tiny so a single unbooked share — the duplicate-open danger —
-#: cannot hide under it.
-_EXPOSURE_TOLERANCE = 1e-6
 
 #: A conid resolver: the BARE broker symbol, and the venue it must list on
 #: (``None`` = the US set). Both halves are needed — one ticker can be listed on
@@ -914,101 +907,110 @@ class IbkrBroker(BracketProtectionMixin):
             return refused
         return await self._open_exposure_guard(intent, conid, in_cycle_delta)
 
+    async def _guard_reads(
+        self, intent: OrderIntent, conid: int, leg: str
+    ) -> Result[tuple[AccountBook, float], FeedError]:
+        """The account book plus the booked net on *conid* — both guards' ONE read.
+
+        Fails CLOSED: no oracle, an unreadable account net, or an unreadable ledger
+        all return the ``divergence`` refusal, never a partial number.
+        """
+        if self._exposure is None:
+            return Err(
+                feed_error(
+                    "divergence",
+                    f"refused {leg} {intent.symbol} (conid {conid}): no exposure "
+                    f"oracle, cannot cross-check the account against the book",
+                    intent.symbol,
+                )
+            )
+        book = await self._account_book()
+        if book is None:
+            return Err(
+                feed_error(
+                    "divergence",
+                    f"refused {leg} {intent.symbol} (conid {conid}): account net "
+                    f"unreadable, cannot cross-check the account against the book",
+                    intent.symbol,
+                )
+            )
+        try:
+            booked = self._exposure.booked_net(str(conid))
+        except LedgerReadError as exc:
+            return Err(
+                feed_error(
+                    "divergence",
+                    f"refused {leg} {intent.symbol} (conid {conid}): booked "
+                    f"exposure unreadable ({exc}), cannot cross-check the account",
+                    intent.symbol,
+                )
+            )
+        return Ok((book, booked))
+
     async def _open_exposure_guard(
         self, intent: OrderIntent, conid: int, in_cycle_delta: float
     ) -> FeedError | None:
-        """Refuse an open whose conid the account holds but our book cannot explain.
+        """Refuse an open whose symbol the account holds but no booked fold explains.
 
         An OPEN routes to a fresh cOID whenever the predecessor's record is
-        terminal or pruned (see :meth:`_resolve`), so IBKR's own dedupe never
-        blocks a re-send. The only thing stopping a second full-size open is our
-        book, and the book is derived from the SAME lagging executions feed a
-        missed fill would hide in. So before opening we compare two independent
-        reads of the same conid:
-
-        - the ACCOUNT net (``positions_all`` — the broker's truth);
-        - the BOOKED net the ledger can account for (``BookExposure.net_exposure``,
-          summed over ALL scopes sharing this book — our durable rows) plus
-          ``in_cycle_delta``.
+        terminal or pruned, so IBKR's own dedupe never blocks a re-send. The only
+        thing stopping a second full-size open is our book, derived from the SAME
+        lagging executions feed a missed fill would hide in — so before opening we
+        compare the ACCOUNT read (``positions_all`` — the broker's truth) against
+        the BOOKED net the ledger accounts for across ALL scopes sharing the book,
+        through the ONE oracle :func:`src.live.book.unexplained`.
 
         ``in_cycle_delta`` is the signed net change THIS cohort's already-confirmed
-        reducing fills made to the account (signed to match ``net_exposure``: a
-        close of a long lot sells and subtracts, a short cover adds). A same-cycle
-        close->open flip places the close first and awaits it to terminal, so by
-        the open's guard the account has already applied our close while the
-        durable book still shows the pre-close lot; crediting our own confirmed
-        closes keeps that legitimate flip from reading as a divergence. It excuses
-        ONLY a change our own sends produced: a divergence larger than the delta,
-        or one with no confirmed close behind it, is still refused.
+        reducing fills made to the account (a close of a long lot sells and
+        subtracts, a short cover adds). A same-cycle close->open flip places the
+        close first and awaits it to terminal, so by the open's guard the account
+        has already applied our close while the durable book still shows the
+        pre-close lot; crediting our own confirmed closes keeps that legitimate
+        flip from reading as a divergence. It excuses ONLY a change our own sends
+        produced: a residual larger than the delta is still refused.
 
-        They derive from the same fills, so in steady state they are equal. A
-        divergence beyond ``_EXPOSURE_TOLERANCE`` means one of two things, both
-        unsafe to open on: the account holds a fill we never booked (a live order
-        we cannot see), or our book is ahead of the account (a phantom lot).
-        Either way we REFUSE — this is a divergence check, NOT a cap: a legitimate
-        open is allowed precisely when the account net matches what every scope
-        books, so another scope holding the symbol is accounted for rather than
-        blocked.
-
-        This fires on a shared account where a human trades the same conid: that
-        is an unexplained net that is nobody's scope, EXACTLY the case to refuse
-        on until an operator reconciles it. Pending/open intent records are read
-        as part of the book (they are our rows) but are never credited as a
-        numeric excuse for a surplus — a fill in flight for a pending intent IS
-        the lag this guard exists to catch.
-
-        Fails CLOSED, like the rest of the edge: no oracle, an unreadable account
-        net, or an unreadable book all refuse the open. The refusal carries the
-        distinct ``divergence`` kind so an operator can tell it apart from a
-        broker ``rejected``/``unresolved``.
+        Either side holding size the other cannot explain is REFUSED — a
+        divergence check, NOT a cap: a legitimate open is allowed precisely when
+        the account net matches what every scope books, so another scope holding
+        the symbol is accounted for rather than blocked. A human's extra lot on
+        the same symbol is an unexplained net nobody's scope accounts for, EXACTLY
+        the case to refuse on until an operator reconciles it.
         """
-        if self._exposure is None:
-            return feed_error(
-                "divergence",
-                f"refused open {intent.symbol} (conid {conid}): no exposure oracle, "
-                f"cannot cross-check the account against the book",
-                intent.symbol,
-            )
-        net = await self._account_net(conid)
-        if net is None:
-            return feed_error(
-                "divergence",
-                f"refused open {intent.symbol} (conid {conid}): account net "
-                f"unreadable, cannot prove the conid is flat in the account",
-                intent.symbol,
-            )
-        try:
-            booked = self._exposure.net_exposure(conid)
-        except LedgerReadError as exc:
-            return feed_error(
-                "divergence",
-                f"refused open {intent.symbol} (conid {conid}): booked exposure "
-                f"unreadable ({exc}), cannot cross-check the account",
-                intent.symbol,
-            )
-        if abs(net - (booked + in_cycle_delta)) > _EXPOSURE_TOLERANCE:
-            return feed_error(
-                "divergence",
-                f"refused open {intent.symbol} (conid {conid}): account net {net:g} "
-                f"disagrees with the booked net {booked:g} plus our in-cycle closes "
-                f"{in_cycle_delta:+g} (tol {_EXPOSURE_TOLERANCE:g}) — a fill we "
-                f"cannot see may be live, or our book is ahead of the account",
-                intent.symbol,
-            )
-        return None
+        reads = await self._guard_reads(intent, conid, "open")
+        if isinstance(reads, Err):
+            return cast("FeedError", reads.error)
+        book, booked = reads.value
+        residual = unexplained(
+            book,
+            {intent.symbol: booked},
+            in_cycle_delta={intent.symbol: in_cycle_delta},
+        )
+        landed = residual.get(intent.symbol)
+        if landed is None:
+            return None
+        return feed_error(
+            "divergence",
+            f"refused open {intent.symbol} (conid {conid}): the account holds "
+            f"{landed:+g} that the booked net {booked:g} plus our in-cycle closes "
+            f"{in_cycle_delta:+g} do not explain — a fill we cannot see may be "
+            f"live, or our book is ahead of the account",
+            intent.symbol,
+        )
 
     async def _close_guard(
         self, intent: OrderIntent, side: OrderSide, conid: int
     ) -> FeedError | None:
         """Refuse a reducing order the account net cannot safely absorb.
 
-        The account net is the SHARED account's net for the conid, so it can be
-        smaller than our book, or held by another scope/human on the opposite
-        side. Refusing (never clamping — a clamped close would silently leave the
-        lot half-open) when the sent quantity exceeds ``|net|`` or the net is not
-        on the reduce side stops a close from opening a position. An unreadable
-        net fails closed; the flat check keeps the old fail-closed behaviour for
-        a genuinely empty book. ``_FLAT_EPS`` absorbs float noise and a fractional
+        The account net is the SHARED account's net for the symbol, derived
+        through the ONE oracle: ``booked_net(conid) + unexplained(symbol)`` — the
+        same account figure the open guard cross-checks. It can be smaller than
+        our book, or held by another scope/human on the opposite side. Refusing
+        (never clamping — a clamped close would silently leave the lot half-open)
+        when the sent quantity exceeds ``|net|`` or the net is not on the reduce
+        side stops a close from opening a position. An unreadable net fails
+        closed; the flat check keeps the old fail-closed behaviour for a
+        genuinely empty book. ``_FLAT_EPS`` absorbs float noise and a fractional
         net that shrank slightly between cycles.
 
         Every refusal here is a **book divergence** (``kind="divergence"``), not
@@ -1019,14 +1021,13 @@ class IbkrBroker(BracketProtectionMixin):
         equivalent of this same disagreement exits 3. The reducing side must be
         symmetric, so it surfaces as ``DIVERGENCE``.
         """
-        net = await self._account_net(conid)
-        if net is None:
-            return feed_error(
-                "divergence",
-                f"refused close {intent.symbol} (conid {conid}): account net "
-                f"unreadable, cannot prove there is anything to reduce",
-                intent.symbol,
-            )
+        reads = await self._guard_reads(intent, conid, "close")
+        if isinstance(reads, Err):
+            return cast("FeedError", reads.error)
+        book, booked = reads.value
+        net = booked + unexplained(book, {intent.symbol: booked}).get(
+            intent.symbol, 0.0
+        )
         if abs(net) <= _FLAT_EPS:
             return feed_error(
                 "divergence",
@@ -1143,7 +1144,7 @@ class IbkrBroker(BracketProtectionMixin):
                 (
                     e
                     for e in executions
-                    if ref_is_ours(self._scope, e.order_ref)
+                    if ref_is_tag(e.order_ref, scope_tag(self._scope))
                     and e.order_ref.rsplit("-", 1)[-1] == key.token()
                 ),
                 None,
@@ -1400,20 +1401,26 @@ class IbkrBroker(BracketProtectionMixin):
 
     # -- internals: account / status reads --------------------------------
 
-    async def _account_net(self, conid: int) -> float | None:
-        """The account's net quantity for *conid*, or ``None`` if it cannot be read.
+    async def _account_book(self) -> AccountBook | None:
+        """The account's positions read as an ``AccountBook``, or ``None`` if unreadable.
 
-        ``None`` (a failed read) means "unknown": the caller fails closed — a
-        reducing order is REFUSED rather than sent against a book it cannot see,
-        because the account net (not our book) is what a close must not exceed.
+        ``None`` (a failed read) means "unknown": the caller fails closed. Symbols
+        are translated to series keys here — the same spelling the ledger's fills
+        carry — so both guards compare account and book per symbol through
+        :func:`src.live.book.unexplained`.
         """
-        account = self._account or self._client.account
+        account = self._account or self._client.account or ""
         try:
             raw = await self._client.positions_all(account)
         except IbkrError:
             return None
-        positions, _ = parse_positions(raw)
-        return sum(p.qty for p in positions if p.conid == conid)
+        return positions_book(
+            raw,
+            account=account,
+            source=self._client.base_url,
+            as_of=self._now(),
+            symbols=self._symbols,
+        )
 
     async def _status(self, order_id: str) -> Result[dict[str, object], FeedError]:
         """One ``orderStatus`` read, as a typed value."""
@@ -1635,7 +1642,7 @@ def _confirmed_reduce_delta(
 ) -> float:
     """The signed change a confirmed reducing fill already made to the ACCOUNT net.
 
-    Signed to match ``BookExposure.net_exposure`` (a long lot adds, a short lot
+    Signed to match ``BookExposure.booked_net`` (a long lot adds, a short lot
     subtracts): a close of a LONG lot sells and lowers the account net by the
     filled qty (negative), a SHORT cover raises it (positive). Anything that is
     not a confirmed reducing fill — a non-close, a refusal, an unknown fill size,

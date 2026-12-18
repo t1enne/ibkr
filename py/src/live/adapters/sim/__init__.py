@@ -4,6 +4,7 @@ from src.live.adapters.sim.adapter import (
     SimAdapter,
     build_account_book,
     build_sim_adapter,
+    read_sim_account,
 )
 from src.live.adapters.sim.store import (
     SimBook,
@@ -18,6 +19,7 @@ __all__ = [
     "SimBookStore",
     "build_account_book",
     "build_sim_adapter",
+    "read_sim_account",
     "resolve_sim_book_path",
     "synthetic_conid",
 ]

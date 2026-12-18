@@ -292,10 +292,16 @@ uv run ibkr live adopt strats/pass/<cfg>.json  # dry run: repair the scope's fil
   `[live] adapter` in `py/config.toml` (read by
   `src/config.py`, overridable with `IBKR_CONFIG_PATH`; a typo raises, never a
   silent fallback). That file is the ONE place a default adapter literal lives.
-  Both adapters (`ibkr`, `sim`) are STATELESS —
-  the fetched book travels in as a parameter and the settled results come back
-  out; the durable book lives in sqlite (`live_execution` + `live_strategy`),
-  never on the adapter.
+  Each adapter names its `BookOwnership` (`ownership_table`, `src/live/book.py`):
+  `account_filtered` (eToro — the shared demo account read IS the book minus
+  foreign pids), `account_unfiltered` (sim — the per-scope JSON book is the book
+  whole) and `fold` (IBKR — our fill fold is the book; the account read supplies
+  marks and evidence only). ONE ownership source: `ledger.ownership_of` (and
+  `adapter_ownership` for a shared account), applied through `book.scope_lots`,
+  `book.unexplained` and `book.residuals` — never re-derived per site. Adapters
+  hold no book state across cycles: the fetched book travels in as a parameter
+  and settled results come back out; the durable book lives in sqlite
+  (`live_execution` + `live_strategy`), never on the adapter.
 - **Scope grammar:** `scope = <adapter>_<filename_stem>` — a pure function
   of (adapter, config path) (`filename_scope`, `src/live/scope.py`). Config
   content NEVER enters the scope, so no edit can re-mint it; adapters never
@@ -335,10 +341,11 @@ uv run ibkr live adopt strats/pass/<cfg>.json  # dry run: repair the scope's fil
 
 1. **Never POST after a failed working-orders read.** Fail closed: a duplicate
    order is unbounded exposure, a skipped cycle is recoverable next bar.
-2. **The order ref is bar-free** — `scope_tag-token-attempt`, from
-   `(scope, symbol, action, position_id)` plus a re-send counter, never the clock
-   or the bar. A durable id must not move because a sibling in the same batch
-   appeared, and a re-send must never reuse an attempt.
+2. **The order ref is bar-free** — `scope_tag-token`, from
+   `(scope, symbol, action, position_id)` (crc32 token), never the clock or the
+   bar and with no attempt tail. A durable id must not move because a sibling in
+   the same batch appeared, and a re-send reuses the same ref (IBKR cOID dedupe
+   absorbs it).
 3. **Ambiguity is never reported as "not placed".** Absence from the gateway's
    working-orders read proves nothing: that endpoint lists working orders **and**
    orders filled/cancelled in the current session. Unknown is reported as
@@ -604,6 +611,7 @@ def apply_fill(portfolio: PortfolioState, fill: FillEvent) -> None:
 - **`replace()` for state updates.** Use `dataclasses.replace()` when modifying frozen dataclasses.
 - **Return new state, never mutate.** Every function in the pipeline takes state in, returns new state out.
 - **Compose functions,** don't chain methods. The backtest engine composes `strategy_fn → exec_handler → risk_handler`.
+- **Dataclasses are data only.** Fields, nothing else — no methods, no properties, no computing `__post_init__`. Behaviour is a module-level pure function taking the value as its first argument (`filters_by_owned(ownership)`, never `ownership.filters_by_owned`). Properties and Protocols are for interface seams (an adapter's `ownership`), not for wrapping data.
 - **Protocol-based injection** over class inheritance. Engine-handler seams are Protocols (`ExecutionFn`, `RiskCheckFn`, …); strategy _authoring_ is the stateful DSL (a `@strategy`-decorated pure function of `StrategyContext`) — the only supported authoring surface. See §9 for how the engine feeds a decorated strategy's `on_candle`.
 - **No side effects in pure functions.** I/O (DB, HTTP, file) belongs at the edges.
 - **Use `merge_bt_state`** for partial state updates — it's the established pattern.

@@ -35,7 +35,7 @@ from src.bt.state import ActionType, ExecutionParams, FillEvent
 from src.exec.types import OrderSide, OrderType
 from src.live.adapters.ibkr.orders import parse_working_order
 from src.live.adapters.sim.store import SimBook, synthetic_conid
-from src.live.identity import OrderOutcome, WorkingOrder
+from src.live.identity import OrderOutcome, WorkingOrder, ref_is_tag
 from src.live.protect import (
     ProtectionTarget,
     child_ref,
@@ -240,7 +240,7 @@ def _ours_on(row: Mapping[str, object], scope_tag: str, conid: int) -> bool:
     w = _to_working(row)
     if w is None or w.conid != conid:
         return False
-    return w.order_ref.startswith(f"{scope_tag}-")
+    return ref_is_tag(w.order_ref, scope_tag)
 
 
 def fire_stops(
@@ -269,7 +269,7 @@ def fire_stops(
     results: list[OrderResult] = []
     for row in [r for r in orders if _to_working(r) is not None]:
         w = _to_working(row)
-        if w is None or not w.order_ref.startswith(f"{scope_tag}-"):
+        if w is None or not ref_is_tag(w.order_ref, scope_tag):
             continue
         if kind_of(w) != "stop" or w.status.strip().upper() != "SUBMITTED":
             continue
@@ -362,7 +362,7 @@ def _is_sibling(row: Mapping[str, object], fired: WorkingOrder, scope_tag: str) 
     if w is None or w.order_id == fired.order_id:
         return False
     return (
-        w.order_ref.startswith(f"{scope_tag}-")
+        ref_is_tag(w.order_ref, scope_tag)
         and w.conid == fired.conid
         and w.status.strip().upper() == "SUBMITTED"
     )

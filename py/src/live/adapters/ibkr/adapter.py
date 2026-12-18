@@ -27,6 +27,8 @@ from src.data.ibkr.client import IbkrClient
 from src.live.adapters.ibkr.broker import IbkrBroker
 from src.live.adapters.ibkr.mapping import series_symbols
 from src.live.adapters.ibkr.portfolio_source import IbkrPortfolioSource
+from src.live.book import BookOwnership
+from src.live.capabilities import capabilities_of
 from src.live.ledger import SqliteLedger
 from src.live.pure import OrderResult
 from src.live.result import Result
@@ -46,7 +48,11 @@ class IbkrAdapter:
     scope: str
     source: IbkrPortfolioSource
     broker: IbkrBroker
-    owns_book: bool = False
+
+    @property
+    def ownership(self) -> BookOwnership:
+        """IBKR's scope book is our fill fold (``BookOwnership.kind='fold'``)."""
+        return capabilities_of("ibkr").book_ownership
 
     async def read_book(self) -> Result[PortfolioSnapshot, FeedError]:
         return await self.source.fetch()

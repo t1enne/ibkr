@@ -28,7 +28,7 @@ from typing import cast
 import pandas as pd
 
 from src.bt.exchange import SimExchange, default_exchange
-from src.bt.state import ActionType, PortfolioState, Position
+from src.bt.state import ActionType, PortfolioState
 from src.exec.refs import scope_tag
 from src.exec.types import OrderSide
 from src.live.adapters.sim.protect import (
@@ -38,6 +38,14 @@ from src.live.adapters.sim.protect import (
     fire_stops,
 )
 from src.live.adapters.sim.store import SimBook, SimBookStore, synthetic_conid
+from src.live.book import (
+    AccountBook,
+    AccountLot,
+    BookOwnership,
+    book_to_state,
+    capital_seed,
+)
+from src.live.capabilities import capabilities_of
 from src.live.ledger import LedgerReadError, SqliteLedger
 from src.live.protect import ProtectionTarget, bracket_children
 from src.live.pure import OrderResult, sim_place_cohort
@@ -51,13 +59,6 @@ from src.live.types import (
     exec_params_of,
 )
 
-#: One open lot's worth of a book row: ``(position_id, symbol, side, qty,
-#: entry, stop_loss, take_profit)``. The levels are the ADVISORY strategy levels
-#: persisted on the broker's own lot row (the RESTING order is the broker's
-#: truth; this is only the local trace the ratchet gate reads).
-_BareLot = tuple[str, str, str, float, float, float | None, float | None]
-
-
 #: Absolute quantity below which a lot is flat for the backstop's target list.
 _FLAT_QTY_EPS = 1e-9
 
@@ -66,9 +67,9 @@ _FLAT_QTY_EPS = 1e-9
 class SimAdapter:
     """The sim backend: JSON book, immediate deterministic fills, no gateway.
 
-    A frozen dataclass of immutable deps — no mutable state. ``owns_book`` is
-    ``True``: the account book may hold lots the strategy never opened, so a
-    close is scoped to what the ledger says the scope owns.
+    A frozen dataclass of immutable deps — no mutable state. Its ownership is
+    ``account_unfiltered``: the JSON account book may hold lots the strategy
+    never opened, so a close is scoped to what the ledger says the scope owns.
     """
 
     scope: str
@@ -78,7 +79,11 @@ class SimAdapter:
     log: Callable[[str], None]
     exchange: SimExchange
     store: SimBookStore
-    owns_book: bool = True
+
+    @property
+    def ownership(self) -> BookOwnership:
+        """Sim's JSON book is the scope's own book, whole (never filtered)."""
+        return capabilities_of("sim").book_ownership
 
     async def read_book(self) -> Result[PortfolioSnapshot, FeedError]:
         """The scope's account book from JSON: its lots + its derived cash.
@@ -312,57 +317,69 @@ class SimAdapter:
         return results
 
 
+def read_sim_account(store: SimBookStore, scope: str) -> AccountBook:
+    """The scope's JSON book -> ``AccountBook`` (per-lot, never collapsed).
+
+    Every JSON position row keeps its own ``position_id`` as the lot key: two
+    lots of one symbol share a synthetic conid, so a symbol/conid key would
+    silently merge them. A row with no symbol or a zero size names no lot and
+    is skipped. ``cash`` is the summary's ``totalcashvalue`` when present and
+    ``None`` otherwise (the caller falls back to the scope's derived cash).
+    """
+    book = store.read(scope)
+    return AccountBook(
+        adapter="sim",
+        account=book.account,
+        source=str(store.path),
+        as_of=pd.Timestamp.now(tz="UTC"),
+        lots=tuple(
+            lot for row in book.positions if (lot := _account_lot(row)) is not None
+        ),
+        cash=_summary_field(book.summary, "totalcashvalue"),
+        net_liquidation=_summary_field(book.summary, "netliquidation"),
+    )
+
+
 def build_account_book(
     store: SimBookStore, ledger: SqliteLedger, scope: str, config: LiveConfig
 ) -> PortfolioState:
-    """The sim account book for *scope*: the JSON lots + their derived cash.
+    """The sim account book for *scope*: ``read_sim_account`` -> ``PortfolioState``.
 
     Cash is the JSON summary's ``totalcashvalue`` when present, else the scope's
     own derived number (the store side is the authority on per-scope cash; the
     summary row is what the operator edits). ``initial_capital`` falls back to the
     config's, so a never-written scope reads as a funded flat book.
     """
-    as_of = pd.Timestamp.now(tz="UTC")
-    book = store.read(scope)
-    lots = tuple(_bare_lot(row) for row in book.positions)
-    grouped: dict[str, list[Position]] = {}
-    for position_id, symbol, side, qty, entry, stop, take in lots:
-        if not symbol:
-            continue  # ownership-only: no book position to carry
-        grouped.setdefault(symbol, []).append(
-            Position(
-                symbol=symbol,
-                qty=qty,
-                entry_price=entry,
-                entry_time=as_of,
-                stop_loss=stop,
-                take_profit=take,
-                last_price=entry,
-                type=ActionType.long if side != "short" else ActionType.short,
-                position_id=position_id,
-            )
-        )
-    cash = _summary_cash(book.summary)
-    if cash is None:
-        cash = ledger.cash_of(scope, config.initial_capital)
-    return PortfolioState(
-        cash=cash,
-        positions={sym: tuple(items) for sym, items in grouped.items()},
-        trades=(),
-        equity_curve=(),
-        initial_capital=(ledger.initial_capital_of(scope) or config.initial_capital),
+    account = read_sim_account(store, scope)
+    cash = (
+        account.cash
+        if account.cash is not None
+        else ledger.cash_of(scope, config.initial_capital)
     )
+    return book_to_state(
+        account.lots,
+        cash=cash,
+        initial_capital=capital_seed(
+            ledger.initial_capital_of(scope), config.initial_capital
+        ),
+        as_of=account.as_of,
+    )
+
+
+def _summary_field(summary: object, key: str) -> float | None:
+    """``<key>.amount`` when present, else ``None`` (no such summary row)."""
+    if not isinstance(summary, Mapping):
+        return None
+    total = summary.get(key)
+    if not isinstance(total, Mapping):
+        return None
+    amount = total.get("amount")
+    return float(amount) if isinstance(amount, (int, float)) else None
 
 
 def _summary_cash(summary: object) -> float | None:
     """``totalcashvalue.amount`` when present, else ``None`` (no cash row to use)."""
-    if not isinstance(summary, dict):
-        return None
-    total = summary.get("totalcashvalue")
-    if not isinstance(total, dict):
-        return None
-    amount = total.get("amount")
-    return float(amount) if isinstance(amount, (int, float)) else None
+    return _summary_field(summary, "totalcashvalue")
 
 
 def _num(value: object, default: float = 0.0) -> float:
@@ -386,8 +403,8 @@ def _str(value: object, default: str = "") -> str:
     )
 
 
-def _bare_lot(row: object) -> _BareLot:
-    """A JSON position row reduced to what the book needs.
+def _account_lot(row: object) -> AccountLot | None:
+    """A JSON position row as an ``AccountLot`` (``None`` when it names no lot).
 
     A row with no symbol/size is skipped: it names a lot we cannot describe, and
     inventing a size would put a phantom position in the book the cycle sizes
@@ -396,19 +413,28 @@ def _bare_lot(row: object) -> _BareLot:
     order it compares against.
     """
     if not isinstance(row, Mapping):
-        return ("", "", "", 0.0, 0.0, None, None)
+        return None
     symbol = _str(row.get("contractDesc") or row.get("symbol") or "")
     qty = _num(row.get("position"))
     price = _num(row.get("avgCost"))
     pid = _str(row.get("position_id"))
     if not symbol or qty == 0.0:
-        return (pid, "", "", 0.0, 0.0, None, None)
+        return None
     side = _str(row.get("side"))
     if not side:
         side = "long" if qty > 0 else "short"
-    stop = _freq_opt(row.get("stop_loss"))
-    take = _freq_opt(row.get("take_profit"))
-    return (pid, symbol, side, abs(qty), price, stop, take)
+    mark = _freq_opt(row.get("mktPrice"))
+    return AccountLot(
+        key=pid,
+        symbol=symbol,
+        side="short" if side == "short" else "long",
+        qty=abs(qty),
+        avg_cost=price,
+        last_price=mark,
+        market_value=qty * price,
+        stop_loss=_freq_opt(row.get("stop_loss")),
+        take_profit=_freq_opt(row.get("take_profit")),
+    )
 
 
 def _freq_opt(value: object) -> float | None:
@@ -669,4 +695,9 @@ def build_sim_adapter(
     )
 
 
-__all__ = ["SimAdapter", "build_account_book", "build_sim_adapter"]
+__all__ = [
+    "SimAdapter",
+    "build_account_book",
+    "build_sim_adapter",
+    "read_sim_account",
+]
