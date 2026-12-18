@@ -32,7 +32,7 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
-from src.bt.state import ActionType, Position, TradeExitReason, TradeStatus
+from src.bt.state import ActionType, Position
 from src.bt.strategies._fund_amp import fund_score
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.types import (
@@ -103,11 +103,6 @@ class Params(StrategyParams):
     # cross-sectional percentile r of the accruals rank. fund_score already
     # handles the inverted sign and the conserved-mean normalisation.
     accruals_tilt: float = 0.0
-    # Re-arm the setup that produced a position the engine bracket closed on
-    # its stop: the original direction and arm age are revived when flat (the
-    # arm timeout still governs, so it must be enabled -- a revived arm with
-    # arm_timeout_bars == 0 would never expire). Off: bracket closes stay flat.
-    rearm_after_stop: bool = False
     # EMA-gap entry gate, off at 0: require |fast-slow|/ATR >= this at entry.
     ema_gap_min: float = 0.0
     # Regime/dir TP and SL brackets (1.0 = centre); lo = rank < _VIX_HI_SPLIT.
@@ -136,20 +131,12 @@ class _State:
     extreme_high: float = 0.0  # highest bar high since entry (chandelier)
     extreme_low: float = 0.0  # lowest bar low since entry (chandelier)
     hold_bars: int = 0  # bars since entry (entry bar excluded)
-    entry_dir: int = 0  # entry direction (the arm it consumed)
-    entry_arm_age: int = 0  # arm age at entry, restored by rearm_after_stop
-    # Signal-bar timestamp at entry: the stop-rearm key. A phantom entry (never
-    # filled) still leaves these markers behind, so the closed trade's
-    # ``entry_time`` must match this before an older stop is allowed to rearm.
-    entry_ts: pd.Timestamp | None = None
 
 
 def _check_params(p: Params) -> None:
     """Fail fast on a mis-authored config rather than trading nonsense."""
     assert p.vp_window > 0 and p.z_window > 1 and p.z_smooth >= 1
     assert p.flip_confirm >= 1 and p.arm_timeout_bars >= 0
-    # A revived arm with expiry disabled would outlive every timeout gate.
-    assert not p.rearm_after_stop or p.arm_timeout_bars > 0
     assert p.chand_long_mult >= 0.0 and p.chand_short_mult >= 0.0
     assert 0.0 <= p.mfe_trail_pct <= 1.0
     assert p.time_stop_bars >= 0 and p.time_stop_mfe_atr >= 0.0
@@ -414,53 +401,12 @@ def _clear_entry(state: _State) -> _State:
         extreme_high=0.0,
         extreme_low=0.0,
         hold_bars=0,
-        entry_dir=0,
-        entry_arm_age=0,
-        entry_ts=None,
     )
 
 
 def _reset_exit(state: _State) -> _State:
     """Clear every per-position exit field (flip, MFE, chandelier extremes)."""
     return _clear_entry(state)
-
-
-def _last_exit_was_stop(ctx: StrategyContext, sym: str, entry_ts: pd.Timestamp) -> bool:
-    """True when ``sym``'s most recent closed trade was this entry's stop-out.
-
-    The engine's bracket closes carry ``close_reason == "sl"`` (or the
-    ``TradeExitReason.sl`` enum); TP, strategy and final-flatten closes differ,
-    and a strategy close has already cleared ``entry_px`` via ``_reset_exit``.
-    Matching ``trade.entry_time`` (the signal bar) against the stored
-    ``entry_ts`` rejects the phantom-entry case: an entry the engine never
-    filled leaves stale markers behind, and without this the *older* unrelated
-    stop would revive an arm the strategy no longer owns.
-    """
-    for trade in reversed(ctx.state.portfolio.trades):
-        if trade.symbol != sym or trade.status == TradeStatus.open:
-            continue
-        stopped = trade.close_reason == "sl" or trade.close_reason is TradeExitReason.sl
-        return bool(stopped) and trade.entry_time == entry_ts
-    return False
-
-
-def _rearm_after_stop(ctx: StrategyContext, sym: str, state: _State) -> _State:
-    """Revive the arm behind a position the engine bracket closed on its stop.
-
-    Called only when flat with a stale ``entry_px`` (a bracket close bypasses
-    ``_reset_exit``). A stop on *this* entry (``entry_ts`` match) restores the
-    consumed direction and arm age so the arm timeout keeps governing its
-    lifetime; any other exit, and any stop belonging to an older position, just
-    clears.
-    """
-    cleared = _clear_entry(state)
-    # ``_seed_entry_state`` sets entry_px and entry_ts together; both gate this.
-    assert state.entry_ts is not None
-    if not _last_exit_was_stop(ctx, sym, state.entry_ts):
-        return cleared
-    assert state.entry_dir in (-1, 1)
-    assert state.entry_arm_age >= 0
-    return replace(cleared, armed=state.entry_dir, age=state.entry_arm_age)
 
 
 def _flip_fallback(
@@ -622,9 +568,6 @@ def _seed_entry_state(
         peak_mfe_atr=0.0,
         extreme_high=hi,
         extreme_low=lo,
-        entry_dir=state.armed,
-        entry_arm_age=state.age,
-        entry_ts=ctx.timestamp,
     )
 
 
@@ -686,10 +629,6 @@ def _process(
         # setup is carried over the hold.
         states[sym] = _position_state(ctx, p, sym, state, float(close), pos, z)
         return
-    # Stale entry markers are a bracket (SL/TP) close the engine made without
-    # the strategy seeing it; scan the trade log only on that flat path.
-    if p.rearm_after_stop and state.entry_px > 0.0:
-        state = _rearm_after_stop(ctx, sym, state)
     next_state, entry = _entry_bar(
         ctx, p, sym, state, float(close), z, vix_rank, in_band
     )
