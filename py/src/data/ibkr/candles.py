@@ -135,23 +135,26 @@ def _is_all_non_trading(
       mid-session — so the remainder of that day was never expected to exist.
       Deliberately date-based: the universe spans markets with different session
       hours, so no single close time would be right.
-    - **Any day from today onward** is skipped. Such a day may still be trading,
-      or may have closed hours ago without the vendor settling it — neither is
-      missing history.
+    - **Future days** (past today, UTC) are skipped. Bars for a day not yet
+      started cannot be owed, so the tail beyond today is settled by today's
+      own judgement.
+
+    Today is NOT skipped: bars land through the session and the gateway serves
+    them, and a bot must see the latest hourly/daily bar. Re-fetching an
+    unsettled tail is idempotent (unique index), so the cost is one small
+    window, not a wrong bar.
 
     *market* selects the holiday calendar (see :mod:`src.data.xcal`); ``None``
     keeps the historical New York one.
 
     Examples (today = Mon, last bar Fri 15:30, gap runs to Tue):
       → Sun 10:23:  Sat+Sun are non-trading, nothing else in range → True
-      → Mon 23:59:  Mon is today, unsettled → True
-      → Tue 09:00:  Tue is not today, unsettled → True
+      → Mon 23:59:  Mon is today and a trading day → False
       → Thu 09:00:  Wed is past and a trading day → False
     """
-    # A day is owed bars only once it is safely behind us. Any day from today
-    # onward may still be trading or may have closed hours ago without the
-    # vendor settling it, so the whole unsettled tail owes nothing.
-    settled_before = _today_utc()
+    # Only days strictly in the future are exempt: today may already hold bars
+    # the vendor has served, so it is judged like any past day.
+    today = _today_utc()
 
     d = gap_start.date()
     end = gap_end.date()
@@ -162,8 +165,8 @@ def _is_all_non_trading(
         if d == gap_start.date():
             d += timedelta(days=1)
             continue
-        # Skip any day that has not settled yet.
-        if d >= settled_before:
+        # A future day lies beyond the requested window and owes nothing yet.
+        if d > today:
             d += timedelta(days=1)
             continue
         if not is_non_trading_day(dt, market):

@@ -130,7 +130,9 @@ class ReadingOnlyJournal:
         self.lines.append((level, event, dict(fields)))
 
 
-def _run_scope_sync(config_path: str, scope: str, tmp_path: Path) -> tuple[int, CountingSync, CycleCounter, ReadingOnlyJournal]:
+def _run_scope_sync(
+    config_path: str, scope: str, tmp_path: Path
+) -> tuple[int, CountingSync, CycleCounter, ReadingOnlyJournal]:
     """Run one clean loop tick for *scope*; report the seams it touched."""
     registry = _registry(tmp_path)
     cycle = CycleCounter([0])

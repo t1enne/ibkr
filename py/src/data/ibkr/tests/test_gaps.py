@@ -62,16 +62,32 @@ class TestCalculateGaps:
         gaps = calculate_gaps(datetime(2026, 1, 1), jun7_sun_10, _JAN1, newest_ts)
         assert len(gaps) == 0
 
-    def test_forward_gap_already_current(self, today):
-        """Yesterday's close, run today: nothing is owed, whatever the bar hour."""
+    def test_forward_gap_covers_today(self, today):
+        """Yesterday's close, run today: today's bar window IS owed.
+
+        Bars land through the session and the gateway serves them, so a bot's
+        pre-cycle sync must fetch today's tail; treating today as unsettled
+        left every 1h/1d strategy on yesterday's tape until the next UTC day.
+        """
         today(date(2026, 6, 9))
-        for hour, minute in ((15, 30), (16, 0), (19, 0)):
-            newest = datetime(2026, 6, 8, hour, minute)
-            ts = int(newest.replace(tzinfo=UTC).timestamp() * 1000)
-            assert (
-                calculate_gaps(datetime(2026, 1, 1), datetime(2026, 6, 9), _JAN1, ts)
-                == []
+        newest = datetime(2026, 6, 8, 19, 0)
+        ts = int(newest.replace(tzinfo=UTC).timestamp() * 1000)
+        assert calculate_gaps(
+            datetime(2026, 1, 1), datetime(2026, 6, 9, 12, 0), _JAN1, ts
+        ) == [(newest, datetime(2026, 6, 9, 12, 0))]
+
+    def test_future_days_are_not_owed(self, today):
+        """Only strictly future days are exempt: a window reaching tomorrow
+        does not make tomorrow a gap."""
+        today(date(2026, 6, 9))  # Tue; Wed is future
+        newest = datetime(2026, 6, 9, 15, 0)  # today already covered
+        ts = int(newest.replace(tzinfo=UTC).timestamp() * 1000)
+        assert (
+            calculate_gaps(
+                datetime(2026, 1, 1), datetime(2026, 6, 10, 12, 0), _JAN1, ts
             )
+            == []
+        )
 
 
 class TestMergeAndSortGaps:
