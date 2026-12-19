@@ -1,10 +1,12 @@
 """``ensure_gateway_session`` bring-up policy, offline.
 
-Pins the stale-container rule (a healthy container up longer than
-``STALE_AFTER_SECONDS`` whose session is unauthenticated is bounced BEFORE the
-Playwright login, a fresh or unknown-age one is logged in directly, an
-authenticated one is never touched), the exact ``(healthy)`` status match, and
-``_container_age_seconds``' swallow-everything-on-podman-error contract.
+Pins the stale-container rule (a container that is *up* — healthy or not —
+longer than ``STALE_AFTER_SECONDS`` whose session is unauthenticated is
+restarted BEFORE the Playwright login, a fresh or unknown-age one is logged in
+directly, an authenticated one is never touched, and a stopped container is
+brought up with ``compose up -d`` instead of restarted), the exact
+``(healthy)``/``Up`` status matches, and ``_container_age_seconds``'
+swallow-everything-on-podman-error contract.
 
 Methodology: ``subprocess.run`` is replaced with a table keyed by argv so the
 real ``podman ps``/``inspect``/``compose`` parsing and the real bring-up
@@ -26,11 +28,13 @@ from src.data.ibkr.sync import (
     GatewayStartError,
     _container_age_seconds,
     _container_healthy,
+    _container_up,
     ensure_gateway_session,
 )
 
 HEALTHY_PS = "gateway Up 8 days (healthy)\n"
-UNAUTHENTICATED_PS = "gateway Up 8 days (unhealthy)\n"
+UNHEALTHY_PS = "gateway Up 8 days (unhealthy)\n"
+STOPPED_PS = "gateway Exited (0) 2 hours ago\n"
 
 
 class _FakeGateway:
@@ -188,13 +192,48 @@ async def test_healthy_unauthenticated_unknown_age_logs_in_directly(
 
 
 @pytest.mark.asyncio
-async def test_unhealthy_container_is_started_not_stale_bounced(
+async def test_stale_unhealthy_container_is_restarted_not_re_upped(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The stale bounce is for an *already up* container, never a dead one."""
+    """``Up 8 days (unhealthy)`` is still *up*: bounce it, never compose up a twin."""
     events, _ = _wire(
         monkeypatch,
-        ps=UNAUTHENTICATED_PS,
+        ps=UNHEALTHY_PS,
+        started_at=_started_ago(hours=8),
+        authenticated=False,
+    )
+
+    action = await ensure_gateway_session()
+
+    assert action == "logged-in"
+    assert events == ["compose_restart", "login"]
+
+
+@pytest.mark.asyncio
+async def test_unhealthy_but_authenticated_container_is_left_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events, _ = _wire(
+        monkeypatch,
+        ps=UNHEALTHY_PS,
+        started_at=_started_ago(hours=8),
+        authenticated=True,
+    )
+
+    action = await ensure_gateway_session()
+
+    assert action == "ready"
+    assert events == []
+
+
+@pytest.mark.asyncio
+async def test_stopped_container_is_started_not_restarted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only an *up* container can be stale-bounced; a dead one is started."""
+    events, _ = _wire(
+        monkeypatch,
+        ps=STOPPED_PS,
         started_at=_started_ago(hours=8),
         authenticated=False,
     )
@@ -252,6 +291,29 @@ def test_container_healthy_matches_the_exact_healthy_token(
     monkeypatch.setattr(sync.subprocess, "run", fake_run)
 
     assert _container_healthy() is expected
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("gateway Up 8 days (healthy)", True),
+        ("gateway Up 8 days (unhealthy)", True),
+        ("gateway Up 8 days", True),
+        ("gateway Exited (0) 2 hours ago", False),
+        ("", False),
+    ],
+)
+def test_container_up_reads_the_up_prefix_only(
+    monkeypatch: pytest.MonkeyPatch, status: str, expected: bool
+) -> None:
+    """Up-ness ignores health: an unhealthy-but-running container is still up."""
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return _proc(cmd, status)
+
+    monkeypatch.setattr(sync.subprocess, "run", fake_run)
+
+    assert _container_up() is expected
 
 
 @pytest.mark.parametrize(

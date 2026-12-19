@@ -109,11 +109,11 @@ def _compose_cmd(*subcommand: str) -> list[str]:
     ]
 
 
-def _container_healthy() -> bool:
-    """True when ``podman ps`` reports the ``gateway`` container ``(healthy)``.
+def _gateway_status() -> str | None:
+    """Status column of the ``gateway`` container from ``podman ps``, else ``None``.
 
-    The exact ``(healthy)`` suffix matters: a substring check also matches
-    ``(unhealthy)``, which would skip the bring-up for a wedged container.
+    Parses the single ``podman ps`` call once so the bring-up can ask both
+    "is it up?" and "is it healthy?" without shelling out twice.
     """
     ps = subprocess.run(
         [
@@ -130,9 +130,32 @@ def _container_healthy() -> bool:
     ).stdout
     for line in ps.splitlines():
         name, _, status = line.strip().partition(" ")
-        if name == "gateway" and status.strip().endswith("(healthy)"):
-            return True
-    return False
+        if name == "gateway":
+            return status.strip()
+    return None
+
+
+def _container_up() -> bool:
+    """True when the ``gateway`` container exists and podman calls it ``Up ...``.
+
+    Deliberately independent of health: an ``Up 8 days (unhealthy)`` container
+    is still a running container, and the stale-session rule must bounce it
+    rather than ``compose up -d`` a second copy on top of it.
+    """
+    status = _gateway_status()
+    return status is not None and status.startswith("Up")
+
+
+def _container_healthy() -> bool:
+    """True when ``podman ps`` reports the ``gateway`` container ``(healthy)``.
+
+    The exact ``(healthy)`` suffix matters: a substring check also matches
+    ``(unhealthy)``. Health is *not* the bounce gate (that is ``_container_up``);
+    it is reported separately so a caller can tell a wedged-from-boot container
+    from a merely unauthenticated one.
+    """
+    status = _gateway_status()
+    return status is not None and status.endswith("(healthy)")
 
 
 def _parse_started_at(raw: str) -> datetime | None:
@@ -230,15 +253,17 @@ async def ensure_gateway_session(
 ) -> GatewayAction:
     """Bring the gateway up and log the session in when it is unauthenticated.
 
-    An already-healthy + authenticated gateway is left alone. A healthy but
-    unauthenticated container older than ``STALE_AFTER_SECONDS`` is bounced
-    first (a long-lived container's session state is presumed wedged); a stopped
-    or absent container is started with ``podman compose up -d`` instead. Either
-    way the gateway is polled until it answers, and the Playwright login runs
-    when ``/tickle`` still reports an unauthenticated session. ``mode`` is the
-    session the login should open — a live caller passes its config's ``mode``
-    so a ``paper`` config never opens the LIVE session; ``None`` falls back to
-    the environment's ``TRADING_MODE``.
+    An already-up + authenticated gateway is left alone (an ``(unhealthy)``
+    status is never a reason to bounce an authenticated session). An up but
+    unauthenticated container older than ``STALE_AFTER_SECONDS`` is restarted
+    first (a long-lived container's session state is presumed wedged); a fresh
+    or unknown-age one is left running and logged in directly. Only a container
+    that is *not* up (stopped or absent) is started with ``podman compose up
+    -d``. Either way the gateway is polled until it answers, and the Playwright
+    login runs when ``/tickle`` still reports an unauthenticated session.
+    ``mode`` is the session the login should open — a live caller passes its
+    config's ``mode`` so a ``paper`` config never opens the LIVE session;
+    ``None`` falls back to the environment's ``TRADING_MODE``.
 
     Raises ``GatewayStartError`` instead of ``sys.exit``: the caller owns the exit
     code. Account-side state is never touched.
@@ -246,14 +271,13 @@ async def ensure_gateway_session(
     client = IbkrClient()
     try:
         try:
-            healthy = _container_healthy()
+            up = _container_up()
         except OSError as exc:  # no podman binary on the host
             raise GatewayStartError(f"podman unavailable: {exc}") from exc
-        if healthy and await tickle_auth(client):
-            log("Gateway healthy + authenticated — nothing to start/login.")
-            return "ready"
-
-        if healthy:
+        if up:
+            if await tickle_auth(client):
+                log("Gateway up + authenticated — nothing to start/login.")
+                return "ready"
             age = _container_age_seconds()
             if age is not None and age > STALE_AFTER_SECONDS:
                 log(
@@ -261,8 +285,9 @@ async def ensure_gateway_session(
                     " — restarting the container."
                 )
                 _bounce_stale()
+            # Fresh or unknown age: leave the running container alone and log in.
         else:
-            log("Gateway not healthy — podman compose up -d.")
+            log("Gateway not up — podman compose up -d.")
             try:
                 _compose_up()
             except (subprocess.CalledProcessError, OSError) as exc:
