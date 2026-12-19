@@ -222,6 +222,7 @@ uv run ibkr bt sweep <strategy.json> '{...grid...}'     # hyperparameter sweep
 uv run ibkr bt optimize <strategy.json> '{...grid...}' --folds 4  # per-fold IS tune → OOS validate
 uv run ibkr bt screen <strategy.json>                   # current-bar intent (opens AND closes)
 uv run ibkr bt screen <strategy.json> --trades          # + executed-trade table (default off)
+uv run ibkr bt combo a.json [b.json] [--weights "0.6,0.4"]  # blend 1+ runs/configs → one report (`-F json` = JSON)
 # All three parallelize units across worker processes with:
 #   --workers N   (default 1 = sequential, hard cap 4)
 

@@ -763,7 +763,8 @@ regardless (that key is not gated by the flag).
 Blends reported equity curves — legs are `bt run -F json` payloads and/or
 strategy configs, in argument order — over their common date window into one
 weighted portfolio report: each leg beside the blend and the benchmark, so a
-combination is judged as one book instead of as separate backtests.
+combination is judged as one book instead of as separate backtests. One leg is
+valid too — `bt combo strat.json` adds **monthly returns** and **per-year SR**.
 
 ```bash
 uv run ibkr bt combo run_a.json run_b.json                          # equal weight
@@ -774,8 +775,9 @@ uv run ibkr bt combo run_a.json run_b.json --start 2020-01-01 --end 2024-12-31
 
 `--weights "w1,w2;w3,w4"` matches the legs in order; each `;`-separated group
 adds a blend row (omit for equal weights). `--start`/`--end` override the common
-window bounds, `--workers N` re-runs config legs concurrently, and
-`--benchmark SYMBOL` (default `SPY`) picks the regression/correlation leg.
+window bounds, `--workers N` re-runs config legs concurrently, `-F json` emits
+the same tables as one machine-readable JSON document, and `--benchmark SYMBOL`
+(default `SPY`) picks the regression/correlation leg.
 
 Report sections: **Performance** (one row per leg, blend and benchmark),
 **daily-return correlation** (legs + benchmark), **per-year SR and return**, and

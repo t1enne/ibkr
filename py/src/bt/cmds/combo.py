@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from datetime import date
 from pathlib import Path
@@ -71,6 +72,14 @@ def _iso_date(
         f"default min(config legs, {MAX_WORKERS})."
     ),
 )
+@click.option(
+    "--format",
+    "-F",
+    "fmt",
+    type=click.Choice(["text", "json"]),
+    default="text",
+    help="Report format.",
+)
 def combo(
     runs: tuple[Path, ...],
     weights_spec: str | None,
@@ -78,11 +87,16 @@ def combo(
     end: str | None,
     benchmark: str,
     workers: int | None,
+    fmt: str,
 ) -> None:
     """Blend N ``bt run -F json`` payloads / strategy configs into one report."""
-    from src.bt.combo import render_combo
+    from src.bt.combo import render_combo, render_combo_json
     from src.shared.style import COLOR, PLAIN
 
+    if fmt == "json":
+        payload = render_combo_json(runs, weights_spec, start, end, benchmark, workers)
+        click.echo(json.dumps(payload, indent=2, allow_nan=False))
+        return
     style = COLOR if sys.stdout.isatty() else PLAIN
     lines = render_combo(
         runs, weights_spec, start, end, benchmark, workers, style=style

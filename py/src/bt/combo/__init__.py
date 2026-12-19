@@ -44,6 +44,7 @@ from src.bt.combo.build import (
     Inputs,
     Labels,
     build_combo,
+    combo_payload,
     leg_frame,
     resolve_labels,
 )
@@ -73,6 +74,33 @@ def _source(weights_spec: str | None, groups: int) -> str:
     return f"first of {groups} --weights group(s)"
 
 
+def _build_combo_data(
+    paths: Sequence[Path],
+    weights_spec: str | None,
+    start: str | None,
+    end: str | None,
+    benchmark: str,
+    workers: int | None,
+) -> tuple[ComboData, list[WeightVector]]:
+    """Load the legs, build every table once, and return them with the weights."""
+    assert len(paths) >= 1
+    weights = weight_groups(weights_spec, len(paths))
+    legs, clamp = load_runs(paths, start, end, workers)
+    labels = resolve_labels(legs, weights, benchmark)
+    frame = leg_frame(legs, labels.legs, clamp)
+    bench = load_benchmark(benchmark, frame)
+    data: ComboData = build_combo(
+        frame,
+        clamp,
+        weights,
+        bench,
+        labels,
+        clipped=any(leg.mode == "clipped" for leg in legs),
+    )
+    assert len(weights) == len(data.labels.blends)
+    return data, weights
+
+
 def render_combo(
     paths: Sequence[Path],
     weights_spec: str | None,
@@ -89,18 +117,8 @@ def render_combo(
     PLAIN writes no escape byte. Errors abort with ``SystemExit``.
     """
     assert len(paths) >= 1
-    weights = weight_groups(weights_spec, len(paths))
-    legs, clamp = load_runs(paths, start, end, workers)
-    labels = resolve_labels(legs, weights, benchmark)
-    frame = leg_frame(legs, labels.legs, clamp)
-    bench = load_benchmark(benchmark, frame)
-    data: ComboData = build_combo(
-        frame,
-        clamp,
-        weights,
-        bench,
-        labels,
-        clipped=any(leg.mode == "clipped" for leg in legs),
+    data, weights = _build_combo_data(
+        paths, weights_spec, start, end, benchmark, workers
     )
     lines = [
         *render_inputs(data.inputs, style),
@@ -121,6 +139,22 @@ def render_combo(
     return lines
 
 
+def render_combo_json(
+    paths: Sequence[Path],
+    weights_spec: str | None,
+    start: str | None,
+    end: str | None,
+    benchmark: str,
+    workers: int | None,
+) -> dict[str, object]:
+    """JSON-ready ``bt combo`` report over the SAME tables as the text report."""
+    assert len(paths) >= 1
+    data, weights = _build_combo_data(
+        paths, weights_spec, start, end, benchmark, workers
+    )
+    return combo_payload(data, weights)
+
+
 __all__ = [
     "Benchmark",
     "Clamp",
@@ -132,10 +166,12 @@ __all__ = [
     "Window",
     "blend_returns",
     "build_combo",
+    "combo_payload",
     "leg_frame",
     "load_benchmark",
     "load_runs",
     "render_combo",
+    "render_combo_json",
     "render_corr",
     "render_inputs",
     "render_monthly",

@@ -11,10 +11,11 @@ Hard rules (full text at the top of `SKILL.md`):
 
 - **Never test a strategy.** Strategy modules, `strats/*.json`, research scripts
   and sweeps are exempt from the test rule below — validate by **running** them.
-- **Use `bt run`/`sweep`/`split`/`optimize` — never a throwaway script.** A
+- **Use `bt run`/`sweep`/`split`/`optimize`/`combo` — never a throwaway script.** A
   hand-rolled candle-load + grid-loop + `run()` harness is `bt sweep` (or
-  `bt optimize` for per-fold IS tune → OOS validate). Custom scripts only beyond
-  this surface — say so first.
+  `bt optimize` for per-fold IS tune → OOS validate); `bt combo` glues curves
+  over ONE config too (monthly returns + per-year SR; `-F json` = one JSON
+  document). Custom scripts only beyond this surface — say so first.
 - **Never filter or re-derive a run's output.** No `grep`/`head`/`tail` over the
   report, no recomputing metrics. The risk story (kurtosis, skewness, stability,
   per-symbol draws, worst-DD) is in the tail. Name any trim.
@@ -91,6 +92,7 @@ make test-fast                             # quick tests
 uv run ibkr bt sweep strats/trend.json '{...grid...}' --workers 4
 uv run ibkr bt split strats/trend.json --folds 4 --workers 4
 uv run ibkr bt optimize strats/trend.json '{...grid...}' --folds 4 --workers 4
+uv run ibkr bt combo a.json b.json --weights "0.6,0.4"  # blend legs, one report (-F json = JSON)
 # WHEN to use --workers: it is a throughput knob, never a correctness one (all
 # counts return identical results). There is a ~2s fixed spawn cost per pooled
 # run, so keep --workers 1 for trivial workloads (a few combos/folds on a small

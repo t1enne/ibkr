@@ -10,9 +10,11 @@ through them or a column slice, never a literal symbol.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
+from typing import cast
 
 import pandas as pd
 
@@ -46,6 +48,18 @@ PERF_FIELDS: tuple[str, ...] = (
 YEAR_FIELDS: tuple[str, str] = ("SR", "Ret")
 #: Header the two period tables give the single blend column they show.
 PERIOD_BLEND: str = "blend"
+#: JSON key for each performance column, snake_case, in ``PERF_FIELDS`` order.
+PERF_JSON_KEYS: tuple[tuple[str, str], ...] = (
+    ("SR", "sr"),
+    ("Ann", "ann"),
+    ("Vol", "vol"),
+    ("MaxDD", "max_dd"),
+    ("Tot", "tot"),
+    ("Kurt", "kurt"),
+    ("Skew", "skew"),
+    ("Beta", "beta"),
+    ("Corr", "corr"),
+)
 
 
 @dataclass(frozen=True)
@@ -336,3 +350,155 @@ def build_combo(
         inputs=inputs_meta(frame, clamp, clipped),
         labels=labels,
     )
+
+
+def _weights_by_leg(labels: Labels, weights: WeightVector) -> dict[str, float]:
+    """One blend's weight per resolved leg label, in leg order."""
+    assert len(weights) == len(labels.legs) >= 1
+    return {name: float(w) for name, w in zip(labels.legs, weights)}
+
+
+def _inputs_payload(
+    inputs: Inputs, labels: Labels, weights: Sequence[WeightVector]
+) -> dict[str, object]:
+    """Common window, clamp facts and each blend's per-leg weights."""
+    assert len(weights) == len(labels.blends) >= 1
+    return {
+        "benchmark": labels.bench,
+        "legs": [{"label": name} for name in labels.legs],
+        "blends": [
+            {"label": name, "weights": _weights_by_leg(labels, ws)}
+            for name, ws in zip(labels.blends, weights)
+        ],
+        "common_window": {
+            "start": inputs.first.isoformat(),
+            "end": inputs.last.isoformat(),
+            "bars": inputs.bars,
+        },
+        "clamp": {
+            "start": inputs.clamp.start.isoformat(),
+            "end": inputs.clamp.end.isoformat(),
+            "moved": inputs.clamp.moved,
+        },
+        "clipped": inputs.clipped,
+    }
+
+
+def _row_kinds(labels: Labels) -> tuple[str, ...]:
+    """Row kinds in the performance table's row order: legs, blends, benchmark."""
+    assert len(labels.legs) >= 1
+    assert len(labels.blends) >= 1
+    return (
+        *("leg" for _ in labels.legs),
+        *("blend" for _ in labels.blends),
+        "benchmark",
+    )
+
+
+def _performance_payload(
+    table: pd.DataFrame, labels: Labels
+) -> list[dict[str, object]]:
+    """Every performance row with its full stat dict, labelled as printed."""
+    assert tuple(table.columns) == PERF_FIELDS
+    assert tuple(field for field, _ in PERF_JSON_KEYS) == PERF_FIELDS
+    kinds = _row_kinds(labels)
+    assert len(kinds) == len(table)
+    return [
+        {
+            "label": str(label),
+            "kind": kind,
+            "stats": {
+                key: float(value) for (_, key), value in zip(PERF_JSON_KEYS, values)
+            },
+        }
+        for label, kind, values in zip(table.index, kinds, table.to_numpy())
+    ]
+
+
+def _correlation_payload(table: pd.DataFrame) -> dict[str, object]:
+    """Correlation matrix as labels plus row-major values, in table order."""
+    assert len(table) >= 2
+    assert table.shape[0] == table.shape[1]
+    names = [str(name) for name in table.columns]
+    assert [str(name) for name in table.index] == names
+    return {
+        "labels": names,
+        "matrix": [[float(value) for value in row] for row in table.to_numpy()],
+    }
+
+
+def _per_year_payload(
+    table: pd.DataFrame, members: Sequence[tuple[str, str]]
+) -> list[dict[str, object]]:
+    """Per-year SR and plain return per resolved label, years in table order."""
+    assert len(table.index) >= 1
+    assert table.shape[1] == len(members) * len(YEAR_FIELDS)
+    names = [name for name, _ in members]
+    return [
+        {
+            "year": int(year),
+            "strategies": {
+                name: {
+                    "sr": float(values[2 * j]),
+                    "return": float(values[2 * j + 1]),
+                }
+                for j, name in enumerate(names)
+            },
+        }
+        for year, values in zip(table.index, table.to_numpy())
+    ]
+
+
+def _monthly_payload(
+    table: pd.DataFrame, members: Sequence[tuple[str, str]]
+) -> list[dict[str, object]]:
+    """Monthly plain-return sums per resolved label, months in table order."""
+    assert len(table.index) >= 1
+    names = [name for name, _ in members]
+    assert table.shape[1] == len(names)
+    return [
+        {
+            "month": str(period),
+            "returns": {name: float(value) for name, value in zip(names, values)},
+        }
+        for period, values in zip(table.index, table.to_numpy())
+    ]
+
+
+def sanitize_payload(value: object) -> object:
+    """Recursively replace every non-finite float with None for strict JSON.
+
+    A flat leg has an undefined correlation (``pure.corr`` returns NaN), and JSON
+    has no NaN token: leaving it would emit a bare ``NaN`` that strict parsers
+    reject, so the payload edge nulls it out.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(key): sanitize_payload(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_payload(item) for item in value]
+    return value
+
+
+def combo_payload(
+    data: ComboData, weights: Sequence[WeightVector]
+) -> dict[str, object]:
+    """ONE JSON-ready document built from the SAME tables ``build_combo`` made.
+
+    No number is re-derived or filtered here: every value is read straight out
+    of a ``ComboData`` table, in that table's own row order, with non-finite
+    floats nulled at the edge by ``sanitize_payload``.
+    """
+    assert len(weights) == len(data.labels.blends) >= 1
+    members = period_members(data.labels)
+    document: dict[str, object] = {
+        "inputs": _inputs_payload(data.inputs, data.labels, weights),
+        "performance": _performance_payload(data.performance, data.labels),
+        "correlation": _correlation_payload(data.corr),
+        "per_year": _per_year_payload(data.per_year, members),
+        "monthly": _monthly_payload(data.monthly, members),
+    }
+    sanitized = sanitize_payload(document)
+    assert isinstance(sanitized, dict)
+    return cast(dict[str, object], sanitized)

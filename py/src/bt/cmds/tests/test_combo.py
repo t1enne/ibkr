@@ -1,8 +1,9 @@
 """`bt combo` command registration, options and CLI input validation.
 
 Goal: prove the command is mounted on the bt group, exposes the mirrored options
-(and no ``--format``), and rejects non-ISO dates / out-of-range workers before
-touching the filesystem or candle DB.
+(including ``--format``), emits one JSON document with no ANSI on ``-F json``,
+and rejects non-ISO dates / out-of-range workers before touching the filesystem
+or candle DB.
 Methodology: ``CliRunner`` over the real command group with no-ops avoided: the
 error paths abort before any JSON read, and ``--help`` needs no inputs.
 """
@@ -17,13 +18,21 @@ from click.testing import CliRunner
 from src.bt.cli import bt_group
 
 
-def test_combo_is_registered_with_all_options_and_no_format_flag() -> None:
+def test_combo_is_registered_with_all_options_including_format_flag() -> None:
     assert "combo" in bt_group.commands
     result = CliRunner().invoke(bt_group, ["combo", "--help"])
     assert result.exit_code == 0, result.output
-    for flag in ("--weights", "--start", "--end", "--benchmark", "--workers"):
+    for flag in (
+        "--weights",
+        "--start",
+        "--end",
+        "--benchmark",
+        "--workers",
+        "--format",
+        "-F",
+    ):
         assert flag in result.output
-    assert "--format" not in result.output
+    assert "text|json" in result.output
 
 
 @pytest.mark.parametrize(
@@ -116,3 +125,26 @@ def test_combo_wires_options_and_plain_style_into_render_combo(
         "workers": None,
         "style": PLAIN,
     }
+
+
+def test_combo_json_format_emits_one_clean_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: ``-F json`` skips the text renderer and emits valid JSON."""
+    import json
+
+    run = tmp_path / "run.json"
+    run.write_text("{}")
+
+    def _fake_json(*_args: object) -> dict[str, object]:
+        return {"performance": [], "monthly": []}
+
+    def _boom(*_args: object, **_kwargs: object) -> list[str]:
+        raise AssertionError("text renderer must not run for -F json")
+
+    monkeypatch.setattr("src.bt.combo.render_combo_json", _fake_json)
+    monkeypatch.setattr("src.bt.combo.render_combo", _boom)
+    result = CliRunner().invoke(bt_group, ["combo", str(run), "-F", "json"])
+    assert result.exit_code == 0, result.output
+    assert "\x1b" not in result.output
+    assert json.loads(result.output) == {"performance": [], "monthly": []}
