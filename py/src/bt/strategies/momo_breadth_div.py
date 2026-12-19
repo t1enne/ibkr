@@ -487,11 +487,19 @@ def _manage(
     cap: int,
     bucket: int,
 ) -> SurfaceState:
-    """One HOLDING surface's bar: revert first, then the staleness cap."""
-    assert st.entry_bucket is not None, f"{label} holds without an entry bucket"
+    """One HOLDING surface's bar: revert first, then the staleness cap.
+
+    A surface that holds while its state says flat was already on the book when
+    this run was seeded (the live path seeds the strategy with the lots the
+    broker holds; cross-bar state is fresh every cycle/window). Its entry age is
+    unknown, so only the revert rule applies — never age it out on this run's
+    clock.
+    """
     reason = _revert_exit(label, sig)
     if reason is not None:
         _shut(ctx, legs, reason)
+        return st
+    if st.entry_bucket is None:
         return st
     reason = _stale_exit(label, bucket - st.entry_bucket, cap)
     if reason is None:
