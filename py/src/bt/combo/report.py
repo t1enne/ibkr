@@ -3,8 +3,9 @@
 Every renderer takes ONE pre-built table (or the inputs metadata) plus the
 injected ``Styler``: no returns, weights, labels, benchmark, concatenation or
 column derivation happens here. Headers come from the table's own columns; the
-only work done is formatting and sign-colouring, applied post-pad through
-``src.bt.table`` so PLAIN writes no escape byte and alignment cannot drift.
+only work done is shortening strategy names via ``short_label``, deduping the
+result, formatting and sign-colouring, applied post-pad through ``src.bt.table``
+so PLAIN writes no escape byte and alignment cannot drift.
 """
 
 from __future__ import annotations
@@ -15,12 +16,12 @@ from typing import Final
 import pandas as pd
 
 from src.bt.combo.build import Inputs
-from src.bt.combo.pure import dedupe
+from src.bt.combo.pure import dedupe, short_label
 from src.bt.table import Col, Table, render
 from src.shared.style import Styler
 
-#: Monthly-table header cap; the per-year table never truncates.
-MONTHLY_LABEL_CHARS = 12
+#: Weight suffix the performance table appends to legs and the benchmark.
+_WEIGHT_SUFFIX: Final[str] = " 100%"
 #: Separator inside a per-year cell (``"<SR> / <return>"``).
 YEAR_SEP: Final[str] = "/"
 #: One performance column's number format and whether it is sign-coloured.
@@ -71,12 +72,25 @@ def render_inputs(inputs: Inputs, style: Styler) -> list[str]:
     return lines
 
 
+def _weight_parts(label: str) -> tuple[str, str]:
+    """Split a performance row label into ``(name, weight suffix)``.
+
+    Legs and the benchmark read ``"<name> 100%"``; blends carry no weight.
+    Only the name is shortened, so the ``" 100%"`` tail stays glued on.
+    """
+    assert label
+    if label.endswith(_WEIGHT_SUFFIX):
+        return label[: -len(_WEIGHT_SUFFIX)], _WEIGHT_SUFFIX
+    return label, ""
+
+
 def render_performance(table: pd.DataFrame, style: Styler) -> list[str]:
     """One table: every strategy at 100%, each blend, then the benchmark.
 
     One row per series: the numbers are SR / Ann / Vol / MaxDD / Tot / Kurt /
-    Skew / Beta / Corr; only the return columns are sign-coloured. Formats and
-    sign rules are the only thing this view owns.
+    Skew / Beta / Corr; only the return columns are sign-coloured. Strategy
+    names are shortened by ``short_label`` (the `` 100%`` suffix survives) and
+    deduped, so two names collapsing to one stub stay distinguishable.
     """
     assert len(table.index) >= 1
     assert all(name in _PERF_FORMATS for name in table.columns)
@@ -84,15 +98,19 @@ def render_performance(table: pd.DataFrame, style: Styler) -> list[str]:
         Col("Strategy", "<"),
         *(Col(name, ">", sign=_PERF_FORMATS[name][1]) for name in table.columns),
     )
+    parts = [_weight_parts(str(label)) for label in table.index]
+    names = dedupe([short_label(name) for name, _ in parts])
     rows = [
         (
-            str(label),
+            f"{name}{suffix}",
             *(
-                format(float(value), _PERF_FORMATS[name][0])
-                for name, value in zip(table.columns, values)
+                format(float(value), _PERF_FORMATS[field][0])
+                for field, value in zip(table.columns, values)
             ),
         )
-        for label, values in zip(table.index, table.to_numpy())
+        for (name, suffix), values in zip(
+            zip(names, (suffix for _, suffix in parts)), table.to_numpy()
+        )
     ]
     return _section("Performance", columns, rows, style)
 
@@ -100,14 +118,16 @@ def render_performance(table: pd.DataFrame, style: Styler) -> list[str]:
 def render_corr(table: pd.DataFrame, style: Styler) -> list[str]:
     """Pairwise daily-return correlation matrix, 2dp signed, diagonal blank.
 
-    Row and column headers are the table's own FULL labels, never abbreviated,
-    and the stub column is headed ``strategy``. Correlation values are not
-    return figures, so no cell is sign-coloured.
+    Row and column headers are the same shortened, deduped stubs (``short_label``
+    on each label, so a truncated pair never collides); the stub column is headed
+    ``strategy``. Correlation values are not return figures, so nothing is
+    sign-coloured.
     """
-    names = [str(name) for name in table.columns]
-    assert len(names) >= 2
-    assert len(names) == table.shape[0] == table.shape[1]
-    assert [str(name) for name in table.index] == names
+    raw = [str(name) for name in table.columns]
+    assert len(raw) >= 2
+    assert len(raw) == table.shape[0] == table.shape[1]
+    assert [str(name) for name in table.index] == raw
+    names = dedupe([short_label(name) for name in raw])
     columns = (Col("strategy", "<"), *(Col(name, ">") for name in names))
     rows = [
         (
@@ -126,17 +146,20 @@ def render_per_year(table: pd.DataFrame, style: Styler) -> list[str]:
     """ONE per-year table: one ``SR / Return`` cell per strategy block, per year.
 
     One column per strategy keeps the table half as wide as a doubled
-    ``SR``/``Ret`` header set; the header stays the FULL label, never
-    abbreviated. Only the return tail of each cell is sign-coloured.
+    ``SR``/``Ret`` header set; headers are the ``short_label`` stubs, deduped.
+    Only the return tail of each cell is sign-coloured.
     """
     width = table.shape[1]
     assert width >= 2
     assert width % 2 == 0
     assert len(table.index) >= 1
-    labels = [str(table.columns[2 * j][0]) for j in range(width // 2)]
+    names = [str(table.columns[2 * j][0]) for j in range(width // 2)]
     columns = (
         Col("Year", "<"),
-        *(Col(name, ">", sign=True, sign_after=YEAR_SEP) for name in labels),
+        *(
+            Col(name, ">", sign=True, sign_after=YEAR_SEP)
+            for name in dedupe([short_label(name) for name in names])
+        ),
     )
     rows = [
         (
@@ -152,15 +175,15 @@ def render_per_year(table: pd.DataFrame, style: Styler) -> list[str]:
 
 
 def render_monthly(table: pd.DataFrame, style: Styler) -> list[str]:
-    """Plain monthly returns, one column per strategy, header capped for width.
+    """Plain monthly returns, one column per strategy, headers shortened.
 
     Each cell is the month's already-summed plain return (no compounding here).
-    Header truncation to ``MONTHLY_LABEL_CHARS`` is PRESENTATION and lives only
-    in this view: the data labels are untouched, and a truncation that makes two
-    headers equal suffixes the later one rather than printing a duplicate.
+    Shortening to ``short_label`` is PRESENTATION and lives only in this view:
+    the data labels are untouched, and a collision after shortening is suffixed
+    by ``dedupe`` rather than printing a duplicate header.
     """
     assert len(table.index) >= 1
-    names = dedupe([str(name)[:MONTHLY_LABEL_CHARS] for name in table.columns])
+    names = dedupe([short_label(str(name)) for name in table.columns])
     assert len(names) == table.shape[1]
     columns = (Col("Month", "<"), *(Col(name, ">", sign=True) for name in names))
     rows = [

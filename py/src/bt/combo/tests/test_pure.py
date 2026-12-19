@@ -22,6 +22,7 @@ from src.bt.combo.pure import (
     dedupe,
     equity,
     monthly,
+    short_label,
     stats,
     to_daily,
     weight_groups,
@@ -118,6 +119,23 @@ def test_beta_delegates_to_alpha_beta_cov_var_convention() -> None:
 
 def test_dedupe_suffixes_duplicate_labels_deterministically() -> None:
     assert dedupe(["a", "b", "a", "a"]) == ["a", "b", "a_2", "a_3"]
+
+
+def test_short_label_keeps_head_and_tail_around_the_separator() -> None:
+    assert (
+        short_label("momentum_compression_breakout_ae_gate_SPY") == "momentum..gate_SPY"
+    )
+    # 19 chars: the middle is dropped, head 8 + ".." + tail 8 survive.
+    assert short_label("abcdefghXYZ12345678") == "abcdefgh..12345678"
+
+
+def test_short_label_leaves_labels_that_already_fit_unchanged() -> None:
+    assert short_label("SPY") == "SPY"
+    assert short_label("blend 50%/50%") == "blend 50%/50%"
+    # 18 chars is exactly head + separator + tail, so it prints in full.
+    fits = "abcdefghijklmnopqr"
+    assert len(fits) == 18
+    assert short_label(fits) == fits
 
 
 def test_weight_groups_default_equal_groups_and_renormalisation() -> None:

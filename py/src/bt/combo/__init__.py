@@ -47,7 +47,12 @@ from src.bt.combo.build import (
     leg_frame,
     resolve_labels,
 )
-from src.bt.combo.pure import blend_returns, stats, weight_groups
+from src.bt.combo.pure import (
+    blend_returns,
+    short_label,
+    stats,
+    weight_groups,
+)
 from src.bt.combo.report import (
     render_corr,
     render_inputs,
@@ -106,7 +111,8 @@ def render_combo(
     lines += [
         "",
         (
-            f"Per-year and monthly tables, blend column = {data.labels.blends[0]} "
+            f"Per-year and monthly tables, blend column = "
+            f"{short_label(data.labels.blends[0])} "
             f"({_source(weights_spec, len(weights))}):"
         ),
     ]
@@ -136,5 +142,6 @@ __all__ = [
     "render_per_year",
     "render_performance",
     "resolve_labels",
+    "short_label",
     "stats",
 ]
