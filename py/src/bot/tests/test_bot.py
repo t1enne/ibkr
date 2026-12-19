@@ -3,7 +3,7 @@
 Only the behaviors that can actually break are pinned here: two concurrent
 starts spawn exactly one process (the spawning claim serializes probe-and-
 spawn), a released lock reads ``exited``/``stale`` and never ``live`` — the
-ONE test allowed to fork a real child, because the primitive cannot be
+ONE test spawns a real child process, because the primitive cannot be
 exercised in-process — a dead child fails ``start`` promptly instead of
 stalling the full readiness timeout, a sibling's failed claim never aborts the
 good bot, and ``--dry-run`` spawns nothing and writes no registry row.
@@ -18,6 +18,8 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
+import sys
 import threading
 import time
 from collections.abc import Sequence
@@ -57,6 +59,11 @@ def _target(config_path: str) -> BotTarget:
     return BotTarget(config_path, load_scope(config_path)[1], False)
 
 
+# Module path root for the spawned child: ``src.bot.registry`` must import
+# with cwd = repo root (``python -c`` puts cwd on sys.path[0]).
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
 def write_config(path: Path, *, name: str = "bot_test") -> str:
     """Write a valid live strategy config; return its path."""
     path.write_text(json.dumps({**BASE_CONFIG, "name": name}))
@@ -70,7 +77,7 @@ class FakeChildSpawner:
     child argv, claim the lifetime lock, write the pid row, then signal the
     ready pipe — but stays in-process: the claimed fd is kept open on this
     object, so the simulated bot remains LIVE (flock hold) until the process
-    ends, with zero fork and zero imported trading machinery.
+    ends, with zero child process and zero imported trading machinery.
     """
 
     def __init__(self, registry: BotRegistry | None = None) -> None:
@@ -180,17 +187,6 @@ class BlockingChildSpawner(FakeChildSpawner):
         self.entered.set()
         assert self.release.wait(timeout=30), "winner's spawn never released"
         return super().spawn(argv, log_path)
-
-
-def wait_child_exit(pid: int, timeout_s: float = 15.0) -> int:
-    """Reap *pid* and return its exit code; fail the test on a hang."""
-    deadline = time.monotonic() + timeout_s
-    while True:
-        done, status = os.waitpid(pid, os.WNOHANG)
-        if done:
-            return os.waitstatus_to_exitcode(status)
-        assert time.monotonic() < deadline, f"child {pid} did not exit"
-        time.sleep(0.05)
 
 
 # --- 1. concurrent double start spawns a scope once --------------------------
@@ -356,42 +352,57 @@ def test_double_start_loser_is_ok_false(tmp_path: Path) -> None:
 # --- 2. a released lock (dead child) reads exited/stale, never live ----------
 
 
+_CHILD_SCRIPT = """
+import os, sys, time
+import pandas as pd
+from src.bot.registry import BotRegistry
+
+db, runtime, scope, config_path, ready_fd = sys.argv[1:]
+registry = BotRegistry(db, runtime)
+registry.acquire_lifetime(scope)
+started_at = pd.Timestamp.now()
+registry.write_pid_record(
+    scope, pid=os.getpid(), started_at=started_at, config_path=config_path
+)
+os.write(int(ready_fd), b"1")
+os.close(int(ready_fd))
+flag = registry.stop_flag_path(scope)
+while not flag.exists():
+    time.sleep(0.02)
+registry.record_exit_code(scope, 0, pid=os.getpid(), started_at=started_at)
+"""
+
+
 def _spawn_lock_holding_child(
     registry: BotRegistry, scope: str, config_path: str
-) -> tuple[int, int]:
-    """Fork a REAL child that holds the scope lock and signals readiness.
+) -> tuple[subprocess.Popen[bytes], int]:
+    """Spawn a REAL child process that holds the scope lock and signals ready.
 
     The loop itself would need network/sync to reach its sleep point, so this
-    test forges a minimal child that replicates only the identity contract the
-    fork test exists to pin: claim the lifetime lock, write the pid row, signal
-    the ready pipe, then park on the stop flag. On sighting it the child stamps
-    its own exit 0 (mirroring ``loop.run_loop``) and exits, releasing the lock.
-    Returns ``(child_pid, read_fd)``; the child's ready byte is readable on
-    *read_fd*.
+    test forges a minimal child that replicates only the identity contract
+    the spawn test exists to pin: claim the lifetime lock, write the pid row,
+    signal the ready pipe, then park on the stop flag. On sighting it the
+    child stamps its own exit 0 (mirroring ``loop.run_loop``) and exits,
+    releasing the lock. Returns ``(proc, read_fd)``; the child's ready byte is
+    readable on *read_fd*.
     """
     read_fd, write_fd = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(read_fd)
-        try:
-            registry.acquire_lifetime(scope)
-            started_at = pd.Timestamp.now()
-            registry.write_pid_record(
-                scope,
-                pid=os.getpid(),
-                started_at=started_at,
-                config_path=str(Path(config_path).resolve()),
-            )
-            os.write(write_fd, b"1")
-            os.close(write_fd)
-            flag = registry.stop_flag_path(scope)
-            while not flag.exists():
-                time.sleep(0.02)
-            registry.record_exit_code(scope, 0, pid=os.getpid(), started_at=started_at)
-        finally:
-            os._exit(0)
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            _CHILD_SCRIPT,
+            str(registry.db),
+            str(registry.runtime),
+            scope,
+            str(Path(config_path).resolve()),
+            str(write_fd),
+        ],
+        pass_fds=(write_fd,),
+        cwd=str(_REPO_ROOT),
+    )
     os.close(write_fd)
-    return pid, read_fd
+    return proc, read_fd
 
 
 def test_released_lock_reads_exited_and_stale(tmp_path: Path) -> None:
@@ -402,15 +413,15 @@ def test_released_lock_reads_exited_and_stale(tmp_path: Path) -> None:
     _, scope = load_scope(config)
 
     # clean stop: child sees the stop flag, stamps exit 0, releases the lock
-    pid, read_fd = _spawn_lock_holding_child(registry, scope, config)
+    proc, read_fd = _spawn_lock_holding_child(registry, scope, config)
     assert wait_ready(read_fd, READY_TIMEOUT_S), "child never signalled readiness"
     os.close(read_fd)
 
     record = registry.probe(scope)
-    assert record is not None and record.state == "live" and record.pid == pid
+    assert record is not None and record.state == "live" and record.pid == proc.pid
 
     registry.stop_flag_path(scope).write_text("")
-    assert wait_child_exit(pid) == 0
+    assert proc.wait(timeout=15) == 0
     record = registry.probe(scope)
     assert record is not None
     assert record.state == "exited"
@@ -418,7 +429,7 @@ def test_released_lock_reads_exited_and_stale(tmp_path: Path) -> None:
 
     # crash: SIGKILL drops the flock, no exit code is ever recorded -> stale
     registry.stop_flag_path(scope).unlink()
-    pid2, read_fd2 = _spawn_lock_holding_child(registry, scope, config)
+    proc2, read_fd2 = _spawn_lock_holding_child(registry, scope, config)
     assert wait_ready(read_fd2, READY_TIMEOUT_S), (
         "second child never signalled readiness"
     )
@@ -427,8 +438,8 @@ def test_released_lock_reads_exited_and_stale(tmp_path: Path) -> None:
     record = registry.probe(scope)
     assert record is not None and record.state == "live"  # alive right after the claim
 
-    os.kill(pid2, signal.SIGKILL)
-    wait_child_exit(pid2)
+    os.kill(proc2.pid, signal.SIGKILL)
+    proc2.wait(timeout=15)
     record = registry.probe(scope)
     assert record is not None
     assert record.state == "stale"
