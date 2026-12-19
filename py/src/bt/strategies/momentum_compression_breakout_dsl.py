@@ -23,14 +23,18 @@ Rules (long only, one lot per symbol, daily bars)
    above one: expansion is the trigger, not a filter.
 4. **VIX (the only leading input).** The latest cursor-visible
    ``ctx.macro.vix`` print sets a trailing percentile rank: an extreme rank
-   refuses the entry (fail closed) and otherwise the rank damps or amplifies
-   risk by ``vix_amp``. Absent or stale prints refuse the entry.
-5. **Size.** ``risk_pct`` of live equity scaled by the VIX score and the break
-   relative volume (saturated at ``_RV_CAP``), over the chandelier width.
+   refuses the entry (fail closed). Absent or stale prints refuse the entry.
+   The rank is a gate ONLY — it never sizes, because a rank→size map was flat
+   to negative across the expanded sample and fattened the gap-loss tail.
+5. **Size.** ``risk_pct`` of live equity scaled by the break relative volume
+   (saturated at ``_RV_CAP``), over the chandelier width.
 6. **Exit — chandelier trail only.** The running high since the signal bar
-   minus ``chandelier_atr`` ATRs. The level ratchets tighter; a completed bar
-   CLOSING through it exits at the next open with its own tagged reason. The
-   entry-time level is the one resting stop (``sl``), never ratcheted.
+   minus ``chandelier_atr`` ATRs. The channel only arms once the peak has
+   cleared the entry decision price by ``_PROFIT_ARM_ATR`` ATRs — before that
+   the lot rests on its entry-time stop — so a channel anchored to a peak the
+   trade never capitalised cannot close it. The level ratchets tighter; a
+   completed bar CLOSING through it exits at the next open with its own tagged
+   reason. The entry-time level is the one resting stop (``sl``).
 
 Invariants
 ----------
@@ -85,6 +89,9 @@ _COIL_VOL_MAX = 1.0
 #: expansion saturates the size amplifier at this multiple.
 _BREAK_RV_MIN = 1.0
 _RV_CAP = 2.0
+#: The break bar must close in the upper half of its OWN range: a bar that
+#: closes back where it opened is rejection, not expansion.
+_BREAK_CLOSE_POS_MIN = 0.5
 #: VIX rank window (grid rows), print-freshness tolerance in calendar days, and
 #: the stress-extreme rank above which no entry is admitted.
 _VIX_WIN = 250
@@ -92,6 +99,10 @@ _VIX_FRESH_DAYS = 5
 _VIX_GATE_PCT = 0.90
 #: Exit-reason tag prefix on the chandelier trail.
 _TRAIL_TAG = "trail"
+#: Profit, in ATRs beyond the entry decision price, the peak must reach before
+#: the trail is allowed to ratchet above the entry-time resting stop.
+_PROFIT_ARM_ATR = 1.0
+_SEED_KEY = "mcb_seed"  # sym -> _TrailSeed, one per open lot
 
 
 @dataclass(frozen=True)
@@ -109,8 +120,7 @@ class Params(StrategyParams):
     # -- risk --------------------------------------------------------------
     atr_period: int = 14
     chandelier_atr: float = 3.0  # trail width AND the entry stop distance
-    risk_pct: float = 0.01  # risk of current equity at a neutral score
-    vix_amp: float = 1.0  # rank→size amplitude; 0 = flat VIX sizing
+    risk_pct: float = 0.01  # risk of current equity at the neutral score
     cooldown_bars: int = 5  # bars to wait after an exit before a re-entry
 
 
@@ -128,6 +138,19 @@ class _Box:
     low: float
     bar_counts: int = 0
     setup_ok: bool = False
+
+
+@dataclass(frozen=True)
+class _TrailSeed:
+    """Per-lot trail reference: the resting stop and the ratchet arming price.
+
+    ``initial_level`` is the entry-time stop (the lot's ``sl``) and
+    ``arm_price`` is the price at which the peak counts as a real advance, so a
+    channel anchored to a peak the trade never capitalised cannot close it.
+    """
+
+    initial_level: float
+    arm_price: float
 
 
 # ---------------------------------------------------------------------------
@@ -341,30 +364,27 @@ def _vix_read(ctx: StrategyContext) -> tuple[float, float] | None:
     return level, pct
 
 
-def _vix_risk_score(p: Params, pct: float) -> float:
-    """Rank→size map: ``1 + vix_amp * (0.5 - pct)``, floored at zero.
-
-    A calm tape (rank near zero) amplifies, a stressed one (rank near one)
-    damps. A rank at or above ``_VIX_GATE_PCT`` is the caller's refusal, not a
-    score to trade on.
-    """
-    return max(0.0, 1.0 + p.vix_amp * (0.5 - pct))
-
-
 # ---------------------------------------------------------------------------
 # exit — ratcheting chandelier trail
 # ---------------------------------------------------------------------------
 
 
-def _clear_trail(trail: dict[str, float], levels: dict[str, float], sym: str) -> None:
+def _clear_trail(
+    trail: dict[str, float],
+    levels: dict[str, float],
+    seeds: dict[str, _TrailSeed],
+    sym: str,
+) -> None:
     """Drop every piece of per-symbol trail state (the lot is gone).
 
-    The two stores describe ONE position and must die together: a surviving
-    extreme would restart the channel, a surviving level would ratchet the next
-    position against a level it never reached.
+    The stores describe ONE position and must die together: a surviving extreme
+    would restart the channel, a surviving level would ratchet the next
+    position against a level it never reached, and a surviving seed would arm
+    the next lot against a peak it never made.
     """
     trail.pop(sym, None)
     levels.pop(sym, None)
+    seeds.pop(sym, None)
 
 
 def _trail_chandelier(
@@ -374,6 +394,7 @@ def _trail_chandelier(
     bars: OhlcvView,
     trail: dict[str, float],
     levels: dict[str, float],
+    seeds: dict[str, _TrailSeed],
 ) -> bool:
     """Extend the ratcheting channel and exit on a close through it.
 
@@ -384,7 +405,7 @@ def _trail_chandelier(
     a channel the position has already paid for. Returns True when it closed.
     """
     if ctx.quantity(sym) == 0.0:
-        _clear_trail(trail, levels, sym)
+        _clear_trail(trail, levels, seeds, sym)
         return False
     atr = float(ctx.ta.atr(sym, p.atr_period)[-1])
     prev = trail.get(sym)
@@ -394,13 +415,18 @@ def _trail_chandelier(
     if not (math.isfinite(extreme) and math.isfinite(atr) and atr > 0.0):
         return False
     level = extreme - p.chandelier_atr * atr
+    seed = seeds.get(sym)
+    if seed is not None and extreme < seed.arm_price:
+        # The peak has not cleared the arming price: hold the entry-time stop,
+        # never a channel anchored to a peak the trade never capitalised.
+        level = seed.initial_level
     prior = levels.get(sym)
     if prior is not None:
         level = max(prior, level)
     levels[sym] = level
     close = float(bars.close[-1])
     if math.isfinite(close) and close <= level:
-        _clear_trail(trail, levels, sym)
+        _clear_trail(trail, levels, seeds, sym)
         ctx.close(
             sym,
             reason=f"[{_TRAIL_TAG}] close {close:.2f} through trail {level:.2f}",
@@ -412,6 +438,23 @@ def _trail_chandelier(
 # ---------------------------------------------------------------------------
 # entry
 # ---------------------------------------------------------------------------
+
+
+def _close_position(o: OhlcvView) -> float:
+    """Where the break bar's close sits inside its own high/low range (0..1).
+
+    A degenerate range (high == low) or any non-finite price returns NaN, which
+    every comparison downstream reads as a refusal.
+    """
+    high = float(o.high.last())
+    low = float(o.low.last())
+    close = float(o.close.last())
+    if not (math.isfinite(high) and math.isfinite(low) and math.isfinite(close)):
+        return float("nan")
+    span = high - low
+    if span <= 0.0:
+        return float("nan")
+    return (close - low) / span
 
 
 def _breakout_admitted(
@@ -438,6 +481,8 @@ def _breakout_admitted(
     rv = _break_rv(o, p)
     if not (math.isfinite(rv) and rv > _BREAK_RV_MIN):
         return None
+    if _close_position(o) < _BREAK_CLOSE_POS_MIN:
+        return None
     if vix is None:
         return None
     _, pct = vix
@@ -452,16 +497,16 @@ def _entry_size(
     close: float,
     stop_dist: float,
     rv: float,
-    pct: float,
 ) -> tuple[float, float]:
-    """``(order size, score)``: ``risk_pct`` of live equity times the score map.
+    """``(order size, score)``: ``risk_pct`` of live equity times the RV scale.
 
-    The score is the VIX rank map times the break relative volume (saturated at
-    ``_RV_CAP``), and the 0..1 equity fraction returned is the same one
+    The score is the break relative volume saturated at ``_RV_CAP`` — the one
+    amplifier, so no name can spend more than that multiple of the neutral risk
+    budget — and the 0..1 equity fraction returned is the same one
     ``ctx.long(size_mode="equity")`` re-multiplies back to a share count. A zero
     score or a zero equity returns no order.
     """
-    score = _vix_risk_score(p, pct) * min(rv, _RV_CAP)
+    score = min(rv, _RV_CAP)
     equity = ctx.current_equity()
     if score <= 0.0 or equity <= 0.0:
         return 0.0, score
@@ -481,6 +526,7 @@ def _try_entry(
     boxes: dict[str, _Box],
     vix: tuple[float, float] | None,
     trail: dict[str, float],
+    seeds: dict[str, _TrailSeed],
 ) -> None:
     """Emit this bar's breakout entry when the box and every gate admit it."""
     box = _armed_box(ctx, sym, o, p, boxes)
@@ -499,7 +545,7 @@ def _try_entry(
     entry_level = high - stop_dist  # the chandelier's own entry-time level
     if not (math.isfinite(entry_level) and entry_level < close):
         return
-    size, score = _entry_size(ctx, p, close, stop_dist, rv, pct)
+    size, score = _entry_size(ctx, p, close, stop_dist, rv)
     if size <= 0.0:
         return
     ctx.long(
@@ -514,6 +560,9 @@ def _try_entry(
     )
     boxes.pop(sym, None)  # consume the box: one entry per coil
     trail[sym] = high  # seed the channel from the signal bar's own high
+    seeds[sym] = _TrailSeed(
+        initial_level=entry_level, arm_price=close + _PROFIT_ARM_ATR * atr
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -532,6 +581,7 @@ def on_candle(ctx: StrategyContext) -> None:
     cooldowns: dict[str, int] = shared.setdefault(_COOLDOWN_KEY, {})
     trail: dict[str, float] = shared.setdefault(_TRAIL_KEY, {})
     levels: dict[str, float] = shared.setdefault(_TRAIL_LEVEL_KEY, {})
+    seeds: dict[str, _TrailSeed] = shared.setdefault(_SEED_KEY, {})
     held: dict[str, bool] = shared.setdefault(_HELD_KEY, {})
     # One VIX read per bar: the gate and the size map are market-wide state.
     vix = _vix_read(ctx)
@@ -543,16 +593,16 @@ def on_candle(ctx: StrategyContext) -> None:
         o = ctx.ohlcv(sym)
         if ctx.position_ids(sym):
             held[sym] = True
-            if _trail_chandelier(ctx, p, sym, o, trail, levels):
+            if _trail_chandelier(ctx, p, sym, o, trail, levels, seeds):
                 cooldowns[sym] = p.cooldown_bars
             continue
         if held.pop(sym, False):
             # The lot died without our close (the resting stop, or the run's
             # final bar): age the cooldown and drop its trail state.
             cooldowns[sym] = p.cooldown_bars
-            _clear_trail(trail, levels, sym)
+            _clear_trail(trail, levels, seeds, sym)
         cd = cooldowns.get(sym, 0)
         if cd > 0:
             cooldowns[sym] = cd - 1
             continue
-        _try_entry(ctx, p, sym, o, boxes, vix, trail)
+        _try_entry(ctx, p, sym, o, boxes, vix, trail, seeds)
