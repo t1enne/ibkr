@@ -1,109 +1,133 @@
-"""Massive-move → pullback → compression → breakout continuation (DSL).
+"""Archetype: Trend — volume coil in the MA band, box breakout, chandelier trail.
 
-Trades the "flywheel after a big run" pattern on daily bars (resampled from
-the native 1h feed):
+Hypothesis
+----------
+A name that has already made a completed run and then goes quiet — price pinned
+inside the [SMA_fast, SMA_slow] band while VOLUME CONTRACTS against its own
+pre-coil baseline — is being accumulated, not abandoned. The break of the coil
+box on VOLUME EXPANSION resumes the run. Volume is the signal: the coil is
+defined by contraction, the trigger by expansion, and the expansion strength
+scales risk.
 
-  1. **Big move (setup)** — the stock gained 30–100% over the trailing 3
-     months. Not parabolic: capped at ``max_gain`` so we don't chase a
-     blow-off top. Measured against the recent high so a post-run pullback
-     doesn't invalidate the setup.
-  2. **Pullback + compression** — price pulls back into, and coils between,
-     the 10 and 20 SMAs. Compression is a *very small candle body* (a small
-     fraction of ATR) on *low volume* while the close hovers at/inside the
-     [SMA10, SMA20] band for several consecutive bars. A compression box
-     (highest high / lowest low over the window) is retained for the trigger.
-  3. **Breakout entry** — long when the close breaks above the box high with
-     the 10 SMA above the 20 SMA (uptrend intact).
-  4. **Ride the trend** — exit on a manual ATR stop (hard risk cap) or when
-     the close drops below a *downward-sloping* 10 SMA (the trend signal
-     rolling over).
+Rules (long only, one lot per symbol, daily bars)
+------------------------------------------------
+1. **Setup band.** The trailing ``big_lookback`` range gained at least
+   ``_RUN_MIN`` and at most ``_RUN_MAX`` — a completed run, not a parabolic top.
+2. **Coil.** For ``min_hover_bars`` consecutive bars each bar's OWN close sits
+   at/inside its OWN fast/slow SMA band (widened by ``_BAND_TOL_ATR`` ATRs), the
+   coil bar's own body is small against ATR, and the mean volume over the coil
+   streak is below the mean volume of the ``vol_period`` bars before it. The
+   box high/low over ``comp_window`` is kept and stays fresh for ``decay_bars``.
+3. **Breakout.** Close above the box high with SMA_fast > SMA_slow, and the
+   break bar's relative volume (against its own prior ``vol_period`` bars)
+   above one: expansion is the trigger, not a filter.
+4. **VIX (the only leading input).** The latest cursor-visible
+   ``ctx.macro.vix`` print sets a trailing percentile rank: an extreme rank
+   refuses the entry (fail closed) and otherwise the rank damps or amplifies
+   risk by ``vix_amp``. Absent or stale prints refuse the entry.
+5. **Size.** ``risk_pct`` of live equity scaled by the VIX score and the break
+   relative volume (saturated at ``_RV_CAP``), over the chandelier width.
+6. **Exit — chandelier trail only.** The running high since the signal bar
+   minus ``chandelier_atr`` ATRs. The level ratchets tighter; a completed bar
+   CLOSING through it exits at the next open with its own tagged reason. The
+   entry-time level is the one resting stop (``sl``), never ratcheted.
 
-Cross-candle state (per-symbol compression boxes + cooldowns) lives in
-``ctx.shared`` via ``@strategy(stateful=True)`` — the DSL replacement for the
-``GLOBAL`` dict, minted fresh per run/window so split/sweep/optimize windows
-are isolated.
-
-Research note — lower-low (LL) exits, tested and NOT adopted: a blanket "exit on a
-lower-low break" halves the return because it truncates the
-right tail, where this strategy's edge lives. The LL moment IS state-separable —
-an in-profit breach (``close > entry_price``) is a pullback, an underwater one a
-failure (OR 49, AUC 0.94) - but conditioning on it still loses Calmar (1.45 →
-1.30) and collapses the worst OOS fold (0.50 → 0.19). The harm is concentrated:
-one APP trade is 30.6% of the forgone P&L, ten are 77.5%.
+Invariants
+----------
+* No lookahead: every read is ``[-1]`` of a cursor-truncated view; VIX resolves
+  the greatest grid row at or before the cursor behind a freshness gate.
+* Fail closed: thin history, NaN inputs, a stale or absent VIX, or a
+  non-finite ATR refuse the entry instead of trading on an untrustworthy value.
+* Per-symbol state lives in ``ctx.shared`` (minted per run, never module
+  globals), so split/sweep/optimize windows are isolated.
 """
 
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import cast
 
 import numpy as np
+import pandas as pd
 
-from src.bt.size.pure import equity_of, risk_sized_qty
+from src.bt.size.pure import risk_sized_qty
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.series import SeriesView
+from src.bt.strategies.ta_context import OhlcvView
 from src.bt.strategies.types import StrategyParams
-from src.indicators.adaptive_entropy.online import OnlineAdaptiveEntropy
-from src.indicators.adaptive_entropy.types import AdaptiveEntropyConfig
 
 STRATEGY_TYPE = "momentum_compression_breakout_dsl"
 
-_BOX_KEY = "comp_boxes"  # ctx.shared[sym] -> _Box
+_BOX_KEY = "comp_boxes"  # ctx.shared[_BOX_KEY] -> sym -> _Box
 _COOLDOWN_KEY = "cooldowns"
-_REGIME_KEY = "ae_regime"  # ctx.shared[_REGIME_KEY] -> {'model', 'fed', 'result'}
+_TRAIL_KEY = "mcb_trail"  # sym -> highest high since the entry
+_TRAIL_LEVEL_KEY = "mcb_trail_level"  # sym -> the last ratcheted level
+_HELD_KEY = "mcb_held"  # sym -> a lot was open on an earlier bar
+
+#: Read-only macro series live in the feed under this prefix (codebase-wide
+#: convention): they are data, never trade targets, so the loop skips them.
+_GATE_PREFIX = "GATE_"
+
+# -- structural constants: the pattern's definition, NOT tunable knobs --------
+#: Trailing-run band of the setup: below it there is no run to continue, above
+#: it the move is a parabolic blow-off.
+_RUN_MIN = 0.08
+_RUN_MAX = 1.00
+#: A coil bar's own body is a small fraction of ATR: the price-tightness leg.
+_BODY_ATR_MAX = 0.35
+#: The hovering band may be overshot by this fraction of an ATR — the coil's
+#: own word is "nowhere FAR outside the MAs", not "inside a ~1% band".
+_BAND_TOL_ATR = 0.5
+#: Coil volume must sit BELOW its own pre-coil baseline (contraction).
+_COIL_VOL_MAX = 1.0
+#: Break relative volume must sit ABOVE its own baseline (expansion), and the
+#: expansion saturates the size amplifier at this multiple.
+_BREAK_RV_MIN = 1.0
+_RV_CAP = 2.0
+#: VIX rank window (grid rows), print-freshness tolerance in calendar days, and
+#: the stress-extreme rank above which no entry is admitted.
+_VIX_WIN = 250
+_VIX_FRESH_DAYS = 5
+_VIX_GATE_PCT = 0.90
+#: Exit-reason tag prefix on the chandelier trail.
+_TRAIL_TAG = "trail"
 
 
 @dataclass(frozen=True)
 class Params(StrategyParams):
-    # -- big-move setup ----------------------------------------------------
-    big_lookback: int = 63  # ~3 months of trading days
-    min_gain: float = 0.30  # must be up at least 30% over the lookback
-    max_gain: float = 1.00  # ...but not parabolic (cap at 100%)
-    # -- compression -------------------------------------------------------
+    """Tunables. Every other threshold is a structural constant above."""
+
+    # -- setup + coil ------------------------------------------------------
+    big_lookback: int = 63  # trading bars the completed run is measured over
     ma_fast: int = 10
     ma_slow: int = 20
-    comp_window: int = 15  # look back for the compression box high/low
-    body_atr_ratio: float = 0.35  # candle body must be <= this * ATR
-    vol_period: int = 20
-    vol_mult: float = 0.8  # compression volume <= this * avg volume
-    min_hover_bars: int = 3  # consecutive bars close hovering in the MA band
-    hover_tol: float = (
-        0.002  # close may fall within this fraction of ATR of the band edge
-    )
+    comp_window: int = 15  # bars the coil box (and its volume) is measured over
+    vol_period: int = 20  # bars of the relative-volume baseline
+    min_hover_bars: int = 4  # consecutive band-hovering bars that make a coil
     decay_bars: int = 10  # a detected box stays live for this many bars
-    # -- breakout + risk ---------------------------------------------------
+    # -- risk --------------------------------------------------------------
     atr_period: int = 14
-    atr_mult: float = 2.0  # stop distance = atr_mult * ATR
-    risk_pct: float = 0.01  # risk of current equity per trade
+    chandelier_atr: float = 3.0  # trail width AND the entry stop distance
+    risk_pct: float = 0.01  # risk of current equity at a neutral score
+    vix_amp: float = 1.0  # rank→size amplitude; 0 = flat VIX sizing
     cooldown_bars: int = 5  # bars to wait after an exit before a re-entry
-    # -- adaptive-entropy market-regime gate ---------------------------------
-    # The AE indicator computed on ``regime_symbol`` (an index like QQQ/SPY)
-    # acts as an entry gate: longs only open while the index is in an
-    # AE-confirmed bull regime. ``regime_symbol`` is fed as an observer (it is
-    # never traded itself).
-    regime_symbol: str = "QQQ"  # index whose AE gates every entry
-    regime_trend_min: int = 1  # require AE trend >= this (1 = bullish) to enter
-    regime_min_strength: float = 0.0  # optional min trend strength (0 disables)
-    ae_lookback: int = 25  # AE entropy lookback
-    ae_num_bins: int = 10  # AE log-return histogram bins
 
 
-@dataclass
+@dataclass(frozen=True)
 class _Box:
-    """A detected compression coil retained for the breakout trigger.
+    """A detected coil box retained for the breakout trigger.
 
-    ``setup_ok`` latches the big-move precondition the first time it is
-    confirmed during the coil, so a later range collapse inside the window
-    doesn't invalidate an already-valid setup. ``bar_counts`` is the number of
-    consecutive bars since the coil last compressed; it resets each time the
+    ``setup_ok`` latches the setup band the first time it is confirmed during
+    the coil, so a later range collapse inside the window cannot invalidate an
+    already-valid setup. ``bar_counts`` ages the box: it is reset whenever the
     coil re-validates and is the freshness signal for the breakout trigger.
     """
 
     high: float
     low: float
-    stop_atr: float  # ATR value captured at detection, for the entry stop
-    bar_counts: int = 0  # bars elapsed since this coil last compressed
-    setup_ok: bool = False  # latched: big-move setup confirmed
+    bar_counts: int = 0
+    setup_ok: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -111,26 +135,33 @@ class _Box:
 # ---------------------------------------------------------------------------
 
 
-def _hovering_between_mas(
-    closes: SeriesView,
-    sma_fast: float,
-    sma_slow: float,
-    atr_val: float,
-    tol: float,
-) -> bool:
-    """True when the current close sits at/inside the [SMA_fast, SMA_slow] band.
+def _band_mask(
+    closes: np.ndarray,
+    sma_fast: np.ndarray,
+    sma_slow: np.ndarray,
+    atr: np.ndarray,
+) -> np.ndarray:
+    """Elementwise band test over aligned bar windows: does the bar hover?
 
-    The band is the min/max of the two SMAs (a golden-cross means both are
-    below price; the point is *price nowhere far outside them*). A small ATR
-    tolerance lets the close sit right on an MA edge.
+    The band is the min/max of the two SMAs (a golden cross means both sit
+    below price; the point is *price nowhere far outside them*), widened by
+    ``_BAND_TOL_ATR`` ATRs so a coil hugging the MAs counts. A bar with any
+    non-finite input is NOT hovering — a NaN comparison is likewise False, so
+    both routes agree on the untrustworthy-bar case.
     """
-    if not math.isfinite(atr_val) or atr_val <= 0:
-        return False
-    if not (math.isfinite(sma_fast) and math.isfinite(sma_slow)):
-        return False
-    lo, hi = min(sma_fast, sma_slow), max(sma_fast, sma_slow)
-    close = closes.last()
-    return (lo - tol * atr_val) <= close <= (hi + tol * atr_val)
+    finite = (
+        np.isfinite(closes)
+        & np.isfinite(sma_fast)
+        & np.isfinite(sma_slow)
+        & np.isfinite(atr)
+    )
+    # ``errstate``: an inf in any input makes the widening below inf-inf, which
+    # numpy would warn about on a row the ``finite`` mask already rejects.
+    with np.errstate(invalid="ignore"):
+        tol = _BAND_TOL_ATR * atr
+        low = np.minimum(sma_fast, sma_slow) - tol
+        high = np.maximum(sma_fast, sma_slow) + tol
+    return finite & (low <= closes) & (closes <= high)
 
 
 def _hovering_streak(
@@ -138,219 +169,351 @@ def _hovering_streak(
     sma_fast: SeriesView,
     sma_slow: SeriesView,
     atr_series: SeriesView,
-    params: Params,
+    p: Params,
 ) -> int:
-    """Number of trailing bars whose close hovers in the fast/slow MA band.
+    """Trailing bars whose OWN close sat inside its OWN fast/slow band.
 
-    Counts back from the current bar while the hovering predicate holds.
+    The scan is bounded by ``comp_window`` — the box window IS the coil, so a
+    longer streak tells us nothing the box does not already cover. The run is
+    trailing by construction: one vector band test over the window, then the
+    length of its trailing True run, which is exactly where the old backwards
+    scan stopped at the first non-hovering bar.
     """
-    n = len(closes)
-    if n < params.ma_slow + params.min_hover_bars:
+    if len(closes) < p.ma_slow + p.min_hover_bars:
         return 0
-    streak = 0
-    for i in range(params.min_hover_bars + 8):
-        if i >= n:
-            break
-        atr_back = atr_series[-(i + 1)]
-        if not math.isfinite(atr_back) or atr_back <= 0:
-            break
-        hovering = _hovering_between_mas(
-            closes,
-            sma_fast[-(i + 1)],
-            sma_slow[-(i + 1)],
-            atr_back,
-            params.hover_tol,
-        )
-        if not hovering:
-            break
-        streak += 1
-    return streak
+    mask = _band_mask(
+        closes.tail(p.comp_window),
+        sma_fast.tail(p.comp_window),
+        sma_slow.tail(p.comp_window),
+        atr_series.tail(p.comp_window),
+    )
+    back = mask[::-1]  # newest bar first, same direction as the old scan
+    if bool(back.all()):  # no break in the window: the streak fills it
+        return int(back.size)
+    return int(np.argmax(~back))
 
 
-def _is_compression(o, params: Params, avg_vol: float, atr_val: float) -> bool:
-    """Body + volume + MA-hover conditions for a single bar."""
-    n = len(o.close)
-    if n < params.ma_slow + 2 or not math.isfinite(atr_val) or atr_val <= 0:
+def _coil_vol_ratio(o: OhlcvView, p: Params) -> float:
+    """Mean volume over the coil streak, over the mean of the bars before it.
+
+    Below one is volume CONTRACTION: the coil itself trades quieter than the
+    bars that preceded it. The coil leg is the hover streak's own length, so
+    the volume read is the same length as the coil that produced it. NaN when
+    either window is short or the baseline is unusable.
+    """
+    vol = o.volume
+    leg = max(1, p.min_hover_bars)
+    need = leg + p.vol_period
+    if len(vol) < need:
+        return float("nan")
+    window = vol.tail(need)
+    coil = float(np.mean(window[-leg:]))
+    base = float(np.mean(window[:-leg]))
+    if not (math.isfinite(coil) and math.isfinite(base)) or base <= 0.0:
+        return float("nan")
+    return coil / base
+
+
+def _break_rv(o: OhlcvView, p: Params) -> float:
+    """Break-bar relative volume: ``volume[-1]`` over its own prior baseline.
+
+    The baseline walks the ``vol_period`` bars STRICTLY before the break bar:
+    the break bar's volume is the numerator only and never dilutes itself.
+    """
+    vol = o.volume
+    if len(vol) < p.vol_period + 1:
+        return float("nan")
+    base = float(np.mean(vol.tail(p.vol_period + 1)[:-1]))
+    if not math.isfinite(base) or base <= 0.0:
+        return float("nan")
+    return vol.last() / base
+
+
+def _run_band_ok(closes: SeriesView, p: Params) -> bool:
+    """The trailing ``big_lookback`` range sits inside the setup band.
+
+    Measured peak-over-trough so a pullback inside the window cannot falsify a
+    completed run; a parabolic top above the band is excluded.
+    """
+    if len(closes) < p.big_lookback:
+        return False
+    arr = closes.tail(p.big_lookback)
+    low = float(np.min(arr))
+    if low <= 0.0:
+        return False
+    gain = float(np.max(arr)) / low - 1.0
+    return _RUN_MIN <= gain <= _RUN_MAX
+
+
+def _coil_conditions(ctx: StrategyContext, sym: str, o: OhlcvView, p: Params) -> bool:
+    """Coil: band-hover streak, small body, and volume contracted vs baseline."""
+    atr_series = ctx.ta.atr(sym, p.atr_period)
+    streak = _hovering_streak(
+        o.close, ctx.ta.sma(sym, p.ma_fast), ctx.ta.sma(sym, p.ma_slow), atr_series, p
+    )
+    if streak < p.min_hover_bars:
+        return False
+    atr_val = atr_series.last()
+    if not (math.isfinite(atr_val) and atr_val > 0.0):
         return False
     body = abs(o.close.last() - o.open.last())
-    small_body = body <= params.body_atr_ratio * atr_val
-    # A NaN ``avg_vol`` (not enough history) fails the bound, so the bar is
-    # simply not compressive — same outcome as an explicit NaN guard.
-    vol_ok = math.isfinite(avg_vol) and o.volume.last() <= params.vol_mult * avg_vol
-    return bool(small_body and vol_ok)
-
-
-def _avg_volume(ctx: StrategyContext, sym: str, params: Params) -> float:
-    """Mean volume over the prior ``vol_period`` bars (excl. current bar)."""
-    vol = ctx.ohlcv(sym).volume.to_array()
-    n = len(vol)
-    if n < params.vol_period + 1:
-        return float("nan")
-    return float(np.mean(vol[-params.vol_period : -1]))
-
-
-def _big_move_ok(closes: SeriesView, params: Params) -> bool:
-    """Range of the trailing ``big_lookback`` bars is within [min_gain, max_gain].
-
-    The setup is a *completed* run: over the window the price advanced 30–100%
-    end to end (peak-over-trough). A tight real-world coil therefore keeps the
-    measured range intact (the trough is the pre-run low, the peak the run top)
-    regardless of exactly where in the window the pullback lands. The >100%
-    parabolic top is excluded. Price currently pulled back into the MA band is
-    enforced separately by the hovering + compression conditions (and, at
-    entry, the ``fast-SMA > slow-SMA`` uptrend gate).
-    """
-    n = len(closes)
-    if n < params.big_lookback:
+    if body > _BODY_ATR_MAX * atr_val:
         return False
-    arr = closes.to_array()[-params.big_lookback :]
-    low = float(np.min(arr))
-    if low <= 0:
-        return False
-    high = float(np.max(arr))
-    gain = high / low - 1.0
-    return params.min_gain <= gain <= params.max_gain
-
-
-def _coil_conditions(ctx: StrategyContext, sym: str, params: Params) -> bool:
-    """Compression (tiny body + low volume) plus the MA-hovering streak."""
-    o = ctx.ohlcv(sym)
-    atr_val = ctx.ta.atr(sym, params.atr_period).last()
-    avg_vol = _avg_volume(ctx, sym, params)
-    if not _is_compression(o, params, avg_vol, atr_val):
-        return False
-    streak = _hovering_streak(
-        o.close,
-        ctx.ta.sma(sym, params.ma_fast),
-        ctx.ta.sma(sym, params.ma_slow),
-        ctx.ta.atr(sym, params.atr_period),
-        params,
-    )
-    return streak >= params.min_hover_bars
+    ratio = _coil_vol_ratio(o, p)
+    return math.isfinite(ratio) and ratio <= _COIL_VOL_MAX
 
 
 def _update_box(
-    ctx: StrategyContext, sym: str, params: Params, box: _Box | None
+    ctx: StrategyContext,
+    sym: str,
+    o: OhlcvView,
+    p: Params,
+    box: _Box | None,
 ) -> _Box | None:
-    """Return the armed coil box for the current bar, or ``None`` to disarm.
+    """The coil box for this bar, or ``None`` when the coil is gone.
 
-    The coil stays armed while price remains *coiling*:
-
-      * a compressive (tiny-body, low-volume, MA-hover) bar recomputes the
-        box coordinates, resets the freshness counter and latches the big-move
-        precondition the first time it is confirmed;
-      * a non-compressive bar still inside the existing ``[low, high]`` band
-        keeps the box armed (freshness reset) — the coil is intact even if the
-        bar isn't itself the tightest;
-      * price leaving the band returns ``None`` so the caller disarms it
-        (bar_counts ages); the caller should also age a box that sits idle.
-
-    Returns the freshly-computed box (compressive bar) or the existing box
-    zeroed back to fresh (in-band bar). ``None`` when price broke the band or
-    the coil never formed.
+    A compressing bar (re)computes the box over ``comp_window`` and latches the
+    setup band the first time it holds; a non-compressing bar still closed
+    inside the box keeps it armed; a close outside the box disarms it.
     """
-    o = ctx.ohlcv(sym)
-    if _coil_conditions(ctx, sym, params):
-        # A true compression bar: recompute the box over the window.
-        low = float(np.min(o.low.to_array()[-params.comp_window :]))
-        high = float(np.max(o.high.to_array()[-params.comp_window :]))
-        if not (np.isfinite(low) and np.isfinite(high)) or high <= low:
+    if _coil_conditions(ctx, sym, o, p):
+        low = float(np.min(o.low.tail(p.comp_window)))
+        high = float(np.max(o.high.tail(p.comp_window)))
+        if not (math.isfinite(low) and math.isfinite(high)) or high <= low:
             return None
-        atr_val = ctx.ta.atr(sym, params.atr_period).last()
-        setup_ok = bool(_big_move_ok(o.close, params)) or (
-            box is not None and box.setup_ok
-        )
-        return _Box(
-            high=high, low=low, stop_atr=atr_val, bar_counts=0, setup_ok=setup_ok
-        )
-    if isinstance(box, _Box):
-        # Not a compressive bar, but is price still coiling inside the band?
-        close = o.close.last()
-        if box.low <= close <= box.high:
-            return box  # keep armed: the coil is intact
+        setup_ok = _run_band_ok(o.close, p) or (box is not None and box.setup_ok)
+        return _Box(high=high, low=low, bar_counts=0, setup_ok=setup_ok)
+    if box is not None and box.low <= o.close.last() <= box.high:
+        return box
     return None
 
 
-def _exit_reason(
-    ctx: StrategyContext, sym: str, params: Params, entry_price: float
-) -> tuple[str, float | None] | None:
-    """Manual exits: ATR stop (guard) or close < down-sloping 10 SMA.
+def _armed_box(
+    ctx: StrategyContext,
+    sym: str,
+    o: OhlcvView,
+    p: Params,
+    boxes: dict[str, _Box],
+) -> _Box | None:
+    """Refresh or age this symbol's box; return it only while it is live.
 
-    Returns ``(reason, stop_guard)``; ``stop_guard`` is None for the trend
-    exit (fill at next open) and the stop level for the ATR exit.
+    ``_Box`` is frozen, so ageing replaces the stored value: the dict must be
+    written back or the box would never age at all.
     """
-    o = ctx.ohlcv(sym)
-    close = o.close.last()
-    atr_val = ctx.ta.atr(sym, params.atr_period).last()
-    stop_dist = params.atr_mult * atr_val if atr_val > 0 else float("inf")
-    sma_f = ctx.ta.sma(sym, params.ma_fast).last()
-    sma_f_prev = ctx.ta.sma(sym, params.ma_fast)[-2]
-    if o.low.last() <= entry_price - stop_dist:
-        return ("[stop] ATR stop hit", entry_price - stop_dist)
-    if close < sma_f < sma_f_prev:
-        return ("[trend] close below sloping-down 10 SMA", None)
-    return None
+    box = boxes.get(sym)
+    fresh = _update_box(ctx, sym, o, p, box)
+    if fresh is not None:
+        boxes[sym] = fresh
+        return fresh if fresh.setup_ok else None
+    if box is None:
+        return None
+    aged = replace(box, bar_counts=box.bar_counts + 1)
+    boxes[sym] = aged
+    return aged if (aged.setup_ok and aged.bar_counts <= p.decay_bars) else None
 
 
 # ---------------------------------------------------------------------------
-# adaptive-entropy market-regime gate
+# VIX — the leading risk input
 # ---------------------------------------------------------------------------
 
 
-def _regime_model(ctx: StrategyContext) -> OnlineAdaptiveEntropy:
-    """Return the per-run online AE model, minted once and fed per bar."""
-    shared = ctx.shared
-    holder = shared.setdefault(_REGIME_KEY, {})
-    model = holder.get("model")
-    if model is None:
-        cfg = AdaptiveEntropyConfig(
-            lookback=ctx.params.ae_lookback,
-            num_bins=ctx.params.ae_num_bins,
+def _vix_read(ctx: StrategyContext) -> tuple[float, float] | None:
+    """``(latest print, trailing percentile rank)``; ``None`` fails closed.
+
+    The macro grid is forward-filled, so ``date`` may be a weekend carrying the
+    prior session's print; the freshness gate in calendar days is what catches
+    a series that simply ends before the cursor.
+    """
+    vix = ctx.macro.vix
+    if len(vix) < _VIX_WIN + 1:
+        return None
+    stamp = pd.Timestamp(ctx.candle.timestamp)
+    if pd.isna(stamp):
+        return None
+    bar_day = cast("pd.Timestamp", stamp).normalize()
+    age_days = (bar_day - vix.date.normalize()).days
+    if age_days < 0 or age_days > _VIX_FRESH_DAYS:
+        return None
+    level = float(vix.last())
+    pct = float(vix.rank(_VIX_WIN))
+    if not (math.isfinite(level) and math.isfinite(pct)):
+        return None
+    return level, pct
+
+
+def _vix_risk_score(p: Params, pct: float) -> float:
+    """Rank→size map: ``1 + vix_amp * (0.5 - pct)``, floored at zero.
+
+    A calm tape (rank near zero) amplifies, a stressed one (rank near one)
+    damps. A rank at or above ``_VIX_GATE_PCT`` is the caller's refusal, not a
+    score to trade on.
+    """
+    return max(0.0, 1.0 + p.vix_amp * (0.5 - pct))
+
+
+# ---------------------------------------------------------------------------
+# exit — ratcheting chandelier trail
+# ---------------------------------------------------------------------------
+
+
+def _clear_trail(trail: dict[str, float], levels: dict[str, float], sym: str) -> None:
+    """Drop every piece of per-symbol trail state (the lot is gone).
+
+    The two stores describe ONE position and must die together: a surviving
+    extreme would restart the channel, a surviving level would ratchet the next
+    position against a level it never reached.
+    """
+    trail.pop(sym, None)
+    levels.pop(sym, None)
+
+
+def _trail_chandelier(
+    ctx: StrategyContext,
+    p: Params,
+    sym: str,
+    bars: OhlcvView,
+    trail: dict[str, float],
+    levels: dict[str, float],
+) -> bool:
+    """Extend the ratcheting channel and exit on a close through it.
+
+    Bar t widens the channel with bar t's OWN high and tests bar t's OWN close,
+    so no read goes past ``[-1]``. A completed bar CLOSING through the channel
+    is the exit: tagged here and filled at the engine's next open. The level is
+    monotone (``max`` with the prior one), so an expanding ATR can never loosen
+    a channel the position has already paid for. Returns True when it closed.
+    """
+    if ctx.quantity(sym) == 0.0:
+        _clear_trail(trail, levels, sym)
+        return False
+    atr = float(ctx.ta.atr(sym, p.atr_period)[-1])
+    prev = trail.get(sym)
+    high = float(bars.high[-1])
+    extreme = high if prev is None else max(prev, high)
+    trail[sym] = extreme
+    if not (math.isfinite(extreme) and math.isfinite(atr) and atr > 0.0):
+        return False
+    level = extreme - p.chandelier_atr * atr
+    prior = levels.get(sym)
+    if prior is not None:
+        level = max(prior, level)
+    levels[sym] = level
+    close = float(bars.close[-1])
+    if math.isfinite(close) and close <= level:
+        _clear_trail(trail, levels, sym)
+        ctx.close(
+            sym,
+            reason=f"[{_TRAIL_TAG}] close {close:.2f} through trail {level:.2f}",
         )
-        model = OnlineAdaptiveEntropy(cfg)
-        holder["model"] = model
-    return model
+        return True
+    return False
 
 
-def _regime_allows_entry(ctx: StrategyContext) -> bool:
-    """Gate: is the index in an AE-confirmed bull regime?
+# ---------------------------------------------------------------------------
+# entry
+# ---------------------------------------------------------------------------
 
-    Feeds every new bar of ``params.regime_symbol`` into the online AE model
-    (chronological, gap-safe: only unseen bars are fed) and returns ``True``
-    when the index's current AE trend is at least ``regime_trend_min`` and,
-    when configured, its trend strength clears ``regime_min_strength``.
 
-    The observer symbol is never itself a tradeable entry (handled by the caller
-    skipping it in the trade loop).
+def _breakout_admitted(
+    ctx: StrategyContext,
+    p: Params,
+    sym: str,
+    o: OhlcvView,
+    box: _Box,
+    vix: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    """``(relative volume, VIX rank)`` when the break is admitted, else ``None``.
+
+    The trend must be intact, the close must clear the box high, the break must
+    come on volume expansion, and the VIX rank must be readable and inside the
+    gate. Every one of those fails closed.
     """
-    params: Params = ctx.params
-    o = ctx.ohlcv(params.regime_symbol)
-    n_total: int = len(o.close)
-    if n_total < params.ae_lookback + 1:
-        # Not enough history to warm the entropy window: stay out.
-        return False
-    model = _regime_model(ctx)
-    holder = ctx.shared[_REGIME_KEY]
-    fed: int = holder.get("fed", 0)
-    # Feed any new bars since the last call (chronological, gap-safe: only
-    # bars beyond ``fed`` are fed, so a regime symbol that skips a timestamp
-    # never gets a stale/duplicate bar).
-    if n_total > fed:
-        close_arr = o.close.to_array()
-        high_arr = o.high.to_array()
-        low_arr = o.low.to_array()
-        for i in range(fed, n_total):
-            holder["result"] = model.observe(close_arr[i], high_arr[i], low_arr[i])
-        holder["fed"] = n_total
-    res = holder.get("result")
-    if res is None:
-        return False
-    if res.trend < params.regime_trend_min:
-        return False
-    return not (
-        params.regime_min_strength > 0.0
-        and res.trend_strength < params.regime_min_strength
+    close = float(o.close.last())
+    sma_f = float(ctx.ta.sma(sym, p.ma_fast).last())
+    sma_s = float(ctx.ta.sma(sym, p.ma_slow).last())
+    if not (math.isfinite(sma_f) and math.isfinite(sma_s) and sma_f > sma_s):
+        return None
+    if not close > box.high:
+        return None
+    rv = _break_rv(o, p)
+    if not (math.isfinite(rv) and rv > _BREAK_RV_MIN):
+        return None
+    if vix is None:
+        return None
+    _, pct = vix
+    if pct >= _VIX_GATE_PCT:
+        return None
+    return rv, pct
+
+
+def _entry_size(
+    ctx: StrategyContext,
+    p: Params,
+    close: float,
+    stop_dist: float,
+    rv: float,
+    pct: float,
+) -> tuple[float, float]:
+    """``(order size, score)``: ``risk_pct`` of live equity times the score map.
+
+    The score is the VIX rank map times the break relative volume (saturated at
+    ``_RV_CAP``), and the 0..1 equity fraction returned is the same one
+    ``ctx.long(size_mode="equity")`` re-multiplies back to a share count. A zero
+    score or a zero equity returns no order.
+    """
+    score = _vix_risk_score(p, pct) * min(rv, _RV_CAP)
+    equity = ctx.current_equity()
+    if score <= 0.0 or equity <= 0.0:
+        return 0.0, score
+    qty = risk_sized_qty(
+        equity=equity, price=close, stop_dist=stop_dist, risk_pct=p.risk_pct * score
     )
+    if qty <= 0:
+        return 0.0, score
+    return min(qty * close / equity, 1.0), score
+
+
+def _try_entry(
+    ctx: StrategyContext,
+    p: Params,
+    sym: str,
+    o: OhlcvView,
+    boxes: dict[str, _Box],
+    vix: tuple[float, float] | None,
+    trail: dict[str, float],
+) -> None:
+    """Emit this bar's breakout entry when the box and every gate admit it."""
+    box = _armed_box(ctx, sym, o, p, boxes)
+    if box is None:
+        return
+    admitted = _breakout_admitted(ctx, p, sym, o, box, vix)
+    if admitted is None:
+        return
+    rv, pct = admitted
+    close = float(o.close.last())
+    atr = float(ctx.ta.atr(sym, p.atr_period)[-1])
+    if not (math.isfinite(atr) and atr > 0.0):
+        return
+    high = float(o.high.last())
+    stop_dist = p.chandelier_atr * atr
+    entry_level = high - stop_dist  # the chandelier's own entry-time level
+    if not (math.isfinite(entry_level) and entry_level < close):
+        return
+    size, score = _entry_size(ctx, p, close, stop_dist, rv, pct)
+    if size <= 0.0:
+        return
+    ctx.long(
+        sym,
+        size=size,
+        size_mode="equity",
+        sl=entry_level,
+        reason=(
+            f"[breakout] close {close:.2f} > box {box.high:.2f}, "
+            f"rv {rv:.2f}, vix rank {pct:.2f}, score {score:.2f}"
+        ),
+    )
+    boxes.pop(sym, None)  # consume the box: one entry per coil
+    trail[sym] = high  # seed the channel from the signal bar's own high
 
 
 # ---------------------------------------------------------------------------
@@ -359,117 +522,37 @@ def _regime_allows_entry(ctx: StrategyContext) -> bool:
 
 
 @strategy(stateful=True)
-def on_candle(ctx: StrategyContext):
-    # Warmup bars fill strategy state only — no fill can happen there, so the
-    # DSL raises on any entry emitted during them. Accumulators above/below
-    # still receive warmup bars because the engine feeds the store regardless.
+def on_candle(ctx: StrategyContext) -> None:
+    """Advance every symbol one bar: trail the open lot, else look to enter."""
     if ctx.phase == "warmup":
         return
-    params: Params = ctx.params
+    p: Params = ctx.params
     shared = ctx.shared
-    shared.setdefault(_COOLDOWN_KEY, {})
-    shared.setdefault(_REGIME_KEY, {})
-
-    # Compute the market-regime gate once per timestamp (before the trade loop)
-    # so every symbol sees the same gate for the bar. When ``regime_symbol`` is
-    # not in the feed (legacy config), fall back to no gating (un-gated mode).
-    regime_ok = True
-    if params.regime_symbol in ctx.symbols:
-        regime_ok = _regime_allows_entry(ctx)
-
+    boxes: dict[str, _Box] = shared.setdefault(_BOX_KEY, {})
+    cooldowns: dict[str, int] = shared.setdefault(_COOLDOWN_KEY, {})
+    trail: dict[str, float] = shared.setdefault(_TRAIL_KEY, {})
+    levels: dict[str, float] = shared.setdefault(_TRAIL_LEVEL_KEY, {})
+    held: dict[str, bool] = shared.setdefault(_HELD_KEY, {})
+    # One VIX read per bar: the gate and the size map are market-wide state.
+    vix = _vix_read(ctx)
     for sym in ctx.symbols:
-        # The regime/observer symbol is never traded itself.
-        if sym == params.regime_symbol:
+        if sym.startswith(_GATE_PREFIX):
             continue
-
+        # One OHLCV view per symbol-bar: it is a plain per-symbol array lookup,
+        # and every helper below would otherwise redo it.
         o = ctx.ohlcv(sym)
-        lots = ctx.position_ids(sym)
-
-        # ---- exits --------------------------------------------------------
-        if lots:
-            pos = ctx.position(sym)
-            assert pos is not None
-            outcome = _exit_reason(ctx, sym, params, float(pos.entry_price))
-            if outcome:
-                reason, guard = outcome
-                if guard is None:
-                    ctx.close(sym, reason=reason)
-                else:
-                    ctx.close(sym, reason=reason, guard_price=guard)
-                shared[_COOLDOWN_KEY][sym] = params.cooldown_bars
+        if ctx.position_ids(sym):
+            held[sym] = True
+            if _trail_chandelier(ctx, p, sym, o, trail, levels):
+                cooldowns[sym] = p.cooldown_bars
             continue
-
-        # ---- cooldown after an exit ---------------------------------------
-        cd = shared[_COOLDOWN_KEY].get(sym, 0)
+        if held.pop(sym, False):
+            # The lot died without our close (the resting stop, or the run's
+            # final bar): age the cooldown and drop its trail state.
+            cooldowns[sym] = p.cooldown_bars
+            _clear_trail(trail, levels, sym)
+        cd = cooldowns.get(sym, 0)
         if cd > 0:
-            shared[_COOLDOWN_KEY][sym] = cd - 1
+            cooldowns[sym] = cd - 1
             continue
-
-        # ---- detect / refresh the compressive coil + breakout entry ---------
-        boxes = shared.setdefault(_BOX_KEY, {})
-        box = boxes.get(sym)
-
-        fresh = _update_box(ctx, sym, params, box)
-        if fresh is not None:
-            boxes[sym] = fresh
-            box = fresh
-        elif isinstance(box, _Box):
-            # Price left the band (breakout or breakdown): age the coil so an
-            # idle setup eventually disarms; the breakout check below still
-            # runs this bar against the established box high.
-            box.bar_counts += 1
-
-        live = (
-            box
-            if (
-                isinstance(box, _Box)
-                and box.setup_ok
-                and box.bar_counts <= params.decay_bars
-            )
-            else None
-        )
-        if live is None:
-            continue
-
-        close = o.close.last()
-        sma_f = ctx.ta.sma(sym, params.ma_fast).last()
-        sma_s = ctx.ta.sma(sym, params.ma_slow).last()
-        if not (close > live.high and sma_f > sma_s):
-            continue  # breakout must be real and trend must be intact
-
-        # Adaptive-entropy market-regime gate: only enter while the index (QQQ
-        # /SPY) is in an AE-confirmed bull regime. A technically-valid breakout
-        # in a wrong regime stays armed (box not consumed) for a later regime
-        # turn rather than chasing into a downtrend/choppiness.
-        if not regime_ok:
-            continue
-
-        # ATR-risk sizing, single rule: risk ``risk_pct`` of *live MTM equity*
-        # over the ATR-stop distance. Fixing the risk budget to equity (not
-        # cash) is what lets the position size compound with the book; the
-        # 0..1 fraction is then written against that same equity so
-        # ``ctx.long(size_mode="equity")`` re-multiplies back to this qty.
-        # The 1.0 clamp is the only position cap: it keeps a single name inside
-        # available cash, so no separate notional/position-count rail is needed.
-        equity = equity_of(ctx.state.portfolio)
-        price = close
-        assert price > 0, f"breakout price must be positive, got {price}"
-        assert equity > 0, f"equity must be positive to size, got {equity}"
-        stop_dist = params.atr_mult * live.stop_atr
-        qty = risk_sized_qty(
-            equity=equity, price=price, stop_dist=stop_dist, risk_pct=params.risk_pct
-        )
-        if qty <= 0:
-            continue
-        size = min(qty * price / equity, 1.0)
-        if size <= 0:
-            continue
-
-        ctx.long(
-            sym,
-            size=size,
-            reason=f"[breakout] close {close:.2f} > box high {live.high:.2f}",
-            size_mode="equity",
-        )
-        # Consume the box so an immediate re-breakout can't re-enter flat.
-        boxes.pop(sym, None)
+        _try_entry(ctx, p, sym, o, boxes, vix, trail)

@@ -94,6 +94,19 @@ class SeriesView:
         """Cursor-truncated numpy copy of the visible region (for testing/raw use)."""
         return self._values[: self._n()].copy()
 
+    def tail(self, k: int) -> np.ndarray:
+        """Last ``k`` visible bars, oldest first — a view, never a copy.
+
+        A ``k`` larger than the visible length clamps to the whole visible
+        region, exactly like slicing. A non-positive ``k`` is a caller bug and
+        raises instead of silently inventing an empty window, since every
+        caller then feeds the result to a reducer.
+        """
+        if k <= 0:
+            raise ValueError(f"tail(k) requires k > 0, got {k}")
+        n = self._n()
+        return self._values[max(0, n - k) : n]
+
     def last(self) -> float:
         """Current (cursor) bar value — equivalent to ``view[-1]``."""
         return self[-1]

@@ -1,0 +1,26 @@
+{
+ "name": "mcb_rework_spy_1y",
+ "warmup": "250d",
+ "trading_start": "2025-01-01",
+ "trading_end": "2026-01-01",
+ "commission": 0.05,
+ "initial_capital": 50000,
+ "strategy_type": "momentum_compression_breakout_dsl",
+ "bars": ["1d"],
+ "benchmark_symbols": ["SPY"],
+ "strategy_params": {
+  "big_lookback": 63,
+  "ma_fast": 10,
+  "ma_slow": 20,
+  "comp_window": 15,
+  "vol_period": 20,
+  "min_hover_bars": 4,
+  "decay_bars": 10,
+  "atr_period": 14,
+  "chandelier_atr": 3.0,
+  "risk_pct": 0.01,
+  "vix_amp": 1.0,
+  "cooldown_bars": 5
+ },
+ "symbols": ["SPY"]
+}
