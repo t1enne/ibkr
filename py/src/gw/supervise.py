@@ -31,6 +31,8 @@ from src.data.ibkr.sync import (
 TICKLE_SECONDS = 60
 #: IBKR expires the Client Portal session daily; bounce + re-login on this cadence.
 RESTART_SECONDS = 24 * 60 * 60
+#: Backoff after a failed bring-up before retrying it.
+RETRY_SECONDS = 60
 
 
 async def _tickle_window(client: IbkrClient, *, interval: int, window: int) -> bool:
@@ -59,15 +61,19 @@ async def supervise_gateway(
     tickle_seconds: int = TICKLE_SECONDS,
     restart_seconds: int = RESTART_SECONDS,
     cycles: int | None = None,
+    retry_seconds: int = RETRY_SECONDS,
 ) -> None:
     """Supervise the gateway: bring up + login, then tickle / bounce to stay fresh.
 
     Each cycle logs the session in, tickles on *tickle_seconds* for
     *restart_seconds*, then bounces the container for the fresh daily session.
     A /tickle that stops authenticating mid-window returns early so the next
-    cycle re-establishes the session without a bounce. ``cycles`` caps the loop
-    (tests); ``None`` runs forever. A bring-up that cannot become reachable
-    raises :class:`~src.data.ibkr.sync.GatewayStartError`.
+    cycle re-establishes the session without a bounce. A bring-up that fails
+    (:class:`~src.data.ibkr.sync.GatewayStartError`) is logged, backed off
+    *retry_seconds*, and retried — a gateway that stays down must not kill the
+    supervisor; only a successful cycle counts toward ``cycles``. ``cycles``
+    caps the loop (tests); ``None`` runs forever. ``KeyboardInterrupt`` and
+    ``CancelledError`` still propagate.
     """
     client = IbkrClient()
     done = 0
@@ -76,8 +82,9 @@ async def supervise_gateway(
             try:
                 await ensure_gateway_session(mode, env_path=env_path)
             except GatewayStartError as exc:
-                log(f"gateway bring-up failed: {exc}")
-                raise
+                log(f"gateway bring-up failed: {exc} — retrying in {retry_seconds}s.")
+                await asyncio.sleep(retry_seconds)
+                continue
             if await _tickle_window(
                 client, interval=tickle_seconds, window=restart_seconds
             ):

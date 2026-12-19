@@ -15,9 +15,12 @@ sibling script.
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -32,6 +35,13 @@ ENV_PATH = PY_DIR / ".env"
 #: kept so existing tooling and docs pointing at it stay valid).
 COMPOSE_FILE = ROOT / "docker-compose.yml"
 GATEWAY_TIMEOUT = 180  # seconds to wait for the healthcheck after up -d
+#: A running container older than this that reports an unauthenticated session
+#: is bounced before logging in: its IBKR session state is presumed wedged.
+STALE_AFTER_SECONDS = 3600
+
+#: Go's ``time.String()`` ends with a zone *name* (``... +0000 UTC``) that
+#: ``datetime.fromisoformat`` rejects; the numeric offset before it is enough.
+_GO_ZONE_NAME = re.compile(r"\s+[A-Z]{2,5}$")
 
 
 def log(msg: str) -> None:
@@ -100,7 +110,11 @@ def _compose_cmd(*subcommand: str) -> list[str]:
 
 
 def _container_healthy() -> bool:
-    """True when ``podman ps`` reports the compose gateway container healthy."""
+    """True when ``podman ps`` reports the ``gateway`` container ``(healthy)``.
+
+    The exact ``(healthy)`` suffix matters: a substring check also matches
+    ``(unhealthy)``, which would skip the bring-up for a wedged container.
+    """
     ps = subprocess.run(
         [
             "podman",
@@ -113,8 +127,61 @@ def _container_healthy() -> bool:
         capture_output=True,
         check=False,
         text=True,
-    ).stdout.strip()
-    return "healthy" in ps
+    ).stdout
+    for line in ps.splitlines():
+        name, _, status = line.strip().partition(" ")
+        if name == "gateway" and status.strip().endswith("(healthy)"):
+            return True
+    return False
+
+
+def _parse_started_at(raw: str) -> datetime | None:
+    """Parse podman's ``StartedAt`` into an aware datetime, else ``None``.
+
+    ``podman inspect`` emits Go's RFC3339Nano, which Python 3.14's
+    ``fromisoformat`` already accepts (nanoseconds, ``Z``, colonless offset);
+    only the trailing zone name of Go's ``time.String()`` form is dropped here.
+    """
+    text = _GO_ZONE_NAME.sub("", raw.strip())
+    if not text:
+        return None
+    try:
+        started = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if started.tzinfo is None:  # naive: podman always stamps UTC
+        return started.replace(tzinfo=UTC)
+    return started
+
+
+def _container_age_seconds() -> float | None:
+    """Age in seconds of the ``gateway`` container, or ``None`` if unknown.
+
+    Read from ``podman inspect``'s ``State.StartedAt``: a long-lived container
+    can stay ``(healthy)`` while its IBKR session has silently expired, and the
+    age is what tells the bring-up a bounce is due. Any podman or parse failure
+    yields ``None`` (the age is advisory, never fatal).
+    """
+    try:
+        state = subprocess.run(
+            ["podman", "inspect", "gateway", "--format", "{{json .State}}"],
+            capture_output=True,
+            check=True,
+            text=True,
+        ).stdout
+    except OSError, subprocess.CalledProcessError:
+        return None
+    try:
+        parsed = json.loads(state)
+    except json.JSONDecodeError:
+        return None
+    started_at = parsed.get("StartedAt") if isinstance(parsed, dict) else None
+    if not isinstance(started_at, str):
+        return None
+    started = _parse_started_at(started_at)
+    if started is None:
+        return None
+    return (datetime.now(UTC) - started).total_seconds()
 
 
 def _compose_up() -> None:
@@ -137,6 +204,24 @@ def compose_down() -> None:
     run(_compose_cmd("down"))
 
 
+def _bounce_stale() -> None:
+    """Restart the gateway container, wrapping podman failures as a typed error."""
+    try:
+        compose_restart()
+    except (subprocess.CalledProcessError, OSError) as exc:
+        raise GatewayStartError(f"podman compose restart failed: {exc}") from exc
+
+
+async def _wait_until_reachable(client: IbkrClient, timeout: int) -> None:
+    """Poll until the gateway answers (401 counts) or fail after *timeout*s."""
+    waited = 0
+    while waited < timeout and not await gw_responding(client):
+        await asyncio.sleep(2)
+        waited += 2
+    if not await gw_responding(client):
+        raise GatewayStartError(f"Gateway did not become reachable within {timeout}s.")
+
+
 async def ensure_gateway_session(
     mode: TradingMode | None = None,
     *,
@@ -145,12 +230,15 @@ async def ensure_gateway_session(
 ) -> GatewayAction:
     """Bring the gateway up and log the session in when it is unauthenticated.
 
-    An already-healthy + authenticated gateway is left alone. Otherwise the
-    container is started (when ``podman ps`` does not call it healthy) and polled
-    until it answers, and the Playwright login runs when ``/tickle`` still reports
-    an unauthenticated session. ``mode`` is the session the login should open — a
-    live caller passes its config's ``mode`` so a ``paper`` config never opens the
-    LIVE session; ``None`` falls back to the environment's ``TRADING_MODE``.
+    An already-healthy + authenticated gateway is left alone. A healthy but
+    unauthenticated container older than ``STALE_AFTER_SECONDS`` is bounced
+    first (a long-lived container's session state is presumed wedged); a stopped
+    or absent container is started with ``podman compose up -d`` instead. Either
+    way the gateway is polled until it answers, and the Playwright login runs
+    when ``/tickle`` still reports an unauthenticated session. ``mode`` is the
+    session the login should open — a live caller passes its config's ``mode``
+    so a ``paper`` config never opens the LIVE session; ``None`` falls back to
+    the environment's ``TRADING_MODE``.
 
     Raises ``GatewayStartError`` instead of ``sys.exit``: the caller owns the exit
     code. Account-side state is never touched.
@@ -165,23 +253,24 @@ async def ensure_gateway_session(
             log("Gateway healthy + authenticated — nothing to start/login.")
             return "ready"
 
-        if not healthy:
+        if healthy:
+            age = _container_age_seconds()
+            if age is not None and age > STALE_AFTER_SECONDS:
+                log(
+                    f"Gateway up {age / STALE_AFTER_SECONDS:.1f}h and unauthenticated"
+                    " — restarting the container."
+                )
+                _bounce_stale()
+        else:
             log("Gateway not healthy — podman compose up -d.")
             try:
                 _compose_up()
             except (subprocess.CalledProcessError, OSError) as exc:
                 raise GatewayStartError(f"podman compose up failed: {exc}") from exc
 
-        # Wait for the server to answer. ``asyncio.sleep`` (not ``time.sleep``) so
-        # the coroutine yields instead of blocking the loop it runs on.
-        waited = 0
-        while waited < timeout and not await gw_responding(client):
-            await asyncio.sleep(2)
-            waited += 2
-        if not await gw_responding(client):
-            raise GatewayStartError(
-                f"Gateway did not become reachable within {timeout}s."
-            )
+        # ``asyncio.sleep`` (not ``time.sleep``) so the coroutine yields instead of
+        # blocking the loop it runs on.
+        await _wait_until_reachable(client, timeout)
 
         if await tickle_auth(client):
             log("Gateway authenticated after start — skipping login.")
