@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import subprocess
-import sys
 from enum import Enum
 from pathlib import Path
 from typing import Final, TypedDict
@@ -41,7 +40,9 @@ class Action(Enum):
 
 
 def _alert(message: str) -> None:
-    print(f"ALERT {message}", file=sys.stderr)
+    # STDOUT on purpose: the Hermes no_agent cron job delivers only stdout, so
+    # an alert written to stderr would never reach the operator.
+    print(f"ALERT {message}")
 
 
 def _repo_root() -> Path:
