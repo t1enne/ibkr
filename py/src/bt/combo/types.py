@@ -2,7 +2,8 @@
 
 One ``PerfSpec`` tuple (:data:`PERF_SPECS`) drives the performance table's header
 order, its JSON keys, its number formats and its sign-colouring; one
-``YearSpec`` tuple (:data:`YEAR_SPECS`) does the same for the per-year blocks.
+``YearSpec`` tuple (:data:`YEAR_SPECS`) does the same for the per-year blocks and
+one ``MonthSpec`` tuple (:data:`MONTH_SPECS`) for the monthly table.
 Pure data, no I/O.
 """
 
@@ -111,6 +112,22 @@ YEAR_SPECS: tuple[YearSpec, ...] = (
 )
 
 
+class MonthSpec(NamedTuple):
+    """One monthly cell field: column label, JSON key, view format, sign colour."""
+
+    label: str
+    key: str
+    fmt: str
+    sign: bool = False
+
+
+#: The numeric pair each member block of the monthly table holds, in order.
+MONTH_SPECS: tuple[MonthSpec, ...] = (
+    MonthSpec("Ret", "return", "+.2%", True),
+    MonthSpec("DD", "dd", ".2%", True),
+)
+
+
 #: The performance row kinds, in the row order ``build.row_kinds`` emits.
 type RowKind = Literal["leg", "blend", "benchmark"]
 
@@ -172,6 +189,7 @@ class PerYearRow(TypedDict):
 class MonthlyRow(TypedDict):
     month: str
     returns: dict[str, float | None]
+    drawdowns: dict[str, float | None]
 
 
 class ComboPayload(TypedDict):

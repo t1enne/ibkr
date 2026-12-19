@@ -27,6 +27,7 @@ from src.bt.combo.build import (
     resolve_labels,
 )
 from src.bt.combo.report import (
+    MONTH_SEP,
     YEAR_SEP,
     render_corr,
     render_inputs,
@@ -35,6 +36,7 @@ from src.bt.combo.report import (
     render_performance,
 )
 from src.bt.combo.types import (
+    MONTH_SPECS,
     PERF_SPECS,
     YEAR_SPECS,
     Benchmark,
@@ -122,12 +124,15 @@ def _assert_period_rows(
                 [cell["sr"], cell["return"]],
                 [float(year_row[(display, spec.label)]) for spec in YEAR_SPECS],
             )
-    for row, (period, values) in zip(payload["monthly"], data.monthly.iterrows()):
+    for row, (period, table_row) in zip(payload["monthly"], data.monthly.iterrows()):
         assert row["month"] == str(period)
         assert list(row["returns"]) == names
-        assert _same(
-            list(row["returns"].values()), [float(v) for v in values.to_numpy()]
-        )
+        assert list(row["drawdowns"]) == names
+        for spec in MONTH_SPECS:
+            assert _same(
+                list(row["returns" if spec.key == "return" else "drawdowns"].values()),
+                [float(table_row[(display, spec.label)]) for _, display in members],
+            )
 
 
 def test_json_payload_numbers_match_the_built_tables(
@@ -241,6 +246,7 @@ def test_single_leg_payload_omits_blends_and_blend_columns(
     assert [row["kind"] for row in payload["performance"]] == ["leg", "benchmark"]
     assert all(list(row["strategies"]) == ["A", "SPY"] for row in payload["per_year"])
     assert all(list(row["returns"]) == ["A", "SPY"] for row in payload["monthly"])
+    assert all(list(row["drawdowns"]) == ["A", "SPY"] for row in payload["monthly"])
     rendered = [
         *render_performance(data.performance, PLAIN),
         *render_per_year(data.per_year, PLAIN),
@@ -277,7 +283,20 @@ def test_json_payload_numbers_match_the_rendered_text_tables(
 
     month_lines = render_monthly(fixture.data.monthly, PLAIN)
     for row in payload["monthly"]:
-        expected = [format(_num(v), "+.2%") for v in row["returns"].values()]
+        expected = [
+            MONTH_SEP.join(
+                format(
+                    _num(
+                        row["returns"][name]
+                        if spec.key == "return"
+                        else row["drawdowns"][name]
+                    ),
+                    spec.fmt,
+                )
+                for spec in MONTH_SPECS
+            )
+            for name in row["returns"]
+        ]
         assert _text_cells(month_lines, row["month"]) == expected
 
     year_lines = render_per_year(fixture.data.per_year, PLAIN)

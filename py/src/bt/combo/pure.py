@@ -172,6 +172,36 @@ def monthly(returns: pd.DataFrame) -> pd.DataFrame:
     return returns.groupby(index.to_period("M")).sum()
 
 
+def monthly_drawdowns(returns: pd.DataFrame) -> pd.DataFrame:
+    """Worst within-month peak-to-trough drawdown per calendar month, per column.
+
+    Within each month the equity is ``(1 + r).cumprod()`` starting from a
+    month-open baseline of 1.0, its running peak is that baseline together with
+    the within-month ``cummax`` (``clip(lower=1.0)``), and the cell is the
+    minimum of ``equity / peak - 1`` (therefore always <= 0). NaN days are
+    treated as missing observations (a zero return in the compounding path),
+    matching ``monthly``'s NaN-skipping sum; a month with no observed day is NaN.
+    Vectorised with grouped cumprod/cummax/min: the metrics layer's
+    single-series ``max_drawdown`` has no period key to group on, so the same
+    formula runs here grouped.
+    """
+    assert len(returns) >= 1
+    index = returns.index
+    assert isinstance(index, pd.DatetimeIndex)
+    assert returns.shape[1] >= 1
+    period = index.to_period("M")
+    equity = (1.0 + returns.fillna(0.0)).groupby(period).cumprod()
+    peak = equity.groupby(period).cummax().clip(lower=1.0)
+    drawdown = equity / peak - 1.0
+    worst = drawdown.groupby(period).min()
+    observed = returns.notna().groupby(period).sum()
+    out = worst.where(observed > 0)
+    assert out.shape == worst.shape
+    values = out.to_numpy(dtype=float)
+    assert np.all(np.isnan(values) | (values <= 0.0))
+    return out
+
+
 def beta(equity: pd.Series, benchmark_curve: pd.Series) -> float:
     """Beta to the benchmark, via the bt report's own ``alpha_beta``.
 

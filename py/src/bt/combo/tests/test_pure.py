@@ -22,6 +22,7 @@ from src.bt.combo.pure import (
     dedupe,
     equity,
     monthly,
+    monthly_drawdowns,
     short_label,
     stats,
     to_daily,
@@ -74,6 +75,107 @@ def test_monthly_sums_daily_returns_plainly_not_compounded() -> None:
     assert list(map(str, out.index)) == ["2024-01"]
     assert float(out.iloc[0, 0]) == pytest.approx(0.05)  # not 1.10 * 0.95 - 1
     assert float(out.iloc[0, 0]) != pytest.approx(1.10 * 0.95 - 1.0)
+
+
+def test_monthly_drawdowns_flat_and_all_down_months() -> None:
+    frame = pd.DataFrame(
+        {
+            "flat": [0.0, 0.0, 0.0, 0.10, -0.05],
+            "down": [-0.10, -0.10, -0.10, -0.20, 0.00],
+        },
+        index=pd.to_datetime(
+            ["2024-01-02", "2024-01-03", "2024-01-04", "2024-02-01", "2024-02-02"]
+        ),
+    )
+    out = monthly_drawdowns(frame)
+    assert [str(p) for p in out.index] == ["2024-01", "2024-02"]
+    assert out.loc["2024-01", "flat"] == pytest.approx(0.0)
+    # All-down: the month opens at the 1.0 baseline, so the trough is down from it.
+    assert out.loc["2024-01", "down"] == pytest.approx(0.9**3 - 1.0)
+    assert out.loc["2024-02", "flat"] == pytest.approx(1.045 / 1.10 - 1.0)
+    assert (out.to_numpy() <= 0.0).all()
+
+
+def test_monthly_drawdowns_day_one_loss_counts_against_the_month_open() -> None:
+    frame = pd.DataFrame(
+        {
+            "dip_then_recover": [-0.10, 0.20],
+            "only_up": [0.05, 0.05],
+            "day_one_down": [-0.10, -0.10],
+        },
+        index=pd.to_datetime(["2024-01-02", "2024-01-03"]),
+    )
+    out = monthly_drawdowns(frame)
+    # Day-1 drop is measured from the 1.0 baseline, even if the month recovers.
+    assert out.loc["2024-01", "dip_then_recover"] == pytest.approx(-0.10)
+    assert out.loc["2024-01", "only_up"] == pytest.approx(0.0)
+    assert out.loc["2024-01", "day_one_down"] == pytest.approx(0.81 - 1.0)
+
+
+def test_monthly_drawdowns_single_day_and_recovery_within_month() -> None:
+    index = pd.to_datetime(["2024-01-02", "2024-02-01", "2024-02-02", "2024-02-03"])
+    frame = pd.DataFrame(
+        {
+            "one_day": [0.05, 0.10, float("nan"), float("nan")],
+            "recover": [0.10, 0.10, -0.20, 0.15],
+        },
+        index=index,
+    )
+    out = monthly_drawdowns(frame)
+    assert out.loc["2024-01", "one_day"] == pytest.approx(0.0)
+    assert out.loc["2024-01", "recover"] == pytest.approx(0.0)
+    # Peak at day 1 (equity 1.10), trough at day 2 (0.88): -20% from the peak.
+    assert out.loc["2024-02", "recover"] == pytest.approx(0.88 / 1.10 - 1.0)
+    assert out.loc["2024-02", "one_day"] == pytest.approx(0.0)
+
+
+def test_monthly_drawdowns_skip_nan_days_and_nan_an_unobserved_month() -> None:
+    index = pd.to_datetime(
+        ["2024-01-02", "2024-01-03", "2024-01-04", "2024-02-01", "2024-02-02"]
+    )
+    with_nan = pd.DataFrame(
+        {"a": [0.10, float("nan"), -0.20, float("nan"), float("nan")]},
+        index=index,
+    )
+    dropped = pd.DataFrame(
+        {"a": [0.10, -0.20]}, index=pd.to_datetime(["2024-01-02", "2024-01-04"])
+    )
+    out = monthly_drawdowns(with_nan)
+    skipped = monthly_drawdowns(dropped)
+    assert out.loc["2024-01", "a"] == pytest.approx(skipped.loc["2024-01", "a"])
+    assert out.loc["2024-01", "a"] == pytest.approx(0.88 / 1.10 - 1.0)
+    assert math.isnan(out.loc["2024-02", "a"])
+
+
+def test_monthly_drawdowns_equals_the_min_of_each_months_dd_series() -> None:
+    frame = pd.DataFrame(
+        {
+            "a": [0.10, -0.05, 0.02, 0.07, -0.03, -0.04, -0.02, 0.05],
+            "b": [-0.02, 0.03, -0.01, -0.05, 0.04, 0.01, -0.06, 0.02],
+        },
+        index=pd.to_datetime(
+            [
+                "2024-01-02",
+                "2024-01-03",
+                "2024-01-04",
+                "2024-01-05",
+                "2024-01-08",
+                "2024-02-01",
+                "2024-02-02",
+                "2024-02-05",
+            ]
+        ),
+    )
+    out = monthly_drawdowns(frame)
+    assert (out.to_numpy() <= 0.0).all()
+    assert isinstance(frame.index, pd.DatetimeIndex)
+    for month in pd.PeriodIndex(out.index):
+        month_frame = frame.loc[frame.index.to_period("M") == month]
+        for column in frame.columns:
+            equity = (1.0 + month_frame[column]).cumprod()
+            peak = equity.cummax().clip(lower=1.0)
+            expected = float((equity / peak - 1.0).min())
+            assert out.loc[month, column] == pytest.approx(expected)
 
 
 def test_corr_is_one_anti_one_and_nan_for_a_flat_series() -> None:

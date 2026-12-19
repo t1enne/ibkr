@@ -28,7 +28,7 @@ from src.bt.combo.build import (
     returns_frame,
 )
 from src.bt.combo.pure import blend_returns, stats
-from src.bt.combo.types import Benchmark, Clamp, Leg
+from src.bt.combo.types import MONTH_SPECS, Benchmark, Clamp, Leg
 
 type LegFn = Callable[[str, list[float]], Leg]
 type BenchFn = Callable[[str, pd.DataFrame], Benchmark]
@@ -146,7 +146,11 @@ def test_period_tables_show_only_the_first_blend_and_the_benchmark(
     members = period_members(labels)
     assert [display for _, display in members] == ["A", "B", "blend", "SPY"]
     assert members[2][0] == labels.blends[0]
-    assert data.monthly.columns.tolist() == ["A", "B", "blend", "SPY"]
+    assert data.monthly.columns.tolist() == [
+        (display, spec.label)
+        for display in ["A", "B", "blend", "SPY"]
+        for spec in MONTH_SPECS
+    ]
     assert list(data.per_year.columns.get_level_values(0).unique()) == [
         "A",
         "B",
@@ -173,7 +177,9 @@ def test_single_leg_build_has_no_blend_members(
     assert data.row_kinds == ("leg", "benchmark")
     assert list(data.performance.index) == ["A 100%", "SPY 100%"]
     assert [name for name, _ in period_members(labels)] == ["A", "SPY"]
-    assert data.monthly.columns.tolist() == ["A", "SPY"]
+    assert data.monthly.columns.tolist() == [
+        (display, spec.label) for display in ["A", "SPY"] for spec in MONTH_SPECS
+    ]
     assert list(data.per_year.columns.get_level_values(0).unique()) == ["A", "SPY"]
     assert list(data.corr.columns) == ["A", "SPY"]
 
@@ -199,4 +205,32 @@ def test_monthly_sums_each_columns_own_days_plainly(
     assert [str(period) for period in data.monthly.index] == ["2023-12", "2024-01"]
     own = frame.pct_change().dropna()["A"]
     dec = own[own.index.month == 12]
-    assert data.monthly["A"].iloc[0] == pytest.approx(float(dec.sum()))
+    assert data.monthly.loc["2023-12", ("A", "Ret")] == pytest.approx(float(dec.sum()))
+
+
+def test_monthly_table_pairs_return_and_drawdown_per_member(
+    make_leg: LegFn, make_bench: BenchFn, clamp: Clamp
+) -> None:
+    _, data = _built(make_leg, make_bench, clamp, [(0.5, 0.5)])
+    members = period_members(data.labels)
+    assert data.monthly.shape == (
+        len(data.monthly.index),
+        len(members) * len(MONTH_SPECS),
+    )
+    periods = data.monthly.index
+    for name, display in members:
+        series = data.returns[name]
+        for month in periods:
+            in_month = series[series.index.to_period("M") == month]
+            clean = in_month.dropna()
+            equity = (1.0 + clean).cumprod()
+            peak = equity.cummax().clip(lower=1.0)
+            expected_dd = float((equity / peak - 1.0).min())
+            assert data.monthly.loc[month, (display, "Ret")] == pytest.approx(
+                float(in_month.sum())
+            )
+            assert data.monthly.loc[month, (display, "DD")] == pytest.approx(
+                expected_dd
+            )
+    drawdowns = data.monthly.loc[:, (slice(None), "DD")].to_numpy(dtype=float)
+    assert (drawdowns <= 0.0).all()

@@ -22,10 +22,14 @@ class Col:
     value (a state, an owner marker). ``sign`` colours a numeric cell by its own
     sign; ``sign_after`` narrows that to the cell's TAIL: only the substring
     after the LAST occurrence of that separator is sign-styled (a ``"SR / ret"``
-    cell colours the return, not the SR prefix), and a cell without the
-    separator stays unstyled. A ``sign_after`` on a column without ``sign=True``
-    is ignored, so the separator alone never styles a cell. All of these are
-    applied AFTER padding, so a code can never shift a column.
+    cell colours the return, not the SR prefix), and ``sign_before`` is its
+    mirror for the HEAD: only the substring before the LAST occurrence is
+    sign-styled (a ``"ret / dd"`` cell colours the return, not the drawdown
+    tail). A cell without the separator stays unstyled. Either separator on a
+    column without ``sign=True`` is ignored, so the separator alone never styles
+    a cell; setting both ``sign_after`` and ``sign_before`` on one column is a
+    contradiction and asserts. All of these are applied AFTER padding, so a code
+    can never shift a column.
     """
 
     label: str
@@ -35,6 +39,7 @@ class Col:
     roles: Mapping[str, Role] = _NO_ROLES
     sign: bool = False
     sign_after: str | None = None
+    sign_before: str | None = None
 
 
 @dataclass(frozen=True)
@@ -118,7 +123,18 @@ def _paint(col: Col, text: str, styler: Styler) -> str:
 
 
 def _sign(col: Col, text: str, styler: Styler) -> str:
-    """Sign-style a padded cell, or only its tail after ``col.sign_after``."""
+    """Sign-style a padded cell, or only its head/tail around the separator."""
+    assert not (col.sign_after is not None and col.sign_before is not None), (
+        "Col.sign_after and Col.sign_before are mutually exclusive"
+    )
+    if col.sign_before is not None:
+        cut_at = text.rfind(col.sign_before)
+        if cut_at < 0:
+            return text
+        head = text[:cut_at]
+        styled = head.lstrip()  # leave right-align padding uncoloured
+        pad = head[: len(head) - len(styled)]
+        return pad + styler.signed(styled) + text[cut_at:]
     if col.sign_after is None:
         return styler.signed(text)
     cut_at = text.rfind(col.sign_after)

@@ -21,7 +21,9 @@ Method:
   and renormalised, never silently rescaled). Omitted -> equal weights.
 * Every Performance row (legs, blends, benchmark) comes from one ``stats``
   function annualised at ``TRADING_DAYS``. The per-year and monthly tables report
-  PLAIN period returns (additive daily-return sum, never compounded).
+  PLAIN period returns (additive daily-return sum, never compounded); the monthly
+  table also reports each member's within-month max drawdown (compounded
+  intra-month).
 * The benchmark (default ``SPY``) is loaded from the candle DB and reindexed onto
   the legs' daily dates; beta reuses ``src.bt.metrics.alpha_beta`` and
   correlation is ``np.corrcoef`` on the identical aligned sample.

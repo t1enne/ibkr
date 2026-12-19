@@ -26,11 +26,13 @@ from src.bt.combo.pure import (
     dedupe,
     equity,
     monthly,
+    monthly_drawdowns,
     sharpe,
     stats,
     to_daily,
 )
 from src.bt.combo.types import (
+    MONTH_SPECS,
     PERF_SPECS,
     YEAR_SPECS,
     Benchmark,
@@ -301,12 +303,34 @@ def per_year_table(
 def monthly_table(
     returns: pd.DataFrame, members: Sequence[tuple[str, str]]
 ) -> pd.DataFrame:
-    """Month index, one column per period member: plain sums of the daily returns."""
+    """Month index, per member: its plain return sum and within-month drawdown.
+
+    Both fields sit in ONE ``(display, spec.label)`` MultiIndex table, in member
+    order then ``MONTH_SPECS`` order, so the renderer and the payload read the
+    same cells: returns are the plain daily-return sum, drawdowns the
+    within-month peak-to-trough minimum (always <= 0).
+    """
     assert len(members) >= 2
     data_labels = [name for name, _ in members]
-    sums = monthly(returns.loc[:, data_labels])
-    table = sums.set_axis([display for _, display in members], axis=1)
-    assert table.shape[1] == len(members)
+    subset = returns.loc[:, data_labels]
+    fields = {"return": monthly(subset), "dd": monthly_drawdowns(subset)}
+    assert tuple(fields) == tuple(spec.key for spec in MONTH_SPECS)
+    assert fields["return"].index.equals(fields["dd"].index)
+    columns = pd.MultiIndex.from_tuples(
+        [(display, spec.label) for _, display in members for spec in MONTH_SPECS]
+    )
+    table = pd.DataFrame(
+        {
+            (display, spec.label): fields[spec.key][name]
+            for name, display in members
+            for spec in MONTH_SPECS
+        }
+    ).set_axis(columns, axis=1)
+    assert list(table.columns) == list(columns)
+    assert table.shape == (
+        len(fields["return"].index),
+        len(members) * len(MONTH_SPECS),
+    )
     return table
 
 
@@ -478,16 +502,28 @@ def _per_year_payload(
 def _monthly_payload(
     table: pd.DataFrame, members: Sequence[tuple[str, str]]
 ) -> list[MonthlyRow]:
-    """Monthly plain-return sums per resolved label, months in table order."""
+    """Monthly plain returns and within-month drawdowns per resolved label.
+
+    Each cell is read off the built table's own ``(display, field)`` columns
+    using the ``MONTH_SPECS`` labels, so no key or order can drift.
+    """
     assert len(table.index) >= 1
-    names = [name for name, _ in members]
-    assert table.shape[1] == len(names)
+    assert table.shape[1] == len(members) * len(MONTH_SPECS)
+    ret_spec = next(spec for spec in MONTH_SPECS if spec.key == "return")
+    dd_spec = next(spec for spec in MONTH_SPECS if spec.key == "dd")
     return [
         MonthlyRow(
             month=str(period),
-            returns={name: _num(float(value)) for name, value in zip(names, values)},
+            returns={
+                name: _num(float(row[(display, ret_spec.label)]))
+                for name, display in members
+            },
+            drawdowns={
+                name: _num(float(row[(display, dd_spec.label)]))
+                for name, display in members
+            },
         )
-        for period, values in zip(table.index, table.to_numpy())
+        for period, row in table.iterrows()
     ]
 
 

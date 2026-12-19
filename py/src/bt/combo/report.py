@@ -17,14 +17,16 @@ import pandas as pd
 
 from src.bt.combo.build import Inputs
 from src.bt.combo.pure import dedupe, short_label
-from src.bt.combo.types import PERF_SPECS, YEAR_SPECS, PerfSpec
+from src.bt.combo.types import MONTH_SPECS, PERF_SPECS, YEAR_SPECS, PerfSpec
 from src.bt.table import Col, Table, render
 from src.shared.style import Styler
 
 #: Weight suffix the performance table appends to legs and the benchmark.
 _WEIGHT_SUFFIX: Final[str] = " 100%"
-#: Separator inside a per-year cell (``"<SR> / <return>"``).
+#: Separator inside a per-year cell (``"<SR>/<return>"``).
 YEAR_SEP: Final[str] = "/"
+#: Separator inside a monthly cell (``"<ret>/<dd>"``); same glyph as per-year.
+MONTH_SEP: Final[str] = YEAR_SEP
 #: Perf column spec by printed header, so the table's columns drive the view.
 _PERF_BY_LABEL: Final[dict[str, PerfSpec]] = {spec.label: spec for spec in PERF_SPECS}
 
@@ -169,19 +171,37 @@ def render_per_year(table: pd.DataFrame, style: Styler) -> list[str]:
 
 
 def render_monthly(table: pd.DataFrame, style: Styler) -> list[str]:
-    """Plain monthly returns, one column per strategy, headers shortened.
+    """ONE monthly table: one ``Ret/DD`` cell per member, per month.
 
-    Each cell is the month's already-summed plain return (no compounding here).
-    Shortening to ``short_label`` is PRESENTATION and lives only in this view:
-    the data labels are untouched, and a collision after shortening is suffixed
-    by ``dedupe`` rather than printing a duplicate header.
+    Columns come off the table's ``(display, field)`` MultiIndex level 0 in
+    member order; headers are the shortened, deduped member stubs. Each cell
+    joins the member's month return then within-month drawdown with
+    ``MONTH_SEP``, each formatted by its ``MONTH_SPECS`` spec. Sign colour
+    narrows to the head before the separator through ``Col.sign_before``, so
+    the return is coloured and the drawdown tail (always <= 0) stays raw.
     """
     assert len(table.index) >= 1
-    names = dedupe([short_label(str(name)) for name in table.columns])
-    assert len(names) == table.shape[1]
-    columns = (Col("Month", "<"), *(Col(name, ">", sign=True) for name in names))
+    assert isinstance(table.columns, pd.MultiIndex)
+    names = [str(name) for name in table.columns.get_level_values(0).unique()]
+    assert len(names) >= 1
+    columns = (
+        Col("Month", "<"),
+        *(
+            Col(stub, ">", sign=True, sign_before=MONTH_SEP)
+            for stub in dedupe([short_label(name) for name in names])
+        ),
+    )
     rows = [
-        (str(period), *(format(float(value), "+.2%") for value in values))
-        for period, values in zip(table.index, table.to_numpy())
+        (
+            str(period),
+            *(
+                MONTH_SEP.join(
+                    format(float(row[(name, spec.label)]), spec.fmt)
+                    for spec in MONTH_SPECS
+                )
+                for name in names
+            ),
+        )
+        for period, row in table.iterrows()
     ]
-    return _section("Monthly Return", columns, rows, style)
+    return _section("Monthly Return and Drawdown", columns, rows, style)
