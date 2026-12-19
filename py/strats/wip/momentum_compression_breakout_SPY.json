@@ -1,5 +1,5 @@
 {
-	"name": "momentum-compression-breakout-ae-gate-SPY",
+	"name": "momentum-compression-breakout-SPY",
 	"warmup": "250d",
 	"trading_start": "2019-12-31",
 	"trading_end": "2026-12-08",
@@ -23,7 +23,6 @@
 		"atr_period": 14,
 		"chandelier_atr": 3.0,
 		"risk_pct": 0.01,
-		"vix_amp": 1.0,
 		"cooldown_bars": 5
 	},
 	"symbols": [
