@@ -14,7 +14,6 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
-from typing import cast
 
 import pandas as pd
 
@@ -27,39 +26,34 @@ from src.bt.combo.pure import (
     dedupe,
     equity,
     monthly,
+    sharpe,
     stats,
     to_daily,
 )
-from src.bt.combo.types import Benchmark, Clamp, Leg, WeightVector
-
-#: Performance columns, in the order every performance row carries them.
-PERF_FIELDS: tuple[str, ...] = (
-    "SR",
-    "Ann",
-    "Vol",
-    "MaxDD",
-    "Tot",
-    "Kurt",
-    "Skew",
-    "Beta",
-    "Corr",
+from src.bt.combo.types import (
+    PERF_SPECS,
+    YEAR_SPECS,
+    Benchmark,
+    BlendPayload,
+    Clamp,
+    ClampPayload,
+    ComboPayload,
+    CorrelationPayload,
+    InputsPayload,
+    Leg,
+    LegPayload,
+    MonthlyRow,
+    PerformanceRow,
+    PerYearRow,
+    RowKind,
+    WeightVector,
+    WindowPayload,
 )
-#: The numeric pair each strategy block of the per-year table holds, in order.
-YEAR_FIELDS: tuple[str, str] = ("SR", "Ret")
+
+#: Performance column headers, derived from the one spec tuple (``PERF_SPECS``).
+PERF_FIELDS: tuple[str, ...] = tuple(spec.label for spec in PERF_SPECS)
 #: Header the two period tables give the single blend column they show.
 PERIOD_BLEND: str = "blend"
-#: JSON key for each performance column, snake_case, in ``PERF_FIELDS`` order.
-PERF_JSON_KEYS: tuple[tuple[str, str], ...] = (
-    ("SR", "sr"),
-    ("Ann", "ann"),
-    ("Vol", "vol"),
-    ("MaxDD", "max_dd"),
-    ("Tot", "tot"),
-    ("Kurt", "kurt"),
-    ("Skew", "skew"),
-    ("Beta", "beta"),
-    ("Corr", "corr"),
-)
 
 
 @dataclass(frozen=True)
@@ -84,10 +78,16 @@ class Inputs:
 
 @dataclass(frozen=True)
 class ComboData:
-    """Every table the report renders, already computed and labelled."""
+    """Every table the report renders, already computed and labelled.
+
+    ``row_kinds`` is each ``performance`` row's kind, in that table's own row
+    order: the payload layer reads it instead of re-deriving the order from the
+    labels.
+    """
 
     returns: pd.DataFrame
     performance: pd.DataFrame
+    row_kinds: tuple[RowKind, ...]
     corr: pd.DataFrame
     per_year: pd.DataFrame
     monthly: pd.DataFrame
@@ -260,7 +260,7 @@ def year_fields(series: pd.Series) -> tuple[float, float]:
     assert len(series) >= 1
     clean = series.dropna()
     assert len(clean) >= 1
-    return (stats(clean)["SR"], float(clean.sum()))
+    return (sharpe(clean), float(clean.sum()))
 
 
 def per_year_table(
@@ -271,33 +271,29 @@ def per_year_table(
     """Per calendar year: each member's SR and plain return, side by side.
 
     Years come from the LEGS' return dates, so a benchmark-only first row can
-    never open a year the legs do not trade in.
+    never open a year the legs do not trade in. The year label per row is
+    computed ONCE and every year is sliced from it, so the table costs one mask
+    per year rather than one calendar-year pass per year per member.
     """
     assert len(members) >= 2
     index = returns.index
     assert isinstance(index, pd.DatetimeIndex)
-    years = sorted({int(year) for year in calendar_years(leg_index)})
+    row_years = calendar_years(index)
+    years = sorted(set(calendar_years(leg_index).tolist()))
     assert years
-    rows_and_index = [
-        (
-            year,
-            [
-                value
-                for name, _ in members
-                for value in year_fields(returns.loc[mask, name])
-            ],
-        )
-        for year, mask in ((year, calendar_years(index) == year) for year in years)
-    ]
+    by_year = {year: returns.loc[row_years == year] for year in years}
     columns = pd.MultiIndex.from_tuples(
-        [(display, field) for _, display in members for field in YEAR_FIELDS]
+        [(display, spec.label) for _, display in members for spec in YEAR_SPECS]
     )
     table = pd.DataFrame(
-        [values for _, values in rows_and_index],
-        index=pd.Index([year for year, _ in rows_and_index], name="Year"),
+        [
+            [value for name, _ in members for value in year_fields(by_year[year][name])]
+            for year in years
+        ],
+        index=pd.Index(years, name="Year"),
         columns=columns,
     )
-    assert table.shape == (len(years), len(members) * len(YEAR_FIELDS))
+    assert table.shape == (len(years), len(members) * len(YEAR_SPECS))
     return table
 
 
@@ -341,9 +337,13 @@ def build_combo(
     members = period_members(labels)
     # The legs trade every frame bar, so their return dates are frame.index[1:].
     leg_index = frame.index[1:]
+    performance = performance_table(returns, labels, bench)
+    kinds = row_kinds(labels)
+    assert len(kinds) == len(performance)
     return ComboData(
         returns=returns,
-        performance=performance_table(returns, labels, bench),
+        performance=performance,
+        row_kinds=kinds,
         corr=corr_table(returns, labels),
         per_year=per_year_table(returns, members, leg_index),
         monthly=monthly_table(returns, members),
@@ -352,39 +352,52 @@ def build_combo(
     )
 
 
-def _weights_by_leg(labels: Labels, weights: WeightVector) -> dict[str, float]:
+def _weights_by_leg(labels: Labels, weights: WeightVector) -> dict[str, float | None]:
     """One blend's weight per resolved leg label, in leg order."""
     assert len(weights) == len(labels.legs) >= 1
-    return {name: float(w) for name, w in zip(labels.legs, weights)}
+    return {name: _num(float(w)) for name, w in zip(labels.legs, weights)}
+
+
+def _num(value: float) -> float | None:
+    """Strict-JSON float: a non-finite cell (a flat leg's NaN corr) becomes null.
+
+    JSON has no NaN token, so a non-finite value left in the document would emit
+    a bare ``NaN`` that strict parsers reject.
+    """
+    return value if math.isfinite(value) else None
 
 
 def _inputs_payload(
     inputs: Inputs, labels: Labels, weights: Sequence[WeightVector]
-) -> dict[str, object]:
+) -> InputsPayload:
     """Common window, clamp facts and each blend's per-leg weights."""
     assert len(weights) == len(labels.blends) >= 1
-    return {
-        "benchmark": labels.bench,
-        "legs": [{"label": name} for name in labels.legs],
-        "blends": [
-            {"label": name, "weights": _weights_by_leg(labels, ws)}
-            for name, ws in zip(labels.blends, weights)
-        ],
-        "common_window": {
-            "start": inputs.first.isoformat(),
-            "end": inputs.last.isoformat(),
-            "bars": inputs.bars,
-        },
-        "clamp": {
-            "start": inputs.clamp.start.isoformat(),
-            "end": inputs.clamp.end.isoformat(),
-            "moved": inputs.clamp.moved,
-        },
-        "clipped": inputs.clipped,
+    window: WindowPayload = {
+        "start": inputs.first.isoformat(),
+        "end": inputs.last.isoformat(),
+        "bars": inputs.bars,
     }
+    clamp: ClampPayload = {
+        "start": inputs.clamp.start.isoformat(),
+        "end": inputs.clamp.end.isoformat(),
+        "moved": inputs.clamp.moved,
+    }
+    legs: list[LegPayload] = [{"label": name} for name in labels.legs]
+    blends: list[BlendPayload] = [
+        BlendPayload(label=name, weights=_weights_by_leg(labels, ws))
+        for name, ws in zip(labels.blends, weights)
+    ]
+    return InputsPayload(
+        benchmark=labels.bench,
+        legs=legs,
+        blends=blends,
+        common_window=window,
+        clamp=clamp,
+        clipped=inputs.clipped,
+    )
 
 
-def _row_kinds(labels: Labels) -> tuple[str, ...]:
+def row_kinds(labels: Labels) -> tuple[RowKind, ...]:
     """Row kinds in the performance table's row order: legs, blends, benchmark."""
     assert len(labels.legs) >= 1
     assert len(labels.blends) >= 1
@@ -396,109 +409,94 @@ def _row_kinds(labels: Labels) -> tuple[str, ...]:
 
 
 def _performance_payload(
-    table: pd.DataFrame, labels: Labels
-) -> list[dict[str, object]]:
-    """Every performance row with its full stat dict, labelled as printed."""
+    table: pd.DataFrame, kinds: Sequence[RowKind]
+) -> list[PerformanceRow]:
+    """Every performance row with its full stat dict, labelled as printed.
+
+    ``kinds`` comes from the builder, so the payload reads the row order instead
+    of re-deriving it from the labels.
+    """
     assert tuple(table.columns) == PERF_FIELDS
-    assert tuple(field for field, _ in PERF_JSON_KEYS) == PERF_FIELDS
-    kinds = _row_kinds(labels)
     assert len(kinds) == len(table)
     return [
-        {
-            "label": str(label),
-            "kind": kind,
-            "stats": {
-                key: float(value) for (_, key), value in zip(PERF_JSON_KEYS, values)
+        PerformanceRow(
+            label=str(label),
+            kind=kind,
+            stats={
+                spec.key: _num(float(value)) for spec, value in zip(PERF_SPECS, values)
             },
-        }
+        )
         for label, kind, values in zip(table.index, kinds, table.to_numpy())
     ]
 
 
-def _correlation_payload(table: pd.DataFrame) -> dict[str, object]:
+def _correlation_payload(table: pd.DataFrame) -> CorrelationPayload:
     """Correlation matrix as labels plus row-major values, in table order."""
     assert len(table) >= 2
     assert table.shape[0] == table.shape[1]
     names = [str(name) for name in table.columns]
     assert [str(name) for name in table.index] == names
-    return {
-        "labels": names,
-        "matrix": [[float(value) for value in row] for row in table.to_numpy()],
-    }
+    return CorrelationPayload(
+        labels=names,
+        matrix=[[_num(float(value)) for value in row] for row in table.to_numpy()],
+    )
 
 
 def _per_year_payload(
     table: pd.DataFrame, members: Sequence[tuple[str, str]]
-) -> list[dict[str, object]]:
-    """Per-year SR and plain return per resolved label, years in table order."""
+) -> list[PerYearRow]:
+    """Per-year SR and plain return per resolved label, years in table order.
+
+    Each cell is read off the built table's own ``(display, field)`` columns and
+    the fields come from ``YEAR_SPECS``, so no index arithmetic or literal key can
+    drift from what ``per_year_table`` built.
+    """
     assert len(table.index) >= 1
-    assert table.shape[1] == len(members) * len(YEAR_FIELDS)
-    names = [name for name, _ in members]
+    assert table.shape[1] == len(members) * len(YEAR_SPECS)
     return [
-        {
-            "year": int(year),
-            "strategies": {
+        PerYearRow(
+            year=int(str(year)),
+            strategies={
                 name: {
-                    "sr": float(values[2 * j]),
-                    "return": float(values[2 * j + 1]),
+                    spec.key: _num(float(row[(display, spec.label)]))
+                    for spec in YEAR_SPECS
                 }
-                for j, name in enumerate(names)
+                for name, display in members
             },
-        }
-        for year, values in zip(table.index, table.to_numpy())
+        )
+        for year, row in table.iterrows()
     ]
 
 
 def _monthly_payload(
     table: pd.DataFrame, members: Sequence[tuple[str, str]]
-) -> list[dict[str, object]]:
+) -> list[MonthlyRow]:
     """Monthly plain-return sums per resolved label, months in table order."""
     assert len(table.index) >= 1
     names = [name for name, _ in members]
     assert table.shape[1] == len(names)
     return [
-        {
-            "month": str(period),
-            "returns": {name: float(value) for name, value in zip(names, values)},
-        }
+        MonthlyRow(
+            month=str(period),
+            returns={name: _num(float(value)) for name, value in zip(names, values)},
+        )
         for period, values in zip(table.index, table.to_numpy())
     ]
 
 
-def sanitize_payload(value: object) -> object:
-    """Recursively replace every non-finite float with None for strict JSON.
-
-    A flat leg has an undefined correlation (``pure.corr`` returns NaN), and JSON
-    has no NaN token: leaving it would emit a bare ``NaN`` that strict parsers
-    reject, so the payload edge nulls it out.
-    """
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {str(key): sanitize_payload(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [sanitize_payload(item) for item in value]
-    return value
-
-
-def combo_payload(
-    data: ComboData, weights: Sequence[WeightVector]
-) -> dict[str, object]:
+def combo_payload(data: ComboData, weights: Sequence[WeightVector]) -> ComboPayload:
     """ONE JSON-ready document built from the SAME tables ``build_combo`` made.
 
     No number is re-derived or filtered here: every value is read straight out
     of a ``ComboData`` table, in that table's own row order, with non-finite
-    floats nulled at the edge by ``sanitize_payload``.
+    floats nulled at the edge.
     """
     assert len(weights) == len(data.labels.blends) >= 1
     members = period_members(data.labels)
-    document: dict[str, object] = {
-        "inputs": _inputs_payload(data.inputs, data.labels, weights),
-        "performance": _performance_payload(data.performance, data.labels),
-        "correlation": _correlation_payload(data.corr),
-        "per_year": _per_year_payload(data.per_year, members),
-        "monthly": _monthly_payload(data.monthly, members),
-    }
-    sanitized = sanitize_payload(document)
-    assert isinstance(sanitized, dict)
-    return cast(dict[str, object], sanitized)
+    return ComboPayload(
+        inputs=_inputs_payload(data.inputs, data.labels, weights),
+        performance=_performance_payload(data.performance, data.row_kinds),
+        correlation=_correlation_payload(data.corr),
+        per_year=_per_year_payload(data.per_year, members),
+        monthly=_monthly_payload(data.monthly, members),
+    )

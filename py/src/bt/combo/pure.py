@@ -40,19 +40,25 @@ def blend_returns(returns: pd.DataFrame, weights: WeightVector) -> pd.Series:
     )
 
 
+def sharpe(returns: pd.Series) -> float:
+    """Annualised Sharpe of a daily return series; 0.0 when the vol is zero.
+
+    The cheapest correct SR: mean over std, annualised by ``TRADING_DAYS``, with
+    no compounding, drawdown or tail work — the per-year table needs only this.
+    """
+    std = returns.std()
+    vol = float(std * np.sqrt(TRADING_DAYS))
+    return float(returns.mean() / std * np.sqrt(TRADING_DAYS)) if vol > 0 else 0.0
+
+
 def stats(returns: pd.Series) -> dict[str, float]:
     """Sharpe / annualised return / vol / max drawdown / total from a return series."""
     eq = (1.0 + returns).cumprod()
     ann = float(eq.iloc[-1] ** (TRADING_DAYS / len(returns)) - 1.0)
     vol = float(returns.std() * np.sqrt(TRADING_DAYS))
     dd = float((eq / eq.cummax() - 1.0).min())
-    sr = (
-        float(returns.mean() / returns.std() * np.sqrt(TRADING_DAYS))
-        if vol > 0
-        else 0.0
-    )
     return {
-        "SR": sr,
+        "SR": sharpe(returns),
         "Ann": ann,
         "Vol": vol,
         "MaxDD": dd,

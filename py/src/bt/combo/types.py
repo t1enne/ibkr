@@ -1,9 +1,17 @@
-"""Shared value types for the ``bt combo`` report. Pure data, no I/O."""
+"""Shared value types and the column schema for the ``bt combo`` report.
+
+One ``PerfSpec`` tuple (:data:`PERF_SPECS`) drives the performance table's header
+order, its JSON keys, its number formats and its sign-colouring; one
+``YearSpec`` tuple (:data:`YEAR_SPECS`) does the same for the per-year blocks.
+Pure data, no I/O.
+"""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
-from typing import NamedTuple
+from pathlib import Path
+from typing import Literal, NamedTuple, TypedDict
 
 import pandas as pd
 
@@ -45,3 +53,128 @@ class Benchmark(NamedTuple):
     symbol: str
     closes: pd.Series
     returns: pd.Series
+
+
+@dataclass(frozen=True)
+class ComboRequest:
+    """Everything one ``bt combo`` run was asked for, before any leg is loaded.
+
+    ``paths`` holds one payload or strategy-config path per leg; ``weights_spec``
+    is the raw ``--weights`` string (``None`` = equal weights); ``start``/``end``
+    are inclusive ISO date bounds or ``None``; ``workers`` is ``None`` when the
+    pool size should default from the config-leg count.
+    """
+
+    paths: tuple[Path, ...]
+    weights_spec: str | None
+    start: str | None
+    end: str | None
+    benchmark: str
+    workers: int | None
+
+
+class PerfSpec(NamedTuple):
+    """One performance column: printed header, JSON key, view format, sign colour."""
+
+    label: str
+    key: str
+    fmt: str
+    sign: bool = False
+
+
+#: Performance columns, in the order every row carries them (text and JSON).
+PERF_SPECS: tuple[PerfSpec, ...] = (
+    PerfSpec("SR", "sr", ".2f"),
+    PerfSpec("Ann", "ann", ".2%", True),
+    PerfSpec("Vol", "vol", ".2%"),
+    PerfSpec("MaxDD", "max_dd", ".2%", True),
+    PerfSpec("Tot", "tot", ".1%", True),
+    PerfSpec("Kurt", "kurt", ".1f"),
+    PerfSpec("Skew", "skew", ".2f"),
+    PerfSpec("Beta", "beta", ".2f"),
+    PerfSpec("Corr", "corr", "+.2f"),
+)
+
+
+class YearSpec(NamedTuple):
+    """One per-year cell field: column label, JSON key, view format."""
+
+    label: str
+    key: str
+    fmt: str
+
+
+#: The numeric pair each strategy block of the per-year table holds, in order.
+YEAR_SPECS: tuple[YearSpec, ...] = (
+    YearSpec("SR", "sr", ".2f"),
+    YearSpec("Ret", "return", "+7.2%"),
+)
+
+
+#: The performance row kinds, in the row order ``build.row_kinds`` emits.
+type RowKind = Literal["leg", "blend", "benchmark"]
+
+
+class LegPayload(TypedDict):
+    label: str
+
+
+class BlendPayload(TypedDict):
+    label: str
+    weights: dict[str, float | None]
+
+
+class WindowPayload(TypedDict):
+    start: str
+    end: str
+    bars: int
+
+
+class ClampPayload(TypedDict):
+    start: str
+    end: str
+    moved: bool
+
+
+class InputsPayload(TypedDict):
+    """The ``inputs`` block: legs, blends, common window and the clamp facts."""
+
+    benchmark: str
+    legs: list[LegPayload]
+    blends: list[BlendPayload]
+    common_window: WindowPayload
+    clamp: ClampPayload
+    clipped: bool
+
+
+class PerformanceRow(TypedDict):
+    """One ``performance`` row: label, its kind, and every metric by JSON key."""
+
+    label: str
+    kind: RowKind
+    stats: dict[str, float | None]
+
+
+class CorrelationPayload(TypedDict):
+    labels: list[str]
+    matrix: list[list[float | None]]
+
+
+class PerYearRow(TypedDict):
+    year: int
+    strategies: dict[str, dict[str, float | None]]
+
+
+class MonthlyRow(TypedDict):
+    month: str
+    returns: dict[str, float | None]
+
+
+class ComboPayload(TypedDict):
+    """The whole ``-F json`` document, in the emitted key order."""
+
+    inputs: InputsPayload
+    performance: list[PerformanceRow]
+    correlation: CorrelationPayload
+    per_year: list[PerYearRow]
+    monthly: list[MonthlyRow]

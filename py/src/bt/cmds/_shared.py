@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
@@ -87,6 +88,34 @@ def parse_max_gap(raw: str | None) -> pd.Timedelta:
             f"Invalid --max-gap {raw!r}; must be > 0 (or 'off' to disable)."
         )
     return cast(pd.Timedelta, pd.Timedelta(days=days))
+
+
+#: The formats a bt report command accepts unless it names its own set.
+FORMAT_CHOICES: tuple[str, ...] = ("text", "json")
+#: Help line for a command whose only formats are text and json.
+FORMAT_HELP: str = "Report format."
+
+
+def format_option[
+    F: Callable[..., object],
+](
+    choices: Sequence[str] = FORMAT_CHOICES,
+    help_text: str = FORMAT_HELP,
+) -> Callable[[F], F]:
+    """``--format/-F`` option shared by every bt report command.
+
+    One declaration keeps the flag's name, short flag, ``fmt`` parameter name and
+    default identical everywhere; a command that supports more than text and
+    json passes its own *choices* and wording.
+    """
+    return click.option(
+        "--format",
+        "-F",
+        "fmt",
+        type=click.Choice(list(choices)),
+        default="text",
+        help=help_text,
+    )
 
 
 #: ``--fill-next-bar/--no-fill-next-bar`` — shared by every bt command so the

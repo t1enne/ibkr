@@ -9,6 +9,7 @@ from pathlib import Path
 
 import click
 
+from src.bt.cmds._shared import format_option
 from src.bt.parallel import MAX_WORKERS
 
 
@@ -72,14 +73,7 @@ def _iso_date(
         f"default min(config legs, {MAX_WORKERS})."
     ),
 )
-@click.option(
-    "--format",
-    "-F",
-    "fmt",
-    type=click.Choice(["text", "json"]),
-    default="text",
-    help="Report format.",
-)
+@format_option()
 def combo(
     runs: tuple[Path, ...],
     weights_spec: str | None,

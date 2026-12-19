@@ -62,7 +62,15 @@ from src.bt.combo.report import (
     render_performance,
 )
 from src.bt.combo.runs import load_benchmark, load_runs
-from src.bt.combo.types import Benchmark, Clamp, Leg, WeightVector, Window
+from src.bt.combo.types import (
+    Benchmark,
+    Clamp,
+    ComboPayload,
+    ComboRequest,
+    Leg,
+    WeightVector,
+    Window,
+)
 from src.shared.style import PLAIN, Styler
 
 
@@ -75,20 +83,16 @@ def _source(weights_spec: str | None, groups: int) -> str:
 
 
 def _build_combo_data(
-    paths: Sequence[Path],
-    weights_spec: str | None,
-    start: str | None,
-    end: str | None,
-    benchmark: str,
-    workers: int | None,
+    request: ComboRequest,
 ) -> tuple[ComboData, list[WeightVector]]:
     """Load the legs, build every table once, and return them with the weights."""
-    assert len(paths) >= 1
-    weights = weight_groups(weights_spec, len(paths))
-    legs, clamp = load_runs(paths, start, end, workers)
-    labels = resolve_labels(legs, weights, benchmark)
+    assert len(request.paths) >= 1
+    assert request.benchmark
+    weights = weight_groups(request.weights_spec, len(request.paths))
+    legs, clamp = load_runs(request.paths, request.start, request.end, request.workers)
+    labels = resolve_labels(legs, weights, request.benchmark)
     frame = leg_frame(legs, labels.legs, clamp)
-    bench = load_benchmark(benchmark, frame)
+    bench = load_benchmark(request.benchmark, frame)
     data: ComboData = build_combo(
         frame,
         clamp,
@@ -114,11 +118,12 @@ def render_combo(
 
     Only orchestration lives here: load the legs, build the tables, hand each
     one to its dumb viewer. ``style`` is applied to table cells only (post-pad);
-    PLAIN writes no escape byte. Errors abort with ``SystemExit``.
+    PLAIN writes no escape byte. Errors abort with ``SystemExit``. The
+    arguments are bundled into one ``ComboRequest`` for the build, which
+    validates them.
     """
-    assert len(paths) >= 1
     data, weights = _build_combo_data(
-        paths, weights_spec, start, end, benchmark, workers
+        ComboRequest(tuple(paths), weights_spec, start, end, benchmark, workers)
     )
     lines = [
         *render_inputs(data.inputs, style),
@@ -146,11 +151,10 @@ def render_combo_json(
     end: str | None,
     benchmark: str,
     workers: int | None,
-) -> dict[str, object]:
+) -> ComboPayload:
     """JSON-ready ``bt combo`` report over the SAME tables as the text report."""
-    assert len(paths) >= 1
     data, weights = _build_combo_data(
-        paths, weights_spec, start, end, benchmark, workers
+        ComboRequest(tuple(paths), weights_spec, start, end, benchmark, workers)
     )
     return combo_payload(data, weights)
 
@@ -159,6 +163,8 @@ __all__ = [
     "Benchmark",
     "Clamp",
     "ComboData",
+    "ComboPayload",
+    "ComboRequest",
     "Inputs",
     "Labels",
     "Leg",

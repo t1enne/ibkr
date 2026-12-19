@@ -12,12 +12,14 @@ the pure builders; no I/O, no DB, no rendering.
 
 from __future__ import annotations
 
-from datetime import date
+from collections.abc import Callable, Sequence
 
 import pandas as pd
 import pytest
 
 from src.bt.combo.build import (
+    ComboData,
+    Labels,
     build_combo,
     leg_frame,
     performance_table,
@@ -25,71 +27,69 @@ from src.bt.combo.build import (
     resolve_labels,
     returns_frame,
 )
-from src.bt.combo.pure import blend_returns, stats, to_daily
+from src.bt.combo.pure import blend_returns, stats
 from src.bt.combo.types import Benchmark, Clamp, Leg
 
-_DATES = pd.to_datetime(
-    ["2023-12-28", "2023-12-29", "2024-01-02", "2024-01-03", "2024-01-04"]
-)
-_CLAMP = Clamp(start=date(2023, 12, 28), end=date(2024, 1, 4), moved=False)
+type LegFn = Callable[[str, list[float]], Leg]
+type BenchFn = Callable[[str, pd.DataFrame], Benchmark]
 
 
-def _leg(label: str, values: list[float]) -> Leg:
-    curve = pd.Series(values, index=_DATES, dtype=float)
-    return Leg(label, curve, "as-reported", (_CLAMP.start, _CLAMP.end))
-
-
-def _legs() -> list[Leg]:
+def _legs(make_leg: LegFn) -> list[Leg]:
     """Two legs: A compounds +10% then stalls, B is flat then +10% twice."""
     return [
-        _leg("A", [100.0, 110.0, 121.0, 121.0, 133.1]),
-        _leg("B", [100.0, 100.0, 100.0, 110.0, 110.0]),
+        make_leg("A", [100.0, 110.0, 121.0, 121.0, 133.1]),
+        make_leg("B", [100.0, 100.0, 100.0, 110.0, 110.0]),
     ]
 
 
-def _bench(symbol: str, frame: pd.DataFrame) -> Benchmark:
-    """Benchmark with one non-trading date (2024-01-02 missing), like the DB path.
-
-    Mirrors ``load_benchmark``: closes reindexed onto the frame (NaN on the day
-    it did not trade) and returns taken on its OWN grid, then intersected.
-    """
-    raw = to_daily(
-        pd.Series(
-            [100.0, 110.0, 121.0, 133.1],
-            index=pd.to_datetime(
-                ["2023-12-27", "2023-12-28", "2023-12-29", "2024-01-04"]
-            ),
-            dtype=float,
-        )
-    )
-    closes = raw.reindex(frame.index)
-    returns = raw.pct_change().reindex(frame.index).dropna()
-    return Benchmark(symbol, closes, returns)
+def _label_set(make_leg: LegFn, weights: Sequence[tuple[float, ...]]) -> Labels:
+    """Resolved labels for the fixture legs, with the benchmark symbol."""
+    return resolve_labels(_legs(make_leg), weights, "SPY")
 
 
-def _frame() -> pd.DataFrame:
-    legs = _legs()
+def _frame(make_leg: LegFn, clamp: Clamp) -> pd.DataFrame:
+    legs = _legs(make_leg)
     labels = resolve_labels(legs, [(0.5, 0.5)], "SPY")
-    return leg_frame(legs, labels.legs, _CLAMP)
+    return leg_frame(legs, labels.legs, clamp)
 
 
-def _legs_spy() -> list[Leg]:
-    return [_leg("SPY", [1.0, 1.1, 1.2, 1.3, 1.4]), _leg("SPY", [1.0] * 5)]
+def _built(
+    make_leg: LegFn,
+    make_bench: BenchFn,
+    clamp: Clamp,
+    weights: Sequence[tuple[float, ...]],
+) -> tuple[pd.DataFrame, ComboData]:
+    """The common frame and every built table over the fixture legs."""
+    legs = _legs(make_leg)
+    labels = resolve_labels(legs, weights, "SPY")
+    frame = leg_frame(legs, labels.legs, clamp)
+    data = build_combo(
+        frame, clamp, weights, make_bench("SPY", frame), labels, clipped=False
+    )
+    return frame, data
 
 
-def test_resolve_labels_dedupes_legs_blends_and_benchmark_in_one_pass() -> None:
+def test_resolve_labels_dedupes_legs_blends_and_benchmark_in_one_pass(
+    make_leg: LegFn,
+) -> None:
     """A leg already called SPY takes the bare name; the benchmark is pushed last."""
-    labels = resolve_labels(_legs_spy(), [(0.5, 0.5)], "SPY")
+    legs = [
+        make_leg("SPY", [1.0, 1.1, 1.2, 1.3, 1.4]),
+        make_leg("SPY", [1.0] * 5),
+    ]
+    labels = resolve_labels(legs, [(0.5, 0.5)], "SPY")
     assert labels.legs == ("SPY", "SPY_2")
     assert labels.blends == ("blend 50%/50%",)
     assert labels.bench == "SPY_3"
 
 
-def test_returns_frame_is_legs_then_blends_then_benchmark() -> None:
-    frame = _frame()
-    labels = resolve_labels(_legs(), [(0.5, 0.5), (1.0, 0.0)], "SPY")
-    bench = _bench("SPY", frame)
-    returns = returns_frame(frame, labels, [(0.5, 0.5), (1.0, 0.0)], bench)
+def test_returns_frame_is_legs_then_blends_then_benchmark(
+    make_leg: LegFn, make_bench: BenchFn, clamp: Clamp
+) -> None:
+    frame = _frame(make_leg, clamp)
+    weights = [(0.5, 0.5), (1.0, 0.0)]
+    labels = _label_set(make_leg, weights)
+    returns = returns_frame(frame, labels, weights, make_bench("SPY", frame))
     assert tuple(returns.columns) == (
         "A",
         "B",
@@ -101,25 +101,28 @@ def test_returns_frame_is_legs_then_blends_then_benchmark() -> None:
     assert returns["blend 50%/50%"].dropna().tolist() == pytest.approx(blend.tolist())
 
 
-def test_benchmark_keeps_its_first_date_return_while_the_legs_stay_nan() -> None:
-    """2023-12-28 has a benchmark return but no leg return: no cross-column dropna."""
-    frame = _frame()
-    labels = resolve_labels(_legs(), [(0.5, 0.5)], "SPY")
-    bench = _bench("SPY", frame)
-    returns = returns_frame(frame, labels, [(0.5, 0.5)], bench)
-    assert returns.index[0] == _DATES[0]
-    assert returns.loc[_DATES[0], "SPY"] == pytest.approx(0.10)
-    assert pd.isna(returns.loc[_DATES[0], "A"])
+def test_benchmark_keeps_its_first_date_return_while_the_legs_stay_nan(
+    make_leg: LegFn, make_bench: BenchFn, clamp: Clamp, legs_dates: pd.DatetimeIndex
+) -> None:
+    """The first date has a benchmark return but no leg return: no cross-column dropna."""
+    frame = _frame(make_leg, clamp)
+    labels = _label_set(make_leg, [(0.5, 0.5)])
+    returns = returns_frame(frame, labels, [(0.5, 0.5)], make_bench("SPY", frame))
+    assert returns.index[0] == legs_dates[0]
+    assert returns.loc[legs_dates[0], "SPY"] == pytest.approx(0.10)
+    assert pd.isna(returns.loc[legs_dates[0], "A"])
     # The benchmark's non-trading date stays NaN instead of dropping the row.
-    assert pd.isna(returns.loc[_DATES[2], "SPY"])
-    assert returns.loc[_DATES[2], "A"] == pytest.approx(0.10)
+    assert pd.isna(returns.loc[legs_dates[2], "SPY"])
+    assert returns.loc[legs_dates[2], "A"] == pytest.approx(0.10)
 
 
-def test_performance_numeric_columns_ignore_the_benchmark_nan_dates() -> None:
+def test_performance_numeric_columns_ignore_the_benchmark_nan_dates(
+    make_leg: LegFn, make_bench: BenchFn, clamp: Clamp
+) -> None:
     """A leg's row is its own ``stats`` — a benchmark holiday cannot move it."""
-    frame = _frame()
-    labels = resolve_labels(_legs(), [(0.5, 0.5)], "SPY")
-    bench = _bench("SPY", frame)
+    frame = _frame(make_leg, clamp)
+    labels = _label_set(make_leg, [(0.5, 0.5)])
+    bench = make_bench("SPY", frame)
     returns = returns_frame(frame, labels, [(0.5, 0.5)], bench)
     perf = performance_table(returns, labels, bench)
     own = frame.pct_change().dropna()["A"]
@@ -134,13 +137,12 @@ def test_performance_numeric_columns_ignore_the_benchmark_nan_dates() -> None:
     assert perf.loc["blend 50%/50%", "Tot"] == pytest.approx(stats(blend)["Tot"])
 
 
-def test_period_tables_show_only_the_first_blend_and_the_benchmark() -> None:
+def test_period_tables_show_only_the_first_blend_and_the_benchmark(
+    make_leg: LegFn, make_bench: BenchFn, clamp: Clamp
+) -> None:
     weights = [(0.5, 0.5), (1.0, 0.0)]
-    legs = _legs()
-    labels = resolve_labels(legs, weights, "SPY")
-    frame = leg_frame(legs, labels.legs, _CLAMP)
-    bench = _bench("SPY", frame)
-    data = build_combo(frame, _CLAMP, weights, bench, labels, clipped=False)
+    _, data = _built(make_leg, make_bench, clamp, weights)
+    labels = _label_set(make_leg, weights)
     members = period_members(labels)
     assert [display for _, display in members] == ["A", "B", "blend", "SPY"]
     assert members[2][0] == labels.blends[0]
@@ -156,14 +158,11 @@ def test_period_tables_show_only_the_first_blend_and_the_benchmark() -> None:
     assert list(data.corr.index) == ["A", "B", "SPY"]
 
 
-def test_per_year_row_holds_each_members_sr_and_plain_return_per_year() -> None:
-    legs = _legs()
-    labels = resolve_labels(legs, [(0.5, 0.5)], "SPY")
-    frame = leg_frame(legs, labels.legs, _CLAMP)
-    bench = _bench("SPY", frame)
-    data = build_combo(frame, _CLAMP, [(0.5, 0.5)], bench, labels, clipped=False)
-    years = list(data.per_year.index)
-    assert years == [2023, 2024]
+def test_per_year_row_holds_each_members_sr_and_plain_return_per_year(
+    make_leg: LegFn, make_bench: BenchFn, clamp: Clamp
+) -> None:
+    frame, data = _built(make_leg, make_bench, clamp, [(0.5, 0.5)])
+    assert list(data.per_year.index) == [2023, 2024]
     own = frame.pct_change().dropna()["A"]
     in_2024 = own[own.index.year == 2024]
     assert data.per_year.loc[2024, ("A", "SR")] == pytest.approx(stats(in_2024)["SR"])
@@ -173,12 +172,10 @@ def test_per_year_row_holds_each_members_sr_and_plain_return_per_year() -> None:
     )
 
 
-def test_monthly_sums_each_columns_own_days_plainly() -> None:
-    legs = _legs()
-    labels = resolve_labels(legs, [(0.5, 0.5)], "SPY")
-    frame = leg_frame(legs, labels.legs, _CLAMP)
-    bench = _bench("SPY", frame)
-    data = build_combo(frame, _CLAMP, [(0.5, 0.5)], bench, labels, clipped=False)
+def test_monthly_sums_each_columns_own_days_plainly(
+    make_leg: LegFn, make_bench: BenchFn, clamp: Clamp
+) -> None:
+    frame, data = _built(make_leg, make_bench, clamp, [(0.5, 0.5)])
     assert [str(period) for period in data.monthly.index] == ["2023-12", "2024-01"]
     own = frame.pct_change().dropna()["A"]
     dec = own[own.index.month == 12]

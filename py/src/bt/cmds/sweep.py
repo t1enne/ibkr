@@ -8,6 +8,7 @@ import click
 
 from src.bt.cmds._shared import (
     FILL_NEXT_BAR_HELP,
+    format_option,
     parse_max_gap,
     parse_param_grid,
     resolved_bt_config,
@@ -46,14 +47,7 @@ from src.bt.parallel import MAX_WORKERS
     default=None,
     help="Max tolerated bar gap (e.g. '7d'; default 4d/96h). 'off' disables.",
 )
-@click.option(
-    "--format",
-    "-F",
-    "fmt",
-    type=click.Choice(["text", "json"]),
-    default="text",
-    help="Report format.",
-)
+@format_option()
 @click.option(
     "--fill-next-bar/--no-fill-next-bar",
     "fill_next_bar",

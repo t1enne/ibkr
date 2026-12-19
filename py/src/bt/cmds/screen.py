@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 import click
 
-from src.bt.cmds._shared import _json_default, parse_max_gap
+from src.bt.cmds._shared import _json_default, format_option, parse_max_gap
 from src.bt.table import render_from_dicts
 
 if TYPE_CHECKING:
@@ -90,13 +90,8 @@ TRADE_COLS = [
     help="Only report postures whose setting bar is within N days of the "
     "symbol's own latest bar. 0 = no limit.",
 )
-@click.option(
-    "--format",
-    "-F",
-    "fmt",
-    type=click.Choice(["text", "json"]),
-    default="text",
-    help="Output format: text (ranked table) or json (machine-readable intent "
+@format_option(
+    help_text="Output format: text (ranked table) or json (machine-readable intent "
     "for a live trading system; actionable long/short/close signals only).",
 )
 @click.option(

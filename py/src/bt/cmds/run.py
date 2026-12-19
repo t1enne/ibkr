@@ -10,6 +10,7 @@ import click
 from src.bt.cmds._shared import (
     FILL_NEXT_BAR_HELP,
     _json_default,
+    format_option,
     parse_max_gap,
     resolved_bt_config,
 )
@@ -17,13 +18,9 @@ from src.bt.cmds._shared import (
 
 @click.command(name="run")
 @click.argument("strategy_file", type=click.Path(exists=True))
-@click.option(
-    "--format",
-    "-F",
-    "fmt",
-    type=click.Choice(["jsonl", "json", "text", "plot"]),
-    default="text",
-    help="Output format: jsonl (equity curve lines), json (full result), "
+@format_option(
+    ("jsonl", "json", "text", "plot"),
+    "Output format: jsonl (equity curve lines), json (full result), "
     "text (summary), or plot (chart payload inline for dashboards). Trade "
     "list gated by --trades (default off).",
 )

@@ -17,6 +17,7 @@ import pandas as pd
 
 from src.bt.combo.build import Inputs
 from src.bt.combo.pure import dedupe, short_label
+from src.bt.combo.types import PERF_SPECS, YEAR_SPECS, PerfSpec
 from src.bt.table import Col, Table, render
 from src.shared.style import Styler
 
@@ -24,18 +25,8 @@ from src.shared.style import Styler
 _WEIGHT_SUFFIX: Final[str] = " 100%"
 #: Separator inside a per-year cell (``"<SR> / <return>"``).
 YEAR_SEP: Final[str] = "/"
-#: One performance column's number format and whether it is sign-coloured.
-_PERF_FORMATS: Final[dict[str, tuple[str, bool]]] = {
-    "SR": (".2f", False),
-    "Ann": (".2%", True),
-    "Vol": (".2%", False),
-    "MaxDD": (".2%", True),
-    "Tot": (".1%", True),
-    "Kurt": (".1f", False),
-    "Skew": (".2f", False),
-    "Beta": (".2f", False),
-    "Corr": ("+.2f", False),
-}
+#: Perf column spec by printed header, so the table's columns drive the view.
+_PERF_BY_LABEL: Final[dict[str, PerfSpec]] = {spec.label: spec for spec in PERF_SPECS}
 
 
 def _section(
@@ -93,10 +84,10 @@ def render_performance(table: pd.DataFrame, style: Styler) -> list[str]:
     deduped, so two names collapsing to one stub stay distinguishable.
     """
     assert len(table.index) >= 1
-    assert all(name in _PERF_FORMATS for name in table.columns)
+    assert all(name in _PERF_BY_LABEL for name in table.columns)
     columns = (
         Col("Strategy", "<"),
-        *(Col(name, ">", sign=_PERF_FORMATS[name][1]) for name in table.columns),
+        *(Col(name, ">", sign=_PERF_BY_LABEL[name].sign) for name in table.columns),
     )
     parts = [_weight_parts(str(label)) for label in table.index]
     names = dedupe([short_label(name) for name, _ in parts])
@@ -104,7 +95,7 @@ def render_performance(table: pd.DataFrame, style: Styler) -> list[str]:
         (
             f"{name}{suffix}",
             *(
-                format(float(value), _PERF_FORMATS[field][0])
+                format(float(value), _PERF_BY_LABEL[field].fmt)
                 for field, value in zip(table.columns, values)
             ),
         )
@@ -147,29 +138,32 @@ def render_per_year(table: pd.DataFrame, style: Styler) -> list[str]:
 
     One column per strategy keeps the table half as wide as a doubled
     ``SR``/``Ret`` header set; headers are the ``short_label`` stubs, deduped.
-    Only the return tail of each cell is sign-coloured.
+    Only the return tail of each cell is sign-coloured. Both the block names and
+    each cell are read off the table's own ``(display, field)`` columns, with the
+    field order and formats from ``YEAR_SPECS``.
     """
-    width = table.shape[1]
-    assert width >= 2
-    assert width % 2 == 0
     assert len(table.index) >= 1
-    names = [str(table.columns[2 * j][0]) for j in range(width // 2)]
+    names = [str(name) for name in table.columns.get_level_values(0).unique()]
+    assert len(names) >= 1
     columns = (
         Col("Year", "<"),
         *(
-            Col(name, ">", sign=True, sign_after=YEAR_SEP)
-            for name in dedupe([short_label(name) for name in names])
+            Col(stub, ">", sign=True, sign_after=YEAR_SEP)
+            for stub in dedupe([short_label(name) for name in names])
         ),
     )
     rows = [
         (
             str(year),
             *(
-                f"{float(values[2 * j]):.2f}{YEAR_SEP}{float(values[2 * j + 1]):+7.2%}"
-                for j in range(width // 2)
+                YEAR_SEP.join(
+                    format(float(row[(name, spec.label)]), spec.fmt)
+                    for spec in YEAR_SPECS
+                )
+                for name in names
             ),
         )
-        for year, values in zip(table.index, table.to_numpy())
+        for year, row in table.iterrows()
     ]
     return _section("Per-Year SR and Return", columns, rows, style)
 
