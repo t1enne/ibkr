@@ -1,5 +1,5 @@
 {
-	"name": "momentum-compression-breakout-SPY",
+	"name": "momentum-compression-breakout-vwatr-SPY",
 	"warmup": "250d",
 	"trading_start": "2019-12-31",
 	"trading_end": "2026-12-08",
@@ -13,17 +13,12 @@
 		"SPY"
 	],
 	"strategy_params": {
-		"big_lookback": 63,
-		"ma_fast": 10,
-		"ma_slow": 20,
-		"comp_window": 15,
-		"vol_period": 20,
-		"min_hover_bars": 4,
-		"decay_bars": 10,
-		"atr_period": 14,
-		"chandelier_atr": 3.0,
-		"risk_pct": 0.01,
-		"cooldown_bars": 5
+		"risk_pct": 0.001,
+		"risk_amp": 3.5,
+		"risk_fund_str": 1.0,
+		"select_top_n": 29,
+		"select_bars": 189,
+		"vwatr_mult": 2.5
 	},
 	"symbols": [
 		"AAPL",
