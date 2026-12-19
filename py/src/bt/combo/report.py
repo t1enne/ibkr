@@ -1,51 +1,40 @@
-"""Table builders and section renderers for the ``bt combo`` report.
+"""Section renderers for the ``bt combo`` report — dumb views over built tables.
 
-Every function returns lines (no printing); styling is applied through the
-``src.bt.table`` renderer from an injected ``Styler``, so PLAIN writes no escape
-byte and COLOR keeps column alignment identical. Only RETURN figures are
-sign-coloured (Performance ``Ann``/``MaxDD``/``Tot``, the return tail of each
-per-year ``SR / return`` cell, and every monthly return column).
+Every renderer takes ONE pre-built table (or the inputs metadata) plus the
+injected ``Styler``: no returns, weights, labels, benchmark, concatenation or
+column derivation happens here. Headers come from the table's own columns; the
+only work done is formatting and sign-colouring, applied post-pad through
+``src.bt.table`` so PLAIN writes no escape byte and alignment cannot drift.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Final
 
 import pandas as pd
 
-from src.bt.combo.pure import (
-    YEAR_SEP,
-    beta,
-    blend_returns,
-    calendar_years,
-    corr,
-    equity,
-    monthly,
-    pct_rows,
-    perf_row,
-    period_rows,
-    stats,
-    year_row,
-)
-from src.bt.combo.types import Benchmark, Clamp, Leg, WeightVector
+from src.bt.combo.build import Inputs
+from src.bt.combo.pure import dedupe
 from src.bt.table import Col, Table, render
 from src.shared.style import Styler
 
-#: Monthly-table strategy header cap; the per-year table never truncates.
+#: Monthly-table header cap; the per-year table never truncates.
 MONTHLY_LABEL_CHARS = 12
-
-_PERF_COLS: tuple[Col, ...] = (
-    Col("Strategy", "<"),
-    Col("SR", ">"),
-    Col("Ann", ">", sign=True),
-    Col("Vol", ">"),
-    Col("MaxDD", ">", sign=True),
-    Col("Tot", ">", sign=True),
-    Col("Kurt", ">"),
-    Col("Skew", ">"),
-    Col("Beta", ">"),
-    Col("Corr", ">"),
-)
+#: Separator inside a per-year cell (``"<SR> / <return>"``).
+YEAR_SEP: Final[str] = "/"
+#: One performance column's number format and whether it is sign-coloured.
+_PERF_FORMATS: Final[dict[str, tuple[str, bool]]] = {
+    "SR": (".2f", False),
+    "Ann": (".2%", True),
+    "Vol": (".2%", False),
+    "MaxDD": (".2%", True),
+    "Tot": (".1%", True),
+    "Kurt": (".1f", False),
+    "Skew": (".2f", False),
+    "Beta": (".2f", False),
+    "Corr": ("+.2f", False),
+}
 
 
 def _section(
@@ -59,22 +48,22 @@ def _section(
     return ["", title, *render(table, styler=style)]
 
 
-def render_inputs(frame: pd.DataFrame, legs: Sequence[Leg], clamp: Clamp) -> list[str]:
+def render_inputs(inputs: Inputs, style: Styler) -> list[str]:
     """Common window line, the clamp note and the clip caveat. No Inputs table.
 
     The clamp note — printed only when the clamp actually moved a leg — is what
     says which window was run; the common window line always carries the
     effective range after loading, which can still be narrower (warmup
-    shortfall, missing bars).
+    shortfall, missing bars). No table cell is rendered here, so *style* has
+    nothing to paint; it is accepted so every viewer takes the same pair.
     """
-    common = (frame.index.min().date(), frame.index.max().date())
-    lines = [f"common window: {common[0]} -> {common[1]}  ({len(frame)} bars)"]
-    if clamp.moved:
+    lines = [f"common window: {inputs.first} -> {inputs.last}  ({inputs.bars} bars)"]
+    if inputs.clamp.moved:
         lines.append(
-            f"clamped window run: {clamp.start} -> {clamp.end} (intersection of the "
-            "legs' windows; every leg was re-run on it)"
+            f"clamped window run: {inputs.clamp.start} -> {inputs.clamp.end} "
+            "(intersection of the legs' windows; every leg was re-run on it)"
         )
-    if any(leg.mode == "clipped" for leg in legs):
+    if inputs.clipped:
         lines.append(
             "clipped legs keep positions opened before the window: the curve "
             "is continuous, only the report window shrank."
@@ -82,139 +71,100 @@ def render_inputs(frame: pd.DataFrame, legs: Sequence[Leg], clamp: Clamp) -> lis
     return lines
 
 
-def render_performance(
-    labels: Sequence[str],
-    blend_labels: Sequence[str],
-    weights: Sequence[WeightVector],
-    returns: pd.DataFrame,
-    bench: Benchmark,
-    style: Styler,
-) -> list[str]:
-    """One table: every leg at 100%, then each blend, then the benchmark at 100%.
+def render_performance(table: pd.DataFrame, style: Styler) -> list[str]:
+    """One table: every strategy at 100%, each blend, then the benchmark.
 
-    Each row is the one ``stats`` function over that row's daily returns, plus its
-    beta and correlation to the benchmark on the identical aligned sample (the
-    legs' return dates intersected with the benchmark's). The closing benchmark
-    row runs the benchmark's own returns through the same ``stats`` function, so
-    its Ann and MaxDD need no separate columns and its beta/correlation are 1.00
-    against itself.
+    One row per series: the numbers are SR / Ann / Vol / MaxDD / Tot / Kurt /
+    Skew / Beta / Corr; only the return columns are sign-coloured. Formats and
+    sign rules are the only thing this view owns.
     """
-    base = returns.index[0] - pd.Timedelta(days=1)
-    series: list[tuple[str, pd.Series]] = [
-        (f"{name} 100%", returns[name]) for name in labels
-    ]
-    series += [
-        (label, blend_returns(returns, ws)) for label, ws in zip(blend_labels, weights)
-    ]
-    rows = [
-        perf_row(
-            label,
-            stats(one),
-            beta(equity(one, base), bench.closes),
-            corr(one, bench.returns),
-        )
-        for label, one in series
-    ]
-    rows.append(perf_row(f"{bench.symbol} 100%", stats(bench.returns), 1.0, 1.0))
-    return _section("Performance", _PERF_COLS, rows, style)
-
-
-def render_corr(
-    labels: Sequence[str], matrix: pd.DataFrame, style: Styler
-) -> list[str]:
-    """Pairwise daily-return correlation matrix, 2dp signed, diagonal blank.
-
-    Row and column headers are the FULL leg labels (plus the benchmark), never
-    abbreviated, and the stub column is headed ``strategy``. Correlation values
-    are not return figures, so no cell is sign-coloured.
-    """
-    assert len(labels) == matrix.shape[0] == matrix.shape[1]
-    assert len(labels) >= 2
-    columns = (Col("strategy", "<"), *(Col(label, ">") for label in labels))
+    assert len(table.index) >= 1
+    assert all(name in _PERF_FORMATS for name in table.columns)
+    columns = (
+        Col("Strategy", "<"),
+        *(Col(name, ">", sign=_PERF_FORMATS[name][1]) for name in table.columns),
+    )
     rows = [
         (
-            label,
+            str(label),
             *(
-                "" if i == j else f"{float(matrix.iloc[i, j]):+.2f}"
-                for j in range(len(labels))
+                format(float(value), _PERF_FORMATS[name][0])
+                for name, value in zip(table.columns, values)
             ),
         )
-        for i, label in enumerate(labels)
+        for label, values in zip(table.index, table.to_numpy())
+    ]
+    return _section("Performance", columns, rows, style)
+
+
+def render_corr(table: pd.DataFrame, style: Styler) -> list[str]:
+    """Pairwise daily-return correlation matrix, 2dp signed, diagonal blank.
+
+    Row and column headers are the table's own FULL labels, never abbreviated,
+    and the stub column is headed ``strategy``. Correlation values are not
+    return figures, so no cell is sign-coloured.
+    """
+    names = [str(name) for name in table.columns]
+    assert len(names) >= 2
+    assert len(names) == table.shape[0] == table.shape[1]
+    assert [str(name) for name in table.index] == names
+    columns = (Col("strategy", "<"), *(Col(name, ">") for name in names))
+    rows = [
+        (
+            name,
+            *(
+                "" if i == j else format(float(value), "+.2f")
+                for j, value in enumerate(values)
+            ),
+        )
+        for i, (name, values) in enumerate(zip(names, table.to_numpy()))
     ]
     return _section("Daily-Return Correlation", columns, rows, style)
 
 
-def _period_cols(key: str, columns: Sequence[str], *, sign: bool) -> tuple[Col, ...]:
-    """Period key column, then one right-aligned column per given label."""
-    assert columns
-    assert all(column for column in columns)
-    return (Col(key, "<"), *(Col(column, ">", sign=sign) for column in columns))
-
-
-def _year_cols(labels: Sequence[str]) -> tuple[Col, ...]:
-    """Year column, then ONE ``SR / Return`` column per leg and the blend.
+def render_per_year(table: pd.DataFrame, style: Styler) -> list[str]:
+    """ONE per-year table: one ``SR / Return`` cell per strategy block, per year.
 
     One column per strategy keeps the table half as wide as a doubled
-    ``SR``/``Ret`` header set; the header stays the FULL label, never abbreviated.
-    Only the return tail of each cell is sign-coloured (``sign_after=YEAR_SEP``).
+    ``SR``/``Ret`` header set; the header stays the FULL label, never
+    abbreviated. Only the return tail of each cell is sign-coloured.
     """
-    names = (*labels, "blend")
-    assert len(names) == len(labels) + 1
-    return (
+    width = table.shape[1]
+    assert width >= 2
+    assert width % 2 == 0
+    assert len(table.index) >= 1
+    labels = [str(table.columns[2 * j][0]) for j in range(width // 2)]
+    columns = (
         Col("Year", "<"),
-        *(Col(name, ">", sign=True, sign_after=YEAR_SEP) for name in names),
+        *(Col(name, ">", sign=True, sign_after=YEAR_SEP) for name in labels),
     )
+    rows = [
+        (
+            str(year),
+            *(
+                f"{float(values[2 * j]):.2f}{YEAR_SEP}{float(values[2 * j + 1]):+7.2%}"
+                for j in range(width // 2)
+            ),
+        )
+        for year, values in zip(table.index, table.to_numpy())
+    ]
+    return _section("Per-Year SR and Return", columns, rows, style)
 
 
-def render_per_year(
-    returns: pd.DataFrame,
-    labels: Sequence[str],
-    first_blend: pd.Series,
-    style: Styler,
-) -> list[str]:
-    """ONE per-year table: SR and plain return per leg and the first blend, per year."""
-    assert len(labels) >= 1
-    assert len(labels) == returns.shape[1]
-    index = returns.index
-    assert isinstance(index, pd.DatetimeIndex)
-    years = sorted({int(y) for y in calendar_years(index)})
-    assert years
-    rows = [year_row(year, returns, labels, first_blend) for year in years]
-    return _section(
-        "Per-Year SR and Return",
-        _year_cols(labels),
-        rows,
-        style,
-    )
+def render_monthly(table: pd.DataFrame, style: Styler) -> list[str]:
+    """Plain monthly returns, one column per strategy, header capped for width.
 
-
-def render_monthly(
-    returns: pd.DataFrame,
-    labels: Sequence[str],
-    first_blend: pd.Series,
-    bench: Benchmark,
-    style: Styler,
-) -> list[str]:
-    """Plain monthly returns per leg, the first blend, and the benchmark.
-
-    Each cell is the SUM of the month's daily returns (no compounding). The
-    benchmark's own aligned daily returns join as one more column, so its month
-    sits beside the legs' on the same additive definition. A date the benchmark
-    did not trade carries NaN here and drops out of that month's sum. Leg headers
-    are truncated to ``MONTHLY_LABEL_CHARS`` characters; ``blend`` and the
-    benchmark symbol keep their full labels.
+    Each cell is the month's already-summed plain return (no compounding here).
+    Header truncation to ``MONTHLY_LABEL_CHARS`` is PRESENTATION and lives only
+    in this view: the data labels are untouched, and a truncation that makes two
+    headers equal suffixes the later one rather than printing a duplicate.
     """
-    table = pd.concat(
-        [
-            returns.set_axis(labels, axis=1),
-            first_blend.rename("blend"),
-            bench.returns.rename(bench.symbol),
-        ],
-        axis=1,
-    )
-    assert table.shape[1] == len(labels) + 2
-    short = [name[:MONTHLY_LABEL_CHARS] for name in labels]
-    assert len(short) == len(labels)
-    rows = pct_rows(period_rows(monthly(table)))
-    columns = _period_cols("Month", (*short, "blend", bench.symbol), sign=True)
+    assert len(table.index) >= 1
+    names = dedupe([str(name)[:MONTHLY_LABEL_CHARS] for name in table.columns])
+    assert len(names) == table.shape[1]
+    columns = (Col("Month", "<"), *(Col(name, ">", sign=True) for name in names))
+    rows = [
+        (str(period), *(format(float(value), "+.2%") for value in values))
+        for period, values in zip(table.index, table.to_numpy())
+    ]
     return _section("Monthly Return", columns, rows, style)

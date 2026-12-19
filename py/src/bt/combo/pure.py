@@ -1,13 +1,14 @@
-"""Blend arithmetic, statistics and cell formatting for ``bt combo``.
+"""Blend arithmetic and statistics for ``bt combo``.
 
 Every function here is stateless: it takes already-loaded series/frames and
 returns new values. I/O, subprocess re-runs and candle loading live in
-``src.bt.combo.runs``; table assembly lives in ``src.bt.combo.report``.
+``src.bt.combo.runs``; the numeric table build in ``src.bt.combo.build``; the
+dumb views in ``src.bt.combo.report``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 
 import numpy as np
 import pandas as pd
@@ -19,8 +20,6 @@ from src.bt.metrics import alpha_beta
 WEIGHT_TOL: float = 1e-6
 #: Annualisation factor for daily-return statistics.
 TRADING_DAYS: float = 252.0
-#: Separator inside a per-year cell (``"<SR> / <return>"``).
-YEAR_SEP: str = "/"
 
 
 def blend_returns(returns: pd.DataFrame, weights: WeightVector) -> pd.Series:
@@ -139,40 +138,6 @@ def monthly(returns: pd.DataFrame) -> pd.DataFrame:
     return returns.groupby(index.to_period("M")).sum()
 
 
-def period_rows(perioded: pd.DataFrame) -> list[tuple[str, tuple[float, ...]]]:
-    """``(period key, cell values)`` rows from a period-indexed return frame."""
-    return [
-        (str(key), tuple(float(v) for v in values))
-        for key, values in zip(perioded.index, perioded.to_numpy())
-    ]
-
-
-def pct_rows(
-    rows: Sequence[tuple[str, Sequence[float]]],
-) -> list[tuple[str, ...]]:
-    """Period key then signed 2dp percent cells, one row per period."""
-    assert rows
-    return [(key, *(f"{v:+.2%}" for v in values)) for key, values in rows]
-
-
-def perf_row(
-    label: str, s: Mapping[str, float], beta_value: float, corr_value: float
-) -> tuple[str, ...]:
-    """Performance row: ``label``, SR / Ann / Vol / MaxDD / Tot / Kurt / Skew, beta, corr."""
-    return (
-        label,
-        f"{s['SR']:.2f}",
-        f"{s['Ann']:.2%}",
-        f"{s['Vol']:.2%}",
-        f"{s['MaxDD']:.2%}",
-        f"{s['Tot']:.1%}",
-        f"{s['Kurt']:.1f}",
-        f"{s['Skew']:.2f}",
-        f"{beta_value:.2f}",
-        f"{corr_value:+.2f}",
-    )
-
-
 def beta(equity: pd.Series, benchmark_curve: pd.Series) -> float:
     """Beta to the benchmark, via the bt report's own ``alpha_beta``.
 
@@ -210,30 +175,3 @@ def equity(returns: pd.Series, base: pd.Timestamp) -> pd.Series:
     assert len(curve) == len(returns) + 1
     assert curve.index.is_monotonic_increasing
     return curve
-
-
-def year_row(
-    year: int, returns: pd.DataFrame, labels: Sequence[str], first_blend: pd.Series
-) -> tuple[str, ...]:
-    """``year``, then each leg's and the blend's ``SR / plain period return`` cell.
-
-    The return is the SUM of the year's daily returns — plain, never compounded —
-    the same additive definition the monthly table uses. SR comes first, then the
-    return, separated by ``YEAR_SEP``.
-    """
-    index = returns.index
-    assert isinstance(index, pd.DatetimeIndex)
-    blend_index = first_blend.index
-    assert isinstance(blend_index, pd.DatetimeIndex)
-    in_year = returns[calendar_years(index) == year]
-    columns = [
-        *(in_year[name] for name in labels),
-        first_blend[calendar_years(blend_index) == year],
-    ]
-    assert len(columns) == len(labels) + 1
-    cells = tuple(
-        f"{stats(series)['SR']:.2f}{YEAR_SEP}{float(series.sum()):+7.2%}"
-        for series in columns
-    )
-    assert len(cells) == len(columns)
-    return (str(year), *cells)
