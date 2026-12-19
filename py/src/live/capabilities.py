@@ -32,7 +32,9 @@ class AdapterCapabilities:
     ``pf_working_orders``: that read supplies real working orders (OPEN-state).
     ``pf_marks``: that read carries a live mark, not merely the entry price.
     ``pf_cash_divergence``: broker cash is this scope's cash (divergence oracle).
-    ``honours_allow_oth``: ``--allow-oth`` changes this adapter's placement gate.
+    ``honours_allow_oth``: ``--allow-oth`` changes this adapter's placement gate
+    (IBKR auto-confirms the off-hours prompt; eToro accepts a queued/resting
+    order as PENDING; sim ignores it).
     ``book_ownership``: how this adapter's scope book relates to the account book.
     """
 
@@ -67,6 +69,8 @@ _IBKR = AdapterCapabilities(
 #: eToro: stateless API-key auth, pid-keyed account book, no client ref.
 #: ``adoptable`` is a single demo-portfolio read and ``pf_marks`` a live mid from
 #: ``rates()``; working orders stay capped (queued rows carry no client ref).
+#: ``honours_allow_oth`` is True: off-hours placement is sent and a closed-market
+#: queued order is reported as an accepted PENDING outcome (no fill claimed).
 _ETORO = AdapterCapabilities(
     name="etoro",
     requires_gateway=False,
@@ -76,7 +80,7 @@ _ETORO = AdapterCapabilities(
     pf_working_orders=False,
     pf_marks=True,
     pf_cash_divergence=False,
-    honours_allow_oth=False,
+    honours_allow_oth=True,
     book_ownership=ownership_table("etoro"),
 )
 

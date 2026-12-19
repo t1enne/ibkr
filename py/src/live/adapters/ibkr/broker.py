@@ -96,7 +96,7 @@ from src.live.identity import (
 )
 from src.live.ledger_base import LedgerReadError
 from src.live.ports import BookExposure
-from src.live.protect import ProtectionTarget, resting_legs
+from src.live.protect import ProtectionTarget, is_resting_status, resting_legs
 from src.live.pure import OrderResult, position_side_of, trade_signal
 from src.live.result import Err, Ok, Result
 from src.live.types import (
@@ -533,7 +533,9 @@ class IbkrBroker(BracketProtectionMixin):
                             intent, placed.value, in_cycle_delta, book
                         )
                     )
-            if intent.action is ActionType.close and not results[-1].ok:
+            if intent.action is ActionType.close and (
+                not results[-1].ok or results[-1].outcome is OrderOutcome.PENDING
+            ):
                 close_failed = True
         return Ok(tuple(results))
 
@@ -1397,7 +1399,9 @@ class IbkrBroker(BracketProtectionMixin):
         if isinstance(result, Err):
             return Err(cast("FeedError", result.error))
         order = result.value
-        return Ok(replace(order, outcome=OrderOutcome.ADOPTED) if adopted else order)
+        if adopted and order.outcome is not OrderOutcome.PENDING:
+            return Ok(replace(order, outcome=OrderOutcome.ADOPTED))
+        return Ok(order)
 
     # -- internals: account / status reads --------------------------------
 
@@ -1544,11 +1548,32 @@ class IbkrBroker(BracketProtectionMixin):
 
         A partial fill here lives in the MESSAGE, never claimed as a known state:
         the order is still working, so the next cycle's read — not this row —
-        decides whether it ever filled.
+        decides whether it ever filled. With ``--allow-oth`` a zero-fill order
+        still in a resting status (Submitted/PreSubmitted) is an accepted
+        PENDING outcome: safe, exit 0, no fill claimed.
         """
         raw = order_status_of(status)
         fill = self._filled(ticket, intent, status)
         filled_qty = fill.qty if fill is not None else 0.0
+        if self._allow_oth and filled_qty == 0 and is_resting_status(raw):
+            message = (
+                f"order {ticket.order_ref} ({order_id}) still {raw} after "
+                f"{self._timeout_s:g}s: accepted resting (no fill yet)"
+            )
+            return _WaitOutcome(
+                Ok(
+                    OrderResult(
+                        intent=intent,
+                        fill=None,
+                        ok=True,
+                        message=message,
+                        position_id=None,
+                        outcome=OrderOutcome.PENDING,
+                        error_kind=None,
+                        filled_qty=0.0,
+                    )
+                )
+            )
         if filled_qty > 0:
             message = (
                 f"order {ticket.order_ref} ({order_id}) still {raw} after "
@@ -1650,6 +1675,8 @@ def _confirmed_reduce_delta(
     credits no excuse and still refuses on its own merits.
     """
     if intent.action is not ActionType.close or not result.ok:
+        return 0.0
+    if result.outcome is OrderOutcome.PENDING:
         return 0.0
     filled = result.filled_qty
     if filled is None or lot_side is None:

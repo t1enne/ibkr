@@ -1258,14 +1258,42 @@ def _vet_intents(
     return valid, results
 
 
+def _queued_match(
+    account: AccountBook, instrument_id: str, intent: OrderIntent
+) -> PendingOpen | None:
+    """The queued ordersForOpen row holding same instrument+side, if any."""
+    return next(
+        (
+            q
+            for q in account.pending_orders
+            if q.instrument_id == instrument_id
+            and q.is_buy is (intent.action is ActionType.long)
+        ),
+        None,
+    )
+
+
 def _queued_duplicate(
     account: AccountBook, instrument_id: str, intent: OrderIntent
 ) -> bool:
     """True when a queued ordersForOpen row already holds same instrument+side."""
-    return any(
-        q.instrument_id == instrument_id
-        and q.is_buy is (intent.action is ActionType.long)
-        for q in account.pending_orders
+    return _queued_match(account, instrument_id, intent) is not None
+
+
+def _pending_result(intent: OrderIntent, order_id: str) -> OrderResult:
+    """A closed-market quota accepted by the broker: PENDING, no fill claimed."""
+    return OrderResult(
+        intent=intent,
+        fill=None,
+        ok=True,
+        message=(
+            f"order {order_id}: accepted pending (queued in ordersForOpen; "
+            "market closed?) — no fill yet"
+        ),
+        position_id=None,
+        outcome=OrderOutcome.PENDING,
+        error_kind=None,
+        filled_qty=0.0,
     )
 
 
@@ -1335,7 +1363,12 @@ def _closed_result(
 
 @dataclass(frozen=True)
 class EtoroAdapter:
-    """Sim-shape adapter: portfolio GET book, resolver, attest, demo placement."""
+    """Sim-shape adapter: portfolio GET book, resolver, attest, demo placement.
+
+    ``allow_oth`` lets an off-hours order request be SENT: a closed-market queued
+    order is reported as an accepted PENDING outcome (no fill claimed) instead
+    of UNRESOLVED.
+    """
 
     scope: str
     config: LiveConfig
@@ -1344,6 +1377,7 @@ class EtoroAdapter:
     log: Callable[[str], None]
     client: EtoroClient
     data_db_path: Path
+    allow_oth: bool = False
     _cache: dict[str, str] = field(default_factory=dict)
     #: instrumentID -> instrumentTypeID memo, filled by the resolver. Survives
     #: the whole adapter (built per cycle), not just one placement call.
@@ -1538,13 +1572,17 @@ class EtoroAdapter:
         account: AccountBook,
         results: dict[int, OrderResult],
     ) -> tuple[bool, set[str]]:
-        """Place every close leg first; returns (any-failed, closed tickers)."""
+        """Place every close leg first; returns (any-failed, closed tickers).
+
+        A PENDING close is NOT a confirmed close: ``close_failed`` stays True so
+        no open is funded off a merely queued close.
+        """
         close_failed = False
         closed_tickers: set[str] = set()
         for intent in closes:
             row = await self._place_close(book, intent, account)
             results[id(intent)] = row
-            if row.ok:
+            if row.ok and row.outcome is not OrderOutcome.PENDING:
                 closed_tickers.add(intent.symbol)
             else:
                 close_failed = True
@@ -1593,7 +1631,10 @@ class EtoroAdapter:
         if divergence is not None:
             return _failed(intent, divergence, OrderOutcome.DIVERGENCE, "divergence")
         # ordersForOpen-only until Q3: other portfolio order arrays stay unparsed.
-        if _queued_duplicate(account, instrument_id, intent):
+        queued = _queued_match(account, instrument_id, intent)
+        if queued is not None:
+            if self.allow_oth:
+                return _pending_result(intent, queued.order_id)
             return _failed(
                 intent,
                 "duplicate blocked: queued ordersForOpen same instrument+side",
@@ -1673,6 +1714,8 @@ class EtoroAdapter:
         if order_id is not None and any(
             q.order_id == order_id for q in account.pending_orders
         ):
+            if self.allow_oth:
+                return _pending_result(intent, order_id)
             msg = "open queued in ordersForOpen (market closed?); unresolved, no retry"
         else:
             msg = "open ambiguous: no unique settle match; unresolved, no retry"
@@ -1816,12 +1859,11 @@ def build_etoro_adapter(
 ) -> EtoroAdapter:
     """Wire the etoro adapter for one cycle (keyword-only client injection).
 
-    ``--allow-oth`` has no eToro meaning: it is ignored with a warning, so a
-    config shipping ``allow_oth=true`` still runs. ``dry_run`` refuses
-    placement at the adapter edge (``place_cohort``/``cancel_order``).
+    ``--allow-oth`` is honoured: an off-hours order request is SENT, and a
+    closed-market queued order is reported as accepted PENDING (no fill
+    claimed). ``dry_run`` refuses placement at the adapter edge
+    (``place_cohort``/``cancel_order``).
     """
-    if allow_oth:
-        log("etoro: --allow-oth ignored (no eToro meaning)")
     return EtoroAdapter(
         scope=scope,
         config=cfg,
@@ -1830,6 +1872,7 @@ def build_etoro_adapter(
         log=log,
         client=client if client is not None else EtoroClient.from_env(),
         data_db_path=data_db_path if data_db_path is not None else resolve_db_path(),
+        allow_oth=allow_oth,
     )
 
 

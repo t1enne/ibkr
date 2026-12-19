@@ -135,6 +135,9 @@ class OrderOutcome(Enum):
 
     PLACED = "placed"
     ADOPTED = "adopted"
+    #: Accepted by the broker and awaiting execution (queued/resting off-hours
+    #: order). NO fill is claimed: safe, exit 0, and the next cycle re-reads it.
+    PENDING = "pending"
     REJECTED = "rejected"
     UNFILLED = "unfilled"
     TIMEOUT = "timeout"

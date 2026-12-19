@@ -86,6 +86,35 @@ async def test_later_bar_adopts_an_order_minted_on_an_earlier_bar() -> None:
 
 @respx.mock
 @pytest.mark.asyncio
+async def test_adopted_resting_order_stays_pending_with_allow_oth() -> None:
+    """An adopted order still resting at the deadline stays PENDING, not ADOPTED.
+
+    ADOPTED means an order was seen and not re-sent; with --allow-oth a resting
+    zero-fill wait is a safe PENDING (no fill claimed), so the next cycle keeps
+    re-reading it instead of implying progress.
+    """
+    intent = open_intent()
+    ref = order_ref(intent_key(SCOPE, intent))
+    submit = respx.post(SUBMIT).mock(return_value=httpx.Response(500, json={}))
+    respx.get(f"{BASE}iserver/account/orders").mock(
+        return_value=httpx.Response(200, json={"orders": [captured_working_order(ref)]})
+    )
+    respx.get(STATUS).mock(
+        return_value=httpx.Response(
+            200,
+            json={"order_status": "Submitted", "cum_fill": "0", "total_size": "1"},
+        )
+    )
+
+    placed = ok_result(await broker(allow_oth=True).place(intent))
+
+    assert placed.ok is True and placed.outcome is OrderOutcome.PENDING
+    assert placed.fill is None and placed.position_id is None
+    assert not submit.called
+
+
+@respx.mock
+@pytest.mark.asyncio
 async def test_ambiguous_submit_adopts_a_working_order() -> None:
     """A POST that errored but landed: the working order is SEEN, not re-sent."""
     intent = open_intent()

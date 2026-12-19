@@ -59,7 +59,8 @@ class LiveOptions:
     """The resolved knobs one live command runs with. No ``None``: defaults baked.
 
     ``adapter`` names the backend the cycle reads and trades through;
-    ``allow_oth`` lets the IBKR broker auto-confirm orders outside NYSE hours;
+    ``allow_oth`` lets IBKR auto-confirm orders outside NYSE hours and lets eToro
+    send an off-hours request (a queued order is accepted pending, no fill);
     ``max_age`` is the staleness gate in days (``None`` → bar-derived, see
     :func:`effective_max_age`); ``dry_run`` reconciles and reports without
     placing; ``format`` selects the report encoding.

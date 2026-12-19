@@ -115,6 +115,15 @@ oneshot unit).
 - Exit 3 and `DIVERGENCE`-class outcomes are the "operator escalates now"
   signal, from either `bot` or `live run`.
 
+## Off-hours orders (`--allow-oth`)
+
+`--allow-oth` (or `[live] allow_oth = true`) lets a request be sent outside
+regular hours. IBKR auto-confirms the off-hours prompt; eToro sends the request
+and reports a closed-market queued order as accepted `pending`. `pending` is a
+SAFE outcome (exit 0, visible in the report): the broker accepted the order but
+no fill is claimed, so no ledger row or lot exists until a later cycle sees the
+real fill. Sim ignores the flag.
+
 ## The gateway is yours — entirely out of band
 
 `bot` never starts, probes, supervises or mentions the gateway. Keeping a

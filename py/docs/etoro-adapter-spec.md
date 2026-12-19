@@ -152,12 +152,14 @@ Design rules (all adopted from audit):
    — all in `src/live/adapters/etoro/tests/test_etoro_placement.py`.
 10. **Dry-run double guard:** pipeline suppresses + adapter built with
     `dry_run=True` refuses placement internally. Zero POSTs, zero rows, no lease.
-11. No new `FeedKind`/`OrderOutcome`: reuse `unresolved/divergence/unfunded/
-    unprotected/rejected`. Exit codes unchanged (0/1/2/3).
+11. No new `FeedKind`; reuse `unresolved/divergence/unfunded/unprotected/
+    rejected`, plus `pending` for an accepted queued order (safe, no fill).
+    Exit codes unchanged (0/1/2/3).
 12. Identity: internal `order_ref` minted per `identity.py` (bar-free
     `scope_tag-token`) for logging/report only — never sent (broker ignores it).
-13. `--allow-oth` has no eToro meaning: factory ignores + logs warning.
-    (config ships `allow_oth=true`; refusing would brick file config.)
+13. `--allow-oth` is honoured: the request is sent, and a closed-market
+    queued `ordersForOpen` order is reported as accepted `pending` (no fill
+    claimed, safe exit 0). Without it a queued open stays `unresolved`.
 14. Marks: `openRate` from portfolio (sim precedent last-price=entry). No
     rates endpoint in MVP (see deferrals).
 15. **Hourly strategy (1h base interval, DB-native).** Strategy base/cadence =

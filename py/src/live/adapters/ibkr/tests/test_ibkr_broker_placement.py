@@ -29,7 +29,7 @@ from src.live.adapters.ibkr.tests.conftest import (
     open_intent,
     sized_open,
 )
-from src.live.identity import intent_key, order_ref
+from src.live.identity import OrderOutcome, intent_key, order_ref
 
 
 @respx.mock
@@ -169,6 +169,51 @@ async def test_wait_filled_timeout_is_typed_and_reports_the_partial() -> None:
     partial = failure(await broker().place(open_intent()))
     assert partial.kind == "timeout"
     assert "still Submitted after 0s with 0.25 of 1 filled" in partial.message
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["Submitted", "PreSubmitted"])
+async def test_allow_oth_resting_timeout_is_pending_not_unsafe(status: str) -> None:
+    """With --allow-oth a zero-fill resting order at the deadline is PENDING.
+
+    Safe accepted-resting outcome: no fill claimed, no position, exit 0. A
+    partial fill stays the unsafe timeout (the order moved past merely resting).
+    """
+    respx.post(SUBMIT).mock(
+        return_value=httpx.Response(200, json=[{"order_id": ORDER_ID}])
+    )
+    respx.get(STATUS).mock(
+        return_value=httpx.Response(
+            200,
+            json={"order_status": status, "cum_fill": "0", "total_size": "1"},
+        )
+    )
+    mock_no_working_orders()
+
+    placed = ok_result(await broker(allow_oth=True).place(open_intent()))
+
+    assert placed.ok is True
+    assert placed.outcome is OrderOutcome.PENDING
+    assert placed.fill is None and placed.position_id is None
+    assert placed.filled_qty == 0.0 and placed.error_kind is None
+    assert ORDER_ID in placed.message and status in placed.message
+    assert "resting" in placed.message
+
+    respx.get(STATUS).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "order_status": status,
+                "cum_fill": "0.25",
+                "total_size": "1",
+                "average_price": "101.0",
+            },
+        )
+    )
+    partial = failure(await broker(allow_oth=True).place(open_intent()))
+    assert partial.kind == "timeout"
+    assert "0.25 of 1 filled" in partial.message
 
 
 @respx.mock

@@ -332,7 +332,7 @@ def test_bot_live_appearing_after_claim_refuses_before_placement(
 
 
 @pytest.mark.parametrize(
-    ("adapter", "expected"), [("ibkr", True), ("etoro", False), ("sim", False)]
+    ("adapter", "expected"), [("ibkr", True), ("etoro", True), ("sim", False)]
 )
 def test_allow_oth_reaches_cycle_only_when_adapter_honours_it(
     tmp_path: Path,

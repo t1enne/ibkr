@@ -79,7 +79,7 @@ def test_adopt_refuses_every_non_adoptable_adapter(
     assert "adapter 'sim' has no broker position book to adopt from" in result.stderr
 
 
-def test_only_ibkr_honours_allow_oth() -> None:
+def test_ibkr_and_etoro_honour_allow_oth_sim_does_not() -> None:
     assert capabilities_of("ibkr").honours_allow_oth is True
-    assert capabilities_of("etoro").honours_allow_oth is False
+    assert capabilities_of("etoro").honours_allow_oth is True
     assert capabilities_of("sim").honours_allow_oth is False

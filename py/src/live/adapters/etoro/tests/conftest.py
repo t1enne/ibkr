@@ -186,13 +186,13 @@ class MovingBroker:
             "CID": 0,
         }
 
-    def _apply_open(self, body: dict[str, object]) -> None:
+    def _apply_open(self, body: dict[str, object]) -> dict[str, object]:
         self._flat_shown = 0
         row = self._order_row(body)
         self.next_oid += 1
         if self.post_mode == "queue":
             self.queued.append(row)
-            return
+            return row
         units = _num(body.get("AmountInUnits", 0))
         if self.post_mode == "partial":
             units *= 0.5
@@ -211,6 +211,7 @@ class MovingBroker:
             }
         )
         self.next_pid += 1
+        return row
 
     _router: RecordingRouter
 
@@ -307,11 +308,14 @@ class MovingBroker:
         body = json.loads(request.content.decode())
         if self.post_mode == "reject":
             return Response(400, json={"errorCode": "Bad", "errorMessage": "no"})
-        if self.post_mode != "ambiguous_none":
+        row = (
             self._apply_open(body)
+            if self.post_mode != "ambiguous_none"
+            else self._order_row(body)
+        )
         if self.post_mode.startswith("ambiguous"):
             raise httpx.ConnectError("boom", request=request)
-        return Response(200, json={"orderForOpen": self._order_row(body), "token": "d"})
+        return Response(200, json={"orderForOpen": row, "token": "d"})
 
     def _close(self, request: httpx.Request) -> Response:
         self._router.posts.append(request)

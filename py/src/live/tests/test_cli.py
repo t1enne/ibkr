@@ -38,7 +38,7 @@ from src.live.ledger import SqliteLedger
 from src.live.options import LiveOptions, effective_max_age, merge_live_options
 from src.live.pipeline import _targets_of
 from src.live.pure import OrderResult, intent_to_signal
-from src.live.report import CycleReport
+from src.live.report import CycleReport, unsafe_outcomes
 from src.live.tests.ledgers import live_ledger
 from src.live.tests.test_engine import make_candle_db
 from src.live.types import (
@@ -212,6 +212,26 @@ def test_a_plain_refused_open_still_exits_zero() -> None:
     """D3 boundary: a genuine broker refusal on an OPEN stays honest and safe."""
     report = replace(_report(), results=(_unsafe_result(OrderOutcome.REJECTED),))
     assert exit_code_of(report, False) == 0
+
+
+def test_pending_result_is_safe_and_exits_zero(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An accepted PENDING order claims no fill and is not an unsafe outcome."""
+    pending = OrderResult(
+        intent=_intent(),
+        fill=None,
+        ok=True,
+        message="accepted pending",
+        outcome=OrderOutcome.PENDING,
+        filled_qty=0.0,
+    )
+    report = replace(_report(), results=(pending,))
+    assert report.is_unsafe() is False
+    assert unsafe_outcomes(report) == ()
+    assert exit_code_of(report, False) == 0
+    assert exit_code_of(report, True) == 0
+    assert capsys.readouterr().err == ""
 
 
 def test_allow_unsafe_suppresses_the_nonzero_exit() -> None:

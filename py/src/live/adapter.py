@@ -122,8 +122,10 @@ def resolve_adapter(
     built for a read-only cycle places nothing, so a missing CLI guard cannot
     become a real order. ``client`` is the ibkr gateway client, unused by sim.
     ``etoro_client`` is the injected eToro HTTP client (``None`` builds one
-    from the environment). ``allow_oth`` when true, the broker may
-    auto-confirm orders placed outside trading hours.
+    from the environment). ``allow_oth`` when true, the broker may place an
+    order outside trading hours: IBKR auto-confirms the off-hours prompt, eToro
+    sends the request (a queued order is accepted pending, no fill claimed);
+    sim ignores it.
     """
     if adapter_name == "sim":
         return build_sim_adapter(cfg, scope, ledger, dry_run, log)

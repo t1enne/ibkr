@@ -184,8 +184,10 @@ def live_group() -> None:
     default=None,
     help=(
         "Allow placing BUY/SELL MKT orders outside NYSE trading hours "
-        "(Mon-Fri 9:30-16:00 ET). IBKR only: adapters without an off-hours "
-        "gate ignore it. Unset: `[live] allow_oth`, then refuse and warn."
+        "(Mon-Fri 9:30-16:00 ET). IBKR auto-confirms the off-hours prompt; "
+        "eToro sends the request and reports a closed-market queued order as "
+        "accepted pending (no fill claimed). Sim ignores it. Unset: "
+        "`[live] allow_oth`, then refuse and warn."
     ),
 )
 @click.option(

@@ -55,7 +55,13 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.slow]
 SCOPE = "etoro_momo_breadth_div_us"
 
 
-def _adapter(tmp_path: Path, data_db: Path, *, dry_run: bool = False):
+def _adapter(
+    tmp_path: Path,
+    data_db: Path,
+    *,
+    dry_run: bool = False,
+    allow_oth: bool = False,
+):
     return build_etoro_adapter(
         CFG,
         SCOPE,
@@ -64,6 +70,7 @@ def _adapter(tmp_path: Path, data_db: Path, *, dry_run: bool = False):
         lambda _m: None,
         client=EtoroClient(public_key="PUB", user_key="USR"),
         data_db_path=data_db,
+        allow_oth=allow_oth,
     )
 
 
@@ -210,6 +217,36 @@ async def test_queued_closed_market_open_unresolved(
     assert isinstance(result, Ok)
     assert result.value[0].outcome is OrderOutcome.UNRESOLVED
     assert broker.positions == [] and len(broker.queued) == 1
+
+
+async def test_queued_closed_market_open_pending_with_allow_oth(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """With --allow-oth a closed-market queued open is accepted PENDING.
+
+    Safety: no fill claimed (fill None, no position_id), exactly one POST, and a
+    next cycle over the same queued state is PENDING again with zero POSTs.
+    """
+    broker = MovingBroker(post_mode="queue")
+    broker.install(router)
+    _seed_spy(data_db)
+    adapter = _adapter(tmp_path, data_db, allow_oth=True)
+    result = await adapter.place_cohort(_book(), (_open(),))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert row.ok is True
+    assert row.outcome is OrderOutcome.PENDING
+    assert row.fill is None and row.position_id is None
+    assert row.filled_qty == 0.0 and row.error_kind is None
+    assert "410000001" in row.message
+    assert broker.positions == [] and len(broker.queued) == 1
+    assert len(_posts_only(router)) == 1
+
+    again = await adapter.place_cohort(_book(), (_open(),))
+    assert isinstance(again, Ok)
+    assert again.value[0].outcome is OrderOutcome.PENDING
+    assert "410000001" in again.value[0].message
+    assert len(_posts_only(router)) == 1  # no second POST across the next cycle
 
 
 async def test_settle_poll_delayed_visibility_finds_lot(
@@ -678,6 +715,33 @@ async def test_queued_duplicate_guard_no_second_post(
     result = await _adapter(tmp_path, data_db).place_cohort(_book(), (_open(),))
     assert isinstance(result, Ok)
     assert result.value[0].outcome is OrderOutcome.UNRESOLVED
+    assert _posts_only(router) == []
+
+
+async def test_queued_duplicate_guard_allow_oth_is_pending_no_post(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    broker = MovingBroker()
+    broker.install(router)
+    _seed_spy(data_db)
+    broker.queued.append(
+        {
+            "orderID": 410000901,
+            "instrumentID": 3000,
+            "isBuy": True,
+            "amountInUnits": 1.0,
+            "amount": 500.0,
+            "totalExternalCosts": 1.0,
+        }
+    )
+    result = await _adapter(tmp_path, data_db, allow_oth=True).place_cohort(
+        _book(), (_open(),)
+    )
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert row.ok is True and row.outcome is OrderOutcome.PENDING
+    assert row.fill is None and row.position_id is None
+    assert "410000901" in row.message
     assert _posts_only(router) == []
 
 
