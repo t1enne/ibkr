@@ -50,7 +50,7 @@ from src.live.options import LiveOptions, effective_max_age
 from src.live.pipeline import SignalSource, run_cycle
 from src.live.ports import BotStartInProgressError, RegistryPort, SyncPort
 from src.live.pure import OrderResult
-from src.live.report import CycleReport
+from src.live.report import CycleReport, skipped_wake_at
 from src.live.scope import AdapterName, filename_scope
 from src.live.scope import config_hash as intent_config_hash
 from src.live.signals import live_signals
@@ -193,6 +193,7 @@ def _run_cycle_core(req: CycleRequest) -> CycleOutcome:
     # books the broker's exact per-execution commission but still SIZES on the sim
     # model — the report states both, so the mix is never ambiguous.
     cost = cost_provenance(resolved)
+    allow_oth = options.allow_oth and capabilities_of(resolved).honours_allow_oth
     report = _execute(
         cfg,
         backend=backend,
@@ -206,11 +207,12 @@ def _run_cycle_core(req: CycleRequest) -> CycleOutcome:
         cost=cost,
         signal_source=req.signal_source,
         pre_place=_pre_place_guard(req, scope, dry_run),
+        allow_oth=allow_oth,
     )
     code = exit_code_of(report, req.allow_unsafe)
     if manual is not None:
         manual.record_exit(code)
-    return CycleOutcome(code, report, scope)
+    return CycleOutcome(code, report, scope, wake_at=skipped_wake_at(report))
 
 
 def _exposure(
@@ -398,6 +400,7 @@ def _execute(
     cost: CostProvenance,
     signal_source: SignalSource | None = None,
     pre_place: Callable[[], None] | None = None,
+    allow_oth: bool = False,
 ) -> CycleReport:
     """Run one cycle over a strategy-only projection of the config, with costs.
 
@@ -420,6 +423,7 @@ def _execute(
                     gateway=gateway,
                     signal_source=signal_source,
                     pre_place=pre_place,
+                    allow_oth=allow_oth,
                 )
             ),
             cost=cost,
@@ -439,6 +443,7 @@ async def _run_cycle(
     gateway: IbkrGateway | None,
     signal_source: SignalSource | None = None,
     pre_place: Callable[[], None] | None = None,
+    allow_oth: bool = False,
 ) -> CycleReport:
     """Run the cycle, closing the gateway client when it is done.
 
@@ -458,6 +463,7 @@ async def _run_cycle(
             dry_run=dry_run,
             signal_source=signal_source or live_signals,
             pre_place=pre_place,
+            allow_oth=allow_oth,
         )
     finally:
         # The client is shared with the portfolio source and outlives the read;
@@ -546,6 +552,16 @@ def _render_json(report: CycleReport, scope: str = "") -> str:
         "costs": asdict(report.cost),
         "signals": [asdict(s) for s in report.signals],
         "intents": [asdict(i) for i in report.intents],
+        "skipped": [
+            {
+                "symbol": skip.intent.symbol,
+                "action": skip.intent.action.value,
+                "market": skip.market,
+                "next_open": skip.next_open,
+                "reason": skip.reason,
+            }
+            for skip in report.skipped
+        ],
         "results": [_result_dict(r) for r in report.results],
         "placement_error": (
             asdict(report.placement_error) if report.placement_error else None
@@ -573,6 +589,13 @@ _INTENT_COLS = (
     Col("action"),
     Col("qty", ">"),
     Col("ref", ">"),
+    Col("reason"),
+)
+_SKIP_COLS = (
+    Col("symbol"),
+    Col("action"),
+    Col("market"),
+    Col("next_open"),
     Col("reason"),
 )
 _RESULT_COLS = (
@@ -618,6 +641,7 @@ def _render_text(report: CycleReport, scope: str = "") -> str:
     )
     blocks.append(_signal_block(report))
     blocks.append(_intent_block(report))
+    blocks.append(_skip_block(report))
     blocks.append(_order_block(report))
     for error, label in (
         (report.resync_error, "resync_error"),
@@ -663,6 +687,24 @@ def _intent_block(report: CycleReport) -> list[str]:
                 intent.reason,
             )
             for intent in report.intents
+        ),
+    )
+
+
+def _skip_block(report: CycleReport) -> list[str]:
+    """One row per venue-closed intent left unplaced."""
+    return _title_table(
+        "skipped",
+        _SKIP_COLS,
+        tuple(
+            (
+                skip.intent.symbol,
+                skip.intent.action.value,
+                skip.market or "-",
+                str(skip.next_open) if skip.next_open is not None else "-",
+                skip.reason,
+            )
+            for skip in report.skipped
         ),
     )
 

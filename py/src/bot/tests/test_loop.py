@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import cast
 
 import pandas as pd
 import pytest
@@ -73,11 +74,17 @@ class CycleCounter:
     """
 
     def __init__(
-        self, codes: Sequence[int], *, scope: str = "", calls: int = 0
+        self,
+        codes: Sequence[int],
+        *,
+        scope: str = "",
+        calls: int = 0,
+        wake_at: pd.Timestamp | None = None,
     ) -> None:
         self.codes = list(codes)
         self.calls = calls
         self.scope = scope
+        self.wake_at = wake_at
 
     def __call__(self, config_path: str, max_age_days: int) -> CycleOutcome:
         self.calls += 1
@@ -87,7 +94,24 @@ class CycleCounter:
             exit_code=code,
             report=None,
             scope=self.scope,
+            wake_at=self.wake_at,
         )
+
+
+class TimedStopOnSleep:
+    """Sleep seam that records chunks and writes the stop flag at *stop_at*."""
+
+    def __init__(self, flag: Path, stop_at: float) -> None:
+        self.flag = flag
+        self.stop_at = stop_at
+        self.calls: list[float] = []
+        self.total = 0.0
+
+    def __call__(self, seconds: float) -> None:
+        self.calls.append(seconds)
+        self.total += seconds
+        if self.total >= self.stop_at - 1e-9:
+            self.flag.write_text("")
 
 
 class RaisingSync:
@@ -561,3 +585,64 @@ def test_non_positive_explicit_interval_is_rejected() -> None:
         derive_cadence("1d", interval=0, max_age=None)
     with pytest.raises(ValueError):
         derive_cadence("1d", interval=-5, max_age=None)
+
+
+def test_bot_sleeps_until_next_session_open_shorter_than_cadence(
+    tmp_path: Path,
+) -> None:
+    now = cast("pd.Timestamp", pd.Timestamp("2026-12-19 00:03", tz="UTC"))
+    registry = _registry(tmp_path)
+    scope = "sim_bot_loop_deadbeef"
+    sleeper = TimedStopOnSleep(registry.stop_flag_path(scope), 12.0)
+    cycle = CycleCounter(
+        [0],
+        scope=scope,
+        wake_at=cast("pd.Timestamp", now + pd.Timedelta(seconds=12)),
+    )
+
+    code = run_loop(
+        "/cfg.json",
+        cfg=_mini_cfg(),
+        scope=scope,
+        registry=registry,
+        options=BotOptions(retries=0),
+        run_cycle=cycle,
+        sync=CountingSync(),
+        sleep=sleeper,
+        now=lambda: now,
+    )
+
+    assert code == 0
+    assert sleeper.calls == [5.0, 5.0, 2.0]
+    assert cycle.calls == 1
+
+
+@pytest.mark.parametrize("wake_offset_s", [3600, -60])
+def test_bot_deferred_wake_is_clamped_to_cadence(
+    tmp_path: Path, wake_offset_s: int
+) -> None:
+    now = cast("pd.Timestamp", pd.Timestamp("2026-12-19 00:03", tz="UTC"))
+    registry = _registry(tmp_path)
+    scope = "sim_bot_loop_deadbeef"
+    sleeper = TimedStopOnSleep(registry.stop_flag_path(scope), 12.0)
+    cycle = CycleCounter(
+        [0],
+        scope=scope,
+        wake_at=cast("pd.Timestamp", now + pd.Timedelta(seconds=wake_offset_s)),
+    )
+
+    code = run_loop(
+        "/cfg.json",
+        cfg=_mini_cfg(),
+        scope=scope,
+        registry=registry,
+        options=BotOptions(interval=12, retries=0),
+        run_cycle=cycle,
+        sync=CountingSync(),
+        sleep=sleeper,
+        now=lambda: now,
+    )
+
+    assert code == 0
+    assert sleeper.calls == [5.0, 5.0, 2.0]
+    assert cycle.calls == 1

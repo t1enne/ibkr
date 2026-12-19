@@ -16,7 +16,9 @@ from __future__ import annotations
 
 from datetime import datetime
 from functools import cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
+
+import pandas as pd
 
 from src.data.venue import DEFAULT_CALENDAR, MARKET_CALENDARS, calendar_code
 
@@ -29,6 +31,8 @@ __all__ = [
     "calendar_code",
     "get_xcal",
     "is_non_trading_day",
+    "next_session_open",
+    "venue_open_on",
 ]
 
 
@@ -44,6 +48,14 @@ def get_xcal(market: str | None = None) -> ExchangeCalendar:
     return xcals.get_calendar(calendar_code(market))
 
 
+def _utc(ts: datetime) -> pd.Timestamp:
+    """*ts* as an aware UTC timestamp (a naive value is taken as UTC)."""
+    moment = pd.Timestamp(ts)
+    if moment.tzinfo is None:
+        return cast("pd.Timestamp", moment.tz_localize("UTC"))
+    return moment.tz_convert("UTC")
+
+
 def is_non_trading_day(d: datetime, market: str | None = None) -> bool:
     """True when *d* is a weekend or a holiday on *market*'s calendar.
 
@@ -56,3 +68,39 @@ def is_non_trading_day(d: datetime, market: str | None = None) -> bool:
         return not get_xcal(market).is_session(d.strftime("%Y-%m-%d"))
     except Exception:  # noqa: BLE001  # no calendar for the venue -> not a session day
         return False
+
+
+def venue_open_on(ts: datetime, market: str | None = None) -> bool:
+    """Whether *market* is in session at *ts* (early closes included).
+
+    Falls back to the weekday rule for dates outside the calendar's range.
+    """
+    moment = _utc(ts)
+    try:
+        return bool(get_xcal(market).is_open_on_minute(moment))
+    except Exception:  # noqa: BLE001  # out-of-range date -> weekday fallback
+        return moment.weekday() < 5
+
+
+def next_session_open(ts: datetime, market: str | None = None) -> datetime:
+    """The next session open strictly after *ts*, aware UTC.
+
+    Falls back to the next weekday's default open (14:30 UTC) for dates outside
+    the calendar's range; a caller always re-checks ``venue_open_on`` at wake.
+    """
+    moment = _utc(ts)
+    try:
+        return get_xcal(market).next_open(moment).tz_convert("UTC").to_pydatetime()
+    except Exception:  # noqa: BLE001  # out-of-range date -> weekday fallback
+        return _fallback_next_open(moment).to_pydatetime()
+
+
+def _fallback_next_open(moment: pd.Timestamp) -> pd.Timestamp:
+    """Next weekday at 14:30 UTC after *moment* (weekday-only fallback)."""
+    day = moment.tz_localize(None).normalize()
+    for _ in range(8):
+        candidate = day.tz_localize("UTC") + pd.Timedelta(hours=14, minutes=30)
+        if day.weekday() < 5 and candidate > moment:
+            return cast("pd.Timestamp", candidate)
+        day += pd.Timedelta(days=1)
+    return cast("pd.Timestamp", moment + pd.Timedelta(days=1))

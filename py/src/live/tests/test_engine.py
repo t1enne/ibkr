@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import cast
 
@@ -18,6 +19,7 @@ from src.live.adapters.ibkr.adapter import build_ibkr_adapter
 from src.live.adapters.sim.adapter import SimAdapter, build_sim_adapter
 from src.live.adapters.sim.store import SimBook, SimBookStore
 from src.live.book import BookOwnership, ownership_table
+from src.live.cycle import exit_code_of
 from src.live.divergence import book_from_executions, guard_divergence
 from src.live.lease import CycleInProgressError
 from src.live.ledger import SqliteLedger
@@ -26,6 +28,7 @@ from src.live.pipeline import (
 )
 from src.live.pure import OrderResult, intent_to_signal
 from src.live.result import Err, Ok, Result
+from src.live.run_once import render_report
 from src.live.tests.ledgers import live_ledger
 from src.live.types import (
     FeedError,
@@ -36,7 +39,7 @@ from src.live.types import (
     SignalAction,
 )
 
-TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03"))
+TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03 15:00"))
 OLD = cast("pd.Timestamp", pd.Timestamp("2020-01-01"))
 
 FetchResult = Ok[PortfolioSnapshot, FeedError] | Err[PortfolioSnapshot, FeedError]
@@ -745,6 +748,134 @@ async def test_agreeing_books_report_no_divergence(tmp_path: Path) -> None:
     assert first.divergences == ()
     assert second.divergences == ()
     assert not second.is_unsafe()
+
+
+CLOSED = cast("pd.Timestamp", pd.Timestamp("2024-06-02 12:00", tz="UTC"))
+
+
+@pytest.mark.asyncio
+async def test_closed_venue_skips_placement_and_exits_clean(tmp_path: Path) -> None:
+    db = tmp_path / "c.sqlite"
+    make_candle_db(db, "AAPL", CLOSED)
+    ledger = live_ledger(tmp_path / "l.sqlite")
+    adapter = FakeAdapter(book())
+
+    report = await run_cycle(
+        CFG,
+        adapter,
+        ledger=ledger,
+        strategy_id="S1",
+        scope="S1",
+        config_path="x.json",
+        now=CLOSED,
+        db_path=db,
+        signal_source=_source_fn(LONG_10),
+    )
+
+    assert [i.symbol for i in report.intents] == ["AAPL"]
+    assert adapter.placed == []
+    assert "place" not in adapter.events
+    assert report.results == ()
+    assert [s.intent.symbol for s in report.skipped] == ["AAPL"]
+    assert "venue closed" in report.skipped[0].reason
+    assert report.skipped[0].next_open == pd.Timestamp("2024-06-03 13:30", tz="UTC")
+    assert not report.is_unsafe()
+    assert exit_code_of(report, False) == 0
+    assert "AAPL" in render_report(report, "text", "S1")
+    doc = json.loads(render_report(report, "json", "S1"))
+    assert doc["skipped"][0]["symbol"] == "AAPL"
+    assert "venue closed" in doc["skipped"][0]["reason"]
+
+
+@pytest.mark.asyncio
+async def test_allow_oth_bypasses_closed_venue_precheck(tmp_path: Path) -> None:
+    db = tmp_path / "c.sqlite"
+    make_candle_db(db, "AAPL", CLOSED)
+    ledger = live_ledger(tmp_path / "l.sqlite")
+    adapter = FakeAdapter(book())
+
+    report = await run_cycle(
+        CFG,
+        adapter,
+        ledger=ledger,
+        strategy_id="S1",
+        scope="S1",
+        config_path="x.json",
+        now=CLOSED,
+        db_path=db,
+        signal_source=_source_fn(LONG_10),
+        allow_oth=True,
+    )
+
+    assert [p.symbol for p in adapter.placed] == ["AAPL"]
+    assert report.skipped == ()
+    assert [r.ok for r in report.results] == [True]
+
+
+@pytest.mark.asyncio
+async def test_venue_precheck_is_per_symbol_not_one_global_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ts = cast("pd.Timestamp", pd.Timestamp("2026-04-06 15:00", tz="UTC"))
+    db = tmp_path / "c.sqlite"
+    make_candle_db(db, "AAPL", ts)
+    con = get_connection(db)
+    con.execute(
+        "INSERT INTO candle VALUES (?,?)", ("ENI.MI", int(ts.timestamp() * 1000))
+    )
+    con.commit()
+    con.close()
+    monkeypatch.setattr(
+        "src.live.pipeline.market_for_ticker",
+        lambda symbol: {"AAPL": "SMART", "ENI.MI": "BVME"}.get(symbol),
+    )
+    cfg = LiveConfig(
+        strategy_type="momentum",
+        symbols=("AAPL", "ENI.MI"),
+        initial_capital=100_000.0,
+        strategy_params={},
+        bars=("1d",),
+        warmup="1y",
+    )
+
+    def source(
+        config_path: str,
+        max_age_days: int | None = None,
+        *,
+        book: PortfolioState | None = None,
+    ) -> tuple[LiveSignal, ...]:
+        return tuple(
+            LiveSignal(
+                symbol=symbol,
+                action="long",
+                score=1.0,
+                reasons=(),
+                signal_ts=ts,
+                price=100.0,
+                qty=10.0,
+            )
+            for symbol in ("AAPL", "ENI.MI")
+        )
+
+    ledger = live_ledger(tmp_path / "l.sqlite")
+    adapter = FakeAdapter(book())
+    report = await run_cycle(
+        cfg,
+        adapter,
+        ledger=ledger,
+        strategy_id="S1",
+        scope="S1",
+        config_path="x.json",
+        now=ts,
+        db_path=db,
+        signal_source=source,
+    )
+
+    assert [p.symbol for p in adapter.placed] == ["AAPL"]
+    assert [s.intent.symbol for s in report.skipped] == ["ENI.MI"]
+    assert report.skipped[0].market == "BVME"
+    assert report.skipped[0].next_open == pd.Timestamp("2026-04-07 07:00", tz="UTC")
+    assert not report.is_unsafe()
 
 
 pytestmark = pytest.mark.db

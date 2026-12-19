@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import pandas as pd
+
 from src.live.console import console_log
 from src.live.options import LiveOptions
 from src.live.pipeline import SignalSource
@@ -70,12 +72,17 @@ class CycleRequest:
 
 @dataclass(frozen=True)
 class CycleOutcome:
-    """What one cycle decided. ``report`` is ``None`` only on guard refusal."""
+    """What one cycle decided. ``report`` is ``None`` only on guard refusal.
+
+    ``wake_at`` is the earliest next session open over venue-skipped intents, so
+    a resident bot can sleep until it instead of waiting out its full cadence.
+    """
 
     exit_code: int
     report: CycleReport | None
     scope: str
     refusal: Refusal | None = None
+    wake_at: pd.Timestamp | None = None
 
 
 def exit_code_of(report: CycleReport, allow_unsafe: bool) -> int:

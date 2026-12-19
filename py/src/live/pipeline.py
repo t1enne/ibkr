@@ -24,6 +24,8 @@ import pandas as pd
 
 from src.bt.exchange import execute_signal
 from src.bt.state import PortfolioState
+from src.data.symbols import market_for_ticker
+from src.data.xcal import next_session_open, venue_open_on
 from src.live.adapter import LiveAdapter
 from src.live.book import ScopeOwnership, closes_scoped_by_owned, records_results
 from src.live.divergence import Divergence, book_from_executions, guard_divergence
@@ -35,7 +37,7 @@ from src.live.protect import (
 )
 from src.live.pure import OrderResult
 from src.live.reconcile import PricingFn, reconcile
-from src.live.report import CycleReport
+from src.live.report import CycleReport, VenueSkip
 from src.live.result import Err, Ok, Result
 from src.live.signals import live_signals
 from src.live.types import (
@@ -154,7 +156,8 @@ async def run_cycle(
             else None
         )
         intents = diff_intents(signals, pf.portfolio, config, owned, pricing)
-        placed = await execute_cohort(adapter, pf.portfolio, intents, dry_run)
+        placed_intents, skipped = _venue_precheck(intents, config, now_ts, allow_oth)
+        placed = await execute_cohort(adapter, pf.portfolio, placed_intents, dry_run)
         results, placement_error = _merge(resync_results + attested, placed)
         if not dry_run:
             _persist(ledger, adapter, scope, results, strategy_id, now_ts)
@@ -169,6 +172,7 @@ async def run_cycle(
         resync_error=resync_error,
         divergences=divergences,
         warnings=pf.warnings,
+        skipped=skipped,
     )
 
 
@@ -207,6 +211,48 @@ def diff_intents(
 ) -> tuple[OrderIntent, ...]:
     """Reconcile the signals against the pre-order book into intents (pure)."""
     return reconcile(signals, book, config, owned, pricing)
+
+
+def _market_for(symbol: str, config: LiveConfig) -> str | None:
+    """The symbol's stored venue, else the config's default venue (none = US)."""
+    try:
+        market = market_for_ticker(symbol)
+    except Exception:  # noqa: BLE001  # no symbol table -> historical US default
+        market = None
+    return market or config.exchange
+
+
+def _venue_precheck(
+    intents: tuple[OrderIntent, ...],
+    config: LiveConfig,
+    now_ts: pd.Timestamp,
+    allow_oth: bool,
+) -> tuple[tuple[OrderIntent, ...], tuple[VenueSkip, ...]]:
+    """Split intents into placeable vs venue-closed skips (no I/O, no placement)."""
+    if allow_oth or not intents:
+        return intents, ()
+    placed: list[OrderIntent] = []
+    skipped: list[VenueSkip] = []
+    for intent in intents:
+        market = _market_for(intent.symbol, config)
+        if venue_open_on(now_ts, market):
+            placed.append(intent)
+            continue
+        try:
+            next_open: pd.Timestamp | None = cast(
+                "pd.Timestamp", pd.Timestamp(next_session_open(now_ts, market))
+            )
+        except Exception:  # noqa: BLE001  # next-open is advisory for the wake hint
+            next_open = None
+        skipped.append(
+            VenueSkip(
+                intent=intent,
+                market=market,
+                next_open=next_open,
+                reason=f"venue closed ({market or 'default calendar'})",
+            )
+        )
+    return tuple(placed), tuple(skipped)
 
 
 async def execute_cohort(

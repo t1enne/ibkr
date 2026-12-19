@@ -48,7 +48,7 @@ from src.live.types import (
     OrderIntent,
 )
 
-TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03"))
+TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03 15:00"))
 
 BASE_CONFIG = {
     "name": "cli_test",

@@ -27,6 +27,16 @@ from src.live.types import (
 
 
 @dataclass(frozen=True)
+class VenueSkip:
+    """One intent left unplaced because its venue was closed at the cycle's as_of."""
+
+    intent: OrderIntent
+    market: str | None
+    next_open: pd.Timestamp | None
+    reason: str
+
+
+@dataclass(frozen=True)
 class CycleReport:
     """The full outcome of one cycle: what we saw, decided, placed, book start."""
 
@@ -57,6 +67,9 @@ class CycleReport:
     #: account legitimately moves a conid this scope does not own, so a warning
     #: must not fail a cycle — it is for the operator's eyes, not the exit code.
     warnings: tuple[str, ...] = ()
+    #: Intents skipped because their symbol's venue was closed at ``as_of``.
+    #: Safe by construction: nothing was submitted and the next open re-mints it.
+    skipped: tuple[VenueSkip, ...] = ()
 
     def is_unsafe(self) -> bool:
         """Whether this cycle failed to safely do its job (the exit-code predicate).
@@ -95,6 +108,12 @@ _UNSAFE_OUTCOMES: frozenset[OrderOutcome] = frozenset(
         OrderOutcome.UNPROTECTED,
     }
 )
+
+
+def skipped_wake_at(report: CycleReport) -> pd.Timestamp | None:
+    """Earliest next session open over *report*'s venue-skipped intents."""
+    opens = [skip.next_open for skip in report.skipped if skip.next_open is not None]
+    return min(opens) if opens else None
 
 
 def unsafe_outcomes(report: CycleReport) -> tuple[str, ...]:

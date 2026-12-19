@@ -42,6 +42,9 @@ EXIT_TRANSIENT = 1
 #: long ``bot stop`` must wait past the current cycle to be observed.
 _STOP_POLL_SECONDS = 5.0
 
+#: Floor on a deferred wake so a past/clock-skewed next-open can never spin.
+_MIN_DEFERRED_SLEEP_SECONDS = 1.0
+
 #: Seconds in one day — the unit the cadence and staleness defaults share.
 _SECONDS_PER_DAY = 86_400
 
@@ -115,6 +118,7 @@ class _Life:
     sleep: SleepFn
     today: Callable[[], date]
     journal: Journal
+    now: Callable[[], pd.Timestamp]
     # Per-tick config reload; ``None`` keeps the startup cfg for the bot's
     # life (the test seam). Production passes a loader so ONE load per tick
     # feeds sync derivation, cadence and the cycle — no stale-cfg split.
@@ -162,6 +166,11 @@ def _default_sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def _utc_now() -> pd.Timestamp:
+    """Production UTC clock for the deferred-wake calculation."""
+    return pd.Timestamp.now(tz="UTC")
+
+
 def run_loop(
     config_path: str,
     *,
@@ -176,6 +185,7 @@ def run_loop(
     on_ready: Callable[[], None] | None = None,
     journal: Journal | None = None,
     load_cfg: Callable[[str], LiveConfig] | None = None,
+    now: Callable[[], pd.Timestamp] = _utc_now,
 ) -> int:
     """The resident loop for one bot; returns the process exit code (§5).
 
@@ -208,6 +218,7 @@ def run_loop(
             sleep,
             today,
             log,
+            now,
             load_cfg,
         )
         log.emit("INFO", "start.ready", {"config": config_path})
@@ -240,7 +251,7 @@ def _loop_body(registry: BotRegistry, life: _Life) -> int:
         cycle += 1
         started = time.monotonic()
         try:
-            code, life = _tick(life)
+            code, life, wake_at = _tick(life)
         except ScopeMismatchError as exc:
             life.journal.emit("ERROR", "scope.mismatch", {"err": str(exc)})
             return EXIT_TRANSIENT
@@ -258,12 +269,12 @@ def _loop_body(registry: BotRegistry, life: _Life) -> int:
         if failure_of in {"exhausted", "terminal"}:
             return code
         failures = failures + 1 if code == EXIT_TRANSIENT else 0
-        if _sleep_until_stop(registry, life):
+        if _sleep_until_stop(registry, life, wake_at):
             life.journal.emit("INFO", "stop.observed", {})
             return 0
 
 
-def _tick(life: _Life) -> tuple[int, _Life]:
+def _tick(life: _Life) -> tuple[int, _Life, pd.Timestamp | None]:
     """One sync-then-cycle pass; a failed sync returns 1 WITHOUT the cycle.
 
     The candle DB is an IBKR-sourced DATA layer whatever adapter places the
@@ -287,28 +298,46 @@ def _tick(life: _Life) -> tuple[int, _Life]:
             life.sync(life.cfg, today=life.today())
         except Exception as exc:  # sync raise/timeout => exit 1, never a cycle  # noqa: BLE001  # any sync failure is transient; journalled not raised
             life.journal.emit("WARN", "sync.fail", {"err": str(exc)})
-            return EXIT_TRANSIENT, life
+            return EXIT_TRANSIENT, life, None
     outcome = life.run_cycle(life.config_path, life.cadence.max_age_days)
     if outcome.scope and outcome.scope != life.scope:
         raise ScopeMismatchError(
             f"cycle traded scope {outcome.scope!r}, bot holds {life.scope!r}"
         )
-    return outcome.exit_code, life
+    return outcome.exit_code, life, outcome.wake_at
 
 
-def _sleep_until_stop(registry: BotRegistry, life: _Life) -> bool:
+def _sleep_seconds(
+    cadence_s: int, wake_at: pd.Timestamp | None, now: pd.Timestamp
+) -> float:
+    """Cadence sleep, shortened to a pending next session open when bounded."""
+    if wake_at is None:
+        return float(cadence_s)
+    remaining = (wake_at - now).total_seconds()
+    if remaining <= 0.0:
+        return float(cadence_s)
+    return min(float(cadence_s), max(_MIN_DEFERRED_SLEEP_SECONDS, remaining))
+
+
+def _sleep_until_stop(
+    registry: BotRegistry,
+    life: _Life,
+    wake_at: pd.Timestamp | None = None,
+) -> bool:
     """Sleep one interval in chunks; return True when a stop flag was seen.
 
     The interval is split so ``bot stop``'s bounded await can observe the flag.
     The flag is read ONLY between chunks, never inside a cycle, so no live cycle
     is interrupted between placement and ``_persist``.
     """
-    remaining = float(life.cadence.interval_s)
+    seconds = _sleep_seconds(life.cadence.interval_s, wake_at, life.now())
+    remaining = seconds
     while remaining > 0.0:
-        life.sleep(min(remaining, _STOP_POLL_SECONDS))
+        chunk = min(remaining, _STOP_POLL_SECONDS)
+        life.sleep(chunk)
         if registry.stop_flag_path(life.scope).exists():
             return True
-        remaining -= _STOP_POLL_SECONDS
+        remaining -= chunk
     return False
 
 

@@ -30,6 +30,7 @@ import pandas as pd
 import pytest
 
 from src.bt.state import ActionType, PortfolioState
+from src.live.adapter import LiveAdapter
 from src.live.cycle import BotLiveRefusal, CycleRequest, run_live_cycle
 from src.live.options import LiveOptions
 from src.live.ports import BotStateView, RegistryPort
@@ -328,3 +329,29 @@ def test_bot_live_appearing_after_claim_refuses_before_placement(
     with pytest.raises(BotLiveRefusal, match="live under a bot"):
         run_once(path, options=LiveOptions(adapter="sim"), registry=_FlipRegistry())
     assert seen.get("calls", 0) == 0
+
+
+@pytest.mark.parametrize(
+    ("adapter", "expected"), [("ibkr", True), ("etoro", False), ("sim", False)]
+)
+def test_allow_oth_reaches_cycle_only_when_adapter_honours_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    adapter: str,
+    expected: bool,
+) -> None:
+    seen: dict[str, object] = {}
+    _install(monkeypatch, seen)
+    monkeypatch.setattr(
+        "src.live.run_once._build_backend",
+        lambda *a, **k: (cast("LiveAdapter", object()), None),
+    )
+    path = _write(tmp_path)
+    outcome = run_live_cycle(
+        CycleRequest(
+            config_path=path,
+            options=LiveOptions(adapter=adapter, allow_oth=True, dry_run=True),
+        )
+    )
+    assert outcome.exit_code == 0
+    assert seen["allow_oth"] is expected

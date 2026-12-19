@@ -34,7 +34,7 @@ from src.live.pipeline import run_cycle
 from src.live.tests.ledgers import live_ledger
 from src.live.types import LiveConfig, LiveSignal, SignalAction
 
-TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03"))
+TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03 15:00"))
 
 CFG = LiveConfig(
     strategy_type="momentum",
