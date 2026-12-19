@@ -181,7 +181,7 @@ def render_per_year(
     assert years
     rows = [year_row(year, returns, labels, first_blend) for year in years]
     return _section(
-        "Per-Year SR and Return (plain sums, not compounded)",
+        "Per-Year SR and Return",
         _year_cols(labels),
         rows,
         style,
@@ -217,4 +217,4 @@ def render_monthly(
     assert len(short) == len(labels)
     rows = pct_rows(period_rows(monthly(table)))
     columns = _period_cols("Month", (*short, "blend", bench.symbol), sign=True)
-    return _section("Monthly Return (plain sums, not compounded)", columns, rows, style)
+    return _section("Monthly Return", columns, rows, style)

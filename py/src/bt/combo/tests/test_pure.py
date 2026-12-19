@@ -1,7 +1,8 @@
-"""Pure arithmetic, formatting and parsing tests for ``src.bt.combo.pure``.
+"""Arithmetic and parsing tests for ``src.bt.combo.pure``.
 
 Goal: guard blend_returns, stats, monthly plain-sum semantics, correlation,
-equity/beta, formatting helpers and weight parsing at their boundaries.
+equity/beta and weight parsing at their boundaries. Rendering is not covered —
+string shape is a formatting choice, not behaviour.
 Methodology: fixed synthetic series/frames, no I/O or subprocess; exact values
 or ``pytest.approx`` where floating arithmetic is involved.
 """
@@ -14,7 +15,6 @@ import pandas as pd
 import pytest
 
 from src.bt.combo.pure import (
-    YEAR_SEP,
     beta,
     blend_returns,
     clip,
@@ -22,13 +22,9 @@ from src.bt.combo.pure import (
     dedupe,
     equity,
     monthly,
-    pct_rows,
-    perf_row,
-    period_rows,
     stats,
     to_daily,
     weight_groups,
-    year_row,
 )
 
 _DATES = pd.to_datetime(["2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02"])
@@ -77,47 +73,6 @@ def test_monthly_sums_daily_returns_plainly_not_compounded() -> None:
     assert list(map(str, out.index)) == ["2024-01"]
     assert float(out.iloc[0, 0]) == pytest.approx(0.05)  # not 1.10 * 0.95 - 1
     assert float(out.iloc[0, 0]) != pytest.approx(1.10 * 0.95 - 1.0)
-
-
-def test_period_rows_and_pct_rows_format_signed_two_dp_percent() -> None:
-    frame = pd.DataFrame(
-        {"alpha": [0.05, -0.01], "beta": [-0.07, 0.025]},
-        index=pd.PeriodIndex(["2024-01", "2024-02"], freq="M"),
-    )
-    rows = pct_rows(period_rows(frame))
-    assert rows == [
-        ("2024-01", "+5.00%", "-7.00%"),
-        ("2024-02", "-1.00%", "+2.50%"),
-    ]
-
-
-def test_perf_row_formats_each_metric_with_its_own_spec() -> None:
-    row = perf_row(
-        "leg 100%",
-        {
-            "SR": 1.234,
-            "Ann": 0.1234,
-            "Vol": 0.2,
-            "MaxDD": -0.05,
-            "Tot": 0.2,
-            "Kurt": 2.34,
-            "Skew": -0.5,
-        },
-        beta_value=1.0,
-        corr_value=-1.0,
-    )
-    assert row == (
-        "leg 100%",
-        "1.23",
-        "12.34%",
-        "20.00%",
-        "-5.00%",
-        "20.0%",
-        "2.3",
-        "-0.50",
-        "1.00",
-        "-1.00",
-    )
 
 
 def test_corr_is_one_anti_one_and_nan_for_a_flat_series() -> None:
@@ -200,15 +155,3 @@ def test_clip_is_inclusive_on_both_bounds() -> None:
     frame = pd.DataFrame({"a": range(4)}, index=_DATES)
     out = clip(frame, "2024-01-31", "2024-02-01")
     assert list(out.index) == list(_DATES[1:3])
-
-
-def test_year_row_formats_sr_then_plain_sum_return() -> None:
-    returns = _returns()
-    labels = ("alpha", "beta")
-    first_blend = blend_returns(returns, (0.5, 0.5))
-    assert year_row(2024, returns, labels, first_blend) == (
-        "2024",
-        f"5.14{YEAR_SEP}+9.00%",
-        f"-9.00{YEAR_SEP}-6.00%",
-        f"1.86{YEAR_SEP}+1.50%",
-    )

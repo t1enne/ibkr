@@ -20,7 +20,7 @@ WEIGHT_TOL: float = 1e-6
 #: Annualisation factor for daily-return statistics.
 TRADING_DAYS: float = 252.0
 #: Separator inside a per-year cell (``"<SR> / <return>"``).
-YEAR_SEP: str = " / "
+YEAR_SEP: str = "/"
 
 
 def blend_returns(returns: pd.DataFrame, weights: WeightVector) -> pd.Series:
@@ -232,7 +232,7 @@ def year_row(
     ]
     assert len(columns) == len(labels) + 1
     cells = tuple(
-        f"{stats(series)['SR']:.2f}{YEAR_SEP}{float(series.sum()):+.2%}"
+        f"{stats(series)['SR']:.2f}{YEAR_SEP}{float(series.sum()):+7.2%}"
         for series in columns
     )
     assert len(cells) == len(columns)
