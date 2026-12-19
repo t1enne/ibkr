@@ -3,7 +3,6 @@
 	"warmup": "120d",
 	"trading_start": "2018-11-26",
 	"trading_end": "2026-12-10",
-	"commission": 0.05,
 	"initial_capital": 100000,
 	"strategy_type": "momo_breadth_div",
 	"bars": [

@@ -96,7 +96,9 @@ def test_two_opens_share_cash_and_both_fill():
     portfolio = _portfolio(cash=10_000.0)
     a = _open("AAA", 100.0, 100.0)  # requests 10_000
     b = _open("BBB", 100.0, 100.0)  # requests 10_000
-    result, rejections, scales = apply_fills(portfolio, (a, b))
+    # Pin the flat 0.5 model so the scaling arithmetic stays independent of the
+    # engine default commission schedule.
+    result, rejections, scales = apply_fills(portfolio, (a, b), commission_model=_MODEL)
     assert rejections == ()
     assert set(result.positions) == {"AAA", "BBB"}
     for lots in result.positions.values():

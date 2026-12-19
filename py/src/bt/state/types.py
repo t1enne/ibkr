@@ -22,6 +22,7 @@ from src.bt.engine.candle_store import CandleStore
 # here (identity preserved) because the state/portfolio layer speaks these shapes.
 from src.exec.types import (  # noqa: F401
     DEFAULT_COMMISSION,
+    IBKR_FIXED_COMMISSION,
     CommissionModel,
     FixedCommission,
     FrictionResult,
@@ -242,7 +243,7 @@ class ExecutionParams:
     """Parameters for execution.
 
     ``commission_model`` is the tagged union of commission shapes; the default
-    keeps the legacy flat per-fill charge. Friction bps drive both exec paths
+    is the engine's IBKR Fixed schedule. Friction bps drive both exec paths
     through the single ``apply_friction`` helper.
     """
 

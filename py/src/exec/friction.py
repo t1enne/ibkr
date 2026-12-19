@@ -10,7 +10,23 @@ imports ``src.bt`` (which would be a cycle).
 
 from __future__ import annotations
 
-from src.exec.types import CommissionModel, FixedCommission, FrictionResult
+from src.exec.types import (
+    IBKR_FIXED_COMMISSION,
+    CommissionModel,
+    FixedCommission,
+    FrictionResult,
+)
+
+
+def resolve_commission(flat_override: float | None) -> CommissionModel:
+    """Resolve the commission model from a config's optional flat override.
+
+    ``None`` -> the engine default (IBKR Fixed). A declared amount keeps the
+    legacy flat per-fill charge, so existing configs are not silently repriced.
+    """
+    if flat_override is None:
+        return IBKR_FIXED_COMMISSION
+    return FixedCommission(flat_override)
 
 
 def commission_for_fill(model: CommissionModel, qty: float, price: float) -> float:
@@ -18,7 +34,8 @@ def commission_for_fill(model: CommissionModel, qty: float, price: float) -> flo
 
     Flat models ignore qty/price. Per-share models charge ``per_share * |qty|``,
     raise to the per-fill floor, then cap at ``max_pct_of_value`` percent of the
-    traded value (when set).
+    traded value (when set). The order (floor, then cap) makes a zero-qty fill
+    free instead of incurring the floor.
     """
     if isinstance(model, FixedCommission):
         return model.amount

@@ -8,7 +8,6 @@ from src.bt.state import (  # noqa: F401
     BacktestResults,
     BacktestState,
     Candle,
-    CommissionModel,
     ExecutionParams,
     FillEvent,
     PortfolioResult,
@@ -19,7 +18,6 @@ from src.bt.state import (  # noqa: F401
     TradeExitReason,
     TradeSignal,
     TradeStatus,
-    build_commission_model,
 )
 
 
@@ -60,7 +58,6 @@ class StrategyConfig:
     strategy_type: str
     symbols: list[str]
     initial_capital: float
-    commission: float
     # Calendar duration string (e.g. "1y", "6m", "90d") walked before
     # ``trading_start`` with the strategy invoked but trading suppressed. The
     # engine derives ``warmup_bars`` from it at the config's base interval
@@ -82,15 +79,14 @@ class StrategyConfig:
     # order-invariant cohort scaling that shipped. See ``_scale_opens``.
     cohort_scaling: bool = True
     # Execution friction. ``spread_bps``/``slippage_bps`` are the config-visible
-    # levers for the hardcoded execution defaults; ``commission_per_share`` opts
-    # into the IBKR-style per-share charge (with ``commission_min`` floor and
-    # ``commission_max_pct`` percent-of-value cap). ``None`` keeps the legacy
-    # flat ``commission`` fallback, so existing strategy JSONs are unaffected.
+    # levers for the hardcoded execution defaults. ``commission`` is an OPTIONAL
+    # legacy flat per-fill override: absent/``None`` resolves to the engine
+    # default commission model (IBKR Fixed, see ``src.exec.friction``), while a
+    # declared amount keeps the old flat charge so existing JSONs are not
+    # silently repriced.
+    commission: float | None = None
     spread_bps: float = 5.0
     slippage_bps: float = 2.0
-    commission_per_share: float | None = None
-    commission_min: float = 0.0
-    commission_max_pct: float | None = None
     #: Stable strategy identity that survives a config edit (plan rev 4.1 §4):
     #: the per-scope book key AND the cOID prefix a strategy uses to recognise
     #: its own fills on a shared account. Defaults to ``name`` when unset.
@@ -106,20 +102,6 @@ class StrategyConfig:
     def __post_init__(self) -> None:
         if not self.scope:
             self.scope = self.name
-
-
-def commission_model_from_config(cfg: StrategyConfig) -> CommissionModel:
-    """Resolve the strategy config's commission shape into a tagged model.
-
-    ``commission_per_share`` set -> per-share model; otherwise the flat
-    ``commission`` fallback, keeping every legacy JSON numerically unchanged.
-    """
-    return build_commission_model(
-        cfg.commission,
-        cfg.commission_per_share,
-        cfg.commission_min,
-        cfg.commission_max_pct,
-    )
 
 
 RiskEvent = StopLossEvent | TakeProfitEvent

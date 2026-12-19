@@ -89,7 +89,6 @@ from src.bt.types import (
     BacktestResults,
     EngineWindow,
     StrategyConfig,
-    commission_model_from_config,
 )
 from src.utils import parse_timestamp
 
@@ -124,7 +123,6 @@ class Backtest:
             spread_bps=self.config.spread_bps,
             slippage_bps=self.config.slippage_bps,
             fixed_commission=self.config.commission,
-            commission_model=commission_model_from_config(self.config),
         )
         # SL/TP is strategy-owned (set per-trade on TradeSignal from
         # strategy_params). No config-level fallback: zero pct means the risk

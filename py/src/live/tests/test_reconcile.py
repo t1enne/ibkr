@@ -63,6 +63,7 @@ def _cfg(
     symbols: tuple[str, ...] = ("AAPL", "MSFT"),
     size: float = 0.0,
     size_mode: Literal["equity", "cash", "fixed"] = "equity",
+    commission: float | None = 0.5,
 ) -> LiveConfig:
     return LiveConfig(
         strategy_type="momentum",
@@ -71,6 +72,7 @@ def _cfg(
         strategy_params={},
         bars=("1d",),
         warmup="1y",
+        commission=commission,
         size_mode=size_mode,
         size=size,
     )

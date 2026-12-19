@@ -1,13 +1,13 @@
 """State module for functional backtesting."""
 
 from src.bt.state.factories import (
-    build_commission_model,
     create_execution_params,
     create_initial_backtest_state,
     create_initial_portfolio,
     create_risk_config,
 )
 from src.bt.state.types import (
+    IBKR_FIXED_COMMISSION,
     ActionType,
     BacktestResults,
     BacktestState,
@@ -47,6 +47,7 @@ __all__ = [  # noqa: RUF022  # grouped by kind, comments mark sections
     "PerShareCommission",
     "CommissionModel",
     "FrictionResult",
+    "IBKR_FIXED_COMMISSION",
     "StopLossEvent",
     "TakeProfitEvent",
     "RiskEvent",
@@ -63,5 +64,4 @@ __all__ = [  # noqa: RUF022  # grouped by kind, comments mark sections
     "create_initial_backtest_state",
     "create_execution_params",
     "create_risk_config",
-    "build_commission_model",
 ]

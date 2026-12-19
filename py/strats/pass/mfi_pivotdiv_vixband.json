@@ -3,7 +3,6 @@
   "warmup": "250d",
   "trading_start": "2020-01-01",
   "trading_end": "2026-12-08",
-  "commission": 0.05,
   "initial_capital": 50000,
   "strategy_type": "mfi_pivotdiv_dsl",
   "bars": [

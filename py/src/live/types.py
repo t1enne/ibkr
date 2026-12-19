@@ -30,7 +30,7 @@ __all__ = [
     "is_ours",
     "synthetic_conid",
 ]
-from src.bt.state.factories import build_commission_model, create_execution_params
+from src.bt.state.factories import create_execution_params
 from src.exec.types import OrderSide, OrderType
 
 #: Actions the screen can emit that require a live decision. ``flat`` is never
@@ -409,14 +409,11 @@ class LiveConfig:
     strategy_params: dict[str, object]  # screen strategy params; never mutated
     bars: tuple[str, ...]  # bars[0] = signal interval
     warmup: str  # screen warm-up window, e.g. "1y"
-    commission: float = 0.5  # fixed per-fill commission, matches StrategyConfig
-    # Execution friction mirroring StrategyConfig: per-share commission opts in
-    # via ``commission_per_share``; ``None`` keeps the flat ``commission``.
+    commission: float | None = None  # optional flat override; None -> engine default
+    # Execution friction mirroring StrategyConfig; the commission default lives
+    # in ``src.exec.friction.resolve_commission`` (one truth for both paths).
     spread_bps: float = 5.0
     slippage_bps: float = 2.0
-    commission_per_share: float | None = None
-    commission_min: float = 0.0
-    commission_max_pct: float | None = None
     # sizing (used only when a LiveSignal.qty == 0.0)
     size_mode: Literal["equity", "cash", "fixed"] = "equity"
     size: float = 0.0
@@ -442,10 +439,4 @@ def exec_params_of(config: LiveConfig) -> ExecutionParams:
         spread_bps=config.spread_bps,
         slippage_bps=config.slippage_bps,
         fixed_commission=config.commission,
-        commission_model=build_commission_model(
-            config.commission,
-            config.commission_per_share,
-            config.commission_min,
-            config.commission_max_pct,
-        ),
     )

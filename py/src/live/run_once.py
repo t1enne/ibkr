@@ -500,16 +500,9 @@ def load_strat_config(path: str) -> LiveConfig:
     strategy = _strategy_config(path, raw)
     params = strategy.strategy_params
     size_mode, size, alloc = _sizing(raw, params)
-    commission = _float_or((raw, params), "commission", strategy.commission)
+    commission = _float_or_none((raw, params), "commission", strategy.commission)
     spread_bps = _float_or((raw, params), "spread_bps", strategy.spread_bps)
     slippage_bps = _float_or((raw, params), "slippage_bps", strategy.slippage_bps)
-    per_share = _float_or_none(
-        (raw, params), "commission_per_share", strategy.commission_per_share
-    )
-    commission_min = _float_or((raw, params), "commission_min", strategy.commission_min)
-    commission_max_pct = _float_or_none(
-        (raw, params), "commission_max_pct", strategy.commission_max_pct
-    )
     exchange = _venue_or_none((raw, params))
     return LiveConfig(
         strategy_type=strategy.strategy_type,
@@ -521,9 +514,6 @@ def load_strat_config(path: str) -> LiveConfig:
         commission=commission,
         spread_bps=spread_bps,
         slippage_bps=slippage_bps,
-        commission_per_share=per_share,
-        commission_min=commission_min,
-        commission_max_pct=commission_max_pct,
         size_mode=size_mode,
         size=size,
         max_symbol_allocation=alloc,

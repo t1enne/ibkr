@@ -128,8 +128,17 @@ class PerShareCommission:
 
 CommissionModel = FixedCommission | PerShareCommission
 
-# the legacy flat per-fill charge, shared so call sites cannot drift
-DEFAULT_COMMISSION = FixedCommission(0.5)
+#: IBKR Fixed US-equities schedule: $0.005/share, $1.00 minimum per order,
+#: capped at 1% of trade value. Shared so backtest and live cannot drift.
+IBKR_FIXED_COMMISSION = PerShareCommission(
+    per_share=0.005,
+    min_per_fill=1.0,
+    max_pct_of_value=1.0,
+)
+
+#: The engine default commission schedule: IBKR Fixed US equities. Shared so
+#: backtest and live call sites cannot drift.
+DEFAULT_COMMISSION = IBKR_FIXED_COMMISSION
 
 
 @dataclass(frozen=True)
