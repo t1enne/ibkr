@@ -238,6 +238,35 @@ def test_crash_loop_quarantines_after_max_restarts(
     assert state["scopes"]["sim_momo_breadth_div_us"]["quarantined"] is True
 
 
+def test_scope_tag_matches_the_live_tag_scheme() -> None:
+    from src.exec.refs import scope_tag
+
+    for scope in ("ibkr_momo_breadth_div_us", "etoro_vwatr_sel29_topk8", "a-b_c"):
+        assert mod._scope_tag(scope) == scope_tag(scope)
+
+
+def test_stopped_scope_is_skipped_silently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("IBKR_LIVE_DB_PATH", str(tmp_path / "live.db"))
+    calls: list[tuple] = []
+    monkeypatch.setattr(mod, "_restart", lambda *a, **k: calls.append(a) or (True, "x"))
+    scope = "ibkr_momo_breadth_div_us"
+    flag = mod._stop_flag_path(tmp_path, scope)
+    flag.parent.mkdir(parents=True, exist_ok=True)
+    flag.write_text("")
+    state: dict[str, Any] = {"scopes": {scope: {"alert": "unsafe:structural"}}}
+    row = {"scope": scope, "state": "exited", "exit_code": 3}
+
+    assert mod._handle(tmp_path, "ibkr", "momo_breadth_div_us", row, state, NOW)
+    # Also skipped when the row is gone (a stopped bot may be forgotten).
+    assert mod._handle(tmp_path, "ibkr", "momo_breadth_div_us", None, state, NOW)
+
+    assert calls == []
+    assert scope not in state["scopes"]
+    assert capsys.readouterr().out == ""
+
+
 def test_live_row_clears_supervisor_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

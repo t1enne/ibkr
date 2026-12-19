@@ -33,7 +33,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
+import zlib
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
@@ -207,6 +209,19 @@ def _decide(row: BotRow | None) -> Action:
 
 def _fmt_code(exit_code: int | None) -> str:
     return "none" if exit_code is None else str(exit_code)
+
+
+def _scope_tag(scope: str) -> str:
+    """Mirror ``src.exec.refs.scope_tag`` (kept stdlib-only in this script)."""
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "-", scope).strip("-").lower() or "scope"
+    return f"{cleaned}-{zlib.crc32(scope.encode('utf-8')):08x}"
+
+
+def _stop_flag_path(repo_root: Path, scope: str) -> Path:
+    """The ``bot stop`` flag path (mirror ``bot_stop_flag_path``)."""
+    env = os.environ.get("IBKR_LIVE_DB_PATH")
+    db = Path(env) if env else repo_root.parent / "data" / "live.db"
+    return Path(f"{db}.{_scope_tag(scope)}.bot.stop")
 
 
 # ---------------------------------------------------------------------------
@@ -526,8 +541,13 @@ def _handle(
     pf_cache: dict[str, tuple[bool, str]] | None = None,
 ) -> bool:
     scope = f"{adapter}_{stem}"
-    action = _decide(row)
     scopes: dict[str, Any] = state.setdefault("scopes", {})
+    if _stop_flag_path(repo_root, scope).exists():
+        # Operator stopped this scope on purpose (``bot stop``): leave it alone
+        # — no alert, no restart — until ``bot start`` clears the flag.
+        scopes.pop(scope, None)
+        return True
+    action = _decide(row)
     if action is Action.OK:
         scopes.pop(scope, None)
         return True
