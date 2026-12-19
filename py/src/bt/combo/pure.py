@@ -123,30 +123,36 @@ def weight_groups(spec: str | None, n: int) -> list[WeightVector]:
 
     A group whose sum is off by more than ``WEIGHT_TOL`` aborts with the actual
     sum rather than being rescaled silently; inside tolerance it is renormalised.
+    A single leg yields NO groups: its only possible vector is 100% of that same
+    leg (equal-weight default or explicit ``--weights`` alike), so no blend is
+    built anywhere downstream. The spec is still validated either way.
     """
     assert n >= 1
     if spec is None:
-        return [(1.0 / n,) * n]
-    groups: list[WeightVector] = []
-    for chunk in spec.split(";"):
-        parts = [p.strip() for p in chunk.split(",")]
-        if len(parts) != n:
-            raise SystemExit(
-                f"--weights group {chunk!r} has {len(parts)} values; need {n}"
-            )
-        try:
-            weights = tuple(float(p) for p in parts)
-        except ValueError as exc:
-            raise SystemExit(f"--weights group {chunk!r} is not numeric") from exc
-        total = float(sum(weights))
-        if abs(total - 1.0) > WEIGHT_TOL:
-            raise SystemExit(
-                f"--weights group {chunk!r} sums to {total!r}, not 1 "
-                f"(tolerance {WEIGHT_TOL})"
-            )
-        groups.append(tuple(w / total for w in weights))
+        groups: list[WeightVector] = [(1.0 / n,) * n]
+    else:
+        groups = []
+        for chunk in spec.split(";"):
+            parts = [p.strip() for p in chunk.split(",")]
+            if len(parts) != n:
+                raise SystemExit(
+                    f"--weights group {chunk!r} has {len(parts)} values; need {n}"
+                )
+            try:
+                weights = tuple(float(p) for p in parts)
+            except ValueError as exc:
+                raise SystemExit(f"--weights group {chunk!r} is not numeric") from exc
+            total = float(sum(weights))
+            if abs(total - 1.0) > WEIGHT_TOL:
+                raise SystemExit(
+                    f"--weights group {chunk!r} sums to {total!r}, not 1 "
+                    f"(tolerance {WEIGHT_TOL})"
+                )
+            groups.append(tuple(w / total for w in weights))
     assert groups
-    return groups
+    # The one single-leg decision site: a lone leg has no blend, whatever the
+    # spec said (an explicit vector is still parsed and validated above).
+    return [] if n == 1 else groups
 
 
 def calendar_years(index: pd.DatetimeIndex) -> np.ndarray:

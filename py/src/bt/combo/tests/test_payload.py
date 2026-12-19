@@ -219,6 +219,36 @@ def test_json_payload_inputs_and_correlation_metadata(
     assert len(corr["matrix"]) == 3
 
 
+def test_single_leg_payload_omits_blends_and_blend_columns(
+    make_leg: LegFn, make_bench: BenchFn, clamp: Clamp
+) -> None:
+    """One leg: no blends key, no blend row, no blend column in tables or payload."""
+    legs = [make_leg("A", [100.0, 110.0, 121.0, 121.0, 133.1])]
+    weights: tuple[WeightVector, ...] = ()
+    labels = resolve_labels(legs, weights, "SPY")
+    frame = leg_frame(legs, labels.legs, clamp)
+    data = build_combo(
+        frame, clamp, weights, make_bench("SPY", frame), labels, clipped=False
+    )
+    payload = combo_payload(data, weights)
+    assert list(payload["inputs"]) == [
+        "benchmark",
+        "legs",
+        "common_window",
+        "clamp",
+        "clipped",
+    ]
+    assert [row["kind"] for row in payload["performance"]] == ["leg", "benchmark"]
+    assert all(list(row["strategies"]) == ["A", "SPY"] for row in payload["per_year"])
+    assert all(list(row["returns"]) == ["A", "SPY"] for row in payload["monthly"])
+    rendered = [
+        *render_performance(data.performance, PLAIN),
+        *render_per_year(data.per_year, PLAIN),
+        *render_monthly(data.monthly, PLAIN),
+    ]
+    assert not any("blend" in line for line in rendered)
+
+
 def _text_cells(lines: list[str], label: str) -> list[str]:
     """The whitespace-split cells of the one line that starts with *label*."""
     line = next(line for line in lines if line.startswith(f"{label} "))

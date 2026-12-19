@@ -158,6 +158,26 @@ def test_period_tables_show_only_the_first_blend_and_the_benchmark(
     assert list(data.corr.index) == ["A", "B", "SPY"]
 
 
+def test_single_leg_build_has_no_blend_members(
+    make_leg: LegFn, make_bench: BenchFn, clamp: Clamp
+) -> None:
+    """One leg: no weights -> no blend row, column, member or corr entry."""
+    legs = [make_leg("A", [100.0, 110.0, 121.0, 121.0, 133.1])]
+    weights: list[tuple[float, ...]] = []
+    labels = resolve_labels(legs, weights, "SPY")
+    assert labels == Labels(legs=("A",), blends=(), bench="SPY")
+    frame = leg_frame(legs, labels.legs, clamp)
+    data = build_combo(
+        frame, clamp, weights, make_bench("SPY", frame), labels, clipped=False
+    )
+    assert data.row_kinds == ("leg", "benchmark")
+    assert list(data.performance.index) == ["A 100%", "SPY 100%"]
+    assert [name for name, _ in period_members(labels)] == ["A", "SPY"]
+    assert data.monthly.columns.tolist() == ["A", "SPY"]
+    assert list(data.per_year.columns.get_level_values(0).unique()) == ["A", "SPY"]
+    assert list(data.corr.columns) == ["A", "SPY"]
+
+
 def test_per_year_row_holds_each_members_sr_and_plain_return_per_year(
     make_leg: LegFn, make_bench: BenchFn, clamp: Clamp
 ) -> None:

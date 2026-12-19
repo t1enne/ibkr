@@ -145,6 +145,14 @@ def test_weight_groups_default_equal_groups_and_renormalisation() -> None:
     assert near == pytest.approx((0.5, 0.5))
 
 
+def test_weight_groups_yields_no_blend_for_a_single_leg() -> None:
+    """A lone leg is no blend: default or explicit vector, no group survives."""
+    assert weight_groups(None, 1) == []
+    assert weight_groups("1.0", 1) == []
+    with pytest.raises(SystemExit, match="sums to .* not 1"):
+        weight_groups("0.5", 1)
+
+
 def test_weight_groups_rejects_wrong_count_non_numeric_and_bad_sum() -> None:
     with pytest.raises(SystemExit, match="has 2 values; need 3"):
         weight_groups("0.5,0.5", 3)

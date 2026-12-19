@@ -31,7 +31,9 @@ Method:
 Layers: ``runs`` loads (I/O), ``pure`` holds the arithmetic, ``build`` computes
 ONE normalised returns frame (legs, then blends, then the benchmark) and every
 numeric table from it, ``report`` paints those tables and knows nothing else.
-The per-year and monthly tables show the FIRST blend and the benchmark.
+The per-year and monthly tables show the FIRST blend and the benchmark; a
+single leg has no blend anywhere — no blend row, column, payload entry or
+preamble, because the build made none.
 """
 
 from __future__ import annotations
@@ -131,14 +133,18 @@ def render_combo(
     ]
     if len(data.labels.legs) > 1:
         lines += render_corr(data.corr, style)
-    lines += [
-        "",
-        (
-            f"Per-year and monthly tables, blend column = "
-            f"{short_label(data.labels.blends[0])} "
-            f"({_source(weights_spec, len(weights))}):"
-        ),
-    ]
+    if data.labels.blends:
+        # The preamble names the blend column built data actually has; a
+        # single-leg build made no blend, so the section needs no preamble.
+        blend = data.labels.blends[0]
+        lines += [
+            "",
+            (
+                f"Per-year and monthly tables, blend column = "
+                f"{short_label(blend)} "
+                f"({_source(weights_spec, len(weights))}):"
+            ),
+        ]
     lines += render_per_year(data.per_year, style)
     lines += render_monthly(data.monthly, style)
     return lines

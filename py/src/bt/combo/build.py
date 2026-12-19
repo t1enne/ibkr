@@ -108,10 +108,10 @@ def resolve_labels(
 
     A single universe is what stops the same string being resolved differently
     by different tables: a leg already called ``SPY`` pushes the benchmark to
-    ``SPY_2`` everywhere at once.
+    ``SPY_2`` everywhere at once. ``weights`` is empty for a single leg, which
+    leaves ``labels.blends`` empty and every blend-shaped member absent.
     """
     assert len(legs) >= 1
-    assert len(weights) >= 1
     assert bench_symbol
     raw = [
         *(leg.label for leg in legs),
@@ -165,7 +165,7 @@ def returns_frame(
     frame's first date survives (the legs have none there); every column is
     dropped per column later, never cross-column.
     """
-    assert len(weights) == len(labels.blends) >= 1
+    assert len(weights) == len(labels.blends)
     assert not frame.empty
     legs_returns = frame.pct_change().dropna()
     assert tuple(legs_returns.columns) == labels.legs
@@ -242,15 +242,16 @@ def corr_table(returns: pd.DataFrame, labels: Labels) -> pd.DataFrame:
 def period_members(labels: Labels) -> tuple[tuple[str, str], ...]:
     """``(returns column, display header)`` for the per-year and monthly tables.
 
-    Both period tables show the legs, the FIRST blend and the benchmark; the
-    blend column's full label travels in ``labels.blends[0]`` for the section
-    preamble, so these tables name it with the short header ``PERIOD_BLEND``.
+    Both period tables show the legs, the FIRST blend (when the build made one)
+    and the benchmark; the blend column's full label travels in
+    ``labels.blends[0]`` for the section preamble, so these tables name it with
+    the short header ``PERIOD_BLEND``. Membership comes from the built labels,
+    never from a leg count, so a single-leg tables simply has no blend column.
     """
     assert len(labels.legs) >= 1
-    assert len(labels.blends) >= 1
     return (
         *((name, name) for name in labels.legs),
-        (labels.blends[0], PERIOD_BLEND),
+        *((name, PERIOD_BLEND) for name in labels.blends[:1]),
         (labels.bench, labels.bench),
     )
 
@@ -331,7 +332,7 @@ def build_combo(
     clipped: bool,
 ) -> ComboData:
     """Every table the report renders, from the aligned leg frame and benchmark."""
-    assert len(weights) == len(labels.blends) >= 1
+    assert len(weights) == len(labels.blends)
     assert len(frame) >= 2
     returns = returns_frame(frame, labels, weights, bench)
     members = period_members(labels)
@@ -370,8 +371,12 @@ def _num(value: float) -> float | None:
 def _inputs_payload(
     inputs: Inputs, labels: Labels, weights: Sequence[WeightVector]
 ) -> InputsPayload:
-    """Common window, clamp facts and each blend's per-leg weights."""
-    assert len(weights) == len(labels.blends) >= 1
+    """Common window, clamp facts and each blend's per-leg weights.
+
+    A run with no blend emits no ``blends`` key at all, so the document never
+    carries an empty blend stub.
+    """
+    assert len(weights) == len(labels.blends)
     window: WindowPayload = {
         "start": inputs.first.isoformat(),
         "end": inputs.last.isoformat(),
@@ -387,10 +392,13 @@ def _inputs_payload(
         BlendPayload(label=name, weights=_weights_by_leg(labels, ws))
         for name, ws in zip(labels.blends, weights)
     ]
+    # Key order is the emitted JSON contract: ``blends`` sits between the legs
+    # and the window facts, and is omitted outright when there is no blend.
+    blend_block: dict[str, list[BlendPayload]] = {"blends": blends} if blends else {}
     return InputsPayload(
         benchmark=labels.bench,
         legs=legs,
-        blends=blends,
+        **blend_block,
         common_window=window,
         clamp=clamp,
         clipped=inputs.clipped,
@@ -400,7 +408,6 @@ def _inputs_payload(
 def row_kinds(labels: Labels) -> tuple[RowKind, ...]:
     """Row kinds in the performance table's row order: legs, blends, benchmark."""
     assert len(labels.legs) >= 1
-    assert len(labels.blends) >= 1
     return (
         *("leg" for _ in labels.legs),
         *("blend" for _ in labels.blends),
@@ -491,7 +498,7 @@ def combo_payload(data: ComboData, weights: Sequence[WeightVector]) -> ComboPayl
     of a ``ComboData`` table, in that table's own row order, with non-finite
     floats nulled at the edge.
     """
-    assert len(weights) == len(data.labels.blends) >= 1
+    assert len(weights) == len(data.labels.blends)
     members = period_members(data.labels)
     return ComboPayload(
         inputs=_inputs_payload(data.inputs, data.labels, weights),

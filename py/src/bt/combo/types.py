@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Literal, NamedTuple, TypedDict
+from typing import Literal, NamedTuple, NotRequired, TypedDict
 
 import pandas as pd
 
@@ -137,11 +137,15 @@ class ClampPayload(TypedDict):
 
 
 class InputsPayload(TypedDict):
-    """The ``inputs`` block: legs, blends, common window and the clamp facts."""
+    """The ``inputs`` block: legs, common window and the clamp facts.
+
+    ``blends`` is absent when the build produced no blend (a single leg), so the
+    document never carries an empty blend stub.
+    """
 
     benchmark: str
     legs: list[LegPayload]
-    blends: list[BlendPayload]
+    blends: NotRequired[list[BlendPayload]]
     common_window: WindowPayload
     clamp: ClampPayload
     clipped: bool
