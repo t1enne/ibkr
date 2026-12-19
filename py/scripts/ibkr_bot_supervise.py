@@ -1,14 +1,22 @@
-"""Supervise the Hermes-managed IBKR bots: restart crashed scopes, refuse unsafe ones.
+"""Supervise the Hermes-managed IBKR bots: gateway supervisor + bot scopes.
 
-Reads the bot registry with ``ibkr bot ls -F json`` and acts per expected scope
-(adapter x config stem under strats/pass): a live row is left alone, a crashed
-row is restarted, and an unsafe cycle (exit 3) is never auto-restarted.
-Silence on stdout/stderr means every expected scope was live.
+First ensures the Client Portal gateway supervisor (``ibkr gw start``) is
+running — spawned detached when missing (stdio to
+``runtime/pass_screens/gw-supervisor.log``) — because nothing else starts it
+now the daily pass-screens cron is gone. The gateway supervisor itself owns
+the stale-bounce + Playwright login.
+
+Then it reads the bot registry with ``ibkr bot ls -F json`` and acts per
+expected scope (adapter x config stem under strats/pass): a live row is left
+alone, a crashed row is restarted, and an unsafe cycle (exit 3) is never
+auto-restarted. Silence on stdout/stderr means the gateway supervisor was
+running and every expected scope was live.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from enum import Enum
 from pathlib import Path
@@ -20,6 +28,9 @@ UNSAFE_EXIT_CODE: Final[int] = 3
 RESTARTABLE_EXIT_CODES: Final[frozenset[int]] = frozenset({0, 1})
 LIVE_STATE: Final[str] = "live"
 KNOWN_STATES: Final[frozenset[str]] = frozenset({LIVE_STATE, "exited", "stale"})
+#: The gateway supervisor (``ibkr gw start``) a detached process writes here.
+GW_PIDFILE: Final[Path] = Path("runtime/pass_screens/gw-supervisor.pid")
+GW_LOG: Final[Path] = Path("runtime/pass_screens/gw-supervisor.log")
 
 
 class BotRow(TypedDict):
@@ -47,6 +58,66 @@ def _alert(message: str) -> None:
 
 def _repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
+
+
+def _find_gateway_supervisor(repo_root: Path) -> int | None:
+    """Pid of a live ``ibkr gw start`` supervisor, or ``None``.
+
+    Checks the recorded pidfile first, then scans ``/proc`` cmdlines for the
+    ``uv run ibkr gw start`` pair (the pidfile survives a crashed supervisor,
+    so a stale pid must fall through to the scan). Own/parent pids are skipped.
+    """
+    pidfile = repo_root / GW_PIDFILE
+    try:
+        pid = int(pidfile.read_text().strip())
+        os.kill(pid, 0)
+        return pid
+    except (ValueError, OSError):
+        pass
+    self_pids = {os.getpid(), os.getppid()}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in self_pids:
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        parts = [p.decode(errors="ignore") for p in raw.split(b"\0") if p]
+        if (
+            "gw" in parts
+            and "start" in parts
+            and any("ibkr" in p or p.endswith("main.py") for p in parts)
+        ):
+            return pid
+    return None
+
+
+def _ensure_gateway_supervisor(repo_root: Path) -> None:
+    """Spawn ``ibkr gw start`` detached when no supervisor is running.
+
+    Silent when one is alive; one stdout line when it (re)starts, so the
+    no_agent cron delivers it. The supervisor owns the stale-bounce + login
+    (``ensure_gateway_session``); this only makes sure a supervisor exists.
+    """
+    if _find_gateway_supervisor(repo_root) is not None:
+        return
+    log_path = repo_root / GW_LOG
+    pidfile = repo_root / GW_PIDFILE
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("ab") as out:
+        proc = subprocess.Popen(
+            ["uv", "run", "ibkr", "gw", "start"],
+            cwd=repo_root,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    pidfile.write_text(str(proc.pid))
+    print(f"GW supervisor started pid={proc.pid} log={log_path}")
 
 
 def _stems(repo_root: Path) -> tuple[str, ...]:
@@ -166,6 +237,7 @@ def _read_rows(repo_root: Path) -> dict[str, BotRow]:
 
 def main() -> int:
     repo_root = _repo_root()
+    _ensure_gateway_supervisor(repo_root)
     try:
         stems = _stems(repo_root)
         rows = _read_rows(repo_root)
