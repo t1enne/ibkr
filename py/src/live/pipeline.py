@@ -132,8 +132,10 @@ async def run_cycle(
     acquired, before any read/resync that can mutate adapter/store state
     (never on a dry run); raising aborts the cycle before anything is placed
     or mutated — the caller's in-lease re-check hook.
-    ``allow_oth`` when true, the broker is allowed to auto-confirm BUY/SELL MKT
-    orders placed outside trading hours. Default (false) rejects them.
+    ``allow_oth`` when true, BUY/SELL MKT orders may be placed outside trading
+    hours: IBKR auto-confirms the off-hours prompt, eToro sends the request (a
+    queued order is accepted pending, no fill claimed); sim ignores it. Default
+    (false) rejects them.
     """
     now_ts = now if now is not None else pd.Timestamp.now(tz="UTC")
     with _lease(ledger, scope, dry_run):

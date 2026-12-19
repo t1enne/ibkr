@@ -211,7 +211,7 @@ Legend: `=` parity · `GAP-API` intentional (eToro API lacks it) · `RISK` accid
 | instrument resolution | synthetic conid | secdef search always + DB tie-break + cache | §D seeded candidate row MUST re-verify vs live search/metadata exact-match every cycle; miss/mismatch/ambiguous ⇒ Err | = shape (always live-verified), different API |
 | strategy interval | 1h bars (DB-native) | 1h bars | 1h base/cadence, signals hourly; `1d` HTF only as resampled-on-read 1h aggregation (completed buckets), never stored/daily cadence (§B.15) | = |
 | shorts / leverage / LMT | long+short MKT | short yes, LMT refused | short may-reject (refuse till Q5), Lev=1, LMT refused | GAP-API |
-| market-closed | n/a | OTH refused w/o `--allow-oth` | per closed 1h bar: no confirm concept; reject body ⇒ rejected, never auto-confirm, never carry an open intent across a closed hourly bar (Q6) | RISK if reply-loop assumed |
+| market-closed | n/a | OTH refused w/o `--allow-oth` | per closed 1h bar: no confirm concept; closed-market request sent, queued `ordersForOpen` ⇒ `pending` with `--allow-oth` (no fill claimed, safe) else `unresolved`; reject body ⇒ rejected, never auto-confirm, never carry an open intent across a closed hourly bar (Q6) | RISK if reply-loop assumed (closed queue = safe pending with flag) |
 | ambiguity | n/a | settle via working read same cycle | `unresolved` same cycle; next-cycle read resolves | RISK same-cycle weaker, next-cycle = sim-strength |
 | cash/cost | modelled both sides | broker commission booked | no commission reported (spread-based, unproven); `cost_provenance("etoro")` modelled branch, zero edit | = sim assumption, flag in P0 |
 

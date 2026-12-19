@@ -120,8 +120,8 @@ def bot_group() -> None:
 @click.option(
     "--allow-oth",
     is_flag=True,
-    help="Allow placing BUY/SELL MKT orders outside NYSE hours (IBKR only; "
-    "adapters without an off-hours gate ignore it; flag-only).",
+    help="Allow placing BUY/SELL MKT orders outside NYSE hours (IBKR + "
+    "eToro honour it; sim ignores it; flag-only).",
 )
 @click.option(
     "--accept-intent-change",

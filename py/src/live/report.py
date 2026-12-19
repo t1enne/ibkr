@@ -80,7 +80,8 @@ class CycleReport:
         order result is in a state that leaves the order's true disposition
         unknown or stuck (see :data:`_UNSAFE_OUTCOMES`). A clean cycle
         (``REJECTED``/``UNFILLED`` are terminal and honest, a ``PLACED``/``ADOPTED``
-        fill is settled) is safe.
+        fill is settled, a ``PENDING`` accepted resting/queued order claims no
+        fill) is safe.
         """
         if self.placement_error is not None or self.resync_error is not None:
             return True

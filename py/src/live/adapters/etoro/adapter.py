@@ -1273,13 +1273,6 @@ def _queued_match(
     )
 
 
-def _queued_duplicate(
-    account: AccountBook, instrument_id: str, intent: OrderIntent
-) -> bool:
-    """True when a queued ordersForOpen row already holds same instrument+side."""
-    return _queued_match(account, instrument_id, intent) is not None
-
-
 def _pending_result(intent: OrderIntent, order_id: str) -> OrderResult:
     """A closed-market quota accepted by the broker: PENDING, no fill claimed."""
     return OrderResult(
