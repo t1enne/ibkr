@@ -46,9 +46,9 @@ from src.bt.parallel import MAX_WORKERS
 @click.option(
     "--workers",
     type=click.IntRange(1, MAX_WORKERS),
-    default=1,
+    default=6,
     help=(
-        f"Parallelize folds across N worker processes (default 1, max {MAX_WORKERS})."
+        f"Parallelize folds across N worker processes (default 6, max {MAX_WORKERS})."
     ),
 )
 @click.option(

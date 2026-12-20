@@ -88,10 +88,12 @@ make test-fast                             # quick tests
 
 # Sweep/split/optimize parallelize their independent units (grid combos or
 # folds) over a process pool. Add --workers N (>1) to speed up CPU-bound runs --
-# N is capped at 4 (MAX_WORKERS in src/bt/parallel.py; the CLI refuses more):
-uv run ibkr bt sweep strats/trend.json '{...grid...}' --workers 4
-uv run ibkr bt split strats/trend.json --folds 4 --workers 4
-uv run ibkr bt optimize strats/trend.json '{...grid...}' --folds 4 --workers 4
+# N is capped at 6 (MAX_WORKERS in src/bt/parallel.py; the CLI refuses more).
+# split and optimize default to 6; sweep stays at 1 (combo defaults to
+# min(config legs, 6)):
+uv run ibkr bt sweep strats/trend.json '{...grid...}' --workers 6
+uv run ibkr bt split strats/trend.json --folds 4 --workers 6
+uv run ibkr bt optimize strats/trend.json '{...grid...}' --folds 4 --workers 6
 uv run ibkr bt combo a.json b.json --weights "0.6,0.4"  # blend legs, one report (-F json = JSON)
 # WHEN to use --workers: it is a throughput knob, never a correctness one (all
 # counts return identical results). There is a ~2s fixed spawn cost per pooled
@@ -103,7 +105,7 @@ uv run ibkr bt combo a.json b.json --weights "0.6,0.4"  # blend legs, one report
 # worker count (each pooled worker holds its own copy of the loaded feed), so
 # measure actual per-run RSS before raising --workers on a large universe and
 # size from a fresh measurement -- available RAM varies widely between runs.
-# Stop at 4: past that the CPU is oversubscribed and each extra worker is just
+# Stop at 6: past that the CPU is oversubscribed and each extra worker is just
 # another feed copy, so it costs RAM and spawn time to finish no sooner.
 # Effective workers are also capped at the unit count, so an oversized request
 # is harmless -- it only costs spawn time.

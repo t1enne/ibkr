@@ -69,7 +69,7 @@ WORKER_STATE: dict[str, Any] = {}
 # Hard ceiling on pooled process count. Beyond this the pool oversubscribes the
 # host — extra workers contend for cores and multiply per-worker feed copies
 # without buying throughput — so requests are clamped, never honoured.
-MAX_WORKERS: int = 4
+MAX_WORKERS: int = 6
 
 
 def effective_worker_count(workers: int, n: int) -> int:
