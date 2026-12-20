@@ -17,6 +17,11 @@ node_modules
 gateway
 ibkr.db
 ibkr.db-*
+# daily backup generations (hundreds of MB; script scripts/backup_ibkr_db.py)
+ibkr.db.bak.*
+# data-sync lock + the backup script's cron log
+ibkr.db.sync.lock
+ibkr_backup.log
 # migration backups (hundreds of MB; never commit, keep until the operator drops them)
 ibkr.pre-*.db
 ibkr.pre-*.db-*
