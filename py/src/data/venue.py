@@ -78,6 +78,7 @@ VENUE_SUFFIXES: Mapping[str, str] = MappingProxyType(
         "VSE": "VI",
         "EBS": "SW",
         "MEXI": "MX",
+        "SFB": "ST",
     }
 )
 
@@ -108,6 +109,7 @@ MARKET_CALENDARS: Mapping[str, str] = MappingProxyType(
         "BM": "XMAD",
         "VSE": "XWBO",
         "MEXI": "XMEX",
+        "SFB": "XSTO",
     }
 )
 
@@ -132,6 +134,7 @@ SUFFIX_VENUES: Mapping[str, str] = MappingProxyType(
         "VI": "VSE",
         "SW": "EBS",
         "MX": "MEXI",
+        "ST": "SFB",
     }
 )
 
