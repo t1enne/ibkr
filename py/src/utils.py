@@ -74,7 +74,10 @@ def get_local_candles(
     df = df.assign(Date=pd.to_datetime(df["timestamp"], unit="ms"))
     df = df.set_index("Date").drop(columns=["timestamp"])
     if bar != "1h":
-        return resample_ohlcv(df, bar, completed_only=True)
+        # ``_end`` is the request's end instant (or the 2099 sentinel when
+        # ``end_date`` is None), so the bucket still open at that instant is
+        # dropped instead of being returned as a completed bar.
+        return resample_ohlcv(df, bar, completed_only=True, current_ts=_end)
     return df
 
 

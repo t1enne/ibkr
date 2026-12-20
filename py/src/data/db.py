@@ -32,6 +32,11 @@ def query_candles(
 
     Returns DataFrame with columns: symbol, open, high, low, close, volume,
     indexed by timestamp (DatetimeIndex).
+
+    When ``bar`` is resampled, ``end_ts`` is the forming clock: a bucket still
+    open at ``end_ts`` is dropped so it is not passed off as a completed bar.
+    When ``end_ts`` is ``None`` the query is open-ended and no clock is known,
+    so every returned bucket is kept (the historical no-clock behavior).
     """
     con = get_connection(db_path)
     cur = con.cursor()
@@ -73,6 +78,6 @@ def query_candles(
     if bar != "1h":
         from src.data.resample import resample_ohlcv
 
-        return resample_ohlcv(df, bar, completed_only=True)
+        return resample_ohlcv(df, bar, completed_only=True, current_ts=end_ts)
 
     return df

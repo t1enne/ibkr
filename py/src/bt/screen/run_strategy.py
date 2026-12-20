@@ -143,9 +143,9 @@ def run_screen_from_strategy(
     Runs over a **trailing warm-up window ending at the newest available data**
     (not the config's multi-year backtest span — a screen only needs enough
     history to compute the latest-bar decision). ``warmup_days`` overrides the
-    config's ``warmup`` span; the decision bar is always the last bar present in
-    the feed, so the reported posture is current tape, never the config's
-    (possibly stale) ``trading_end``.
+    config's ``warmup`` span; the decision bar is always the last *completed* bar
+    in the feed, so the reported posture is last completed tape, never the
+    config's (possibly stale) ``trading_end``.
 
     ``initial_state`` seeds the engine's book (see ``src.bt.engine.run``). The
     window is short, so the strategy starts FLAT inside it: a lot opened before

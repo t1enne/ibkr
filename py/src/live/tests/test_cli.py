@@ -797,18 +797,18 @@ def _etoro_run_env(
         " close REAL, volume REAL)"
     )
     conn.execute(BROKER_SYMBOL_DDL)
-    conn.execute(
+    # The loaders drop the bucket still open at the request end, and the screen
+    # anchors that end on the newest row — so a one-row tape leaves an empty
+    # feed and the run dies indexing it. Seed a short COMPLETED daily history
+    # below the newest row: ``tape_age_days`` still describes MAX(timestamp)
+    # (all the staleness gate reads), the older days give the screen its bars.
+    base_ms = int(time.time() * 1000 - tape_age_days * 86_400_000)
+    conn.executemany(
         "INSERT INTO candle VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            1,
-            "AAPL",
-            int(time.time() * 1000 - tape_age_days * 86_400_000),
-            100.0,
-            100.0,
-            100.0,
-            100.0,
-            1.0,
-        ),
+        [
+            (1, "AAPL", base_ms - day * 86_400_000, 100.0, 100.0, 100.0, 100.0, 1.0)
+            for day in range(4)
+        ],
     )
     conn.executemany(
         "INSERT INTO broker_symbol (broker, ticker, broker_id, updated_at, source)"
