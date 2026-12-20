@@ -11,7 +11,7 @@
 # The adapter a live cycle trades through. One of "ibkr" | "sim" | "etoro". Default: ibkr.
 adapter = "etoro"
 # Allow BUY/SELL MKT orders outside regular trading hours
-allow_oth = true
+allow_oth = false
 # Staleness gate
 max_age = 5
 # Reconcile and report without placing anything. Default: false.
