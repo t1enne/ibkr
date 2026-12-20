@@ -241,6 +241,15 @@ class OnlineLevel:
     the exit a genuine 0.5-sigma convergence — the textbook reading of those
     defaults. ``process_noise`` (q) now only sets smoothing: lower q = smoother
     level = more persistent residuals (stronger fade signal, slower to adapt).
+    ``drift=False`` selects a **drift-free random-walk level** model instead:
+    the transition is the identity (no velocity integration, so a persistent
+    gap cannot be absorbed into a drift term) and ``Q = diag(q, 0)`` grows only
+    the level covariance by ``process_noise`` per step. The state's velocity
+    stays zero and the steady-state gain is set by the q/r ratio.
+    ``sigma_alpha`` is the EWMA weight for the recursive squared-residual mean
+    behind ``sigma``/``z_stat``. Match it to the filter's gain for a
+    trailing-window-equivalent scale; the default ``_Z_VAR_ALPHA`` preserves
+    current behaviour.
     """
 
     def __init__(
@@ -248,10 +257,17 @@ class OnlineLevel:
         process_noise: float = 1e-4,
         measurement_noise: float = 1e-3,
         warmup_bars: int = 150,
+        drift: bool = True,
+        sigma_alpha: float = _Z_VAR_ALPHA,
     ) -> None:
+        assert 0.0 < sigma_alpha <= 1.0, (
+            f"sigma_alpha must be in (0, 1], got {sigma_alpha!r}"
+        )
         self._q = process_noise
         self._r = measurement_noise
         self._warmup_bars = warmup_bars
+        self._drift = drift
+        self._sigma_alpha = sigma_alpha
 
         # State [log price, drift per bar]; F/H/Q/R per run_filter (dt=1).
         self._x: np.ndarray = np.array([0.0, 0.0])
@@ -282,6 +298,11 @@ class OnlineLevel:
         return self._n
 
     def _predict(self) -> None:
+        if not self._drift:
+            # Random-walk level: F = I, Q = diag(q, 0). H = [1, 0] keeps the
+            # drift component decoupled and its velocity at zero.
+            self._P = self._P + np.array([[self._q, 0.0], [0.0, 0.0]])
+            return
         F = np.array([[1.0, 1.0], [0.0, 1.0]])
         self._x = F @ self._x
         Q = self._q * np.array([[1.0 / 3.0, 0.5], [0.5, 1.0]])
@@ -344,13 +365,14 @@ class OnlineLevel:
         The scale is taken from the residuals *before* this one, so ``z_stat``
         is a one-step-ahead quantity and carries no look-ahead. The first
         residual only seeds the scale (no estimate exists yet) and is reported
-        as 0. The EWMA is recursive with a slow ``_Z_VAR_ALPHA``, so the seed
-        still carries a small residual weight at ``warmup_bars`` — the scale is
-        an approximation there, not a converged estimate.
+        as 0. The EWMA is recursive with a slow ``sigma_alpha`` (default
+        ``_Z_VAR_ALPHA``), so the seed still carries a small residual weight at
+        ``warmup_bars`` — the scale is an approximation there, not a converged
+        estimate.
         """
         if self._var_resid <= 0.0:
             self._var_resid = max(residual * residual, _Z_VAR_FLOOR)
             return 0.0
         z = residual / self.sigma
-        self._var_resid += _Z_VAR_ALPHA * (residual * residual - self._var_resid)
+        self._var_resid += self._sigma_alpha * (residual * residual - self._var_resid)
         return z

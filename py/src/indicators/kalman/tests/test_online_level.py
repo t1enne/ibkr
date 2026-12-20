@@ -18,7 +18,11 @@ import numpy as np
 import pandas as pd
 
 from src.indicators.kalman.pure import run_filter
-from src.indicators.kalman.strategy import OnlineLevel
+from src.indicators.kalman.strategy import (
+    _Z_VAR_ALPHA,
+    OnlineLevel,
+    OnlineLevelResult,
+)
 from src.indicators.kalman.types import KalmanConfig
 
 # The shipped strategy settings (kalman_mr_regime_dsl's strategy_params).
@@ -39,6 +43,19 @@ def _replay(prices: list[float], *, warmup: int = WARMUP, **kw) -> list[float]:
 def _random_walk(n: int = 1500, vol: float = 0.01, seed: int = 11) -> np.ndarray:
     rng = np.random.default_rng(seed)
     return np.exp(np.cumsum(rng.standard_normal(n) * vol))
+
+
+def _replay_results(prices: list[float], **kw) -> list[OnlineLevelResult]:
+    """Feed prices bar-by-bar to an OnlineLevel; return per-bar results."""
+    f = OnlineLevel(warmup_bars=WARMUP, **kw)
+    return [f.observe(p) for p in prices]
+
+
+def _mean_abs(values: list[float | None]) -> float:
+    """Mean |value| over present entries (asserts at least one)."""
+    present = [abs(v) for v in values if v is not None]
+    assert present
+    return float(np.mean(present))
 
 
 def test_matches_batch_run_filter():
@@ -121,3 +138,44 @@ def test_quiet_on_a_pure_random_walk():
 def test_deterministic():
     price = list(_random_walk(300, vol=0.01, seed=99))
     assert _replay(price, process_noise=Q) == _replay(price, process_noise=Q)
+
+
+def test_drift_free_stays_flat_on_a_ramp():
+    """``drift=False`` keeps velocity 0 and cannot absorb a log-linear ramp.
+
+    The constant-velocity filter's drift state absorbs the ramp (residual ~ 0);
+    the drift-free random-walk level lags and keeps a persistent residual/z.
+    """
+    ramp = [100.0 * float(np.exp(0.01 * i)) for i in range(300)]
+    drift = _replay_results(ramp, drift=True)
+    free = _replay_results(ramp, drift=False)
+
+    assert all(r.velocity == 0.0 for r in free)
+    assert drift[-1].velocity is not None and drift[-1].velocity > 0.005
+    assert _mean_abs([r.residual for r in free[200:]]) > 0.01
+    assert _mean_abs([r.residual for r in drift[200:]]) < 1e-3
+    assert _mean_abs([r.z_stat for r in free[200:]]) > 0.5
+    assert _mean_abs([r.z_stat for r in drift[200:]]) < 0.1
+
+
+def test_drift_free_quiet_on_flat_price():
+    """``drift=False`` on a constant price stays at z == 0 with zero velocity."""
+    results = _replay_results([100.0] * 200, drift=False)
+    assert all(r.velocity == 0.0 for r in results)
+    assert _mean_abs([r.z_stat for r in results[WARMUP:]]) < 1e-9
+
+
+def test_sigma_alpha_sets_residual_scale_ewma():
+    """``sigma_alpha`` must drive the recursive squared-residual mean.
+
+    The default must equal ``_Z_VAR_ALPHA``; a slower alpha must change
+    ``sigma``/``z_stat`` (they standardise by that mean).
+    """
+    price = list(_random_walk(400, vol=0.01, seed=7))
+    default = _replay_results(price, drift=False)
+    explicit = _replay_results(price, drift=False, sigma_alpha=_Z_VAR_ALPHA)
+    slow = _replay_results(price, drift=False, sigma_alpha=_Z_VAR_ALPHA / 10.0)
+
+    assert [r.z_stat for r in default] == [r.z_stat for r in explicit]
+    assert [r.z_stat for r in default] != [r.z_stat for r in slow]
+    assert [r.sigma for r in default] != [r.sigma for r in slow]
