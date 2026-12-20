@@ -9,7 +9,6 @@ Types defined here:
   SyncResult     — frozen result of a sync operation
   FetchPlan      — frozen per-symbol gap plan for dry-run
   PreviewResult  — frozen result of a dry-run preview
-  ProgressFn     — Protocol for progress callbacks (I/O boundary)
   ISymbol        — dataclass mirroring SymbolSchema peewee model
   ICandle        — dataclass mirroring CandleSchema peewee model
 
@@ -21,7 +20,7 @@ existing ``from src.data.types import SymbolSchema, db`` keeps working unchanged
 
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Protocol, TypedDict
+from typing import TypedDict
 
 from src.db.connection import db
 from src.db.models.candles import CandleSchema, SymbolSchema
@@ -33,7 +32,6 @@ __all__ = [
     "ICandle",
     "ISymbol",
     "PreviewResult",
-    "ProgressFn",
     "SymbolOutcome",
     "SymbolRequest",
     "SymbolSchema",
@@ -211,15 +209,3 @@ class PreviewResult:
     resolved: int  # How many tickers resolved
     total_gaps: int  # Total number of gap segments across all symbols
     plans: list[FetchPlan]  # Per-symbol gap plans
-
-
-# ── Callbacks (I/O boundary) ─────────────────────────────────────
-
-
-class ProgressFn(Protocol):
-    """Callback for sync progress updates.
-
-    Executed at the I/O boundary — the core logic remains pure.
-    """
-
-    def __call__(self, status: str, current: int, total: int) -> None: ...

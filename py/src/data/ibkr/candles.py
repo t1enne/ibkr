@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import cast
 
@@ -9,7 +10,7 @@ from ib_rest_api_client.models import (
     IserverHistoryBidAskResponse,
     SingleHistoricalBarBidAsk,
 )
-from peewee import fn
+from peewee import SQL, fn
 
 from src.data.types import CandleDict, CandleSchema, SymbolSchema, db
 from src.data.xcal import is_non_trading_day
@@ -22,7 +23,9 @@ from .client import default_client
 from .rate_limiter import with_retry
 from .shared import get_contract_info
 
-# Maximum number of candles per API request
+# Maximum number of candles per API request. The gateway truncates a history
+# response at about this many bars whatever ``period`` asked for, so it is also
+# the target size of a chunk the walk tries to ask for.
 MAX_CANDLES_PER_REQUEST = 1000
 
 # Maximum period (in days) for a single IBKR API request.
@@ -50,9 +53,86 @@ CHUNK_THROTTLE_STATUSES = frozenset({429, 503})
 #: Throttled retries one window may burn before the symbol is reported failed.
 CHUNK_THROTTLE_ATTEMPTS = 6
 
+#: SQL day bucket of a candle timestamp (UTC epoch millis). The same key
+#: :func:`find_internal_gaps` scans, so a stored "session" and a missing day are
+#: the same thing.
+_DAY_SQL = "DATE(datetime(timestamp/1000, 'unixepoch'))"
+
+#: Shortest stored range a density is measured over. Two bars an hour apart say
+#: nothing about how many bars a session holds — they are one session's adjacency.
+MIN_DENSITY_SPAN_MS = 86_400_000
+
+#: Densest believable session: one bar a minute, round the clock. Nothing here
+#: fetches finer than ``1h``, so a higher figure means the stored span is broken
+#: (a bad timestamp, a mixed bar size), not that the venue is that busy.
+MAX_BARS_PER_SESSION = 1440.0
+
 
 class CandleFetchError(RuntimeError):
     """A history window could not be fetched (throttled out or bad response)."""
+
+
+def _days_spanning(delta: timedelta) -> int:
+    """Whole days *delta* touches, rounded up, never below one."""
+    days = math.ceil(delta.total_seconds() / 86_400)
+    assert days >= 0, delta
+    return max(1, days)
+
+
+def _next_period_days(bars: int, span: timedelta) -> int:
+    """Smallest ``period`` request that still fills a chunk of *bars* bars.
+
+    The gateway caps a response at ``MAX_CANDLES_PER_REQUEST`` bars, so asking
+    for more calendar days than the bars can cover only inflates the work the
+    server does to answer — and an over-long ``period`` is what trips its rate
+    limiter. The chunk just received carries the density for THIS bar size and
+    session: *bars* bars over *span* calendar days. Ask for the days that would
+    hold one full chunk at that density, clamped to ``MAX_PERIOD_DAYS``.
+
+    A degenerate chunk (no bars, or no span) teaches nothing, so it falls back
+    to the bar-agnostic ceiling.
+    """
+    span_days = span.total_seconds() / 86_400
+    if bars <= 0 or span_days <= 0.0:
+        return MAX_PERIOD_DAYS
+    bars_per_day = bars / span_days
+    wanted = math.ceil(MAX_CANDLES_PER_REQUEST / bars_per_day)
+    assert wanted >= 1, (bars, span)
+    return min(wanted, MAX_PERIOD_DAYS)
+
+
+def _retry_after_seconds(headers: Mapping[str, str]) -> float | None:
+    """Seconds the gateway asked us to wait, from a ``Retry-After`` header.
+
+    Only the delta-seconds form is read: the HTTP-date form is rare on the
+    gateway, and an unparseable header must not be guessed into a long sleep.
+    """
+    for name, value in headers.items():
+        if name.lower() != "retry-after":
+            continue
+        try:
+            seconds = float(value.strip())
+        except ValueError:
+            return None
+        if not math.isfinite(seconds) or seconds <= 0.0:
+            return None
+        return min(seconds, CHUNK_DELAY_MAX_S)
+    return None
+
+
+def _throttle_delay_s(current: float, headers: Mapping[str, str]) -> float:
+    """Next inter-chunk delay after a 429/503: the gateway's hint, or doubling.
+
+    A hint larger than the doubling curve wins — the server is telling us the
+    wait it enforces, and retrying sooner would only burn a bounded retry. A
+    smaller hint does not shorten the curve: the retry budget is small enough
+    that the backoff growth is worth keeping.
+    """
+    doubled = min(current * 2.0, CHUNK_DELAY_MAX_S)
+    hinted = _retry_after_seconds(headers)
+    if hinted is None:
+        return doubled
+    return min(max(doubled, hinted), CHUNK_DELAY_MAX_S)
 
 
 def _refuse_unmapped_series(conid: int, ticker: str) -> None:
@@ -399,6 +479,7 @@ async def _fetch_candles_iterative(
     from_datetime: datetime,
     to_datetime: datetime,
     on_chunk: Callable[[list[CandleDict]], None] | None = None,
+    on_rows: Callable[[int], None] | None = None,
 ) -> list[CandleDict]:
     """Iteratively fetch candles from IBKR API for a given datetime range.
 
@@ -413,12 +494,18 @@ async def _fetch_candles_iterative(
     cursor advancing monotonically toward the past, so multi-year backfills stay
     within the per-request ``period`` cap without drifting stale cursors.
 
+    The ``period`` of every request after the first is learned from the chunk
+    before it (see ``_next_period_days``): a bar size whose 1000-bar chunk
+    covers two months asks for two months, not the 365-day ceiling.
+
     Each API response is a ``chunk`` of candles. When ``on_chunk`` is supplied it
     is called with every chunk as soon as it arrives — letting the caller write
     candles to the DB immediately instead of buffering the whole backfill in
     memory. If ``on_chunk`` is None (e.g. for pure tests of the fetch loop), the
     chunks are accumulated in memory and returned. The return value is the list
-    of fetched candles in chronological order in both cases.
+    of fetched candles in chronological order in both cases. When ``on_rows`` is
+    supplied it is called with each chunk's candle count as it arrives — the
+    measurement a progress line is built from.
     """
     first_chunk = True
     current_to = to_datetime
@@ -431,18 +518,21 @@ async def _fetch_candles_iterative(
     # whole symbol.
     delay = CHUNK_DELAY_S
     throttled = 0
+    # Period for the NEXT request; ``None`` until a chunk reveals the bar
+    # density, so the first ask keeps the bar-agnostic ceiling.
+    period_days: int | None = None
 
     while current_to > from_datetime:
         if not first_chunk:
             await asyncio.sleep(delay)
         first_chunk = False
 
-        delta = current_to - from_datetime
-        days_to_fetch = max(1, delta.days + (1 if delta.seconds > 0 else 0))
-
-        if delta.days > MAX_PERIOD_DAYS:
+        remaining_days = _days_spanning(current_to - from_datetime)
+        if remaining_days > MAX_PERIOD_DAYS:
             _log_info(f"range {from_datetime}→{current_to}>{MAX_PERIOD_DAYS}d chunks")
-        days_to_fetch = min(days_to_fetch, MAX_PERIOD_DAYS)
+        days_to_fetch = min(
+            period_days or remaining_days, remaining_days, MAX_PERIOD_DAYS
+        )
 
         resp = await get_iserver_marketdata_history.asyncio_detailed(
             client=default_client().history_rest,
@@ -464,7 +554,7 @@ async def _fetch_candles_iterative(
                 raise CandleFetchError(
                     f"throttled {throttled}x at status={resp.status_code}"
                 )
-            delay = min(delay * 2.0, CHUNK_DELAY_MAX_S)
+            delay = _throttle_delay_s(delay, resp.headers)
             _log_warn(
                 f"{ticker} {resp.status_code} throttled to {delay}s, "
                 f"retry window {current_to}"
@@ -515,9 +605,14 @@ async def _fetch_candles_iterative(
             on_chunk(new_candles)
         else:
             accumulated_data = new_candles + accumulated_data
+        if on_rows is not None:
+            on_rows(len(new_candles))
 
         oldest_datetime = timestamp_to_datetime(oldest_ts)
-        _log_info(f"{ticker} got {len(sorted_data)} candles, oldest {oldest_datetime}")
+        _log_info(
+            f"{ticker} got {len(sorted_data)} candles, oldest {oldest_datetime}, "
+            f"asked {days_to_fetch}d"
+        )
 
         # We've reached or passed the from_datetime boundary
         if oldest_datetime <= from_datetime:
@@ -525,6 +620,7 @@ async def _fetch_candles_iterative(
         # Safety: if oldest_datetime hasn't advanced, avoid infinite loop
         if oldest_datetime >= current_to:
             break
+        period_days = _next_period_days(len(sorted_data), current_to - oldest_datetime)
         current_to = oldest_datetime
 
     return accumulated_data
@@ -539,6 +635,7 @@ async def candles(
     force_fetch: bool = False,
     ticker: str | None = None,
     on_chunk: Callable[[list[CandleDict]], None] | None = None,
+    on_rows: Callable[[int], None] | None = None,
     market: str | None = None,
 ) -> list[tuple[datetime, datetime]]:
     """Fetch candles from IBKR API with rate limiting and retry support.
@@ -553,6 +650,9 @@ async def candles(
         on_chunk: Called with each fetched chunk as it arrives, so a caller can
             write candles without buffering a multi-year backfill. ``None``
             writes each chunk to the DB (the default, standalone behaviour).
+        on_rows: Called with each chunk's candle count as it arrives, for
+            progress measurement. Independent of ``on_chunk`` so a progress
+            reader never has to take over the write.
         market: Venue whose holiday calendar filters the gaps. Defaults to the
             symbol row's stored market, so a European listing is not asked for
             bars on its own holidays.
@@ -571,24 +671,9 @@ async def candles(
     if market is None:
         market = _stored_market(ticker)
 
-    oldest_existing, newest_existing = await get_existing_range(ticker)
-
-    gaps: list[tuple[datetime, datetime]]
-    if force_fetch:
-        gaps = [(from_datetime, to_datetime)]
-    else:
-        # Edge gaps: before oldest / after newest
-        gaps = calculate_gaps(
-            from_datetime, to_datetime, oldest_existing, newest_existing, market
-        )
-        # Internal gaps: missing days BETWEEN existing candles
-        internal_gaps = await asyncio.to_thread(
-            find_internal_gaps, ticker, from_datetime, to_datetime, 48.0, market
-        )
-        gaps.extend(internal_gaps)
-        # Deduplicate and sort
-        gaps = _merge_and_sort_gaps(gaps)
-
+    gaps = await planned_gaps(
+        ticker, from_datetime, to_datetime, market, force_fetch=force_fetch
+    )
     if not gaps:
         return []
 
@@ -606,10 +691,100 @@ async def candles(
     sink = on_chunk if on_chunk is not None else _write_chunk
     for gap_start, gap_end in gaps:
         await _fetch_candles_iterative(
-            conid, ticker, bar, gap_start, gap_end, on_chunk=sink
+            conid, ticker, bar, gap_start, gap_end, on_chunk=sink, on_rows=on_rows
         )
 
     return await remaining_gaps(ticker, from_datetime, to_datetime, market)
+
+
+async def planned_gaps(
+    ticker: str,
+    from_datetime: datetime,
+    to_datetime: datetime,
+    market: str | None = None,
+    *,
+    force_fetch: bool = False,
+) -> list[tuple[datetime, datetime]]:
+    """Gap ranges a fetch of *ticker* over the window would walk.
+
+    The single definition of "what is missing": :func:`candles` fetches exactly
+    these ranges and the download planner counts exactly these, so a progress
+    total cannot drift from the work actually queued. Merged and chronological.
+    """
+    if force_fetch:
+        return [(from_datetime, to_datetime)]
+    oldest_existing, newest_existing = await get_existing_range(ticker)
+    edge = calculate_gaps(
+        from_datetime, to_datetime, oldest_existing, newest_existing, market
+    )
+    internal = await asyncio.to_thread(
+        find_internal_gaps, ticker, from_datetime, to_datetime, 48.0, market
+    )
+    return _merge_and_sort_gaps(edge + internal)
+
+
+def gap_sessions(
+    gaps: Sequence[tuple[datetime, datetime]], market: str | None = None
+) -> int:
+    """Trading sessions the gap ranges touch — the unit stored density is in.
+
+    A gap range is a fetch window, not a promise of bars. An internal range
+    already holds only missing trading days (:func:`find_internal_gaps` breaks at
+    every holiday), while an edge range spans whatever calendar the window covers;
+    counting sessions with the venue's calendar puts both in the same unit as
+    :func:`stored_bars_per_session`, so a weekend inside an edge gap is not priced
+    as two sessions of bars and an internal gap is not undercounted.
+
+    *market* selects the holiday calendar (see :mod:`src.data.xcal`); ``None``
+    keeps the historical New York one.
+    """
+    assert all(end >= start for start, end in gaps), gaps
+    sessions = 0
+    for start, end in gaps:
+        day = datetime.combine(start.date(), datetime.min.time())
+        while day < end:
+            if not is_non_trading_day(day, market):
+                sessions += 1
+            day += timedelta(days=1)
+    assert sessions >= 0, sessions
+    return sessions
+
+
+def stored_bars_per_session(ticker: str) -> float | None:
+    """Bars per stored trading SESSION in *ticker*'s history, or ``None``.
+
+    Measured density turns a planned gap range into an expected bar count. Its
+    unit is one SESSION, not one calendar day, because that is what
+    :func:`gap_sessions` counts: a calendar day would average every bar over the
+    weekend and price a gap's trading days ~30% low. The stored rows already
+    carry the venue's session length, holidays and half days, none of which the
+    gap math knows.
+
+    Fewer than two rows, a span shorter than :data:`MIN_DENSITY_SPAN_MS`, or a
+    density past :data:`MAX_BARS_PER_SESSION` measures nothing honest, so the
+    caller gets ``None`` and falls back to the run's average.
+    """
+    row = (
+        CandleSchema.select(
+            fn.COUNT(CandleSchema.id).alias("rows"),
+            fn.COUNT(SQL(f"DISTINCT {_DAY_SQL}")).alias("sessions"),
+            fn.MIN(CandleSchema.timestamp).alias("oldest"),
+            fn.MAX(CandleSchema.timestamp).alias("newest"),
+        )
+        .where(CandleSchema.ticker == ticker)
+        .first()
+    )
+    if row is None or row.oldest is None or row.newest is None:
+        return None
+    if row.rows < 2 or not row.sessions or row.sessions <= 0:
+        return None
+    if row.newest - row.oldest < MIN_DENSITY_SPAN_MS:
+        return None
+    density = row.rows / row.sessions
+    if not math.isfinite(density) or density > MAX_BARS_PER_SESSION:
+        return None
+    assert density > 0.0, density
+    return density
 
 
 async def remaining_gaps(
@@ -658,6 +833,7 @@ async def candles_batch(
     on_chunk: Callable[[list[CandleDict]], None] | None = None,
     on_item: Callable[[int, list[tuple[datetime, datetime]] | None], None]
     | None = None,
+    on_rows: Callable[[int], None] | None = None,
 ) -> dict[int, list[tuple[datetime, datetime]] | None]:
     """Fetch candles for multiple conids with rate limiting and batching.
 
@@ -671,6 +847,8 @@ async def candles_batch(
         on_item: Called once per conid with its gaps still missing, or ``None``
             when the fetch raised — the only per-symbol signal a progress bar
             and a report need.
+        on_rows: Called with each landed chunk's candle count, for progress
+            measurement across every conid in the batch.
 
     Returns:
         ``{conid: gaps still missing}`` for every conid; a ``None`` value means
@@ -686,7 +864,12 @@ async def candles_batch(
         try:
             async with semaphore:
                 gaps = await candles(
-                    c, from_datetime, to_datetime, bar, on_chunk=on_chunk
+                    c,
+                    from_datetime,
+                    to_datetime,
+                    bar,
+                    on_chunk=on_chunk,
+                    on_rows=on_rows,
                 )
         except Exception as e:  # noqa: BLE001  # log and continue on a per-conid fetch failure
             _log_error(f"failed to fetch conid {c}: {e}")
