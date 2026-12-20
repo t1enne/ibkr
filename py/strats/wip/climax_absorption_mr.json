@@ -1,0 +1,28 @@
+{
+  "name": "climax-absorption-mr-slv-1y",
+  "warmup": "90d",
+  "trading_start": "2024-01-01",
+  "trading_end": "2025-01-01",
+  "commission": 0.05,
+  "initial_capital": 50000,
+  "strategy_type": "climax_absorption_mr_dsl",
+  "fill_next_bar": true,
+  "bars": [
+    "1h"
+  ],
+  "strategy_params": {
+    "lookback": 100,
+    "vol_pct_min": 0.9,
+    "range_pct_min": 0.75,
+    "ema_len": 20,
+    "sl_atr": 2.0,
+    "max_hold_bars": 24,
+    "base_size": 0.25
+  },
+  "benchmark_symbols": [
+    "SPY"
+  ],
+  "symbols": [
+    "SLV"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "spy-swing-chandelier",
+  "symbols": ["SPY"],
+  "bars": ["1d"],
+  "warmup": "7m",
+  "trading_start": "2012-01-10",
+  "trading_end": "2026-12-15",
+  "initial_capital": 10000,
+  "commission": 0.1,
+  "fill_next_bar": false,
+  "strategy_type": "spy_swing_chandelier",
+  "strategy_params": {
+    "vix_min": 14.0,
+    "vol_min": 0.8,
+    "chandelier_atr": 3.5
+  }
+}
