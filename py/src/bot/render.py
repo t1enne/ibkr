@@ -31,7 +31,7 @@ from src.bot.plan import BotPlan
 from src.bot.stop import StopOutcome
 from src.bot.targets import name_of
 from src.bot.types import BotRecord
-from src.bt.table import Col, Table, render
+from src.bt.table import LABEL_MAX_WIDTH, Col, Table, render
 from src.shared.style import PLAIN, Styler
 
 #: Table column separator, in one place for the tables and the field blocks.
@@ -141,13 +141,13 @@ def render_ls(rows: Sequence[BotRecord], view: LsRender) -> str:
     stamp = view.now if view.now is not None else pd.Timestamp.now(tz="UTC")
     table = Table(
         columns=(
-            Col("NAME"),
-            Col("SCOPE"),
+            Col("NAME", max_width=LABEL_MAX_WIDTH),
+            Col("SCOPE", max_width=LABEL_MAX_WIDTH),
             Col("STATE"),
             Col("PID", align=">"),
             Col("EXIT", align=">"),
             Col("AGE", align=">"),
-            Col("CONFIG"),
+            Col("CONFIG", max_width=LABEL_MAX_WIDTH),
         ),
         rows=tuple(_ls_row(row, stamp) for row in rows),
     )
@@ -175,7 +175,11 @@ def render_start(outcomes: Sequence[StartOutcome], fmt: OutputFormat) -> str:
             ]
         )
     table = Table(
-        columns=(Col("NAME"), Col("SCOPE"), Col("RESULT")),
+        columns=(
+            Col("NAME", max_width=LABEL_MAX_WIDTH),
+            Col("SCOPE", max_width=LABEL_MAX_WIDTH),
+            Col("RESULT"),
+        ),
         rows=tuple((name_of(o.config_path), o.scope, o.message) for o in outcomes),
     )
     return "\n".join(render(table, sep=SEP))
@@ -198,7 +202,10 @@ def render_stop(outcomes: Sequence[StopOutcome], fmt: OutputFormat) -> str:
     if not outcomes:
         return "no bots to stop"
     table = Table(
-        columns=(Col("SCOPE"), Col("RESULT")),
+        columns=(
+            Col("SCOPE", max_width=LABEL_MAX_WIDTH),
+            Col("RESULT"),
+        ),
         rows=tuple((o.scope, o.message) for o in outcomes),
     )
     return "\n".join(render(table, sep=SEP))
@@ -222,7 +229,11 @@ def render_restart(outcomes: Sequence[RestartOutcome], fmt: OutputFormat) -> str
     if not outcomes:
         return "no bots to restart"
     table = Table(
-        columns=(Col("NAME"), Col("SCOPE"), Col("RESULT")),
+        columns=(
+            Col("NAME", max_width=LABEL_MAX_WIDTH),
+            Col("SCOPE", max_width=LABEL_MAX_WIDTH),
+            Col("RESULT"),
+        ),
         rows=tuple((name_of(o.config_path), o.scope, o.message) for o in outcomes),
     )
     return "\n".join(render(table, sep=SEP))

@@ -32,7 +32,7 @@ from typing import TextIO
 
 import click
 
-from src.bt.table import Col, Table
+from src.bt.table import LABEL_MAX_WIDTH, Col, Table
 from src.bt.table import render as render_table
 from src.data._shared import resolve_symbol_list
 from src.data.fundamentals.dl import download as download_fundamentals
@@ -334,7 +334,7 @@ def _report(result: SyncResult, *, file: TextIO | None = None) -> None:
         for s in broken
     )
     cols = (
-        Col("symbol", role="strong"),
+        Col("symbol", role="strong", max_width=LABEL_MAX_WIDTH),
         Col("state"),
         Col("gaps", ">"),
         Col("range"),

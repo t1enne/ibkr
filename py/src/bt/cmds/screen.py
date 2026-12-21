@@ -17,13 +17,15 @@ share the ``--trades`` record shape but are never gated by that flag.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import click
 
 from src.bt.cmds._shared import _json_default, format_option, parse_max_gap
-from src.bt.table import render_from_dicts
+from src.bt.table import LABEL_MAX_WIDTH, render_from_dicts
 from src.shared.cli import TypedCommand
 
 if TYPE_CHECKING:
@@ -64,6 +66,12 @@ TRADE_COLS = [
     "pnl",
     "close_reason",
 ]
+
+#: Free-form text columns whose unbounded width would swamp the table; capped
+#: by head/tail truncation so the readable start and end of each keep their place.
+TEXT_CAPS: Mapping[str, int] = MappingProxyType(
+    {"signals": LABEL_MAX_WIDTH, "close_reason": LABEL_MAX_WIDTH}
+)
 
 
 @dataclass(frozen=True)
@@ -257,7 +265,7 @@ def _trade_block(rows: list[dict[str, str]]) -> list[str]:
 
 def _table_lines(columns: list[str], rows: list[dict[str, str]]) -> list[str]:
     """The ONE aligned-table formatting path (held and executed tables share it)."""
-    return render_from_dicts(columns, rows, align="<")
+    return render_from_dicts(columns, rows, align="<", caps=TEXT_CAPS)
 
 
 def _ticket_row(r: ScreenRow) -> dict[str, str]:

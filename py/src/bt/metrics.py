@@ -6,7 +6,7 @@ import pandas as pd
 from scipy import stats
 
 from src.bt.state import Trade
-from src.bt.table import Col, Table, render
+from src.bt.table import LABEL_MAX_WIDTH, Col, Table, render
 from src.bt.types import (
     ActionType,
     AnalysisOptions,
@@ -718,7 +718,7 @@ def _render_trades_section(
             f"  {len(trades):,} trades — list omitted (pass --trades to print)",
         ]
     trade_cols = (
-        Col("Sym", "<"),
+        Col("Sym", "<", max_width=LABEL_MAX_WIDTH),
         Col("Notional$", ">"),
         Col("Entry", ">"),
         Col("Exit", ">"),
@@ -823,7 +823,7 @@ def get_backtest_results_analysis(
     if len(attribution) > 1:  # only interesting for multi-symbol
         lines.append("\nReturn Drivers (per Symbol)")
         attr_cols = (
-            Col("Symbol", "<"),
+            Col("Symbol", "<", max_width=LABEL_MAX_WIDTH),
             Col("P&L", ">"),
             Col("Trades", ">"),
             Col("Win Rate", ">"),

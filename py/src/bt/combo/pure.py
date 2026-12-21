@@ -9,26 +9,18 @@ dumb views in ``src.bt.combo.report``.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Final
 
 import numpy as np
 import pandas as pd
 
 from src.bt.combo.types import WeightVector
 from src.bt.metrics import alpha_beta
+from src.bt.table import LABEL_MAX_WIDTH, truncate_label
 
 #: Weight vectors must sum to 1 within this tolerance.
 WEIGHT_TOL: float = 1e-6
 #: Annualisation factor for daily-return statistics.
 TRADING_DAYS: float = 252.0
-#: Characters kept from the start of a truncated strategy label.
-LABEL_HEAD: Final[int] = 8
-#: Characters kept from the end of a truncated strategy label.
-LABEL_TAIL: Final[int] = 8
-#: Marker standing in for the dropped middle of a truncated label.
-LABEL_SEP: Final[str] = ".."
-#: Longest label that already fits head + separator + tail.
-LABEL_FITS: Final[int] = LABEL_HEAD + len(LABEL_SEP) + LABEL_TAIL
 
 
 def blend_returns(returns: pd.DataFrame, weights: WeightVector) -> pd.Series:
@@ -92,14 +84,10 @@ def to_daily(series: pd.Series) -> pd.Series:
 def short_label(label: str) -> str:
     """Strategy label trimmed to its head and tail, or left alone if it fits.
 
-    Head + separator + tail is 18 characters; anything up to that prints in
-    full so short names stay readable, and anything longer keeps the END (which
-    is where the symbol usually sits) as well as the start.
+    Thin wrapper over the shared table rule so combo stubs keep their width.
     """
     assert label
-    if len(label) <= LABEL_FITS:
-        return label
-    return f"{label[:LABEL_HEAD]}{LABEL_SEP}{label[-LABEL_TAIL:]}"
+    return truncate_label(label, max_width=LABEL_MAX_WIDTH)
 
 
 def dedupe(labels: Sequence[str]) -> list[str]:

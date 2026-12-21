@@ -9,8 +9,33 @@ from src.shared.style import PLAIN, Role, Styler
 
 type Align = str  # "<" | ">" | "^"
 
+#: Longest label a capped column prints before its middle is dropped.
+LABEL_MAX_WIDTH: Final[int] = 18
+#: Marker standing in for the dropped middle of a truncated label.
+TRUNCATE_SEP: Final[str] = ".."
+#: Smallest cap that can show a head and a tail around ``TRUNCATE_SEP``.
+_MIN_LABEL_WIDTH: Final[int] = len(TRUNCATE_SEP) + 2
+
 #: The no-roles default for ``Col.roles`` — immutable, so a frozen Col stays safe.
 _NO_ROLES: Final[Mapping[str, Role]] = MappingProxyType({})
+
+
+def truncate_label(text: str, *, max_width: int = LABEL_MAX_WIDTH) -> str:
+    """Trim *text* to head + ``..`` + tail, or leave it untouched when it fits.
+
+    The kept characters split evenly (the head takes the shorter half on an odd
+    width), so the result never exceeds *max_width* and an empty line stays
+    empty.
+    """
+    assert max_width >= _MIN_LABEL_WIDTH, (
+        f"max_width must be >= {_MIN_LABEL_WIDTH}, got {max_width}"
+    )
+    if len(text) <= max_width:
+        return text
+    keep = max(max_width, _MIN_LABEL_WIDTH) - len(TRUNCATE_SEP)
+    head = keep // 2
+    tail = keep - head
+    return f"{text[:head]}{TRUNCATE_SEP}{text[-tail:]}"
 
 
 @dataclass(frozen=True)
@@ -29,7 +54,11 @@ class Col:
     column without ``sign=True`` is ignored, so the separator alone never styles
     a cell; setting both ``sign_after`` and ``sign_before`` on one column is a
     contradiction and asserts. All of these are applied AFTER padding, so a code
-    can never shift a column.
+    can never shift a column. ``max_width`` caps every physical line of the
+    column (label and cells) through ``truncate_label`` before widths are
+    measured; ``None`` leaves the text untouched.
+    ``max_width`` cannot combine with ``roles``, ``sign_after`` or ``sign_before``
+    and asserts.
     """
 
     label: str
@@ -40,6 +69,7 @@ class Col:
     sign: bool = False
     sign_after: str | None = None
     sign_before: str | None = None
+    max_width: int | None = None
 
 
 @dataclass(frozen=True)
@@ -65,6 +95,21 @@ def _lines(cell: str) -> list[str]:
     return cell.split("\n")
 
 
+def _cap(col: Col, text: str) -> str:
+    """One physical line under the column's width cap (untouched when unset)."""
+    if col.max_width is None:
+        return text
+    assert not col.roles, "Col.max_width cannot combine with Col.roles"
+    assert col.sign_after is None, "Col.max_width cannot combine with Col.sign_after"
+    assert col.sign_before is None, "Col.max_width cannot combine with Col.sign_before"
+    return truncate_label(text, max_width=col.max_width)
+
+
+def _cell_lines(col: Col, cell: str) -> list[str]:
+    """Physical lines of a cell, each capped by the column's width cap."""
+    return [_cap(col, line) for line in _lines(cell)]
+
+
 def render(table: Table, *, sep: str = "  ", styler: Styler = PLAIN) -> list[str]:
     """Render a Table into lines. Returns list of str (no trailing newlines).
 
@@ -72,28 +117,30 @@ def render(table: Table, *, sep: str = "  ", styler: Styler = PLAIN) -> list[str
     and a cell containing newlines grows its row to the tallest cell — each
     physical line is padded independently, so short cells are blank-filled.
 
-    Widths are measured on the RAW text and *styler* is applied to each cell only
-    after padding, so styling can never change a column's alignment. The default
-    ``PLAIN`` writes no escape byte at all.
+    Widths are measured on the capped text (see ``Col.max_width``) and *styler*
+    is applied to each cell only after padding, so styling can never change a
+    column's alignment. The default ``PLAIN`` writes no escape byte at all.
     """
     cols = table.columns
-    widths = [len(c.label) for c in cols]
+    widths = [len(_cap(c, c.label)) for c in cols]
 
     for row in table.rows:
         for i, cell in enumerate(row):
-            for line in _lines(cell):
+            for line in _cell_lines(cols[i], cell):
                 widths[i] = max(widths[i], len(line))
 
     lines: list[str] = []
 
     # Header
-    header = sep.join(_pad(c.label, widths[i], c.align) for i, c in enumerate(cols))
+    header = sep.join(
+        _pad(_cap(c, c.label), widths[i], c.align) for i, c in enumerate(cols)
+    )
     lines.append(styler.role(header, "header"))
     lines.append("-" * len(header))
 
     # Data rows — one physical line per cell line, row height = tallest cell.
     for row in table.rows:
-        cell_lines = [_lines(cell) for cell in row]
+        cell_lines = [_cell_lines(cols[i], cell) for i, cell in enumerate(row)]
         height = max((len(cl) for cl in cell_lines), default=1)
         for r in range(height):
             lines.append(
@@ -149,14 +196,16 @@ def render_from_dicts(
     rows: Sequence[dict[str, str]],
     *,
     align: Align = "<",
+    caps: Mapping[str, int] = MappingProxyType({}),
 ) -> list[str]:
     """Convenience: build and render a Table from list-of-dicts.
 
     All columns share the same alignment. For mixed alignment, use Table + Col directly.
+    ``caps`` maps a header to its ``Col.max_width``, for callers with free-form columns.
     """
     if not rows:
         return []
 
-    cols = tuple(Col(label=h, align=align) for h in headers)
+    cols = tuple(Col(label=h, align=align, max_width=caps.get(h)) for h in headers)
     str_rows = tuple(tuple(str(row.get(h, "")) for h in headers) for row in rows)
     return render(Table(columns=cols, rows=str_rows))

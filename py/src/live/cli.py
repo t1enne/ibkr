@@ -29,7 +29,7 @@ from src.bot.liveness import bot_pid_path
 from src.bot.registry import BotRegistry
 from src.bot.sync import sync_cfg
 from src.bt.state import PortfolioState
-from src.bt.table import Col, Table, render
+from src.bt.table import LABEL_MAX_WIDTH, Col, Table, render
 from src.config import read_live_config
 from src.data.ibkr.client import IbkrClient, IbkrError
 from src.data.ibkr.gateway import IbkrGateway
@@ -1826,7 +1826,7 @@ def _warn_unreadable_scope(scope: str) -> None:
 
 #: The adoption plan's columns: what each row would write into the fold.
 _PLAN_COLUMNS: tuple[Col, ...] = (
-    Col("symbol", role="strong"),
+    Col("symbol", role="strong", max_width=LABEL_MAX_WIDTH),
     Col("lot", align=">"),
     Col("side"),
     Col("qty", align=">"),

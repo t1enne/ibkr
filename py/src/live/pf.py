@@ -29,7 +29,7 @@ from typing import cast
 import pandas as pd
 
 from src.bt.cmds._shared import _json_default
-from src.bt.table import Col, Table, render
+from src.bt.table import LABEL_MAX_WIDTH, Col, Table, render
 from src.exec.refs import scope_tag
 from src.live.book import (
     AccountBook,
@@ -573,24 +573,24 @@ _OWNER_ROLES: Mapping[str, Role] = {"ours": "good"}
 
 
 _ORDER_COLS = (
-    Col("symbol", role="strong"),
+    Col("symbol", role="strong", max_width=LABEL_MAX_WIDTH),
     Col("side"),
     Col("order_id"),
     Col("filled", ">"),
     Col("status"),
-    Col("ref"),
+    Col("ref", max_width=LABEL_MAX_WIDTH),
     Col("owner", roles=_OWNER_ROLES),
 )
 _SCOPE_COLS = (
-    Col("scope"),
+    Col("scope", max_width=LABEL_MAX_WIDTH),
     Col("rev", ">"),
     Col("id"),
-    Col("name"),
+    Col("name", max_width=LABEL_MAX_WIDTH),
     Col("created"),
     Col("last_cycle"),
 )
 _STATS_COLS = (
-    Col("scope"),
+    Col("scope", max_width=LABEL_MAX_WIDTH),
     Col("initial", ">"),
     Col("cash", ">"),
     Col("open_cost", ">"),
@@ -605,8 +605,8 @@ _STATS_COLS = (
     Col("loss", ">"),
 )
 _POSITION_COLS = (
-    Col("scope"),
-    Col("symbol", role="strong"),
+    Col("scope", max_width=LABEL_MAX_WIDTH),
+    Col("symbol", role="strong", max_width=LABEL_MAX_WIDTH),
     Col("side"),
     Col("state", roles=_STATE_ROLES),
     Col("qty", ">"),

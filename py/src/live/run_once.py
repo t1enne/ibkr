@@ -25,7 +25,7 @@ import pandas as pd
 from src.bt import load_strategy
 from src.bt.cmds._shared import _json_default
 from src.bt.state import PortfolioState
-from src.bt.table import Col, Table
+from src.bt.table import LABEL_MAX_WIDTH, Col, Table
 from src.bt.table import render as render_table
 from src.bt.types import StrategyConfig
 from src.data.ibkr.client import IbkrClient
@@ -544,27 +544,27 @@ def _render_json(report: CycleReport, scope: str = "") -> str:
 
 
 _SIGNAL_COLS = (
-    Col("symbol"),
+    Col("symbol", max_width=LABEL_MAX_WIDTH),
     Col("action"),
     Col("score", ">"),
     Col("price", ">"),
 )
 _INTENT_COLS = (
-    Col("symbol"),
+    Col("symbol", max_width=LABEL_MAX_WIDTH),
     Col("action"),
     Col("qty", ">"),
     Col("ref", ">"),
     Col("reason"),
 )
 _SKIP_COLS = (
-    Col("symbol"),
+    Col("symbol", max_width=LABEL_MAX_WIDTH),
     Col("action"),
     Col("market"),
     Col("next_open"),
     Col("reason"),
 )
 _RESULT_COLS = (
-    Col("symbol"),
+    Col("symbol", max_width=LABEL_MAX_WIDTH),
     Col("action"),
     Col("outcome"),
     Col("kind"),
