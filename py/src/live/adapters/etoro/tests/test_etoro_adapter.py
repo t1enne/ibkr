@@ -30,6 +30,7 @@ from src.live.adapters.etoro.adapter import (
     EtoroReadRequest,
     build_etoro_adapter,
     parse_position,
+    parse_short_metadata,
     read_etoro_account,
 )
 from src.live.adapters.etoro.seed import SeedRow
@@ -288,7 +289,7 @@ def _level_lot(case: _LevelCase):
 
 
 async def test_level_guard_exactly_50pct_kept_more_drops_wrong_side_drops() -> None:
-    """Boundary: exactly 50% away kept; >50%, wrong-side, equal-to-open drop."""
+    """Long keeps exactly 50% away; short drops >=50% (captured sentinel)."""
     long50 = _level_lot(_LevelCase(True, 100.0, 50.0, 150.0))
     assert (long50.stop_loss, long50.take_profit) == (50.0, 150.0)
     long_far = _level_lot(_LevelCase(True, 100.0, 49.99, 150.01))
@@ -297,12 +298,79 @@ async def test_level_guard_exactly_50pct_kept_more_drops_wrong_side_drops() -> N
     assert (wrong.stop_loss, wrong.take_profit) == (None, None)
     equal = _level_lot(_LevelCase(True, 100.0, 100.0, 100.0))
     assert (equal.stop_loss, equal.take_profit) == (None, None)
+    # Captured unarmed short SL is 1.5 x openRate (sentinel-class); exactly
+    # 50% away must map to None, never a trusted level.
     short50 = _level_lot(_LevelCase(False, 100.0, 150.0, 50.0))
-    assert (short50.stop_loss, short50.take_profit) == (150.0, 50.0)
+    assert (short50.stop_loss, short50.take_profit) == (None, None)
     short_wrong = _level_lot(_LevelCase(False, 100.0, 99.0, 101.0))
     assert (short_wrong.stop_loss, short_wrong.take_profit) == (None, None)
     sentinel = _level_lot(_LevelCase(True, 47957.95, 0.01, 0.0))
     assert (sentinel.stop_loss, sentinel.take_profit) == (None, None)
+
+
+async def test_short_metadata_fixture_proven_shape() -> None:
+    """Captured search metadata rows pass; absent/mismatched flags fail closed."""
+    docs = json.loads((FIXTURES / "search_metadata.json").read_text())
+    for ticker, broker_id in (("SPY", "3000"), ("QQQ", "3006"), ("IWM", "3005")):
+        body = docs[ticker]["body"]
+        assert parse_short_metadata(body, ticker, broker_id) is None
+        assert parse_short_metadata(body, ticker, "999") is not None
+        missing = {
+            "items": [
+                {
+                    "instrumentId": int(broker_id),
+                    "internalSymbolFull": ticker,
+                }
+            ]
+        }
+        assert "missing isDelisted/isBuyEnabled" in (
+            parse_short_metadata(missing, ticker, broker_id) or ""
+        )
+    iwm = docs["IWM"]["body"]
+    refused = {
+        "items": [
+            {
+                **iwm["items"][0],
+                "isBuyEnabled": False,
+            }
+        ]
+    }
+    assert "isBuyEnabled=False" in (parse_short_metadata(refused, "IWM", "3005") or "")
+
+
+async def test_short_blocked_symbol_capture_pins() -> None:
+    """DBA/CRNT/IONS captured short fills parse as short lots with exact levels."""
+    reverse = {"3102": "DBA", "6411": "CRNT", "4084": "IONS"}
+    cases = (
+        ("dba", "DBA", 1.0, 28.76, 23.88),
+        ("crnt", "CRNT", 10.0, 2.59, 2.15),
+        ("ions", "IONS", 1.0, 30.58, 25.39),
+    )
+    for suffix, symbol, units, stop_loss, take_profit in cases:
+        pos = parse_position(
+            json.loads((FIXTURES / f"position_short_{suffix}.json").read_text()),
+            reverse,
+        )
+        assert pos.ticker == symbol and pos.is_buy is False
+        assert pos.units == units
+        assert (pos.stop_loss, pos.take_profit) == (stop_loss, take_profit)
+        opened = json.loads(
+            (FIXTURES / f"open_short_{suffix}_response.json").read_text()
+        )
+        order = opened["body"]["orderForOpen"]
+        assert order["isBuy"] is False
+        assert (order["stopLossRate"], order["takeProfitRate"]) == (
+            stop_loss,
+            take_profit,
+        )
+        closed = json.loads(
+            (FIXTURES / f"close_short_{suffix}_response.json").read_text()
+        )
+        assert closed["status"] == 200
+        assert closed["body"]["orderForClose"]["orderType"] == 19
+    qty1 = json.loads((FIXTURES / "open_short_crnt_qty1_response.json").read_text())
+    assert qty1["body"]["orderForOpen"]["isBuy"] is False
+    assert qty1["body"]["orderForOpen"]["amountInUnits"] == 1.0
 
 
 async def test_auth_failure_is_err_not_snapshot(

@@ -114,6 +114,17 @@ def _open(spec: _OpenSpec = _OPEN) -> OrderIntent:
     )
 
 
+def _short(spec: _OpenSpec = _OPEN) -> OrderIntent:
+    return OrderIntent(
+        symbol=spec.symbol,
+        action=ActionType.short,
+        qty=spec.qty,
+        ref_price=spec.price,
+        reason="open short",
+        cash_bound=spec.bound,
+    )
+
+
 def _posts(router: RecordingRouter) -> list[Request]:
     return [r for r in router.posts if isinstance(r, Request)]
 
@@ -638,10 +649,9 @@ async def test_close_guard_unprefixed_pid_fails_closed(
     "intent",
     [
         replace(_open(), order_type=OrderType.LMT),
-        replace(_open(), action=ActionType.short),
         replace(_open(), protective=True),
     ],
-    ids=["lmt", "short", "protective"],
+    ids=["lmt", "protective"],
 )
 async def test_validate_refusals_zero_posts(
     env: EtoroEnv,
@@ -654,6 +664,56 @@ async def test_validate_refusals_zero_posts(
     result = await _adapter(tmp_path, data_db).place_cohort(_book(), (intent,))
     assert isinstance(result, Ok) and not result.value[0].ok
     assert result.value[0].outcome is OrderOutcome.REJECTED
+    assert _posts_only(router) == []
+
+
+async def test_short_missing_cash_bound_rejected_zero_posts(env: EtoroEnv) -> None:
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
+    broker = MovingBroker()
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(
+        _book(), (replace(_short(), cash_bound=None),)
+    )
+    assert isinstance(result, Ok) and not result.value[0].ok
+    assert result.value[0].outcome is OrderOutcome.REJECTED
+    assert "cash_bound" in result.value[0].message
+    assert _posts_only(router) == []
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [None, (False, False), (True, True)],
+    ids=["absent-flags", "buy-disabled", "delisted"],
+)
+async def test_short_metadata_gate_refuses_zero_posts(
+    env: EtoroEnv,
+    meta: tuple[bool, bool] | None,
+) -> None:
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
+    broker = MovingBroker()
+    broker.short_meta["SPY"] = meta
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (_short(),))
+    assert isinstance(result, Ok) and not result.value[0].ok
+    assert result.value[0].outcome is OrderOutcome.REJECTED
+    assert "short" in result.value[0].message
+    assert _posts_only(router) == []
+
+
+async def test_short_metadata_read_failure_refuses_zero_posts(
+    env: EtoroEnv,
+) -> None:
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
+    broker = MovingBroker()
+    broker.metadata_status = 500
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (_short(),))
+    assert isinstance(result, Ok) and not result.value[0].ok
+    assert result.value[0].outcome is OrderOutcome.REJECTED
+    assert "short metadata read failed" in result.value[0].message
     assert _posts_only(router) == []
 
 
@@ -671,6 +731,151 @@ async def test_open_wire_body_exact_keys_unarmed(
     body = json.loads(posts[0].content.decode())
     assert set(body) == {"InstrumentID", "IsBuy", "Leverage", "AmountInUnits"}
     assert body["Leverage"] == 1
+
+
+async def test_short_unarmed_wire_body_exact_keys(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    broker = MovingBroker()
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (_short(),))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert row.ok and row.position_id == "etoro:920000001" and row.filled_qty == 1.0
+    posts = _posts_only(router)
+    assert len(posts) == 1
+    body = json.loads(posts[0].content.decode())
+    assert set(body) == {"InstrumentID", "IsBuy", "Leverage", "AmountInUnits"}
+    assert body["IsBuy"] is False and body["Leverage"] == 1
+    assert body["AmountInUnits"] == 1.0 and body["InstrumentID"] == 3000
+    assert broker.positions[0]["isBuy"] is False
+
+
+async def test_short_armed_inline_sl_tp_body_and_settle(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    broker = MovingBroker()
+    broker.install(router)
+    _seed_spy(data_db)
+    intent = replace(_short(), stop_loss=530.0, take_profit=470.0)
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (intent,))
+    assert isinstance(result, Ok) and result.value[0].ok
+    body = json.loads(_posts_only(router)[0].content.decode())
+    assert body["IsBuy"] is False
+    assert body["StopLossRate"] == 530.0 and body["TakeProfitRate"] == 470.0
+    pos = broker.positions[0]
+    assert pos["isBuy"] is False
+    assert pos["stopLossRate"] == 530.0 and pos["takeProfitRate"] == 470.0
+
+
+async def test_short_queued_unresolved_no_fill(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    broker = MovingBroker(post_mode="queue")
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (_short(),))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert not row.ok and row.outcome is OrderOutcome.UNRESOLVED
+    assert row.fill is None and row.position_id is None
+    assert broker.positions == [] and broker.queued[0]["isBuy"] is False
+    assert len(_posts_only(router)) == 1
+
+
+async def test_short_queued_pending_with_allow_oth(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    broker = MovingBroker(post_mode="queue")
+    broker.install(router)
+    _seed_spy(data_db)
+    adapter = _adapter(tmp_path, data_db, replace(_PLACEMENT_OPTS, allow_oth=True))
+    result = await adapter.place_cohort(_book(), (_short(),))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert row.ok is True and row.outcome is OrderOutcome.PENDING
+    assert row.fill is None and row.position_id is None and row.filled_qty == 0.0
+    assert broker.queued[0]["isBuy"] is False
+    assert len(_posts_only(router)) == 1
+    again = await adapter.place_cohort(_book(), (_short(),))
+    assert isinstance(again, Ok) and again.value[0].outcome is OrderOutcome.PENDING
+    assert len(_posts_only(router)) == 1
+
+
+async def test_short_broker_reject_is_rejected_no_fill(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    broker = MovingBroker(post_mode="reject")
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (_short(),))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert not row.ok and row.outcome is OrderOutcome.REJECTED
+    assert row.fill is None and row.position_id is None
+    assert row.error_kind == "rejected"
+    assert broker.positions == [] and broker.queued == []
+    assert len(_posts_only(router)) == 1
+
+
+@pytest.mark.parametrize(
+    "mode,placed",
+    [("ambiguous_fill", True), ("ambiguous_none", False)],
+    ids=["settled-fill", "settled-unresolved"],
+)
+async def test_short_ambiguous_settles_no_retry(
+    env: EtoroEnv,
+    mode: str,
+    placed: bool,
+) -> None:
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
+    broker = MovingBroker(post_mode=mode)
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (_short(),))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert len(_posts_only(router)) == 1
+    if placed:
+        assert row.ok and row.position_id == "etoro:920000001"
+        assert row.filled_qty == 1.0 and broker.positions[0]["isBuy"] is False
+    else:
+        assert not row.ok and row.outcome is OrderOutcome.UNRESOLVED
+        assert row.fill is None and broker.positions == []
+
+
+async def test_short_open_close_by_pid_round_trip_ledger(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    broker = MovingBroker()
+    broker.install(router)
+    _seed_spy(data_db)
+    adapter = _adapter(tmp_path, data_db)
+    ledger = adapter.ledger
+    opened = await adapter.place_cohort(_book(), (_short(_OpenSpec(qty=2.0)),))
+    assert isinstance(opened, Ok)
+    row = opened.value[0]
+    assert row.ok and row.position_id == "etoro:920000001"
+    ledger.record_results(SCOPE, opened.value, pd.Timestamp.now(tz="UTC"))
+    book = book_from_executions(ledger.executions_of(SCOPE))
+    (lot,) = book.positions["SPY"]
+    assert lot.type is ActionType.short and lot.position_id == row.position_id
+    close = OrderIntent(
+        symbol="SPY",
+        action=ActionType.close,
+        qty=2.0,
+        ref_price=500.0,
+        reason="close short",
+        position_id=row.position_id,
+    )
+    closed = await adapter.place_cohort(book, (close,))
+    assert isinstance(closed, Ok) and closed.value[0].ok
+    assert closed.value[0].fill is not None
+    assert closed.value[0].fill.executed_price == 511.0
+    ledger.record_results(SCOPE, closed.value, pd.Timestamp.now(tz="UTC"))
+    final = book_from_executions(ledger.executions_of(SCOPE))
+    assert final.positions == {} and broker.positions == []
 
 
 async def test_partial_units_books_actual_no_topup(

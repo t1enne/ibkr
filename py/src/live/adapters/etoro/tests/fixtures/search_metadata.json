@@ -1,0 +1,137 @@
+{
+  "SPY": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 10,
+      "items": [
+        {
+          "displayname": "SS SPDR S&P 500 UCITS ETF",
+          "internalSymbolFull": "SPY5.L",
+          "instrumentId": 2864,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        },
+        {
+          "displayname": "State Street SPDR S&P 500 ETF",
+          "internalSymbolFull": "SPY",
+          "instrumentId": 3000,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        },
+        {
+          "displayname": "SPDR Portfolio S&P 500 High Dividend ETF",
+          "internalSymbolFull": "SPYD",
+          "instrumentId": 3233,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        },
+        {
+          "displayname": "SPDR Portfolio S&P 500 Growth ETF",
+          "internalSymbolFull": "SPYG",
+          "instrumentId": 3234,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        },
+        {
+          "displayname": "State Street SPDR S&P 500 ETF",
+          "internalSymbolFull": "SPY.RTH",
+          "instrumentId": 3417,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        },
+        {
+          "displayname": "MAX S&P 500 4X Leveraged ETN ",
+          "internalSymbolFull": "SPYU",
+          "instrumentId": 3430,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        },
+        {
+          "displayname": "SPYtest",
+          "internalSymbolFull": "SPYtest",
+          "instrumentId": 8787,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        },
+        {
+          "displayname": "SPDR S&P 400 US Mid Cap UCITS ETF",
+          "internalSymbolFull": "SPY4.DE",
+          "instrumentId": 10583,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        },
+        {
+          "displayname": "SS SPDR MSCI Europe Energy UCITS ETF",
+          "internalSymbolFull": "SPYN.DE",
+          "instrumentId": 10596,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        },
+        {
+          "displayname": "SPDR S&P 500 Fossil Fuel Reserves Free ETF",
+          "internalSymbolFull": "SPYX",
+          "instrumentId": 10811,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        }
+      ]
+    }
+  },
+  "QQQ": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 4,
+      "items": [
+        {
+          "displayname": "Invesco QQQ",
+          "internalSymbolFull": "QQQ",
+          "instrumentId": 3006,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        },
+        {
+          "displayname": "Invesco QQQ",
+          "internalSymbolFull": "QQQ.RTH",
+          "instrumentId": 3418,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        },
+        {
+          "displayname": "Invesco NASDAQ Next Gen 100 ETF",
+          "internalSymbolFull": "QQQJ",
+          "instrumentId": 8102,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        },
+        {
+          "displayname": "Invesco Nasdaq 100 ETF",
+          "internalSymbolFull": "QQQM",
+          "instrumentId": 16015,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        }
+      ]
+    }
+  },
+  "IWM": {
+    "status": 200,
+    "body": {
+      "page": 1,
+      "pageSize": 20,
+      "totalItems": 1,
+      "items": [
+        {
+          "displayname": "Ishares Russell 2000 ETF",
+          "internalSymbolFull": "IWM",
+          "instrumentId": 3005,
+          "isDelisted": false,
+          "isBuyEnabled": true
+        }
+      ]
+    }
+  }
+}

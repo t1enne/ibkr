@@ -218,3 +218,79 @@ for a buy, per-trade lot, no netting). Q3 mapping stays gated on the SL
 sentinel question above; Q5 metadata gate unchanged. Leftover state is not
 asserted here — the captured body is one lot as read at that moment, and no
 close for it is retained.
+
+## Short-side capture (2026-12-21, demo `/demo/` + market-data GETs)
+
+Read-surface hunt: `/market-data/search` accepts extra `fields` and returns
+`isBuyEnabled`, `isDelisted`, `isInternalInstrument`, `sector` beyond the
+baseline triple.
+A probe of ~1,900 candidate sell/short/trade field names returned NO
+shortability or sell-permission field (only those four extra names).
+`/market-data/instruments`, `/market-data/instruments/rates`,
+`/market-data/exchanges`, `/market-data/instrument-types`,
+`/market-data/stocks-industries`, `/trading/info/demo/portfolio` and
+`/trading/info/demo/pnl` expose no shortability flag either. `search` and
+`instruments` return `isDelisted:false` and `isBuyEnabled:true` for SPY/QQQ/IWM;
+no sell-side booleans exist.
+
+- `search_metadata.json` — live `/market-data/search?internalSymbolFull=<t>`
+  with `fields=instrumentId,internalSymbolFull,displayname,isBuyEnabled,isDelisted`
+  for SPY, QQQ, IWM (sanitized copy of the live response).
+- `open_short_response.json` — unarmed short open: POST `/demo/market-open-orders/by-units`
+  body `{InstrumentID:3005, IsBuy:false, Leverage:1, AmountInUnits:1}` on IWM
+  -> 200 `{orderForOpen:{..., isBuy:false, amount:0.0, amountInUnits:1.0,
+  stopLossRate:0.0, takeProfitRate:0.0, statusID:1, orderID:...}, token}`.
+  Response shape matches the long open (no positionId/price; settle-read only).
+- `open_short_armed_response.json` — armed short open on IWM with
+  `StopLossRate=300.09` and `TakeProfitRate=249.18` echoed verbatim in the
+  POST response (`isTslEnabled:false`, `statusID:1`).
+- `portfolio_short_position.json` — settle read for that armed short: the
+  position row is `isBuy:false`, `units:1.0` (positive), `openRate:267.94`
+  (bid side), `stopLossRate:300.09` and `takeProfitRate:249.18` attached
+  exactly as requested. The unarmed probe's row had `stopLossRate:401.84`
+  (~1.5 x openRate, `isNoStopLoss:false`) — a short-side sentinel-class
+  level, so the short level guard drops >=50%-away levels to `None`.
+- `close_short_response.json` — POST `/demo/market-close-orders/positions/{positionID}`
+  body `{InstrumentId:3005, UnitsToDeduct:null}` -> 200
+  `{orderForClose:{positionID, instrumentID, orderID, orderType:19, statusID:1,
+  CID, openDateTime, lastUpdate}, token}`; flat confirmed after settle lag.
+  The short lot was closed by pid after the read; no leftover.
+- `portfolio_short_queued.json` — closed-market short probe (Toyota 14646,
+  Tokyo exchange closed): POST 200 `{orderForOpen:{isBuy:false,...}}`; after
+  ~10s settle reads the order appeared in `ordersForOpen[]` with `statusID:11`,
+  `isBuy:false`, `amountInUnits:1.0`, `amount`/`frozenAmount`,
+  `totalExternalCosts`, `isNoTakeProfit:true`, `isNoStopLoss:false`, `lotCount`.
+  DELETE `/demo/market-open-orders/{orderID}` cancelled it; no fill, flat.
+  (A 3s read was still empty; queued visibility lagged ~10s in this probe.)
+
+Leftover state: NONE from these probes (final portfolio read had only the
+pre-existing long lots; no queued orders). All POST/DELETE were `/demo/` only;
+token/account ids/orderIDs/positionIDs scrubbed to the usual dummies.
+
+## Blocked-symbol short probes (2026-12-21, DBA / CRNT / IONS)
+
+The three symbols the live strategies had blocked on the old blanket refusal
+were tested on `/demo/` with qty 1, Leverage 1, `IsBuy:false`, inline SL/TP
+(`bid x 1.12` / `bid x 0.93`):
+
+| Symbol | Instrument | Probe | Observed |
+|---|---|---|---|
+| DBA | 3102 (ETF) | premarket 13:58Z | POST 200, queued `ordersForOpen[]` (`statusID:11`, `isBuy:false`, SL/TP 0.0 in queue), cancelled; no fill |
+| DBA | 3102 | market open 14:30Z | POST 200 -> filled short `units:1.0`, `openRate:25.68`, `stopLossRate:28.76`, `takeProfitRate:23.88` exact; closed by pid ~10s |
+| CRNT | 6411 (stock) | premarket/open 14:31Z, qty 1 | POST 200 but no position and no queued row after 25s (notional 2.31 — below minimum; no broker error); cleanup DELETE |
+| CRNT | 6411 | market open 14:32Z, qty 10 | POST 200 -> filled short `units:10.0`, `openRate:2.31`, `stopLossRate:2.59`, `takeProfitRate:2.15` exact; closed by pid ~10s |
+| IONS | 4084 (stock) | premarket 13:59Z | POST 200, queued `ordersForOpen[]` (`statusID:11`, `isBuy:false`, SL/TP 0.0 in queue), cancelled; no fill |
+| IONS | 4084 | market open 14:31Z | POST 200 -> filled short `units:1.0`, `openRate:27.3`, `stopLossRate:30.58`, `takeProfitRate:25.39` exact; closed by pid ~10s |
+
+No broker rejection and no per-symbol shortability difference appeared: all
+three are shortable and attach inline SL/TP as exact levels when executed.
+Premarket, DBA and IONS queue until regular hours (unlike IWM which filled
+premarket earlier the same day — extended-hours eligibility is not exposed in
+metadata). Final portfolio read matched the pre-probe long lots exactly; no
+leftover orders/positions.
+
+Fixtures: `open_short_dba_response.json`, `position_short_dba.json`,
+`close_short_dba_response.json`, `open_short_crnt_qty1_response.json`,
+`open_short_crnt_response.json`, `position_short_crnt.json`,
+`close_short_crnt_response.json`, `open_short_ions_response.json`,
+`position_short_ions.json`, `close_short_ions_response.json`.

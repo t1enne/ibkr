@@ -1,0 +1,25 @@
+{
+  "status": 200,
+  "body": {
+    "orderForOpen": {
+      "instrumentID": 3005,
+      "amount": 0.0,
+      "amountInUnits": 1.0,
+      "isBuy": false,
+      "leverage": 1,
+      "stopLossRate": 300.09,
+      "takeProfitRate": 249.18,
+      "isTslEnabled": false,
+      "mirrorID": 0,
+      "totalExternalCosts": 0.0,
+      "lotCount": 0.0,
+      "orderID": 400000001,
+      "orderType": 18,
+      "statusID": 1,
+      "CID": 0,
+      "openDateTime": "2026-12-21T13:05:02.402584Z",
+      "lastUpdate": "2026-12-21T13:05:02.402584Z"
+    },
+    "token": "dummy-token"
+  }
+}

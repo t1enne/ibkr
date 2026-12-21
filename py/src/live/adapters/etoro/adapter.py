@@ -94,6 +94,8 @@ _PROBE_TS = cast("pd.Timestamp", pd.Timestamp(0))
 #: Kinds meaning "the POST may have landed" — settle by re-read, never retry.
 _AMBIGUOUS_KINDS = frozenset({"transport", "bad_fixture", "rate_limit", "unresolved"})
 _SEARCH_FIELDS = "instrumentId,internalSymbolFull,displayname"
+#: Short preflight asks for the only tradability flags the API exposes.
+_METADATA_FIELDS = "instrumentId,internalSymbolFull,displayname,isBuyEnabled,isDelisted"
 _FLAT_QTY_EPS = 1e-9
 #: Bounded GET-only settle poll (spec §B.8): reads at 0, 0.5, 1.5, 3.5, 6.5,
 #: 9.5, 12s — capture lag evidence ~6-10s. Tests monkeypatch this tuple.
@@ -183,10 +185,12 @@ def _levels(
     """``(stop_loss, take_profit)`` for one raw position, each level sanitised.
 
     Direction-aware sanity (Q3 partial-lift): a long SL sits below openRate
-    and its TP above (short mirrored); equality counts as wrong-side.
-    Exactly 50% of openRate away is KEPT; strictly more drops to ``None``
-    (sentinel 0.01/0.21 vs a ~47957 openRate therefore maps to ``None``,
-    while an armed broker-clamped level within 50% is kept as captured).
+    and its TP above (short mirrored); equality counts as wrong-side. For a
+    long, exactly 50% of openRate away is KEPT; strictly more drops to
+    ``None`` (sentinel 0.01/0.21 vs a ~47957 openRate therefore maps to
+    ``None``, while an armed broker-clamped level within 50% is kept as
+    captured). For a short, >= 50% away drops because the captured unarmed
+    short SL sentinel is 1.5 x openRate (``isNoStopLoss`` false).
     """
 
     def _level(value: object, *, is_stop: bool) -> float | None:
@@ -201,7 +205,11 @@ def _levels(
             return None
         if not is_buy and not is_stop and number >= open_rate:
             return None
-        if abs(number - open_rate) > 0.5 * open_rate:
+        distance = abs(number - open_rate)
+        # Long keeps exactly 50% away (existing pin); a short drops >= 50%
+        # because the captured unarmed short SL sentinel is 1.5 x openRate
+        # (isNoStopLoss false), which sits exactly on that boundary.
+        if distance > 0.5 * open_rate or (not is_buy and distance >= 0.5 * open_rate):
             return None
         return number
 
@@ -363,6 +371,48 @@ def search_match(
     return None, None
 
 
+def parse_short_metadata(
+    body: Mapping[str, object], ticker: str, broker_id: str
+) -> str | None:
+    """Short preflight refusal reason from live search metadata, else ``None``.
+
+    No shortability/sell-permission field exists on the API's read surfaces
+    (capture-proven absent). The only live tradability flags are ``isDelisted``
+    and ``isBuyEnabled``; this gate fails closed on a missing/mismatched anchor,
+    absent or non-bool flags, a delisted symbol or a buy-disabled symbol.
+    Broker-side rejection remains the per-instrument shortability decision and
+    maps to REJECTED, never a fill.
+    """
+    found, label = search_match(body, ticker)
+    if found is None or label is None or found != broker_id:
+        return f"short metadata anchor mismatch for {ticker}"
+    items = _pick(body, "items", "Items")
+    row = (
+        next(
+            (
+                item
+                for item in items
+                if isinstance(item, Mapping)
+                and _pick(item, "internalSymbolFull", "InternalSymbolFull") == label
+            ),
+            None,
+        )
+        if isinstance(items, list)
+        else None
+    )
+    if row is None:
+        return f"short metadata row missing for {ticker}"
+    delisted = _pick(row, "isDelisted", "IsDelisted")
+    buy_enabled = _pick(row, "isBuyEnabled", "IsBuyEnabled")
+    if not isinstance(delisted, bool) or not isinstance(buy_enabled, bool):
+        return f"short metadata missing isDelisted/isBuyEnabled for {ticker}"
+    if delisted or not buy_enabled:
+        return (
+            f"short refused: {ticker} isDelisted={delisted} isBuyEnabled={buy_enabled}"
+        )
+    return None
+
+
 def parse_instrument_row(
     body: Mapping[str, object], broker_id: str
 ) -> Mapping[str, object] | None:
@@ -510,6 +560,11 @@ class EtoroClient:
     async def search(self, ticker: str) -> Mapping[str, object]:
         """Search one ticker (``fields`` is required by the API)."""
         params = {"internalSymbolFull": ticker, "fields": _SEARCH_FIELDS}
+        return await self.get_json(_SEARCH, params)
+
+    async def search_metadata(self, ticker: str) -> Mapping[str, object]:
+        """Search with the captured tradability flags (no shortability field)."""
+        params = {"internalSymbolFull": ticker, "fields": _METADATA_FIELDS}
         return await self.get_json(_SEARCH, params)
 
     async def instruments(self, broker_id: str) -> Mapping[str, object]:
@@ -1194,8 +1249,6 @@ def _validate_intent(intent: OrderIntent) -> str | None:
         return "non-market entries refused (LMT unproven)"
     if intent.qty <= 0 or intent.ref_price <= 0:
         return "qty and ref_price must be positive"
-    if intent.action is ActionType.short:
-        return "shorts refused until Q5 proves shortable"
     if intent.action is ActionType.close:
         if _bare_pid(intent.position_id) is None:
             return "close requires an etoro:-namespaced position_id (pid-only)"
@@ -1643,6 +1696,22 @@ class EtoroAdapter:
             self._types.get(instrument_id),
         )
 
+    async def _short_gate(self, intent: OrderIntent, instrument_id: str) -> str | None:
+        """Pre-POST short gate: live metadata anchor + captured tradability flags."""
+        try:
+            key = require_broker(intent.symbol, "etoro")
+        except ValueError as exc:
+            return str(exc)
+        query = base_of(key)
+        try:
+            body = await self.client.search_metadata(query)
+        except EtoroError as exc:
+            return (
+                f"short metadata read failed for {intent.symbol} "
+                f"({exc.message}) — refused"
+            )
+        return parse_short_metadata(body, query, instrument_id)
+
     async def _place_open(
         self, intent: OrderIntent, guard: _CohortGuard
     ) -> OrderResult:
@@ -1655,6 +1724,10 @@ class EtoroAdapter:
         assert intent.cash_bound is not None
         if intent.qty * intent.ref_price > intent.cash_bound + 1e-9:
             return _failed(intent, "open notional exceeds its cash_bound")
+        if intent.action is ActionType.short:
+            short_reason = await self._short_gate(intent, instrument_id)
+            if short_reason is not None:
+                return _failed(intent, short_reason)
         price_reason = await self._price_guard(intent, instrument_id)
         if price_reason is not None:
             return _failed(intent, price_reason)

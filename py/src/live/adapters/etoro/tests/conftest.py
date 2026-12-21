@@ -136,6 +136,11 @@ class MovingBroker:
         self.open_price = 500.0
         self.attach_rates = True
         self.delete_mode = "ok"
+        #: ticker -> (isBuyEnabled, isDelisted) for metadata-field searches;
+        #: default passes, None omits both flags (fail-closed gate case).
+        self.short_meta: dict[str, tuple[bool, bool] | None] = {}
+        #: HTTP status for metadata-field search responses (fail-closed probe).
+        self.metadata_status = 200
         #: instrumentID -> instrumentTypeID the fake instruments read serves.
         #: ``None`` omits the field ("unknown type" case); a str pins the
         #: stringified-id path. The price guard (spec §B.9(f)) reads it.
@@ -254,6 +259,24 @@ class MovingBroker:
                 return Response(self.search_status, json={"errorCode": "X"})
             ticker = request.url.params.get("internalSymbolFull", "")
             body = by_ticker.get(ticker) or {"items": []}
+            fields = request.url.params.get("fields", "")
+            if "isBuyEnabled" in fields or "isDelisted" in fields:
+                if self.metadata_status != 200:
+                    return Response(self.metadata_status, json={"errorCode": "X"})
+                meta = self.short_meta.get(ticker, (True, False))
+                if meta is not None:
+                    body = {
+                        **body,
+                        "items": [
+                            {
+                                **item,
+                                "isBuyEnabled": meta[0],
+                                "isDelisted": meta[1],
+                            }
+                            for item in body.get("items", [])
+                            if isinstance(item, dict)
+                        ],
+                    }
             return Response(200, json=body)
 
         router.get(f"{BASE}/market-data/search").mock(side_effect=_search)
