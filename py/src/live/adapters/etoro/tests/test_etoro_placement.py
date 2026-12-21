@@ -1140,6 +1140,34 @@ async def test_armed_settle_attached_ok_unattached_unprotected(
     assert len(_posts_only(router)) == 1  # never re-POSTed on the reconcile wait
 
 
+async def test_armed_settle_rounded_broker_rates_attach(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """Regression (live WDAY): raw computed SL/TP that the broker stores at
+    2dp still attach on the first reconcile read, never UNPROTECTED.
+
+    The fake serves position rates rounded like the captured rows; the old
+    abs_tol=1e-9 compare read the tick rounding as UNPROTECTED and dropped
+    the booking.
+    """
+    broker = MovingBroker()
+    broker.install(router)
+    _seed_spy(data_db)
+    adapter = _adapter(tmp_path, data_db)
+    intent = replace(
+        _open(),
+        stop_loss=489.3764971234,  # broker row serves 489.38
+        take_profit=519.62431234,  # broker row serves 519.62
+    )
+    result = await adapter.place_cohort(_book(), (intent,))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert row.ok and row.outcome is not OrderOutcome.UNPROTECTED
+    assert row.position_id == "etoro:920000001" and row.filled_qty == 1.0
+    assert broker.portfolio_reads == 2  # pre-read + immediate reconcile read
+    assert len(_posts_only(router)) == 1
+
+
 async def test_close_unpriced_unresolved_no_fill_lot_stays(
     tmp_path: Path, data_db: Path, router: RecordingRouter
 ) -> None:

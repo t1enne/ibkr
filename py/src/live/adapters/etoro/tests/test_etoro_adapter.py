@@ -28,6 +28,8 @@ from src.live.adapters.etoro.adapter import (
     EtoroAdapter,
     EtoroClient,
     EtoroReadRequest,
+    _attached_ok,
+    _level_attached,
     build_etoro_adapter,
     parse_position,
     parse_short_metadata,
@@ -49,7 +51,7 @@ from src.live.adapters.etoro.tests.conftest import (
     serve_search_and_instruments,
 )
 from src.live.adopt import AdoptRow
-from src.live.book import filters_by_owned, scope_lots
+from src.live.book import AccountLot, filters_by_owned, scope_lots
 from src.live.divergence import book_from_executions, guard_divergence
 from src.live.ledger import SqliteLedger
 from src.live.result import Err, Ok
@@ -385,6 +387,36 @@ async def test_auth_failure_is_err_not_snapshot(
     assert isinstance(result, Err)
     assert result.error.kind == "auth"
     assert router.posts == []
+
+
+async def test_level_attached_tolerates_one_broker_rate_tick() -> None:
+    """Regression (live WDAY): a raw computed level vs the broker's 2-dp rounded
+    rate must attach, while a genuinely different level stays fail-closed.
+
+    Live: sent 142.26041107859726, position row 142.27 (Δ0.0096) — the old
+    abs_tol=1e-9 read that rounding as UNPROTECTED.
+    """
+    raw = 142.26041107859726
+    assert _level_attached(raw, 142.27)
+    assert _level_attached(raw, 142.26)
+    assert _level_attached(None, 142.27)  # unarmed leg unchanged
+    assert not _level_attached(raw, 142.25)  # 0.0104 > one tick
+    assert not _level_attached(raw, 142.29)  # genuinely different level
+    assert not _level_attached(raw, None)
+    assert not _level_attached(47487.76, 43170.44)  # captured armed SL clamp
+    lot = AccountLot(
+        key="etoro:910000001",
+        symbol="WDAY",
+        side="long",
+        qty=1.0,
+        avg_cost=150.0,
+        last_price=None,
+        market_value=150.0,
+        stop_loss=142.27,
+        take_profit=158.51,
+    )
+    assert _attached_ok(raw, 158.5053, lot)  # both rounded legs attach
+    assert not _attached_ok(raw, 158.60, lot)  # a moved TP still fails closed
 
 
 async def test_attest_agrees_then_disagrees_on_attached_rates(

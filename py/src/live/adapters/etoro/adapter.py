@@ -97,6 +97,12 @@ _SEARCH_FIELDS = "instrumentId,internalSymbolFull,displayname"
 #: Short preflight asks for the only tradability flags the API exposes.
 _METADATA_FIELDS = "instrumentId,internalSymbolFull,displayname,isBuyEnabled,isDelisted"
 _FLAT_QTY_EPS = 1e-9
+#: One tick of eToro's 2-dp rate grid: stopLossRate/takeProfitRate are stored
+#: rounded to 2 decimals, so a raw computed level sent in the open body comes
+#: back up to one tick away (live WDAY: sent 142.26041107859726, read back
+#: 142.27, Δ0.0096). Attach verification tolerates at most this tick, never
+#: more, so a genuinely different level still fails closed.
+_BROKER_RATE_TOL = 0.01
 #: Bounded GET-only settle poll (spec §B.8): reads at 0, 0.5, 1.5, 3.5, 6.5,
 #: 9.5, 12s — capture lag evidence ~6-10s. Tests monkeypatch this tuple.
 _SETTLE_DELAYS_S = (0.5, 1.0, 2.0, 3.0, 3.0, 2.5)
@@ -872,16 +878,17 @@ def unprotected_rows(
 
 
 def _level_attached(want: float | None, got: float | None) -> bool:
-    """True iff an armed level verifies on the fresh position (exact match)."""
+    """True iff an armed level verifies on the fresh position within one
+    broker rate tick (eToro stores SL/TP rates rounded to 2 decimals)."""
     return want is None or (
-        got is not None and math.isclose(want, got, rel_tol=0, abs_tol=1e-9)
+        got is not None and math.isclose(want, got, rel_tol=0, abs_tol=_BROKER_RATE_TOL)
     )
 
 
 def _attached_ok(
     want_sl: float | None, want_tp: float | None, live: AccountLot
 ) -> bool:
-    """True iff both armed levels verify exact on the fresh position."""
+    """True iff both armed levels verify within one broker rate tick."""
     return _level_attached(want_sl, live.stop_loss) and _level_attached(
         want_tp, live.take_profit
     )

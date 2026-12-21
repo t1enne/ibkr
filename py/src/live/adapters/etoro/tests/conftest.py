@@ -228,6 +228,8 @@ class MovingBroker:
         if self.post_mode == "partial":
             units *= 0.5
         rates = body if self.attach_rates else {}
+        # Position rows carry 2-dp rates (captured open_armed_response echo is
+        # exact, portfolio_executed_armed position row is broker-rounded).
         self.positions.append(
             {
                 "positionID": self.next_pid,
@@ -237,8 +239,8 @@ class MovingBroker:
                 "leverage": 1,
                 "openRate": self.open_price,
                 "units": units,
-                "takeProfitRate": rates.get("TakeProfitRate", 0.0),
-                "stopLossRate": rates.get("StopLossRate", 0.0),
+                "takeProfitRate": round(_num(rates.get("TakeProfitRate")), 2),
+                "stopLossRate": round(_num(rates.get("StopLossRate")), 2),
             }
         )
         self.next_pid += 1
