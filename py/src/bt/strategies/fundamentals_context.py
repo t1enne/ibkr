@@ -487,6 +487,10 @@ class Fundamentals:
         """ROA rate of change, filings visible at each bar."""
         return self._metric(symbol, "roa_roc", interval)
 
+    def sharesgrowth(self, symbol: str, interval: str | None = None) -> SeriesView:
+        """Share-count YoY growth, filings visible at each bar."""
+        return self._metric(symbol, "sharesgrowth", interval)
+
     def income(self, symbol: str) -> StatementSeries[Income]:
         """Income-statement series for ``symbol``."""
         return cast(StatementSeries[Income], self._statement_series("income", symbol))
