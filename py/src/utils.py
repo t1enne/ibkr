@@ -10,7 +10,8 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd
 
-from src.data.resample import ResampleOptions, resample_ohlcv
+from src.data.resample import present_bar
+from src.intervals import NATIVE_BAR
 
 # Only the BASE of a series key is folded, and the qualifier is preserved exactly
 # (``btc@ibkr`` -> ``BTC@ibkr``). ``UPPER(?)`` in the query below cannot express
@@ -45,7 +46,7 @@ class LocalCandleRequest:
     symbol: str
     start_date: pd.Timestamp | None = None
     end_date: pd.Timestamp | None = None
-    bar: str = "1h"
+    bar: str = NATIVE_BAR
 
 
 def get_local_candles(request: LocalCandleRequest) -> pd.DataFrame:
@@ -84,16 +85,11 @@ def get_local_candles(request: LocalCandleRequest) -> pd.DataFrame:
     df = pd.DataFrame(data, columns=columns)
     df = df.assign(Date=pd.to_datetime(df["timestamp"], unit="ms"))
     df = df.set_index("Date").drop(columns=["timestamp"])
-    if request.bar != "1h":
-        # ``_end`` is the request's end instant (or the 2099 sentinel when
-        # ``end_date`` is None), so the bucket still open at that instant is
-        # dropped instead of being returned as a completed bar.
-        return resample_ohlcv(
-            df,
-            request.bar,
-            ResampleOptions(completed_only=True, current_ts=_end),
-        )
-    return df
+    # ``_end`` is the request's end instant (or the 2099 sentinel when
+    # ``end_date`` is None), so the bucket still open at that instant is dropped
+    # instead of being returned as a completed bar. ``present_bar`` is the same
+    # rule ``query_candles`` applies — the two loaders must never disagree.
+    return present_bar(df, request.bar, current_ts=_end)
 
 
 def calculate_zscore_spread(

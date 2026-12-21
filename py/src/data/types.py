@@ -28,6 +28,7 @@ from typing import TypedDict
 
 from src.db.connection import db
 from src.db.models.candles import CandleSchema, SymbolSchema
+from src.intervals import NATIVE_BAR
 
 __all__ = [
     "CandleDict",
@@ -136,7 +137,7 @@ class CandleWindow:
 
     from_datetime: datetime | None = None
     to_datetime: datetime | None = None
-    bar: str = "1h"
+    bar: str = NATIVE_BAR
     market: str | None = None
 
 
@@ -180,7 +181,7 @@ class UniverseConf:
     symbols: list[str]
     from_date: date | None = None
     to_date: date | None = None
-    bar: str = "1h"
+    bar: str = NATIVE_BAR
     exchange: str | None = None
 
 

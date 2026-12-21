@@ -27,6 +27,7 @@ from src.data import DownloadRequest, download
 from src.data.symbols import market_for_ticker
 from src.data.types import CandleWindow
 from src.data.xcal import is_non_trading_day
+from src.intervals import NATIVE_BAR
 from src.utils import LocalCandleRequest, get_local_candles
 
 # Maximum tolerated discontinuity between consecutive bars of a symbol.
@@ -292,7 +293,11 @@ def sync_and_load(
     start = cast(pd.Timestamp, pd.Timestamp(window.from_datetime))
 
     async def _sync():
-        await download(DownloadRequest(tuple(symbols), from_date=start.date()))
+        # Explicit native: the series holds one cadence, whatever output bar the
+        # caller's window asks for.
+        await download(
+            DownloadRequest(tuple(symbols), from_date=start.date(), bar=NATIVE_BAR)
+        )
 
     asyncio.run(_sync())
     return load_candles(symbols, window)

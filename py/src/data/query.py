@@ -8,6 +8,7 @@ import click
 
 from src.data._shared import print_recap, resolve_symbol_list
 from src.data.types import CandleWindow
+from src.intervals import NATIVE_BAR
 from src.shared.cli import TypedCommand
 from src.timestamps import to_optional_ts
 
@@ -33,7 +34,11 @@ class QueryCli:
 )
 @click.option("--from", "-f", "from_date", help="Start date (YYYY-MM-DD)")
 @click.option("--to", "-t", "to_date", help="End date (YYYY-MM-DD)")
-@click.option("--bar", default="1h", help="Bar size (1h, 1d, etc.)")
+@click.option(
+    "--bar",
+    default=NATIVE_BAR,
+    help="Bar size: the stored 30m, or coarser (1h, 4h, 1d).",
+)
 def query_cmd(args: QueryCli) -> None:
     """Query OHLCV candles for SYMBOL from the local database.
 

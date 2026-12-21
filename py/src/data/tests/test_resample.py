@@ -30,12 +30,67 @@ def _hourly(day: str, hours: list[str]) -> pd.DataFrame:
     )
 
 
+def _half_hourly(day: str) -> pd.DataFrame:
+    """One US session of 30m bars (14:30 -> 20:30), the stored granularity."""
+    # 13 bars of 30 minutes from the 14:30 session open (the last closes 21:00).
+    start = pd.Timestamp(f"{day} 14:30")
+    idx = pd.DatetimeIndex([start + pd.Timedelta(minutes=30 * i) for i in range(13)])
+    n = len(idx)
+    return pd.DataFrame(
+        {
+            "open": [10.0 + i for i in range(n)],
+            "high": [11.0 + i for i in range(n)],
+            "low": [9.0 + i for i in range(n)],
+            "close": [10.5 + i for i in range(n)],
+            "volume": [100.0 * (i + 1) for i in range(n)],
+        },
+        index=idx,
+    )
+
+
 def test_intraday_hours_helper() -> None:
     assert _intraday_hours("4h") == 4
     assert _intraday_hours("2h") == 2
-    assert _intraday_hours("1h") is None  # native granularity, untouched
+    # 1h is an OUTPUT of the 30m store: session-anchored like every hour size.
+    assert _intraday_hours("1h") == 1
     assert _intraday_hours("1D") is None
     assert _intraday_hours("30min") is None
+    assert _intraday_hours("30m") is None  # the stored size is never resampled
+    assert _intraday_hours("1d") is None
+
+
+def test_30m_to_1h_gives_the_seven_session_buckets() -> None:
+    """30m -> 1h tiles the session 14:30, 15:30, ... 20:30 and sums volumes."""
+    out = resample_ohlcv(_half_hourly("2024-01-02"), "1h", _KEEP_FORMING)
+    assert list(out.index) == [
+        pd.Timestamp(f"2024-01-02 {h}:30") for h in range(14, 21)
+    ]
+    assert out["open"].iloc[0] == 10.0
+    assert out["close"].iloc[0] == 11.5  # bars 14:30 + 15:00
+    assert out["high"].iloc[0] == 12.0
+    assert out["low"].iloc[0] == 9.0
+    assert out["volume"].iloc[0] == 300.0
+    assert out["volume"].sum() == sum(100.0 * (i + 1) for i in range(13))
+    assert out["volume"].iloc[-1] == 1300.0  # lone final 30m bar
+
+
+def test_30m_to_4h_gives_two_buckets() -> None:
+    out = resample_ohlcv(_half_hourly("2024-01-02"), "4h", _KEEP_FORMING)
+    assert list(out.index) == [
+        pd.Timestamp("2024-01-02 14:30"),
+        pd.Timestamp("2024-01-02 18:30"),
+    ]
+    assert out["close"].iloc[0] == 17.5  # bar 18:00, the last inside 14:30+4h
+    assert out["volume"].iloc[1] == sum(100.0 * (i + 1) for i in range(8, 13))
+
+
+def test_30m_to_1d_stays_calendar_aligned() -> None:
+    df = pd.concat([_half_hourly("2024-01-02"), _half_hourly("2024-01-03")])
+    out = resample_ohlcv(df, "1d", _KEEP_FORMING)
+    assert list(out.index) == [pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-03")]
+    assert out["open"].iloc[0] == 10.0
+    assert out["close"].iloc[0] == 22.5
+    assert out["volume"].iloc[0] == sum(100.0 * (i + 1) for i in range(13))
 
 
 def test_4h_gives_exactly_two_bars_per_session() -> None:

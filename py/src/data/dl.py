@@ -64,9 +64,11 @@ from src.data.types import (
     SymbolOutcome,
     SyncResult,
 )
+from src.intervals import NATIVE_BAR, CandleBarError, is_native
 from src.shared.cli import TypedCommand
 from src.shared.runtime_log import info as _log_info
 from src.shared.runtime_log import set_verbose as _set_verbose
+from src.shared.runtime_log import warn as _log_warn
 from src.shared.style import Styler
 
 #: Sink for a fetched chunk of candles (I/O boundary — default writes to the DB).
@@ -88,7 +90,7 @@ class DownloadRequest:
     tickers: tuple[str, ...]
     from_date: date
     to_date: date | None = None
-    bar: str = "1h"
+    bar: str = NATIVE_BAR
     exchange: str | None = None
     on_candles: CandleFn | None = None
     on_chunk: ChunkSink | None = None
@@ -231,9 +233,21 @@ async def _get_candles(
     return {key_of[conid]: gaps for conid, gaps in by_conid.items()}
 
 
-def _window(from_date: date, to_date: date | None, bar: str = "1h") -> CandleWindow:
+def _window(
+    from_date: date, to_date: date | None, bar: str = NATIVE_BAR
+) -> CandleWindow:
     """The datetime window a download covers: midnight of *from_date* to the last
-    instant of *to_date* (now when unset)."""
+    instant of *to_date* (now when unset).
+
+    Raises :class:`CandleBarError` when *bar* is not the stored granularity: the
+    single candle series holds one cadence, so writing a coarser (or finer) bar
+    into it would interleave two cadences under one implicit constant.
+    """
+    if not is_native(bar):
+        _log_warn(f"refusing to download bar {bar!r}: the store is {NATIVE_BAR}")
+        raise CandleBarError(
+            f"download bar must be the stored {NATIVE_BAR}, got {bar!r}"
+        )
     start = datetime.combine(from_date, datetime.min.time())
     end = datetime.combine(to_date, datetime.max.time()) if to_date else datetime.now()
     return CandleWindow(from_datetime=start, to_datetime=end, bar=bar)
@@ -373,13 +387,15 @@ async def download(request: DownloadRequest) -> SyncResult:
 
     Raises:
         ValueError: If no symbols could be resolved
+        CandleBarError: If the requested bar is not the stored granularity
         UnmappedVenueError: If the venue has no series-key rule
     """
-    symbols, unresolved = await _resolve(list(request.tickers), request.exchange)
-
     # One window for the plan and the fetch both: the plan counts the gaps the
-    # fetch will walk, so an unset ``to_date`` (now) is sampled once here.
+    # fetch will walk, so an unset ``to_date`` (now) is sampled once here. Built
+    # BEFORE the symbol resolution: a bar the store cannot hold is refused
+    # without a gateway round-trip.
     window = _window(request.from_date, request.to_date, request.bar)
+    symbols, unresolved = await _resolve(list(request.tickers), request.exchange)
     rows = (
         await _progress_sink(symbols, window, request.on_candles)
         if request.on_candles is not None
@@ -474,7 +490,11 @@ class DlCli:
     "--from", "-f", "from_date", required=True, help="Start date (YYYY-MM-DD)"
 )
 @click.option("--to", "-t", "to_date", help="End date (YYYY-MM-DD)")
-@click.option("--bar", default="1h", help="Bar size (1h, 1d, etc.)")
+@click.option(
+    "--bar",
+    default=NATIVE_BAR,
+    help="Bar size. Must be the stored 30m — the series holds one cadence.",
+)
 @click.option(
     "--fundamentals-from",
     "fundamentals_from",

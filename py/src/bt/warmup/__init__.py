@@ -40,7 +40,8 @@ TRADING_DAYS_PER_WEEK: Final[float] = 5.0 / 7.0
 TRADING_HOURS_PER_DAY: Final[float] = 6.5
 
 # Bars per trading day for each supported base interval. An intraday bar size
-# not listed falls back to ``_INTRADAY_HOURS`` parsing ("1h" -> 6.5 bars/day).
+# not listed falls back to ``_parse_interval_hours`` ("1h" -> 6.5 bars/day,
+# "30m" -> 13 bars/day).
 _DAILY_INTERVALS: Final[frozenset[str]] = frozenset({"1d", "1D", "d", "D"})
 
 _DURATION_RE: Final[re.Pattern[str]] = re.compile(
@@ -100,12 +101,13 @@ def bars_per_trading_day(bar: str) -> float:
     """Bars per *trading* day for ``bar`` — the interval-aware conversion rate.
 
     ``"1d"`` -> 1.0 (one daily bar is one trading day). ``"1h"`` -> 6.5 (the
-    nominal regular session; 1h is the native granularity and is not resampled).
-    Coarser intraday sizes are resampled **session-anchored** (see
-    ``src.data.resample``), so a day yields ``ceil(session_hours / hours)`` whole
-    buckets — ``"4h"`` -> 2, not the nominal 6.5/4 = 1.625. Any other intraday
-    size is parsed from its hour count, so an unsupported ``"7h"`` still
-    converts rather than silently degrading to 1 bar/day.
+    nominal regular session) and ``"30m"`` -> 13 — a size of an hour or less is
+    the nominal rate, since nothing is rounded away. Coarser intraday sizes are
+    resampled **session-anchored** (see ``src.data.resample``), so a day yields
+    ``ceil(session_hours / hours)`` whole buckets — ``"4h"`` -> 2, not the
+    nominal 6.5/4 = 1.625. Any other intraday size is parsed from its hour
+    count, so an unsupported ``"7h"`` still converts rather than silently
+    degrading to 1 bar/day.
     """
     if bar in _DAILY_INTERVALS:
         return 1.0

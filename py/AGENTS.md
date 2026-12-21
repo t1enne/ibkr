@@ -265,9 +265,11 @@ uv run ibkr data query --universe universes/nsdq.json   # whole universe recap
 ### What's actually in there (snapshot as of 2026-08-15)
 
 - **201 symbols with candle data**, ~**1,822,306** rows total.
-- **Native granularity is 1h** for every symbol (median gap = 3600000 ms). Other
-  bars (1d, 4h, …) are **resampled on read** from 1h by `src.data/resample.py`,
-  never stored separately.
+- **Native granularity is 30m** for every symbol (median gap = 1800000 ms; the
+  single source of truth is `src.intervals.NATIVE_BAR`). Other bars (1h, 4h, 1d,
+  …) are **resampled on read** from 30m by `src.data/resample.py`, never stored
+  separately. A download is refused for any bar but the native one, and a read
+  finer than 30m raises.
 - **Deepest history**: SPY from **2004-01-23** (40,882 rows); many core tickers
   (AAPL, MSFT, NVDA, GOOGL, etc.) go back to **2019-11** (~11.8k rows, ~12k for
   META). Long-history tickers (~20k rows, back to **2014**) include SPY, QQQ,

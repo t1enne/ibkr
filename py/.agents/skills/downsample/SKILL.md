@@ -351,8 +351,10 @@ nowhere near 7.
 
 ### Finding hours-per-session
 
-The US session here stores **7** native 1h bars (15:30–21:00), so `N = 7`, not
-the 6.5 a nominal session length implies. Verify it on the feed before scaling:
+The US session here holds **13** native 30m bars (15:30–21:00), so a `["1h"]`
+output gives `N = 7` session-anchored hourly buckets, not the 6.5 a nominal
+session length implies. Verify it on the feed before scaling (the count below is
+native 30m bars; a 1h output holds half as many, rounded up):
 
 ```bash
 python3 -c "import sqlite3,datetime as d; c=sqlite3.connect('../data/ibkr.db');\

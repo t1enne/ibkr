@@ -1,13 +1,23 @@
 """Pure functional OHLCV resampling utilities.
 
-Provides bt-agnostic resampling with lookahead protection.
+Provides bt-agnostic resampling with lookahead protection, plus the one read
+rule (:func:`present_bar`) every candle loader applies to a requested bar.
 """
 
-import re
 from dataclasses import dataclass
 from typing import Any, cast
 
 import pandas as pd
+
+from src.intervals import (
+    NATIVE_BAR,
+    CandleBarError,
+    bar_minutes,
+    is_finer_than_native,
+    is_native,
+    needs_resample,
+)
+from src.shared.runtime_log import warn
 
 OHLCV_COLS: list[str] = ["open", "high", "low", "close", "volume"]
 
@@ -20,17 +30,22 @@ class ResampleOptions:
     current_ts: pd.Timestamp | None = None
 
 
-_HOUR_FREQ_RE = re.compile(r"^(\d+)h$")
-
-
 def _intraday_hours(freq: str) -> int | None:
-    """Hours for an intraday frequency like ``"4h"``; ``None`` for ``"1h"``
-    (native granularity, left untouched) and for anything not ``<n>h``."""
-    match = _HOUR_FREQ_RE.match(freq)
-    if match is None:
+    """Whole hours for an hour-sized frequency, else ``None``.
+
+    ``"1h"`` -> 1: a 1h view of the stored series is an OUTPUT like any other
+    hour size, and is session-anchored so its buckets line up with the session's
+    first bar instead of the midnight-floored wall clock. ``None`` for sub-hour
+    sizes (``"30m"`` is the stored granularity, never a resample target), for
+    day-and-coarser spans that stay calendar-aligned, and for anything the bar
+    grammar cannot parse.
+    """
+    minutes = bar_minutes(freq)
+    if minutes is None or minutes < 60 or minutes >= 1440:
         return None
-    hours = int(match.group(1))
-    return hours if hours > 1 else None
+    if minutes % 60 != 0:
+        return None
+    return minutes // 60
 
 
 def _session_anchored_resample(df: pd.DataFrame, hours: int) -> pd.DataFrame:
@@ -78,6 +93,26 @@ def _normalize_freq(freq: str) -> str:
     return freq
 
 
+def warn_if_off_cadence(df: pd.DataFrame) -> None:
+    """Warn (never raise) when a passthrough series is off the stored cadence.
+
+    Defense-in-depth for a mis-swapped db: the schema cannot state the cadence a
+    series holds, so 1h rows inside a 30m-native store would otherwise be passed
+    off as native. The MEDIAN index delta is robust to overnight and weekend
+    gaps; fewer than three rows cannot distinguish a cadence from a single
+    interval, so they are skipped.
+    """
+    if len(df) < 3:
+        return
+    expected_minutes = bar_minutes(NATIVE_BAR)
+    assert expected_minutes is not None, NATIVE_BAR
+    deltas = pd.Series(pd.DatetimeIndex(df.index)).diff().dropna()
+    median = deltas.median()
+    expected = pd.Timedelta(minutes=expected_minutes)
+    if median != expected:
+        warn(f"stored candle cadence is {median}, expected {expected} ({NATIVE_BAR})")
+
+
 def resample_ohlcv(
     df: pd.DataFrame,
     freq: str,
@@ -120,6 +155,36 @@ def resample_ohlcv(
         resampled = resampled[resampled.index < bucket_end]
 
     return resampled
+
+
+def present_bar(
+    df: pd.DataFrame,
+    bar: str,
+    *,
+    current_ts: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """The one read rule: stored rows in, the requested *bar* out.
+
+    Native requests pass through (cadence-checked); coarser requests resample.
+    An unparseable bar, or one finer than ``NATIVE_BAR``, warns then raises — a
+    finer request must never be answered with coarser stored rows labelled as
+    the finer bar.
+    """
+    if bar_minutes(bar) is None:
+        warn(f"unparseable candle bar {bar!r}")
+        raise CandleBarError(f"Unparseable candle bar: {bar!r}")
+    if is_finer_than_native(bar):
+        warn(f"candle bar {bar!r} is finer than the stored {NATIVE_BAR}")
+        raise CandleBarError(
+            f"candle bar {bar!r} is finer than the stored {NATIVE_BAR}"
+        )
+    if is_native(bar):
+        warn_if_off_cadence(df)
+        return df
+    assert needs_resample(bar), bar
+    return resample_ohlcv(
+        df, bar, ResampleOptions(completed_only=True, current_ts=current_ts)
+    )
 
 
 def resample_multiindex(

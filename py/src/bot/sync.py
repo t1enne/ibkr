@@ -31,6 +31,7 @@ from typing import Protocol
 from src.bt.warmup import parse_warmup_days
 from src.data.dl import DownloadRequest, download
 from src.db.path import resolve_db_path
+from src.intervals import NATIVE_BAR
 from src.live.types import LiveConfig
 
 #: How long one sync may take before the bot gives up and retries. Deliberately
@@ -91,15 +92,16 @@ async def _download(request: DownloadRequest, timeout_s: float) -> None:
 def sync_cfg(
     cfg: LiveConfig, *, today: date, timeout_s: float = SYNC_TIMEOUT_S
 ) -> None:
-    """Sync the config's candles, bounded by *timeout_s*.
+    """Sync the candles the config needs, bounded by *timeout_s*.
 
-    ``bars[0]`` is the signal interval and what the cycle screens on, so it is
-    also the bar to download. A raise or a timeout propagates: the loop maps it
-    to exit 1 and never runs the cycle on the stale tail.
+    The download always asks for the STORED granularity (``NATIVE_BAR``): the
+    candle series holds one cadence, so ``bars[0]`` — an OUTPUT request, "1d"
+    for most configs — must never be written into it. A raise or a timeout
+    propagates: the loop maps it to exit 1 and never runs the cycle on the
+    stale tail.
     """
-    bar = cfg.bars[0]
     from_date = derive_from_date(cfg, today)
-    request = DownloadRequest(tuple(cfg.symbols), from_date=from_date, bar=bar)
+    request = DownloadRequest(tuple(cfg.symbols), from_date=from_date, bar=NATIVE_BAR)
     with _exclusive_sync_lock():
         asyncio.run(_download(request, timeout_s))
 

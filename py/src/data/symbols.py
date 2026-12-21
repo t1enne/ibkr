@@ -31,6 +31,7 @@ from src.data.ticker import base_of, normalise
 from src.data.types import ISymbol, SymbolSchema, UniverseConf, isymbol_from_row
 from src.data.venue import bare_ticker, is_bare_venue, series_key, venue_for_key
 from src.db.models.broker_symbol import broker_id_for
+from src.intervals import NATIVE_BAR
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +260,6 @@ def load_universe_config(file_path: str) -> UniverseConf:
         symbols=[normalise(sym) for sym in symbols],
         from_date=data.get("from_date"),
         to_date=data.get("to_date"),
-        bar=data.get("bar", "1h"),
+        bar=data.get("bar", NATIVE_BAR),
         exchange=venue_code,
     )

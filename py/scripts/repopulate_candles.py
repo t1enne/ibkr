@@ -43,8 +43,16 @@ _DB_PATH_ENV = "IBKR_DB_PATH"
 #: The non-candle tables copied from the source, in FK-safe order.
 _SEED_TABLES: tuple[str, ...] = ("symbol", "broker_symbol", "fundamental")
 
-#: IBKR's own bar vocabulary: ``m`` means month, so half an hour is ``min``.
-_DEFAULT_BAR = "30min"
+def _default_bar() -> str:
+    """The stored granularity — the only bar a download may ask for.
+
+    Imported lazily: this module is stdlib-only at import time (see the Paths
+    section) and the constant lives in ``src.intervals``. The IBKR spelling
+    (``"30min"`` — its ``m`` means month) is applied at the fetch boundary.
+    """
+    from src.intervals import NATIVE_BAR
+
+    return NATIVE_BAR
 
 
 class GuardError(RuntimeError):
@@ -461,8 +469,8 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--bar",
-        default=_DEFAULT_BAR,
-        help=f"IBKR bar string (default: {_DEFAULT_BAR}; note m = month)",
+        default=_default_bar(),
+        help=f"canonical bar token (default: {_default_bar()}; the stored size only)",
     )
     parser.add_argument(
         "--tickers",

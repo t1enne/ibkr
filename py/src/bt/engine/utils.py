@@ -6,6 +6,7 @@ import pandas as pd
 
 from src.bt.state import BacktestState, Candle
 from src.data.resample import ResampleOptions, resample_multiindex
+from src.intervals import NATIVE_BAR
 
 
 def _df_to_multiindex(df: pd.DataFrame) -> pd.DataFrame:
@@ -99,13 +100,13 @@ def candle_generator(
     # Handle both StrategyConfig and legacy list of symbols
     if hasattr(config, "symbols"):
         symbols = config.symbols
-        base_interval = getattr(config, "bars", ["1h"])[0]
+        base_interval = getattr(config, "bars", [NATIVE_BAR])[0]
         htf_intervals = (
-            getattr(config, "bars", ["1h"])[1:] if hasattr(config, "bars") else []
+            getattr(config, "bars", [NATIVE_BAR])[1:] if hasattr(config, "bars") else []
         )
     else:
         symbols = config
-        base_interval = "1h"
+        base_interval = NATIVE_BAR
         htf_intervals = []
 
     if df.empty or len(df.index) == 0:

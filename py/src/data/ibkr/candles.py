@@ -24,6 +24,7 @@ from src.data.types import (
 )
 from src.data.xcal import is_non_trading_day
 from src.db.models.broker_symbol import broker_id_for, canonical_broker_id
+from src.intervals import to_ibkr_bar
 from src.shared.runtime_log import error as _log_error
 from src.shared.runtime_log import info as _log_info
 from src.shared.runtime_log import warn as _log_warn
@@ -39,7 +40,7 @@ MAX_CANDLES_PER_REQUEST = 1000
 
 # Maximum period (in days) for a single IBKR API request.
 # The API rejects periods longer than 365 days. For bar sizes shorter
-# than 1d (e.g. 1h), the effective limit may be lower, but 365d is the
+# than 1d (intraday bars), the effective limit may be lower, but 365d is the
 # documented maximum for daily bars and serves as an upper bound.
 MAX_PERIOD_DAYS = 365
 
@@ -74,8 +75,9 @@ _DAY_SQL = "DATE(datetime(timestamp/1000, 'unixepoch'))"
 MIN_DENSITY_SPAN_MS = 86_400_000
 
 #: Densest believable session: one bar a minute, round the clock. Nothing here
-#: fetches finer than ``1h``, so a higher figure means the stored span is broken
-#: (a bad timestamp, a mixed bar size), not that the venue is that busy.
+#: fetches finer than the stored granularity, so a higher figure means the
+#: stored span is broken (a bad timestamp, a mixed bar size), not that the
+#: venue is that busy.
 MAX_BARS_PER_SESSION = 1440.0
 
 
@@ -517,7 +519,9 @@ async def _fetch_candles_iterative(
     conid = request.conid
     ticker = request.ticker
     assert ticker is not None, "a fetch request must carry its resolved ticker"
-    bar = request.window.bar
+    # IBKR's own vocabulary: its ``m`` means month, so the store's canonical
+    # token must be translated or half an hour would fetch monthly bars.
+    bar = to_ibkr_bar(request.window.bar)
     from_datetime = request.window.from_datetime
     to_datetime = request.window.to_datetime
     assert from_datetime is not None, "a fetch window needs a start bound"

@@ -53,6 +53,7 @@ def test_parse_warmup_days_zero_is_legal() -> None:
 
 def test_bars_per_trading_day_interval_aware() -> None:
     assert bars_per_trading_day("1d") == 1.0
+    assert bars_per_trading_day("30m") == 13.0  # the stored granularity
     assert bars_per_trading_day("1h") == 6.5
     # Session-anchored resampling (src.data.resample) tiles the session into
     # whole buckets: ceil(6.5 / hours), so "4h" is 2 bars/day, not 6.5/4.
@@ -67,6 +68,8 @@ def test_parse_warmup_bars_reference_values() -> None:
     assert parse_warmup_bars("1y", "1d") == 261
     assert parse_warmup_bars("90d", "1d") == 65
     assert parse_warmup_bars("1y", "1h") == 1695
+    # The stored 30m granularity holds exactly twice an hour's bar count.
+    assert parse_warmup_bars("1y", "30m") == 2 * parse_warmup_bars("1y", "1h")
     # 365d -> ~261 trading days -> x2 bars/day = 522
     assert parse_warmup_bars("1y", "4h") == 522
 

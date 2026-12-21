@@ -12,7 +12,7 @@ from typing import cast
 
 import pandas as pd
 
-from src.data.resample import ResampleOptions, resample_ohlcv
+from src.data.resample import present_bar
 from src.data.ticker import normalise
 from src.data.types import CandleWindow
 from src.db.connection import get_connection
@@ -37,11 +37,12 @@ def query_candles(
     Returns DataFrame with columns: symbol, open, high, low, close, volume,
     indexed by timestamp (DatetimeIndex).
 
-    When ``window.bar`` is resampled, the window end is the forming clock: a
-    bucket still open at that instant is dropped so it is not passed off as a
-    completed bar. When ``window.to_datetime`` is ``None`` the query is
-    open-ended and no clock is known, so every returned bucket is kept (the
-    historical no-clock behavior).
+    When ``window.bar`` is coarser than the stored granularity it is resampled,
+    and the window end is the forming clock: a bucket still open at that instant
+    is dropped so it is not passed off as a completed bar. When
+    ``window.to_datetime`` is ``None`` the query is open-ended and no clock is
+    known, so every returned bucket is kept (the historical no-clock behavior).
+    A bar finer than the stored granularity raises (see ``present_bar``).
     """
     con = get_connection(db_path)
     cur = con.cursor()
@@ -83,12 +84,7 @@ def query_candles(
     df["Date"] = pd.to_datetime(df["timestamp"], unit="ms")
     df = df.set_index("Date").drop(columns=["timestamp"])
 
-    if bar != "1h":
-        current_ts = (
-            cast(pd.Timestamp, pd.Timestamp(end_ts)) if end_ts is not None else None
-        )
-        return resample_ohlcv(
-            df, bar, ResampleOptions(completed_only=True, current_ts=current_ts)
-        )
-
-    return df
+    current_ts = (
+        cast(pd.Timestamp, pd.Timestamp(end_ts)) if end_ts is not None else None
+    )
+    return present_bar(df, bar, current_ts=current_ts)
