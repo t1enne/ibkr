@@ -15,6 +15,45 @@ hand-built mock for a contract-shaped response.
 
 ---
 
+## Candle native 30m — pending cutover
+
+Context: the candle store moves native granularity 1h → 30min. Code change (branch
+`feat/native-30m`, commit `c42d8ed`, worktree `/home/nasmx/Documents/code/dev/ibkr-30m`):
+`src/intervals.py` (`NATIVE_BAR = "30m"`, `to_ibkr_bar`), read rule in
+`src/data/resample.py::present_bar` (native passthrough / coarser resample /
+finer-or-unparseable warn+raise), download refusal in `src/data/dl.py`, resample
+`_intraday_hours("1h") == 1` (session-anchored). Cutover (code + db swap) still
+pending; the 30m db currently holds 336 of 716 tickers.
+
+### [ ] D22 — hourly strategies: resampled 1h shifts 30 min vs the old native 1h grid
+
+- **Where:** `src/data/resample.py` — 1h output from 30min rows is
+  session-anchored (`_intraday_hours("1h") == 1`): buckets at `14:30, 15:30, …,
+  20:30` (winter; `13:30, 14:30, …` summer). Stored IBKR native 1h rows are on a
+  **clock-hour grid with a 30-min opening stub**: `14:30, 15:00, 16:00, …, 20:00`
+  (winter). Same bar count (7) and same day OHLCV, different bucket boundaries.
+- **Affected configs** (`bars[0] == "1h"`, 5 of 19):
+  `strats/pass/momo_breadth_div_us.json`, `strats/pass/vix_poc_gate_1h.json`,
+  `strats/wip/momo_breadth_div.json`, `strats/wip/pop_fade_ae_short.json`,
+  `strats/wip/climax_absorption_mr.json`. `bars: ["1d"]` configs are unaffected
+  (daily resample is identical, proven by a `bt run` on 30m matching to the byte).
+- **Fix sketch:** make the 1h output `clock-aligned` — mimic IBKR: first bucket
+  = session-open half hour (the stub), then whole clock hours, label = the
+  bucket's first bar timestamp. Keep session-anchoring for 4h etc. (that is the
+  repo's existing convention for other intraday outputs). Verify against the old
+  native 1h db on clean tickers (SPY/AAPL, a few days: close + volume equal per
+  bucket) then re-run the 5 hourly configs and diff against their pre-swap
+  baselines (`/tmp/main-1h.txt` was for a 1d config; capture fresh ones before
+  the swap). Do this before the cutover, or the 5 configs change silently.
+- **Test:** `src/data/tests/test_resample.py` currently pins the session-anchored
+  1h expectation from the interim change; invert/replace with the clock-grid
+  expectation and a stub-first-bucket case.
+- **Note:** `test_etoro_dispatch.py:85-91` asserts
+  `momo_breadth_div_us.json` has `bars == ["1h","1d"]` — do not move that config
+  to `30m` as part of the fix.
+
+---
+
 ## P0 — open defects
 
 ### [ ] D20 — an unsized-open config loses the whole cycle's opens (recon, NOT fixed)
