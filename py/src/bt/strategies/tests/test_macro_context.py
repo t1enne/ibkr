@@ -21,6 +21,7 @@ from src.bt.state import BacktestState, Candle
 from src.bt.strategies.dsl import StrategyContext
 from src.bt.strategies.macro_context import Macro, is_daily_or_larger
 from src.bt.strategies.ta_context import TaContext
+from src.bt.strategies.types import DslEnv
 
 
 def _ts(s: str) -> pd.Timestamp:
@@ -290,12 +291,14 @@ def test_missing_asset_file_names_the_fetch_script(tmp_path: Path) -> None:
 def test_ctx_macro_raises_when_store_is_absent() -> None:
     """Characterisation: ``ctx.macro`` fails loud, never serves an empty store."""
     ctx = StrategyContext(
-        state=cast(BacktestState, None),
-        candle=cast(Candle, None),
-        params=None,
-        ta=cast(TaContext, None),
-        symbols=("SPY",),
-        interval="1h",
+        cast(BacktestState, None),
+        cast(Candle, None),
+        DslEnv(
+            params=None,
+            ta=cast(TaContext, None),
+            symbols=("SPY",),
+            interval="1h",
+        ),
     )
 
     with pytest.raises(RuntimeError, match="ctx.macro"):

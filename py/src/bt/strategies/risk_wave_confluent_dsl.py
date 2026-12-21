@@ -29,7 +29,7 @@ from dataclasses import dataclass
 
 from src.bt.strategies._risk_wave_common import closes_for_legs, composite_smooth
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 from src.indicators.adaptive_entropy import AdaptiveEntropyConfig, OnlineAdaptiveEntropy
 from src.indicators.adaptive_entropy.validate import NonFiniteBarError
 
@@ -90,7 +90,7 @@ def _flatten(ctx: StrategyContext, names: list[str], reason: str) -> None:
     """Close every open lot among ``names``."""
     for sym in names:
         if ctx.quantity(sym) > 1e-6:
-            ctx.close(sym, reason=reason)
+            ctx.close(sym, CloseSpec(reason=reason))
 
 
 def _deploy_equal_weight(
@@ -115,10 +115,12 @@ def _deploy_equal_weight(
             sl = px * (1 - params.stop_loss_pct) if params.stop_loss_pct > 0 else None
             ctx.long(
                 sym,
-                size=per_eq,
-                sl=sl,
-                reason=f"[rvwf] long {sym} (equal weight)",
-                size_mode="equity",
+                OrderSpec(
+                    size=per_eq,
+                    sl=sl,
+                    reason=f"[rvwf] long {sym} (equal weight)",
+                    size_mode="equity",
+                ),
             )
 
 

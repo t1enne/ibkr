@@ -14,13 +14,14 @@ cycle instant.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 
 from src.data.ibkr.login import TradingMode
 from src.data.ibkr.sync import GatewayAction, GatewayStartError
 from src.gw import supervise
-from src.gw.supervise import supervise_gateway
+from src.gw.supervise import SuperviseConfig, supervise_gateway
 
 
 class _FakeClient:
@@ -34,6 +35,12 @@ class _FakeClient:
 
     async def aclose(self) -> None:
         self.closed = True
+
+
+#: One instant cycle with no backoff: the fakes make every wait zero-length.
+_ONE_CYCLE = SuperviseConfig(
+    cycles=1, tickle_seconds=0, restart_seconds=0, retry_seconds=0
+)
 
 
 def _patch_edges(
@@ -73,12 +80,7 @@ async def test_supervisor_retries_after_bring_up_failure_then_succeeds(
 ) -> None:
     attempts, _ = _patch_edges(monkeypatch, ["fail", "ok"])
 
-    await supervise_gateway(
-        cycles=1,
-        tickle_seconds=0,
-        restart_seconds=0,
-        retry_seconds=0,
-    )
+    await supervise_gateway(config=_ONE_CYCLE)
 
     # The failed attempt did not end the run and did not consume the one cycle.
     assert len(attempts) == 2
@@ -91,12 +93,7 @@ async def test_supervisor_forever_loop_keeps_retrying_until_interrupted(
     attempts, _ = _patch_edges(monkeypatch, ["fail", "fail", "interrupt"])
 
     with pytest.raises(KeyboardInterrupt):
-        await supervise_gateway(
-            cycles=None,
-            tickle_seconds=0,
-            restart_seconds=0,
-            retry_seconds=0,
-        )
+        await supervise_gateway(config=replace(_ONE_CYCLE, cycles=None))
 
     assert len(attempts) == 3
 
@@ -108,12 +105,7 @@ async def test_keyboard_interrupt_propagates_and_closes_client(
     attempts, client = _patch_edges(monkeypatch, ["interrupt"])
 
     with pytest.raises(KeyboardInterrupt):
-        await supervise_gateway(
-            cycles=1,
-            tickle_seconds=0,
-            restart_seconds=0,
-            retry_seconds=0,
-        )
+        await supervise_gateway(config=_ONE_CYCLE)
 
     assert len(attempts) == 1
     assert client.closed

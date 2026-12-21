@@ -78,30 +78,46 @@ class LiveOptions:
     format: FormatName = "text"
 
 
+@dataclass(frozen=True)
+class LiveOptionOverrides:
+    """The RAW per-invocation CLI layer of the live options (``None`` = unset).
+
+    One frozen frame per command invocation: ``merge_live_options`` resolves
+    each field against ``config.toml [live]`` and the code default, so the
+    precedence rule lives once. Field names match the Click parameters exactly
+    (``adapter``/``allow_oth``/``max_age``/``dry_run``/``fmt``) so a CLI
+    boundary dataclass maps across with no renaming table.
+    """
+
+    adapter: str | None = None
+    allow_oth: bool | None = None
+    max_age: int | None = None
+    dry_run: bool | None = None
+    fmt: str | None = None
+
+
 def merge_live_options(
-    adapter: str | None,
-    allow_oth: bool | None,
+    overrides: LiveOptionOverrides,
     cfg: LiveConfig,
     default: LiveOptions,
-    *,
-    max_age: int | None = None,
-    dry_run: bool | None = None,
-    fmt: str | None = None,
 ) -> LiveOptions:
     """CLI flag > ``config.toml [live]`` > code default, one level each.
 
-    Every argument is a RAW CLI value where ``None`` means "flag absent"; the
-    boolean flags are therefore already ``False``-vs-``None`` at the call site,
-    which is why they take ``None`` here rather than a bare ``bool``. *default*
-    carries the code defaults. A name outside its vocabulary raises at EITHER
-    layer — a typo in a flag and a typo in the file are the same class of error.
+    Every ``overrides`` field is a RAW CLI value where ``None`` means "flag
+    absent"; the boolean flags are therefore already ``False``-vs-``None`` at the
+    call site, which is why they are ``None``-able here rather than a bare
+    ``bool``. *default* carries the code defaults. A name outside its vocabulary
+    raises at EITHER layer — a typo in a flag and a typo in the file are the same
+    class of error.
     """
     return LiveOptions(
-        adapter=_validate_adapter(_pick(adapter, cfg.adapter, default.adapter)),
-        allow_oth=_pick(allow_oth, cfg.allow_oth, default.allow_oth),
-        max_age=_pick_opt(max_age, cfg.max_age, default.max_age),
-        dry_run=_pick(dry_run, cfg.dry_run, default.dry_run),
-        format=_validate_format(_pick(fmt, cfg.format, default.format)),
+        adapter=_validate_adapter(
+            _pick(overrides.adapter, cfg.adapter, default.adapter)
+        ),
+        allow_oth=_pick(overrides.allow_oth, cfg.allow_oth, default.allow_oth),
+        max_age=_pick_opt(overrides.max_age, cfg.max_age, default.max_age),
+        dry_run=_pick(overrides.dry_run, cfg.dry_run, default.dry_run),
+        format=_validate_format(_pick(overrides.fmt, cfg.format, default.format)),
     )
 
 
@@ -179,6 +195,7 @@ def _validate_format(name: str) -> FormatName:
 __all__ = [
     "DEFAULT_MAX_AGE_DAYS",
     "FormatName",
+    "LiveOptionOverrides",
     "LiveOptions",
     "adapter_names",
     "effective_max_age",

@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import pandas as pd
 import pytest
 
 from src.exec.matching import match_bar, match_price
-from src.exec.types import OrderRequest, OrderSide, OrderType, TimeInForce
+from src.exec.types import (
+    BarPrices,
+    OrderRequest,
+    OrderSide,
+    OrderType,
+    TimeInForce,
+)
 
 TS = pd.Timestamp("2025-01-02 15:00")
 
@@ -88,24 +96,38 @@ def test_empty_bars_is_none() -> None:
     assert match_bar(order, pd.DataFrame()) is None
 
 
+@dataclass(frozen=True)
+class MatchCase:
+    """One ``match_price`` table row: the order, the bar, and the price it fills at."""
+
+    order_type: OrderType
+    side: OrderSide
+    limit: float | None
+    bar: BarPrices
+    expected: float | None
+
+
+#: Bars are (open, high, low); the table reuses these two shapes.
+_INSIDE_BAR = BarPrices(open_=100.0, high=105.0, low=95.0)
+_SHALLOW_BAR = BarPrices(open_=100.0, high=105.0, low=99.0)
+
+
 @pytest.mark.parametrize(
-    ("order_type", "side", "limit", "open_", "high", "low", "expected"),
+    "case",
     [
-        (OrderType.MKT, OrderSide.BUY, None, 100.0, 105.0, 95.0, 100.0),
-        (OrderType.LMT, OrderSide.BUY, 97.0, 100.0, 105.0, 95.0, 97.0),
-        (OrderType.LMT, OrderSide.BUY, 98.0, 100.0, 105.0, 99.0, None),
+        MatchCase(OrderType.MKT, OrderSide.BUY, None, _INSIDE_BAR, 100.0),
+        MatchCase(OrderType.LMT, OrderSide.BUY, 97.0, _INSIDE_BAR, 97.0),
+        MatchCase(OrderType.LMT, OrderSide.BUY, 98.0, _SHALLOW_BAR, None),
         # Exact touch (low == limit) is a fill: the matcher is non-strict.
-        (OrderType.LMT, OrderSide.BUY, 95.0, 100.0, 105.0, 95.0, 95.0),
+        MatchCase(OrderType.LMT, OrderSide.BUY, 95.0, _INSIDE_BAR, 95.0),
         # An LMT with no limit price never fills.
-        (OrderType.LMT, OrderSide.BUY, None, 100.0, 105.0, 95.0, None),
-        (OrderType.LMT, OrderSide.SELL, 103.0, 100.0, 105.0, 95.0, 103.0),
+        MatchCase(OrderType.LMT, OrderSide.BUY, None, _INSIDE_BAR, None),
+        MatchCase(OrderType.LMT, OrderSide.SELL, 103.0, _INSIDE_BAR, 103.0),
         # Exact touch (high == limit) is a fill: the matcher is non-strict.
-        (OrderType.LMT, OrderSide.SELL, 105.0, 100.0, 105.0, 95.0, 105.0),
-        (OrderType.LMT, OrderSide.SELL, 106.0, 100.0, 105.0, 95.0, None),
+        MatchCase(OrderType.LMT, OrderSide.SELL, 105.0, _INSIDE_BAR, 105.0),
+        MatchCase(OrderType.LMT, OrderSide.SELL, 106.0, _INSIDE_BAR, None),
     ],
 )
-def test_match_price_table(order_type, side, limit, open_, high, low, expected) -> None:
-    assert (
-        match_price(_order(side, order_type, limit), open_=open_, high=high, low=low)
-        == expected
-    )
+def test_match_price_table(case: MatchCase) -> None:
+    order = _order(case.side, case.order_type, case.limit)
+    assert match_price(order, case.bar) == case.expected

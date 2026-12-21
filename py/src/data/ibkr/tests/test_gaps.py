@@ -13,8 +13,17 @@ from datetime import UTC, date, datetime
 import pytest
 
 from src.data.ibkr.candles import _merge_and_sort_gaps, calculate_gaps
+from src.data.types import CandleWindow
 
 _candles = importlib.import_module("src.data.ibkr.candles")
+
+
+def _candle_gaps(
+    start: datetime,
+    end: datetime,
+    existing: tuple[int | None, int | None],
+) -> list[tuple[datetime, datetime]]:
+    return calculate_gaps(CandleWindow(start, end), existing)
 
 
 @pytest.fixture
@@ -33,24 +42,24 @@ _JUN1 = 1780272000000
 
 class TestCalculateGaps:
     def test_no_existing_data(self):
-        gaps = calculate_gaps(datetime(2026, 1, 1), datetime(2026, 6, 1), None, None)
+        gaps = _candle_gaps(datetime(2026, 1, 1), datetime(2026, 6, 1), (None, None))
         assert len(gaps) == 1
         assert gaps[0] == (datetime(2026, 1, 1), datetime(2026, 6, 1))
 
     def test_full_coverage(self):
         assert (
-            calculate_gaps(datetime(2026, 1, 1), datetime(2026, 6, 1), _JAN1, _JUN1)
+            _candle_gaps(datetime(2026, 1, 1), datetime(2026, 6, 1), (_JAN1, _JUN1))
             == []
         )
 
     def test_backward_gap(self):
-        gaps = calculate_gaps(datetime(2025, 12, 1), datetime(2026, 6, 1), _JAN1, _JUN1)
+        gaps = _candle_gaps(datetime(2025, 12, 1), datetime(2026, 6, 1), (_JAN1, _JUN1))
         assert len(gaps) == 1
         assert gaps[0][0] == datetime(2025, 12, 1)
 
     def test_forward_gap(self, today):
         today(date(2026, 7, 1))
-        gaps = calculate_gaps(datetime(2026, 1, 1), datetime(2026, 7, 1), _JAN1, _JUN1)
+        gaps = _candle_gaps(datetime(2026, 1, 1), datetime(2026, 7, 1), (_JAN1, _JUN1))
         assert len(gaps) == 1
         assert gaps[0][1] == datetime(2026, 7, 1)
 
@@ -59,7 +68,7 @@ class TestCalculateGaps:
         jun5_fri_19 = datetime(2026, 6, 5, 19, 0)
         jun7_sun_10 = datetime(2026, 6, 7, 10, 0)
         newest_ts = int(jun5_fri_19.replace(tzinfo=UTC).timestamp() * 1000)
-        gaps = calculate_gaps(datetime(2026, 1, 1), jun7_sun_10, _JAN1, newest_ts)
+        gaps = _candle_gaps(datetime(2026, 1, 1), jun7_sun_10, (_JAN1, newest_ts))
         assert len(gaps) == 0
 
     def test_forward_gap_covers_today(self, today):
@@ -72,8 +81,8 @@ class TestCalculateGaps:
         today(date(2026, 6, 9))
         newest = datetime(2026, 6, 8, 19, 0)
         ts = int(newest.replace(tzinfo=UTC).timestamp() * 1000)
-        assert calculate_gaps(
-            datetime(2026, 1, 1), datetime(2026, 6, 9, 12, 0), _JAN1, ts
+        assert _candle_gaps(
+            datetime(2026, 1, 1), datetime(2026, 6, 9, 12, 0), (_JAN1, ts)
         ) == [(newest, datetime(2026, 6, 9, 12, 0))]
 
     def test_future_days_are_not_owed(self, today):
@@ -83,8 +92,8 @@ class TestCalculateGaps:
         newest = datetime(2026, 6, 9, 15, 0)  # today already covered
         ts = int(newest.replace(tzinfo=UTC).timestamp() * 1000)
         assert (
-            calculate_gaps(
-                datetime(2026, 1, 1), datetime(2026, 6, 10, 12, 0), _JAN1, ts
+            _candle_gaps(
+                datetime(2026, 1, 1), datetime(2026, 6, 10, 12, 0), (_JAN1, ts)
             )
             == []
         )

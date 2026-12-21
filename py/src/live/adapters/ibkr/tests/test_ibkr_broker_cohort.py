@@ -14,6 +14,7 @@ genuine cash-exhaustion ``REJECTED``, which re-mints next cycle.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -21,6 +22,7 @@ import respx
 
 from src.bt.state import ActionType
 from src.live.adapters.ibkr.tests.conftest import (
+    DEFAULT_BROKER,
     POSITIONS,
     STATUS,
     SUBMIT,
@@ -53,8 +55,8 @@ async def test_place_cohort_is_a_deterministic_loop_that_survives_one_failure() 
 
     result = await broker().place_cohort(
         (
-            sized_open("AAPL", 10.0, 100.0, 100_000.0),
-            sized_open("MSFT", 10.0, 100.0, 100_000.0),
+            sized_open("AAPL", 10.0, 100_000.0),
+            sized_open("MSFT", 10.0, 100_000.0),
         )
     )
 
@@ -74,12 +76,12 @@ async def test_over_cash_open_cohort_is_scaled_by_one_shared_factor() -> None:
     respx.get(STATUS).mock(return_value=httpx.Response(200, json=filled_status()))
     mock_no_working_orders()
     messages: list[str] = []
-    wired = broker(log=messages.append)
+    wired = broker(replace(DEFAULT_BROKER, log=messages.append))
 
     result = await wired.place_cohort(
         (
-            sized_open("AAPL", qty=100.0, price=100.0, bound=15000.0),
-            sized_open("MSFT", qty=100.0, price=100.0, bound=15000.0),
+            sized_open("AAPL", qty=100.0, bound=15000.0),
+            sized_open("MSFT", qty=100.0, bound=15000.0),
         )
     )
 
@@ -105,11 +107,9 @@ async def test_lone_open_is_never_scaled() -> None:
     )
     mock_no_working_orders()
     messages: list[str] = []
-    wired = broker(log=messages.append)
+    wired = broker(replace(DEFAULT_BROKER, log=messages.append))
 
-    result = await wired.place_cohort(
-        (sized_open("AAPL", qty=100.0, price=100.0, bound=5000.0),)
-    )
+    result = await wired.place_cohort((sized_open("AAPL", qty=100.0, bound=5000.0),))
 
     (open_result,) = cohort_ok(result)
     assert open_result.ok is False
@@ -129,8 +129,8 @@ async def test_scaled_open_that_floors_to_zero_is_dropped() -> None:
 
     result = await broker().place_cohort(
         (
-            sized_open("AAPL", qty=100.0, price=100.0, bound=5000.0),
-            sized_open("MSFT", qty=1.0, price=100.0, bound=5000.0),
+            sized_open("AAPL", qty=100.0, bound=5000.0),
+            sized_open("MSFT", qty=1.0, bound=5000.0),
         )
     )
 
@@ -165,8 +165,8 @@ async def test_an_all_opens_dropped_cohort_reports_the_unsafe_unfunded_outcome()
 
     result = await broker().place_cohort(
         (
-            sized_open("AAPL", qty=10.0, price=100.0, bound=15000.0),
-            sized_open("MSFT", qty=10.0, price=100.0, bound=9000.0),
+            sized_open("AAPL", qty=10.0, bound=15000.0),
+            sized_open("MSFT", qty=10.0, bound=9000.0),
         )
     )
 
@@ -194,9 +194,7 @@ async def test_a_genuine_cash_exhaustion_open_stays_a_safe_rejected() -> None:
     )
     mock_no_working_orders()
 
-    result = await broker().place_cohort(
-        (sized_open("AAPL", qty=100.0, price=100.0, bound=5000.0),)
-    )
+    result = await broker().place_cohort((sized_open("AAPL", qty=100.0, bound=5000.0),))
 
     (open_result,) = cohort_ok(result)
     assert open_result.ok is False
@@ -215,7 +213,7 @@ async def test_close_is_sequenced_before_open_in_the_cohort() -> None:
     respx.get(STATUS).mock(return_value=httpx.Response(200, json=filled_status()))
     mock_flip_positions()
     mock_no_working_orders()
-    wired = broker(exposure=FakeExposure(1.0))
+    wired = broker(replace(DEFAULT_BROKER, exposure=FakeExposure(1.0)))
     seeded_book_1 = long_lot("555000111")
 
     await wired.place_cohort((open_intent(), close_intent()), seeded_book_1)
@@ -249,7 +247,7 @@ async def test_flip_close_then_open_is_allowed_once_the_close_fills() -> None:
     respx.get(STATUS).mock(return_value=httpx.Response(200, json=filled_status()))
     mock_flip_positions()
     mock_no_working_orders()
-    wired = broker(exposure=FakeExposure(1.0))
+    wired = broker(replace(DEFAULT_BROKER, exposure=FakeExposure(1.0)))
     seeded_book_2 = long_lot("555000111")
 
     result = await wired.place_cohort((open_intent(), close_intent()), seeded_book_2)
@@ -287,7 +285,7 @@ async def test_flip_open_is_refused_when_the_account_holds_more_than_our_close()
         ]
     )
     mock_no_working_orders()
-    wired = broker(exposure=FakeExposure(1.0))
+    wired = broker(replace(DEFAULT_BROKER, exposure=FakeExposure(1.0)))
     seeded_book_3 = long_lot("555000111")
 
     result = await wired.place_cohort((open_intent(), close_intent()), seeded_book_3)

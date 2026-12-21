@@ -31,10 +31,15 @@ import numpy as np
 
 from src.indicators.volume_profile.pure import (
     _aggregate_overlap,
+    _BinFrame,
     _candle_overlap,
+    _CandleBatch,
     _levels_to_profile,
 )
-from src.indicators.volume_profile.types import VolumeProfileSnapshot
+from src.indicators.volume_profile.types import (
+    VolumeProfileConfig,
+    VolumeProfileSnapshot,
+)
 
 
 class OnlineVolumeProfile:
@@ -60,20 +65,16 @@ class OnlineVolumeProfile:
 
     def __init__(
         self,
-        num_bins: int = 50,
-        value_area_pct: float = 0.70,
+        config: VolumeProfileConfig | None = None,
         window: int | None = 200,
         warmup_bars: int = 50,
     ) -> None:
-        if num_bins < 1:
-            raise ValueError(f"num_bins must be >= 1, got {num_bins}")
-        if not 0.0 < value_area_pct <= 1.0:
-            raise ValueError(f"value_area_pct must be in (0, 1], got {value_area_pct}")
+        cfg = config if config is not None else VolumeProfileConfig()
         if window is not None and window < 1:
             raise ValueError(f"window must be >= 1 or None, got {window}")
 
-        self._num_bins = num_bins
-        self._value_area_pct = value_area_pct
+        self._num_bins = cfg.num_bins
+        self._value_area_pct = cfg.value_area_pct
         self._window = window
         self._warmup_bars = warmup_bars
 
@@ -84,9 +85,7 @@ class OnlineVolumeProfile:
         # Current bin frame + histogram (None until first valid candle).
         self._lo: float | None = None
         self._hi: float | None = None
-        self._bin_lo: np.ndarray | None = None
-        self._bin_hi: np.ndarray | None = None
-        self._mids: np.ndarray | None = None
+        self._frame: _BinFrame | None = None
         self._bin_volume: np.ndarray | None = None
         self._total: float = 0.0
 
@@ -112,9 +111,9 @@ class OnlineVolumeProfile:
     @property
     def bins(self) -> np.ndarray:
         """Midpoints of the current price bins (empty before the first candle)."""
-        if self._mids is None:
+        if self._frame is None:
             return np.array([], dtype=float)
-        return self._mids
+        return self._frame.mids
 
     @property
     def range(self) -> tuple[float, float] | None:
@@ -145,9 +144,7 @@ class OnlineVolumeProfile:
         self._n = 0
         self._lo = None
         self._hi = None
-        self._bin_lo = None
-        self._bin_hi = None
-        self._mids = None
+        self._frame = None
         self._bin_volume = None
         self._total = 0.0
 
@@ -189,6 +186,7 @@ class OnlineVolumeProfile:
             self._bin_volume is not None
             and self._lo is not None
             and self._hi is not None
+            and self._frame is not None
         )
         range_changed = frame_ready and (
             new_lo < self._lo
@@ -200,15 +198,14 @@ class OnlineVolumeProfile:
             self._rebuild(new_lo, new_hi)
         else:
             # Exact incremental update inside the stable frame.
-            assert self._bin_lo is not None and self._bin_hi is not None
+            assert self._frame is not None
             assert self._bin_volume is not None
-            added = _candle_overlap(low, high, self._bin_lo, self._bin_hi) * volume
+            added = _candle_overlap(low, high, self._frame) * volume
             self._bin_volume += added
             self._total += volume
             if evicted is not None:
                 removed = (
-                    _candle_overlap(evicted[0], evicted[1], self._bin_lo, self._bin_hi)
-                    * evicted[2]
+                    _candle_overlap(evicted[0], evicted[1], self._frame) * evicted[2]
                 )
                 self._bin_volume -= removed
                 self._total -= evicted[2]
@@ -229,9 +226,11 @@ class OnlineVolumeProfile:
             edges = np.linspace(new_lo, new_lo + 1e-9, self._num_bins + 1)
         else:
             edges = np.linspace(new_lo, new_hi, self._num_bins + 1)
-        self._bin_lo = edges[:-1]
-        self._bin_hi = edges[1:]
-        self._mids = (self._bin_lo + self._bin_hi) / 2.0
+        bin_lo = edges[:-1]
+        bin_hi = edges[1:]
+        mids = (bin_lo + bin_hi) / 2.0
+        frame = _BinFrame(bin_lo=bin_lo, bin_hi=bin_hi, mids=mids)
+        self._frame = frame
 
         if not self._candles:
             self._bin_volume = np.zeros(self._num_bins, dtype=float)
@@ -241,20 +240,14 @@ class OnlineVolumeProfile:
         lows = np.array([c[0] for c in self._candles], dtype=float)
         highs = np.array([c[1] for c in self._candles], dtype=float)
         vols = np.array([c[2] for c in self._candles], dtype=float)
-        self._bin_volume = _aggregate_overlap(
-            lows, highs, vols, self._bin_lo, self._bin_hi
-        )
+        batch = _CandleBatch(lows=lows, highs=highs, volumes=vols)
+        self._bin_volume = _aggregate_overlap(batch, frame)
         self._total = float(vols.sum())
 
     def _snapshot(self) -> VolumeProfileSnapshot:
         ready = self._bin_volume is not None and len(self._candles) >= self._warmup_bars
         # No valid candle has ever been fed (e.g. virgin profile, or only NaNs).
-        if (
-            self._bin_lo is None
-            or self._bin_hi is None
-            or self._mids is None
-            or self._bin_volume is None
-        ):
+        if self._frame is None or self._bin_volume is None:
             return VolumeProfileSnapshot(
                 bin_price=np.array([], dtype=float),
                 volume=np.array([], dtype=float),
@@ -270,7 +263,7 @@ class OnlineVolumeProfile:
 
         if not ready:
             return VolumeProfileSnapshot(
-                bin_price=self._mids,
+                bin_price=self._frame.mids,
                 volume=self._bin_volume.copy(),
                 total_volume=self._total,
                 poc=None,
@@ -283,9 +276,7 @@ class OnlineVolumeProfile:
             )
 
         prof = _levels_to_profile(
-            self._bin_lo,
-            self._bin_hi,
-            self._mids,
+            self._frame,
             self._bin_volume,
             self._value_area_pct,
         )

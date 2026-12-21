@@ -10,21 +10,39 @@ depends only on the minimal :class:`PortfolioView` Protocol that
 from __future__ import annotations
 
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, cast, get_args
+from pathlib import Path
+from typing import TYPE_CHECKING, Literal, cast, get_args
 
 import pandas as pd
 
-from src.bt.state import ActionType, ExecutionParams, PortfolioState
+from src.bt.exchange import SimExchange
+from src.bt.state import (
+    ActionType,
+    ExecutionParams,
+    ExecutionParamsConfig,
+    PortfolioState,
+)
 from src.bt.state import (
     PortfolioView as PortfolioView,  # noqa: PLC0414  # redundant alias marks the re-export
 )
 
+if TYPE_CHECKING:
+    # Type-only: ``src.live.ledger`` imports this module, so a runtime import here
+    # would close a cycle. Nothing in this module touches a ledger at runtime.
+    from src.live.ledger import SqliteLedger
+
 __all__ = [
+    "AdapterBuildRequest",
     "BookRow",
     "BracketIntent",
     "Execution",
     "ExecutionRecord",
+    "FreshnessCheck",
+    "IntentGuardRequest",
+    "SignalSpec",
+    "SimCohort",
     "StrategyAudit",
     "StrategyBook",
     "is_ours",
@@ -356,12 +374,7 @@ class FeedError:
     filled_qty: float | None = None
 
 
-def feed_error(
-    kind: str,
-    message: str,
-    symbol: str | None = None,
-    filled_qty: float | None = None,
-) -> FeedError:
+def feed_error(kind: str, message: str, symbol: str | None = None) -> FeedError:
     """Build a typed ``FeedError`` from a client ``ErrorKind`` (a validating identity).
 
     The client's kinds (``auth``/``rate_limit``/``transport``) are a subset of
@@ -369,13 +382,16 @@ def feed_error(
     duplicated in ``data.ibkr.gateway`` and ``adapters.ibkr.portfolio_source``.
     An unknown kind degrades to ``transport`` (never invent a kind the type
     forbids).
+
+    ``filled_qty`` is NOT a parameter: an edge building a FAILURE never knows a
+    share count (no call site passed one), so a site that does keeps
+    ``FeedError(filled_qty=…)`` or ``replace(error, filled_qty=…)`` directly.
     """
     resolved = kind if kind in _FEED_KINDS else "transport"
     return FeedError(
         kind=cast("FeedKind", resolved),
         message=message,
         symbol=symbol,
-        filled_qty=filled_qty,
     )
 
 
@@ -436,7 +452,110 @@ def exec_params_of(config: LiveConfig) -> ExecutionParams:
     broker, so sizing and settlement agree byte-for-byte (finding L8).
     """
     return create_execution_params(
-        spread_bps=config.spread_bps,
-        slippage_bps=config.slippage_bps,
-        fixed_commission=config.commission,
+        ExecutionParamsConfig(
+            spread_bps=config.spread_bps,
+            slippage_bps=config.slippage_bps,
+            fixed_commission=config.commission,
+        )
     )
+
+
+@dataclass(frozen=True)
+class SignalSpec:
+    """The fields of a live probe ``TradeSignal``, priced at ``price``.
+
+    The ONE shape :func:`src.live.pure.trade_signal` accepts, so every edge that
+    builds a probe signal (the sim/IBKR/eToro brokers, ``reconcile``'s sizing
+    probe) states the same fields with the same defaults, and none can forget
+    ``fill_at_next_open=False``. ``position_side`` is the side the fill acts on,
+    feeding the friction lean of a close; opens are decided by ``action`` alone.
+    """
+
+    symbol: str
+    action: ActionType
+    price: float
+    qty: float
+    ts: pd.Timestamp
+    reason: str = ""
+    position_id: str | None = None
+    stop_loss: float | None = None
+    take_profit: float | None = None
+    tag: str = ""
+    position_side: ActionType | None = None
+
+
+@dataclass(frozen=True)
+class SimCohort:
+    """The sim-exchange collaborators one cohort settles through.
+
+    ``params`` prices each order and the cohort's commission; ``exchange`` is the
+    shared atomic settler (the SAME primitive the backtest uses); ``log``
+    receives each order's outcome line; ``ts`` is the cohort's instant (``None``
+    = now, the live default).
+    """
+
+    params: ExecutionParams
+    exchange: SimExchange
+    log: Callable[[str], None]
+    ts: pd.Timestamp | None = None
+
+
+@dataclass(frozen=True)
+class AdapterBuildRequest:
+    """What EVERY adapter factory needs — everything but its own collaborators.
+
+    Shared by ``resolve_adapter`` and all three factories, so a factory takes
+    this plus at most its backend-specific extras (``client``, ``store``,
+    ``data_db_path``) and no factory needs a fourth parameter. ``cfg`` is the
+    strategy's resolved config; ``scope`` is the ownership key the adapter's
+    ledger rows and cOIDs are keyed by; ``ledger`` is the cycle's sqlite seam;
+    ``dry_run`` refuses placement at the adapter edge (defence in depth, not the
+    primary guard); ``log`` is the broker's message seam; ``allow_oth`` lets the
+    broker place outside trading hours (IBKR auto-confirms the prompt, eToro
+    sends the request; sim ignores it).
+
+    Defined HERE (not in ``adapter.py``) because the adapters must not import the
+    module that imports their factories.
+    """
+
+    cfg: LiveConfig
+    scope: str
+    ledger: SqliteLedger
+    dry_run: bool
+    log: Callable[[str], None]
+    allow_oth: bool = False
+
+
+@dataclass(frozen=True)
+class FreshnessCheck:
+    """One staleness gate: which universe, how old is too old, and the clock.
+
+    ``symbols`` is the tradeable universe; ``max_age_days <= 0`` disables the
+    gate; ``now`` is the cycle clock (a naive value is read as UTC, never as
+    local); ``db_path`` is the candle database the newest bar is read from
+    (``None`` = the configured default).
+    """
+
+    symbols: tuple[str, ...]
+    max_age_days: int
+    now: pd.Timestamp
+    db_path: str | Path | None = None
+
+
+@dataclass(frozen=True)
+class IntentGuardRequest:
+    """The exposed-intent guard's inputs: stored vs new audit hash, and the book.
+
+    ``existing_hash`` is the hash already stored on the scope's ``live_strategy``
+    row (``None`` = never written); ``new_hash`` is the cycle's
+    ``scope.config_hash``; ``exposed`` says the book holds open lots;
+    ``removed_symbols`` are the config symbols dropped while their lots are open
+    (unconditional refusal); ``accept`` is ``--accept-intent-change`` — it
+    overrides a changed hash only, never a removal.
+    """
+
+    existing_hash: str | None
+    new_hash: str
+    exposed: bool
+    removed_symbols: tuple[str, ...] = ()
+    accept: bool = False

@@ -14,6 +14,7 @@ from src.exec.types import (
     IBKR_FIXED_COMMISSION,
     CommissionModel,
     FixedCommission,
+    FrictionRequest,
     FrictionResult,
 )
 
@@ -47,30 +48,23 @@ def commission_for_fill(model: CommissionModel, qty: float, price: float) -> flo
     return charge
 
 
-def apply_friction(
-    base_price: float,
-    *,
-    is_buy: bool,
-    spread_bps: float,
-    slippage_bps: float,
-    qty: float,
-    adverse_multiplier: float = 1.0,
-) -> FrictionResult:
-    """Shift ``base_price`` by half-spread plus slippage; report qty-scaled $.
+def apply_friction(request: FrictionRequest) -> FrictionResult:
+    """Shift ``request.base_price`` by half-spread plus slippage; report qty-scaled $.
 
     A buyer pays above the mid, a seller receives below it, so the half-spread
     and slippage always lean against the fill. ``adverse_multiplier`` scales the
     slippage (both exec paths share this one knob). All recorded costs are
     dollar amounts scaled by ``qty``, never per-share fractions.
     """
-    half_spread = base_price * (spread_bps / 2.0) / 10000.0
-    slip = base_price * (slippage_bps * adverse_multiplier) / 10000.0
-    if is_buy:
+    base_price = request.base_price
+    half_spread = base_price * (request.spread_bps / 2.0) / 10000.0
+    slip = base_price * (request.slippage_bps * request.adverse_multiplier) / 10000.0
+    if request.is_buy:
         executed_price = base_price + half_spread + slip
     else:
         executed_price = base_price - half_spread - slip
     return FrictionResult(
         executed_price=executed_price,
-        spread_cost=abs(half_spread) * qty,
-        slippage_cost=abs(slip) * qty,
+        spread_cost=abs(half_spread) * request.qty,
+        slippage_cost=abs(slip) * request.qty,
     )

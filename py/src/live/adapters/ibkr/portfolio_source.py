@@ -28,7 +28,7 @@ import pandas as pd
 
 from src.bt.state import ActionType, PortfolioState, Position
 from src.data.ibkr.client import IbkrClient, IbkrError
-from src.live.adapters.ibkr.account import read_ibkr_account
+from src.live.adapters.ibkr.account import AccountQuery, read_ibkr_account
 from src.live.adapters.ibkr.mapping import (
     SeriesSymbols,
     executions_in_keys,
@@ -36,7 +36,7 @@ from src.live.adapters.ibkr.mapping import (
 )
 from src.live.adapters.ibkr.trades import BookRow, reconcile
 from src.live.book import AccountBook, capital_seed
-from src.live.ledger import SqliteLedger, execution_cash_delta
+from src.live.ledger import BookSave, SqliteLedger, execution_cash_delta
 from src.live.result import Err, Ok, Result
 from src.live.types import (
     Execution,
@@ -57,41 +57,58 @@ class IbkrBook:
     warnings: tuple[str, ...]
 
 
-def build_snapshot(
-    rows: tuple[BookRow, ...],
-    cash: float,
-    initial_capital: float,
-    account: AccountBook,
-    warnings: tuple[str, ...],
-    as_of: pd.Timestamp,
-) -> IbkrBook:
+@dataclass(frozen=True)
+class SnapshotInputs:
+    """Everything ``build_snapshot`` needs to build one scope's snapshot."""
+
+    rows: tuple[BookRow, ...]
+    cash: float
+    initial_capital: float
+    account: AccountBook
+    warnings: tuple[str, ...]
+    as_of: pd.Timestamp
+
+
+@dataclass(frozen=True)
+class ScopeBook:
+    """The durable scope book a fold writes/reads: ledger, scope key, capital."""
+
+    ledger: SqliteLedger
+    scope: str
+    initial_capital: float
+
+
+def build_snapshot(inputs: SnapshotInputs) -> IbkrBook:
     """Pure: our open book rows + derived cash -> ``PortfolioSnapshot``.
 
-    Marks and the account's own net come from *account* (the ONE account read,
-    keyed per lot id); the account's net is compared against our book for the
-    conids we hold, and a disagreement joins ``warnings``. ``cash`` is the
-    scope's own (derived) number, not the account summary's.
+    Marks and the account's own net come from ``inputs.account`` (the ONE account
+    read, keyed per lot id); the account's net is compared against our book for
+    the conids we hold, and a disagreement joins ``inputs.warnings``.
+    ``inputs.cash`` is the scope's own (derived) number, not the account
+    summary's.
     """
-    by_key = {lot.key: lot for lot in account.lots}
+    by_key = {lot.key: lot for lot in inputs.account.lots}
     grouped: dict[str, list[Position]] = {}
-    for row in rows:
+    for row in inputs.rows:
         if not row.is_open or not row.symbol:
             continue
         live = by_key.get(str(row.conid))
         mark = (
             live.last_price if live is not None and live.last_price is not None else 0.0
         )
-        grouped.setdefault(row.symbol, []).append(_to_position(row, mark, as_of))
+        grouped.setdefault(row.symbol, []).append(_to_position(row, mark, inputs.as_of))
     portfolio = PortfolioState(
-        cash=cash,
+        cash=inputs.cash,
         positions={sym: tuple(items) for sym, items in grouped.items()},
         trades=(),
         equity_curve=(),
-        initial_capital=initial_capital,
+        initial_capital=inputs.initial_capital,
     )
-    found = warnings + _account_mismatch_warnings(rows, account)
+    found = inputs.warnings + _account_mismatch_warnings(inputs.rows, inputs.account)
     return IbkrBook(
-        snapshot=PortfolioSnapshot(portfolio=portfolio, as_of=as_of, warnings=found),
+        snapshot=PortfolioSnapshot(
+            portfolio=portfolio, as_of=inputs.as_of, warnings=found
+        ),
         warnings=found,
     )
 
@@ -153,11 +170,9 @@ def _to_position(row: BookRow, mkt_price: float, as_of: pd.Timestamp) -> Positio
 
 
 def persist_advanced_book(
-    ledger: SqliteLedger,
-    scope: str,
+    fold: ScopeBook,
     advanced: StrategyBook,
     executions: tuple[Execution, ...],
-    initial_capital: float,
 ) -> None:
     """Fold this window's fills into the DURABLE book — the one write in a read.
 
@@ -168,24 +183,29 @@ def persist_advanced_book(
     rows, the execution rows and the scope's cash move together. Dry runs
     never call this.
     """
-    ledger.save_book(scope, advanced, executions, initial_capital)
+    fold.ledger.save_book(
+        BookSave(
+            scope=fold.scope,
+            book=advanced,
+            executions=executions,
+            initial_capital=fold.initial_capital,
+        )
+    )
 
 
 def _advance_scope_book(
-    ledger: SqliteLedger,
-    scope: str,
+    fold: ScopeBook,
     keyed: tuple[Execution, ...],
-    initial_capital: float,
     *,
     dry_run: bool,
 ) -> tuple[StrategyBook, float, tuple[str, ...]]:
     """Reconcile the window into the durable book (persist unless dry) and price cash."""
-    book = ledger.load_book(scope)
-    advanced, reconcile_warnings = reconcile(scope, keyed, book)
+    book = fold.ledger.load_book(fold.scope)
+    advanced, reconcile_warnings = reconcile(fold.scope, keyed, book)
     new_ids = advanced.applied - book.applied
     if not dry_run:
-        persist_advanced_book(ledger, scope, advanced, keyed, initial_capital)
-    cash = ledger.cash_of(scope, initial_capital)
+        persist_advanced_book(fold, advanced, keyed)
+    cash = fold.ledger.cash_of(fold.scope, fold.initial_capital)
     if dry_run:
         # Nothing was persisted, so fold this window's new fills in by hand.
         cash += sum(execution_cash_delta(e) for e in keyed if e.execution_id in new_ids)
@@ -232,9 +252,7 @@ class IbkrPortfolioSource:
             return Err(feed_error(exc.kind, str(exc)))
         read = await read_ibkr_account(
             self.client,
-            account,
-            symbols=self.symbols,
-            working_orders=False,
+            AccountQuery(account=account, symbols=self.symbols, working_orders=False),
         )
         if isinstance(read, Err):
             return Err(read.error)
@@ -244,11 +262,14 @@ class IbkrPortfolioSource:
         # Both the fold and the persisted rows must name a lot by SERIES KEY, so
         # the translation happens once, here, before either consumes it.
         keyed = executions_in_keys(executions, self.symbols)
+        fold = ScopeBook(
+            ledger=self.ledger,
+            scope=self.scope,
+            initial_capital=self.initial_capital,
+        )
         advanced, cash, reconcile_warnings = _advance_scope_book(
-            self.ledger,
-            self.scope,
+            fold,
             keyed,
-            self.initial_capital,
             dry_run=self.dry_run,
         )
         seed = capital_seed(
@@ -256,36 +277,39 @@ class IbkrPortfolioSource:
         )
         as_of = self.now if self.now is not None else pd.Timestamp.now(tz="UTC")
         built = build_snapshot(
-            advanced.rows,
-            cash,
-            seed,
-            account_book,
-            execution_warnings + reconcile_warnings,
-            as_of,
+            SnapshotInputs(
+                rows=advanced.rows,
+                cash=cash,
+                initial_capital=seed,
+                account=account_book,
+                warnings=execution_warnings + reconcile_warnings,
+                as_of=as_of,
+            )
         )
-        return Ok(_stamped_snapshot(built, account_book, cash, self.scope))
+        snapshot = _stamped_snapshot(built, account_book)
+        for warning in snapshot.warnings:
+            logger.warning("ibkr read: %s", warning)
+        logger.info(
+            "ibkr read scope=%s: cash %.2f derived from our own executions "
+            "(account summary net_liquidation %.2f is display-only)",
+            self.scope,
+            cash,
+            account_book.net_liquidation or 0.0,
+        )
+        return Ok(snapshot)
 
 
-def _stamped_snapshot(
-    built: IbkrBook, account_book: AccountBook, cash: float, scope: str
-) -> PortfolioSnapshot:
-    """Carry every finding on the snapshot and log it (advisory, never unsafe)."""
+def _stamped_snapshot(built: IbkrBook, account_book: AccountBook) -> PortfolioSnapshot:
+    """Carry every finding on the snapshot (the caller logs them)."""
     warnings = account_book.warnings + built.warnings
-    for warning in warnings:
-        logger.warning("ibkr read: %s", warning)
-    logger.info(
-        "ibkr read scope=%s: cash %.2f derived from our own executions "
-        "(account summary net_liquidation %.2f is display-only)",
-        scope,
-        cash,
-        account_book.net_liquidation or 0.0,
-    )
     return replace(built.snapshot, warnings=warnings)
 
 
 __all__ = [
     "IbkrBook",
     "IbkrPortfolioSource",
+    "ScopeBook",
+    "SnapshotInputs",
     "build_snapshot",
     "persist_advanced_book",
 ]

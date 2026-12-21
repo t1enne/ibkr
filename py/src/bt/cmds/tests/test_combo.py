@@ -67,17 +67,15 @@ def test_combo_wires_options_and_plain_style_into_render_combo(
     run.write_text("{}")
     seen: list[dict[str, object]] = []
 
-    def _fake(
-        paths, weights_spec, start, end, benchmark, workers, style=None
-    ) -> list[str]:
+    def _fake(request, style=None) -> list[str]:
         seen.append(
             {
-                "paths": tuple(paths),
-                "weights_spec": weights_spec,
-                "start": start,
-                "end": end,
-                "benchmark": benchmark,
-                "workers": workers,
+                "paths": tuple(request.paths),
+                "weights_spec": request.weights_spec,
+                "start": request.start,
+                "end": request.end,
+                "benchmark": request.benchmark,
+                "workers": request.workers,
                 "style": style,
             }
         )

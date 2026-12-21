@@ -37,6 +37,7 @@ from src.bt.state import (
 )
 from src.bt.strategies.dsl import StrategyContext
 from src.bt.strategies.ta_context import TaContext
+from src.bt.strategies.types import CloseSpec, DslEnv, TaInit
 from src.bt.strategies.utils import close as legacy_close
 
 TS = cast(pd.Timestamp, pd.Timestamp("2024-01-02"))
@@ -58,7 +59,7 @@ def _ta(price: float) -> TaContext:
         index=pd.DatetimeIndex([TS]),
     )
     data.columns = pd.MultiIndex.from_product([["AAA"], data.columns])
-    return TaContext.from_data(data, ("AAA",), "1d")
+    return TaContext.from_data(data, TaInit(symbols=("AAA",), base_interval="1d"))
 
 
 def _ctx(side: ActionType, price: float) -> StrategyContext:
@@ -86,8 +87,8 @@ def _ctx(side: ActionType, price: float) -> StrategyContext:
     )
     state = cast(BacktestState, type("S", (), {"portfolio": portfolio})())
     return StrategyContext(
-        state=state,
-        candle=Candle(
+        state,
+        Candle(
             timestamp=TS,
             symbol="AAA",
             open=price,
@@ -97,10 +98,12 @@ def _ctx(side: ActionType, price: float) -> StrategyContext:
             volume=1_000.0,
             interval="1d",
         ),
-        params=None,
-        ta=_ta(price),
-        symbols=("AAA",),
-        interval="1d",
+        DslEnv(
+            params=None,
+            ta=_ta(price),
+            symbols=("AAA",),
+            interval="1d",
+        ),
     )
 
 
@@ -126,7 +129,7 @@ def _executed(signal, price: float) -> float:
 def test_short_cover_pays_buy_side_friction() -> None:
     """REGRESSION: a DSL rule-close of a SHORT is a BUY, so it pays above mid."""
     ctx = _ctx(ActionType.short, PRICE)
-    ctx.close("AAA", reason="rule")
+    ctx.close("AAA", CloseSpec(reason="rule"))
     signal = ctx._signals[0]
     assert signal.position_side is ActionType.short
 
@@ -140,7 +143,7 @@ def test_short_cover_pays_buy_side_friction() -> None:
 def test_long_close_pays_sell_side_friction() -> None:
     """REGRESSION: a DSL rule-close of a LONG is a SELL, so it pays below mid."""
     ctx = _ctx(ActionType.long, PRICE)
-    ctx.close("AAA", reason="rule")
+    ctx.close("AAA", CloseSpec(reason="rule"))
     signal = ctx._signals[0]
     assert signal.position_side is ActionType.long
 

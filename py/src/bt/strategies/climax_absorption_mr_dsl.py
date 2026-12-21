@@ -41,7 +41,7 @@ from typing import Literal
 import numpy as np
 
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 
 STRATEGY_TYPE = "climax_absorption_mr_dsl"
 
@@ -129,14 +129,10 @@ def _climax_signal(ctx: StrategyContext, params: Params, sym: str) -> _Signal | 
     return _Signal(side=side, score=score, sl=sl)
 
 
-def _manage_held(
-    ctx: StrategyContext,
-    params: Params,
-    sym: str,
-    qty: float,
-    holds: dict[str, int],
-) -> None:
+def _manage_held(ctx: StrategyContext, sym: str, qty: float) -> None:
     """Advance a held lot's exits: normalization or time stop (SL is bracketed)."""
+    params: Params = ctx.params
+    holds: dict[str, int] = ctx.shared[_HOLD_KEY]
     bars_held = holds.get(sym, 0) + 1
     holds[sym] = bars_held
     ema = ctx.ta.ema(sym, params.ema_len)[-1]
@@ -145,14 +141,14 @@ def _manage_held(
         return
     if qty > 0.0:
         if close >= ema:
-            ctx.close(sym, reason="normalize")
+            ctx.close(sym, CloseSpec(reason="normalize"))
         elif bars_held >= params.max_hold_bars:
-            ctx.close(sym, reason="time")
+            ctx.close(sym, CloseSpec(reason="time"))
     else:
         if close <= ema:
-            ctx.close(sym, reason="normalize")
+            ctx.close(sym, CloseSpec(reason="normalize"))
         elif bars_held >= params.max_hold_bars:
-            ctx.close(sym, reason="time")
+            ctx.close(sym, CloseSpec(reason="time"))
 
 
 @strategy(stateful=True)
@@ -167,7 +163,7 @@ def on_candle(ctx: StrategyContext) -> None:
     for sym in ctx.symbols:
         qty = ctx.quantity(sym)
         if qty != 0.0:
-            _manage_held(ctx, params, sym, qty, holds)
+            _manage_held(ctx, sym, qty)
             continue
         holds.pop(sym, None)
         sig = _climax_signal(ctx, params, sym)
@@ -177,7 +173,7 @@ def on_candle(ctx: StrategyContext) -> None:
         assert 0.0 < size <= params.base_size, f"size out of range: {size}"
         reason = f"climax_{sig.side} score={sig.score:.2f}"
         if sig.side == "long":
-            ctx.long(sym, size=size, sl=sig.sl, reason=reason)
+            ctx.long(sym, OrderSpec(size=size, sl=sig.sl, reason=reason))
         else:
-            ctx.short(sym, size=size, sl=sig.sl, reason=reason)
+            ctx.short(sym, OrderSpec(size=size, sl=sig.sl, reason=reason))
         holds[sym] = 0

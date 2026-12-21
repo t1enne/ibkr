@@ -23,6 +23,7 @@ from src.exec.types import OrderType
 from src.live.identity import OrderOutcome, WorkingOrder
 from src.live.protect import (
     ProtectionTarget,
+    ProtectiveRefSpec,
     bracket_children,
     kind_of,
     level_bracket_intents,
@@ -45,18 +46,16 @@ def _entry(
     sl: float | None = 92.0,
     tp: float | None = 108.0,
     action: ActionType = ActionType.long,
-    qty: float = 10.0,
-    decision_ts: pd.Timestamp | None = TS,
 ) -> OrderIntent:
     return OrderIntent(
         symbol="AAPL",
         action=action,
-        qty=qty,
+        qty=10.0,
         ref_price=100.0,
         reason="open long (flat->long)",
         stop_loss=sl,
         take_profit=tp,
-        decision_ts=decision_ts,
+        decision_ts=TS,
     )
 
 
@@ -104,16 +103,28 @@ def test_protective_ref_distinct_per_level_stable_per_resend() -> None:
     # Same (lot, level) mints the same ref; a tightened level mints a NEW ref so
     # a REPLACE is never swallowed by the broker's cOID dedupe (F11).
     a = protective_ref(
-        TAG, symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=92.0
+        TAG,
+        ProtectiveRefSpec(
+            symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=92.0
+        ),
     )
     a2 = protective_ref(
-        TAG, symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=92.0
+        TAG,
+        ProtectiveRefSpec(
+            symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=92.0
+        ),
     )
     b = protective_ref(
-        TAG, symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=90.0
+        TAG,
+        ProtectiveRefSpec(
+            symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=90.0
+        ),
     )
     tp = protective_ref(
-        TAG, symbol="AAPL", conid=CONID, anchor=TS, kind="take_profit", level=108.0
+        TAG,
+        ProtectiveRefSpec(
+            symbol="AAPL", conid=CONID, anchor=TS, kind="take_profit", level=108.0
+        ),
     )
     assert a == a2  # re-send of the same level: stable
     assert a != b  # tightened stop: distinct
@@ -127,15 +138,24 @@ def test_protective_ref_is_lot_anchored_not_clock_or_bar() -> None:
     # clock and the decision bar must NEVER enter the identity.
     other_lot = cast("pd.Timestamp", TS + pd.Timedelta(minutes=5))
     a = protective_ref(
-        TAG, symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=92.0
+        TAG,
+        ProtectiveRefSpec(
+            symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=92.0
+        ),
     )
     b = protective_ref(
-        TAG, symbol="AAPL", conid=CONID, anchor=other_lot, kind="stop", level=92.0
+        TAG,
+        ProtectiveRefSpec(
+            symbol="AAPL", conid=CONID, anchor=other_lot, kind="stop", level=92.0
+        ),
     )
     assert a != b
     # Same lot, re-sent an hour later (a re-send after a crash): still the same ref.
     resend = protective_ref(
-        TAG, symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=92.0
+        TAG,
+        ProtectiveRefSpec(
+            symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=92.0
+        ),
     )
     assert a == resend
 

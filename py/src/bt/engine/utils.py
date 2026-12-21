@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 
 from src.bt.state import BacktestState, Candle
-from src.data.resample import resample_multiindex
+from src.data.resample import ResampleOptions, resample_multiindex
 
 
 def _df_to_multiindex(df: pd.DataFrame) -> pd.DataFrame:
@@ -65,7 +65,9 @@ def build_htf_feeds(
         return {}
     df_mi = _df_to_multiindex(df)
     return {
-        freq: resample_multiindex(df_mi, freq, completed_only=False).dropna()
+        freq: resample_multiindex(
+            df_mi, freq, ResampleOptions(completed_only=False)
+        ).dropna()
         for freq in htf_intervals
     }
 

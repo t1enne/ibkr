@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import pandas as pd
 
 from src.data.fundamentals.normalize import TAG_MAP, sec_payload_to_rows
@@ -14,40 +16,54 @@ def ts(value: str) -> pd.Timestamp:
     return parse_timestamp(value)
 
 
-def _fact(
-    tag: str,
-    value: float | str,
-    start: str,
-    end: str,
-    filed: str,
-    form: str = "10-Q",
-    unit: str = "USD",
-) -> tuple[str, dict]:
-    return tag, {
-        "units": {
-            unit: [
-                {"start": start, "end": end, "val": value, "form": form, "filed": filed}
-            ]
-        }
-    }
+@dataclass(frozen=True)
+class _Fact:
+    """One SEC fact fixture: tag/value/span/filing identity + unit."""
+
+    tag: str
+    value: float | str
+    start: str
+    end: str
+    filed: str
+    form: str = "10-Q"
+    unit: str = "USD"
 
 
-def _payload(*facts: tuple[str, dict], namespace: str = "us-gaap") -> dict:
-    return {"facts": {namespace: {tag: body for tag, body in facts}}}
+def _payload(*facts: _Fact | tuple[str, dict], namespace: str = "us-gaap") -> dict:
+    bodies: dict[str, dict] = {}
+    for fact in facts:
+        if isinstance(fact, _Fact):
+            bodies[fact.tag] = {
+                "units": {
+                    fact.unit: [
+                        {
+                            "start": fact.start,
+                            "end": fact.end,
+                            "val": fact.value,
+                            "form": fact.form,
+                            "filed": fact.filed,
+                        }
+                    ]
+                }
+            }
+        else:
+            tag, body = fact
+            bodies[tag] = body
+    return {"facts": {namespace: bodies}}
 
 
 def test_maps_income_balance_and_cashflow_fields() -> None:
     payload = _payload(
-        _fact(
+        _Fact(
             "RevenueFromContractWithCustomerExcludingAssessedTax",
             1000.0,
             "2024-01-01",
             "2024-03-31",
             "2024-05-01",
         ),
-        _fact("NetIncomeLoss", 120.0, "2024-01-01", "2024-03-31", "2024-05-01"),
-        _fact("Assets", 5000.0, "2024-03-31", "2024-03-31", "2024-05-01"),
-        _fact(
+        _Fact("NetIncomeLoss", 120.0, "2024-01-01", "2024-03-31", "2024-05-01"),
+        _Fact("Assets", 5000.0, "2024-03-31", "2024-03-31", "2024-05-01"),
+        _Fact(
             "NetCashProvidedByUsedInOperatingActivities",
             200.0,
             "2024-01-01",
@@ -75,14 +91,14 @@ def test_maps_income_balance_and_cashflow_fields() -> None:
 def test_first_matching_tag_wins_and_does_not_double_count() -> None:
     """A filer tagging both a specific and a coarse revenue tag yields one row."""
     payload = _payload(
-        _fact(
+        _Fact(
             "RevenueFromContractWithCustomerExcludingAssessedTax",
             1000.0,
             "2024-01-01",
             "2024-03-31",
             "2024-05-01",
         ),
-        _fact("Revenues", 9999.0, "2024-01-01", "2024-03-31", "2024-05-01"),
+        _Fact("Revenues", 9999.0, "2024-01-01", "2024-03-31", "2024-05-01"),
     )
     revenue = [r for r in sec_payload_to_rows("AAPL", payload) if r.field == "revenue"]
     assert len(revenue) == 1
@@ -369,7 +385,7 @@ def test_shares_resolve_from_the_dei_namespace() -> None:
     the emitted row, not on the payload shape.
     """
     payload = _payload(
-        _fact(
+        _Fact(
             "EntityCommonStockSharesOutstanding",
             1234.0,
             "2024-03-31",

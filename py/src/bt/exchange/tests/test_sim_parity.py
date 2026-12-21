@@ -13,7 +13,13 @@ import pandas as pd
 import pytest
 
 from src.bt.exchange import SimExchange
-from src.bt.state import ActionType, Candle, TradeSignal, create_execution_params
+from src.bt.state import (
+    ActionType,
+    Candle,
+    ExecutionParamsConfig,
+    TradeSignal,
+    create_execution_params,
+)
 from src.exec.types import OrderRequest, OrderSide, OrderType
 
 TS = cast("pd.Timestamp", pd.Timestamp("2025-01-02 15:00"))
@@ -22,19 +28,9 @@ _QTY = 10.0
 
 def _params(spread_bps: float = 10.0, slippage_bps: float = 4.0):
     return create_execution_params(
-        spread_bps=spread_bps, slippage_bps=slippage_bps, fixed_commission=0.5
-    )
-
-
-def _candle(open_: float, high: float, low: float, close: float) -> Candle:
-    return Candle(
-        timestamp=TS,
-        symbol="AAPL",
-        open=open_,
-        high=high,
-        low=low,
-        close=close,
-        volume=0.0,
+        ExecutionParamsConfig(
+            spread_bps=spread_bps, slippage_bps=slippage_bps, fixed_commission=0.5
+        )
     )
 
 
@@ -72,25 +68,23 @@ def _signal(action: ActionType) -> TradeSignal:
     )
 
 
-def _match(ex: SimExchange, order: OrderRequest, candle: Candle, params):
-    return ex.match_bar(
-        order,
-        _frame(candle),
-        spread_bps=params.spread_bps,
-        slippage_bps=params.slippage_bps,
-        commission_model=params.commission_model,
-    )
-
-
 def test_lmt_gapped_through_fills_at_open_plus_friction() -> None:
     params = _params()
     # Limit 90 but the bar gapped open at 85: fill base is min(limit, open)=85,
     # NOT improved to the limit; friction is then applied on top.
-    candle = _candle(85.0, 88.0, 84.0, 86.0)
+    candle = Candle(
+        timestamp=TS,
+        symbol="AAPL",
+        open=85.0,
+        high=88.0,
+        low=84.0,
+        close=86.0,
+        volume=0.0,
+    )
     ex = SimExchange()
     order = _order(OrderSide.BUY, OrderType.LMT, limit=90.0)
     ex.submit(order)
-    fill = _match(ex, order, candle, params)
+    fill = ex.match_bar(order, _frame(candle), params)
 
     assert fill is not None
     assert fill.price == pytest.approx(85.0765)  # 85 + 85*5bp + 85*4bp

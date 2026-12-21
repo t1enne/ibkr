@@ -45,31 +45,39 @@ class BotPlan:
     started_at: pd.Timestamp | None
 
 
-def resolve_plan(
-    registry: BotLiveness,
-    target: BotTarget,
-    live_options: LiveOptions,
-    options: BotOptions,
-) -> BotPlan:
-    """The plan for *target*: identity, cadence and every path it touches.
+@dataclass(frozen=True)
+class PlanRequest:
+    """Everything ``resolve_plan`` reads: liveness surface, target, and options."""
 
-    *options* is the merged ``[bot]`` knobs (``interval``/``max_age``/
-    ``no_sync``/``retries``), and *live_options* the merged ``[live]`` ones, so
-    the plan states exactly what a spawn WOULD use without computing anything
-    twice. A target whose config no longer exists still resolves: the scope is
-    the bot's own, and the cadence falls back to the config-bearing row.
+    registry: BotLiveness
+    target: BotTarget
+    live_options: LiveOptions
+    options: BotOptions
+
+
+def resolve_plan(request: PlanRequest) -> BotPlan:
+    """The plan for the target: identity, cadence and every path it touches.
+
+    ``request.options`` is the merged ``[bot]`` knobs
+    (``interval``/``max_age``/``no_sync``/``retries``), and
+    ``request.live_options`` the merged ``[live]`` ones, so the plan states
+    exactly what a spawn WOULD use without computing anything twice. A target
+    whose config no longer exists still resolves: the scope is the bot's own,
+    and the cadence falls back to the config-bearing row.
     """
+    target = request.target
+    options = request.options
     cfg = _config_of(target)
     cadence = derive_cadence(
         cfg.bars[0] if cfg is not None else "1d",
         interval=options.interval,
         max_age=options.max_age,
     )
-    row = registry.probe(target.scope)
+    row = request.registry.probe(target.scope)
     db_path = resolve_live_db_path()
     return BotPlan(
         target=target,
-        adapter=_adapter_of(target, live_options),
+        adapter=_adapter_of(target, request.live_options),
         interval_s=cadence.interval_s,
         max_age_days=cadence.max_age_days,
         retries=options.retries,
@@ -113,4 +121,4 @@ def _config_of(target: BotTarget) -> LiveConfig | None:
         return None
 
 
-__all__ = ["BotPlan", "resolve_plan"]
+__all__ = ["BotPlan", "PlanRequest", "resolve_plan"]

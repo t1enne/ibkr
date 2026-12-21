@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 from hmmlearn import hmm
 
-from src.indicators.hmm.types import RegimeStats
+from src.indicators.hmm.types import HmmConfig, RegimeStats
 
 
 class MarketRegimeHMM:
@@ -31,40 +31,21 @@ class MarketRegimeHMM:
     - Regime 2: High volatility (high uncertainty, avoid trading)
     """
 
-    def __init__(
-        self,
-        n_regimes: int = 3,
-        vol_window: int = 20,
-        momentum_window: int = 10,
-        min_train_size: int = 252,
-        update_interval: int = 50,
-        random_state: int = 42,
-        bars_per_year: int = 252,
-    ):
+    def __init__(self, config: HmmConfig | None = None):
         """
         Initialize HMM model for regime detection.
 
         Args:
-            n_regimes: Number of hidden states (2 or 3 recommended)
-            vol_window: Window size for volatility calculation
-            momentum_window: Window size for momentum calculation
-            min_train_size: Minimum observations needed for initial training
-            update_interval: Retrain model every N observations
-            random_state: Random seed for reproducibility
-            bars_per_year: Average number of bars in a trading year, used to
-                annualise return volatility and momentum features. Defaults to
-                252 (daily bars). For intraday bars pass e.g. ~3780 for 1h bars
-                (15 trading hours/day * 252) so the features annualise correctly
-                and the model separates regimes by volatility rather than by
-                raw return sign.
+            config: HMM hyper-parameters (default ``HmmConfig()``).
         """
-        self.n_regimes = n_regimes
-        self.vol_window = vol_window
-        self.momentum_window = momentum_window
-        self.min_train_size = min_train_size
-        self.update_interval = update_interval
-        self.random_state = random_state
-        self.bars_per_year = bars_per_year
+        cfg = config if config is not None else HmmConfig()
+        self.n_regimes = cfg.n_regimes
+        self.vol_window = cfg.vol_window
+        self.momentum_window = cfg.momentum_window
+        self.min_train_size = cfg.min_train_size
+        self.update_interval = cfg.update_interval
+        self.random_state = cfg.random_state
+        self.bars_per_year = cfg.bars_per_year
 
         self.model: hmm.GaussianHMM | None = None
         self.fitted = False

@@ -29,8 +29,8 @@ PY_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = PY_DIR.parent
 sys.path.insert(0, str(PY_DIR))
 
-from src.data.ibkr.client import IbkrClient  # noqa: E402
-from src.data.ibkr.sync import tickle_auth  # noqa: E402
+from src.data.ibkr.client import IbkrClient
+from src.data.ibkr.sync import tickle_auth
 
 UV = shutil.which("uv") or str(Path.home() / ".local/bin/uv")
 LOG_ROOT = PY_DIR / "runtime" / "pass_screens"
@@ -57,7 +57,7 @@ async def _probe_auth() -> bool:
 def gateway_authenticated() -> bool:
     try:
         return asyncio.run(_probe_auth())
-    except Exception as exc:  # gateway down / connection refused
+    except Exception as exc:  # noqa: BLE001  # gateway down / connection refused
         log(f"gateway probe failed: {exc}")
         return False
 
@@ -69,7 +69,7 @@ def find_supervisor_pid() -> int | None:
             pid = int(GW_PIDFILE.read_text().strip())
             os.kill(pid, 0)
             return pid
-        except (ValueError, OSError):
+        except ValueError, OSError:
             pass
 
     self_pids = {os.getpid(), os.getppid()}
@@ -163,7 +163,7 @@ def main() -> int:
 
     try:
         ensure_gateway()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         log(f"ERROR: gateway bring-up failed: {exc}")
         return 1
 

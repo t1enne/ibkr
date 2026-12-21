@@ -5,6 +5,7 @@ from src.bt.portfolio.pure import apply_fill
 from src.bt.state import (
     ActionType,
     Candle,
+    ExecutionParamsConfig,
     TradeSignal,
     create_execution_params,
     create_initial_portfolio,
@@ -16,7 +17,9 @@ def test_both_legs_execute():
     portfolio = create_initial_portfolio(
         initial_capital=100000, start_timestamp=get_ts("2025-01-01")
     )
-    params = create_execution_params(spread_bps=0, slippage_bps=0, fixed_commission=0.0)
+    params = create_execution_params(
+        ExecutionParamsConfig(spread_bps=0, slippage_bps=0, fixed_commission=0.0)
+    )
 
     tick_spy = Candle(
         timestamp=get_ts("2025-01-01"),
@@ -86,7 +89,9 @@ def test_explicit_qty_sizing():
         close=500.0,
         volume=1_000_000,
     )
-    params = create_execution_params(fixed_commission=0.0, spread_bps=0)
+    params = create_execution_params(
+        ExecutionParamsConfig(fixed_commission=0.0, spread_bps=0)
+    )
     fill = execute_signal(
         TradeSignal(
             action=ActionType.long,
@@ -119,7 +124,9 @@ def test_sl_tp_from_signal():
         close=500.0,
         volume=1_000_000,
     )
-    params = create_execution_params(fixed_commission=0.0, spread_bps=0)
+    params = create_execution_params(
+        ExecutionParamsConfig(fixed_commission=0.0, spread_bps=0)
+    )
     fill = execute_signal(
         TradeSignal(
             action=ActionType.long,
@@ -154,7 +161,9 @@ def test_open_without_qty_is_noop():
         close=500.0,
         volume=1_000_000,
     )
-    params = create_execution_params(fixed_commission=0.0, spread_bps=0)
+    params = create_execution_params(
+        ExecutionParamsConfig(fixed_commission=0.0, spread_bps=0)
+    )
     fill = execute_signal(
         TradeSignal(
             action=ActionType.long,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -21,30 +22,34 @@ def _ref(scope: str, seq: int = 0) -> str:
     return f"{scope_tag(scope)}-{seq:02x}"
 
 
-def _exec(
-    order_id: str,
-    *,
-    side: OrderSide,
-    qty: float,
-    price: float,
-    ref: str = _ref(SCOPE),
-    ts: str = "2024-01-02T09:30:00Z",
-    commission: float = 1.0,
-    symbol: str = "AAPL",
-    conid: int = 265598,
-    execution_id: str | None = None,
-) -> Execution:
+@dataclass(frozen=True)
+class _ExecCase:
+    """One synthetic execution row's facts (defaults: AAPL/USD/one bar)."""
+
+    order_id: str
+    side: OrderSide
+    qty: float
+    price: float
+    ref: str = _ref(SCOPE)
+    ts: str = "2024-01-02T09:30:00Z"
+    commission: float = 1.0
+    symbol: str = "AAPL"
+    conid: int = 265598
+    execution_id: str | None = None
+
+
+def _exec(case: _ExecCase) -> Execution:
     return Execution(
-        execution_id=execution_id or f"exec-{order_id}-{ts}",
-        order_id=order_id,
-        order_ref=ref,
-        conid=conid,
-        symbol=symbol,
-        side=side,
-        qty=qty,
-        price=price,
-        commission=commission,
-        ts=cast("pd.Timestamp", pd.Timestamp(ts)),
+        execution_id=case.execution_id or f"exec-{case.order_id}-{case.ts}",
+        order_id=case.order_id,
+        order_ref=case.ref,
+        conid=case.conid,
+        symbol=case.symbol,
+        side=case.side,
+        qty=case.qty,
+        price=case.price,
+        commission=case.commission,
+        ts=cast("pd.Timestamp", pd.Timestamp(case.ts)),
     )
 
 
@@ -53,26 +58,24 @@ def test_is_ours_attributes_the_bar_free_ref() -> None:
     # is_ours delegates to identity.ref_is_ours, so a real 2-part ref is ours.
     ref = f"{scope_tag(SCOPE)}-ffb76999"
     assert ref.rsplit("-", 1)[0] == scope_tag(SCOPE)  # dashless token -> tag exact
-    assert is_ours(SCOPE, _exec("o", side=OrderSide.BUY, qty=1, price=1, ref=ref))
+    assert is_ours(SCOPE, _exec(_ExecCase("o", OrderSide.BUY, 1, 1, ref=ref)))
     # A sibling scope with the same slug but a different hash owns a different ref.
     other = f"{scope_tag('momentum-v2')}-1a2b3c4d"
-    assert is_ours(
-        "momentum-v2", _exec("o", side=OrderSide.BUY, qty=1, price=1, ref=other)
-    )
+    assert is_ours("momentum-v2", _exec(_ExecCase("o", OrderSide.BUY, 1, 1, ref=other)))
     assert not is_ours(
-        "momentum", _exec("o", side=OrderSide.BUY, qty=1, price=1, ref=other)
+        "momentum", _exec(_ExecCase("o", OrderSide.BUY, 1, 1, ref=other))
     )
     # A ref carrying the OLD attempt tail is NOT a live 2-part ref.
     legacy = _exec(
-        "o", side=OrderSide.BUY, qty=1, price=1, ref=f"{scope_tag(SCOPE)}-ffb76999-00"
+        _ExecCase("o", OrderSide.BUY, 1, 1, ref=f"{scope_tag(SCOPE)}-ffb76999-00")
     )
     assert not is_ours(SCOPE, legacy)
 
 
 def test_round_trip_leaves_one_closed_row_not_two_lots() -> None:
     executions = (
-        _exec("o1", side=OrderSide.BUY, qty=10, price=100, ts="2024-01-02T09:30:00Z"),
-        _exec("o2", side=OrderSide.SELL, qty=10, price=110, ts="2024-01-02T15:00:00Z"),
+        _exec(_ExecCase("o1", OrderSide.BUY, 10, 100, ts="2024-01-02T09:30:00Z")),
+        _exec(_ExecCase("o2", OrderSide.SELL, 10, 110, ts="2024-01-02T15:00:00Z")),
     )
     book, _ = reconcile(SCOPE, executions, StrategyBook())
     assert len(book.rows) == 1
@@ -85,8 +88,8 @@ def test_round_trip_leaves_one_closed_row_not_two_lots() -> None:
 
 def test_flip_is_reported_and_resets_the_interval() -> None:
     executions = (
-        _exec("o1", side=OrderSide.BUY, qty=10, price=100, ts="2024-01-02T09:30:00Z"),
-        _exec("o2", side=OrderSide.SELL, qty=15, price=110, ts="2024-01-02T10:00:00Z"),
+        _exec(_ExecCase("o1", OrderSide.BUY, 10, 100, ts="2024-01-02T09:30:00Z")),
+        _exec(_ExecCase("o2", OrderSide.SELL, 15, 110, ts="2024-01-02T10:00:00Z")),
     )
     book, warnings = reconcile(SCOPE, executions, StrategyBook())
     (row,) = book.rows
@@ -114,4 +117,4 @@ def test_a_captured_pre_upgrade_order_ref_is_not_ours() -> None:
     ref = raw["trades"][0]["order_ref"]
     assert ref == "511350df-7f3f2b38-20261005T1749-000"  # the captured value
     assert not ref_is_ours(SCOPE, ref)
-    assert not is_ours(SCOPE, _exec("o", side=OrderSide.BUY, qty=1, price=1, ref=ref))
+    assert not is_ours(SCOPE, _exec(_ExecCase("o", OrderSide.BUY, 1, 1, ref=ref)))

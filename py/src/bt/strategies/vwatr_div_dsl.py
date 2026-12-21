@@ -61,15 +61,19 @@ from typing import cast
 
 import numpy as np
 
-from src.bt.size.pure import risk_sized_qty
+from src.bt.size.pure import RiskSizingRequest, risk_sized_qty
 from src.bt.state import ActionType
-from src.bt.strategies._fund_amp import FundKind, fund_score, pct_rank
+from src.bt.strategies._fund_amp import FundKind, FundTilt, fund_score, pct_rank
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.types import (
+    CloseSpec,
     Marker,
+    OrderSpec,
     Overlay,
     Panel,
     PlotSpec,
+    RollingSpan,
+    StopSpec,
     StrategyParams,
     ms,
     sparse,
@@ -93,6 +97,16 @@ class _State:
     #: Visible daily-bucket count at the last base bar -- the once-per-bucket
     #: guard's baseline. Only consulted when the read is an HTF feed.
     daily_count: int | None = None
+
+
+@dataclass(frozen=True)
+class _SqueezeInputs:
+    """Inputs of the squeeze-before-expansion check."""
+
+    vwatr: np.ndarray
+    base_now: float
+    n: int
+    slope_bars: int
 
 
 @dataclass(frozen=True)
@@ -142,16 +156,14 @@ def _is_htf(ctx: StrategyContext) -> bool:
     return _state_interval(ctx) is not None
 
 
-def _slope_decelerating(
-    vwatr_arr: np.ndarray, n: int, slope_bars: int, decel_ratio: float
-) -> bool:
-    """VWATR slope at t vs the slope one ``slope_bars`` window earlier."""
-    if n <= 2 * slope_bars:
+def _slope_decelerating(vwatr_arr: np.ndarray, n: int, p: Params) -> bool:
+    """VWATR slope at t vs the slope one ``p.slope_bars`` window earlier."""
+    if n <= 2 * p.slope_bars:
         return False
     i = n - 1
     v0 = float(vwatr_arr[i])
-    v1 = float(vwatr_arr[i - slope_bars])
-    v2 = float(vwatr_arr[i - 2 * slope_bars])
+    v1 = float(vwatr_arr[i - p.slope_bars])
+    v2 = float(vwatr_arr[i - 2 * p.slope_bars])
     if not (np.isfinite(v0) and np.isfinite(v1) and np.isfinite(v2)):
         return False
     slope_now = v0 - v1
@@ -159,7 +171,7 @@ def _slope_decelerating(
     # only while expansion positive; falling VWATR -> trail's exit
     if slope_prev <= 0:
         return False
-    return slope_now < decel_ratio * slope_prev
+    return slope_now < p.decel_ratio * slope_prev
 
 
 #: FRED (VIX) derisking -- STRUCTURAL, no params. Shrinks the low-vol bucket
@@ -253,9 +265,7 @@ _SQUEEZE_RATIO: float = 1.00
 _BOOK_SLOTS: int = 10
 
 
-def _new_daily_bucket(
-    ctx: StrategyContext, holder: dict[str, _State], sym: str, n_daily: int
-) -> bool:
+def _new_daily_bucket(ctx: StrategyContext, sym: str, n_daily: int) -> bool:
     """True when ``sym`` has one MORE visible daily bucket than the last base
     bar -- i.e. this base bar is the bucket's first.
 
@@ -264,6 +274,7 @@ def _new_daily_bucket(
     """
     if not _is_htf(ctx):
         return True
+    holder: dict[str, _State] = ctx.shared[_STATE_KEY]
     state = holder.get(sym) or _State()
     last = state.daily_count
     if last is None:  # first base bar this run processed for ``sym``
@@ -287,29 +298,31 @@ def _daily_reads(
     close = o.close.to_array()
     vwatr = ctx.ta.vwatr(sym, p.vwatr_period, interval=_state_interval(ctx)).to_array()
     base = ctx.ta.vwatr_baseline(
-        sym, p.vwatr_period, p.vwatr_base_win, interval=_state_interval(ctx)
+        sym,
+        RollingSpan(p.vwatr_period, p.vwatr_base_win),
+        interval=_state_interval(ctx),
     ).to_array()
     if close.size == 0 or vwatr.size < close.size or base.size < close.size:
         return None
     return close, vwatr, base
 
 
-def _squeezed(vwatr: np.ndarray, base_now: float, p: Params, n: int) -> bool:
+def _squeezed(inputs: _SqueezeInputs) -> bool:
     """True when VWATR was COMPRESSED in the bars before the current expansion.
 
-    ``n`` is the signal-feed length. The window is the ``_SQUEEZE_LOOK`` bars
-    ending just before the ``slope_bars`` expansion bars, so the expansion itself
-    is excluded. False when the window is short or non-finite -- a missing
-    compression read is not a coil.
+    ``inputs.n`` is the signal-feed length. The window is the ``_SQUEEZE_LOOK``
+    bars ending just before the ``inputs.slope_bars`` expansion bars, so the
+    expansion itself is excluded. False when the window is short or non-finite --
+    a missing compression read is not a coil.
     """
-    hi = n - p.slope_bars
+    hi = inputs.n - inputs.slope_bars
     lo = hi - _SQUEEZE_LOOK
     if lo < 0 or hi <= lo:
         return False
-    coil = vwatr[lo:hi]
+    coil = inputs.vwatr[lo:hi]
     if coil.size < _SQUEEZE_LOOK or not np.all(np.isfinite(coil)):
         return False
-    return float(np.min(coil)) <= _SQUEEZE_RATIO * base_now
+    return float(np.min(coil)) <= _SQUEEZE_RATIO * inputs.base_now
 
 
 def _breakout_count(ctx: StrategyContext, p: Params) -> int:
@@ -351,14 +364,16 @@ def _breakout_count(ctx: StrategyContext, p: Params) -> int:
         if not (px > float(np.max(prior))):
             continue
         b = ctx.ta.vwatr_baseline(
-            sym, p.vwatr_period, p.vwatr_base_win, interval=_state_interval(ctx)
+            sym,
+            RollingSpan(p.vwatr_period, p.vwatr_base_win),
+            interval=_state_interval(ctx),
         ).to_array()
         if b.size < n:
             continue
         base_now = float(b[n - 1])
         if not np.isfinite(base_now) or base_now <= 0:
             continue
-        if not _squeezed(v, base_now, p, n):
+        if not _squeezed(_SqueezeInputs(v, base_now, n, p.slope_bars)):
             continue
         count += 1
     if len(cache) > 8:
@@ -449,7 +464,7 @@ def _amp_score(p: Params, ctx: StrategyContext, sym: str) -> float:
     if p.risk_topk > 0:
         score *= _dv_topk_score(ctx, p, sym)
     if p.risk_fund != "off" and p.risk_fund_str != 0.0:
-        score *= fund_score(ctx, p.risk_fund, p.risk_fund_str, sym)
+        score *= fund_score(ctx, sym, FundTilt(p.risk_fund, p.risk_fund_str))
     return score
 
 
@@ -585,7 +600,7 @@ def _selection(ctx: StrategyContext, p: Params) -> frozenset[str]:
 
 
 def _exit_inputs(
-    ctx: StrategyContext, p: Params, sym: str, state: _State
+    ctx: StrategyContext, sym: str, state: _State
 ) -> tuple[np.ndarray, int, float | None, bool]:
     """Signal-feed VWATR array, its length, the running high-water mark, and
     whether the latest signal close set a new high.
@@ -594,6 +609,7 @@ def _exit_inputs(
     base ratcheting off an hourly close runs it ahead of the daily mark the
     trail and the divergence test are written against.
     """
+    p: Params = ctx.params
     reads = _daily_reads(ctx, p, sym)
     if reads is None:
         return np.empty(0), 0, None, False
@@ -611,15 +627,17 @@ def _exit_inputs(
     return v_d, nd, max(best, close_now), at_new_high
 
 
-def _arm_trail(
-    ctx: StrategyContext, p: Params, sym: str, state: _State, best: float, px: float
-) -> _State:
+def _arm_trail(ctx: StrategyContext, sym: str, best: float) -> _State:
     """Arm the signal-derived chandelier level for the NEXT bar.
 
     ``best`` and the VWATR distance are both daily quantities, so the level is
     the source's. ``set_stops`` is tighten-only, so re-arming an unchanged level
     is idempotent -- free on every base bar, keeps a live stop between reads.
     """
+    p: Params = ctx.params
+    holder: dict[str, _State] = ctx.shared[_STATE_KEY]
+    state = holder.get(sym) or _State()
+    px = float(ctx.ohlcv(sym).close[-1])
     reads = _daily_reads(ctx, p, sym)
     if reads is None:
         return dataclasses.replace(state, best=best)
@@ -633,19 +651,19 @@ def _arm_trail(
     stop_distance = p.vwatr_mult * vwatr_now
     ctx.set_stops(
         sym,
-        sl=best - stop_distance,
-        reason=(
-            f"trail {sym}: arm {best - stop_distance:.2f} "
-            f"−{stop_distance:.2f} ({stop_distance / px:.2%}) "
-            f"off best {best:.2f}"
+        StopSpec(
+            sl=best - stop_distance,
+            reason=(
+                f"trail {sym}: arm {best - stop_distance:.2f} "
+                f"−{stop_distance:.2f} ({stop_distance / px:.2%}) "
+                f"off best {best:.2f}"
+            ),
         ),
     )
     return dataclasses.replace(state, best=best)
 
 
-def _exit_daily(
-    ctx: StrategyContext, p: Params, sym: str, state: _State, px: float
-) -> _State:
+def _exit_daily(ctx: StrategyContext, sym: str, state: _State) -> _State:
     """Exit path on the signal read: divergence close, else the trail.
 
     Called only on bucket bars (every bar on the daily venue), so the rule is
@@ -653,22 +671,22 @@ def _exit_daily(
     a new high -> next-open close. The trail is a PRICE level, re-armed here
     and by ``_rearm_trail`` between reads so it still fires intrabar.
     """
-    v_d, nd, best, at_new_high = _exit_inputs(ctx, p, sym, state)
+    p: Params = ctx.params
+    v_d, nd, best, at_new_high = _exit_inputs(ctx, sym, state)
     if best is None:
         return state
 
     # 1) slope divergence at a new high — a STATE rule, so a next-open close.
     # ``at_new_high`` is the signal-feed analogue of ``px >= best``; testing the
     # base close instead fires into a partly-formed bucket.
-    if (
-        p.decel_ratio > 0
-        and at_new_high
-        and _slope_decelerating(v_d, nd, p.slope_bars, p.decel_ratio)
-    ):
+    if p.decel_ratio > 0 and at_new_high and _slope_decelerating(v_d, nd, p):
         ctx.close(
             sym,
-            reason=(
-                f"decel {sym}: {best:.2f} at best, slope < {p.decel_ratio:.2f}× prior"
+            CloseSpec(
+                reason=(
+                    f"decel {sym}: {best:.2f} at best, "
+                    f"slope < {p.decel_ratio:.2f}× prior"
+                )
             ),
         )
         return dataclasses.replace(state, best=None)
@@ -676,31 +694,29 @@ def _exit_daily(
     # 2) chandelier trail: ARM the level for the NEXT bar rather than closing at
     # the next open. ``set_stops`` does NOT clear ``best`` — the trail lives with
     # the position. ``tp`` intentionally unused: no take-profit.
-    return _arm_trail(ctx, p, sym, state, best, px)
+    return _arm_trail(ctx, sym, best)
 
 
-def _rearm_trail(
-    ctx: StrategyContext, p: Params, sym: str, state: _State, px: float
-) -> _State:
+def _rearm_trail(ctx: StrategyContext, sym: str, state: _State) -> _State:
     """Refresh the high-water mark + trail arm on a NON-bucket base bar.
 
     The divergence exit is deliberately absent -- it is a state rule and only
     ``_exit_daily`` (bucket bars) may fire it.
     """
-    _, nd, best, _ = _exit_inputs(ctx, p, sym, state)
+    _, nd, best, _ = _exit_inputs(ctx, sym, state)
     if best is None or nd == 0:
         return state
-    return _arm_trail(ctx, p, sym, state, best, px)
+    return _arm_trail(ctx, sym, best)
 
 
-def _entry(
-    ctx: StrategyContext, p: Params, sym: str, px: float, holder: dict[str, _State]
-) -> None:
+def _entry(ctx: StrategyContext, sym: str, px: float) -> None:
     """Evaluate and emit the entry on a bucket bar (no-op when it doesn't fire).
 
     ``px`` is the base-bar price: the fill is timed on it, the break condition
     itself is the signal feed's last close.
     """
+    p: Params = ctx.params
+    holder: dict[str, _State] = ctx.shared[_STATE_KEY]
     reads = _daily_reads(ctx, p, sym)
     if reads is None:
         return
@@ -730,7 +746,7 @@ def _entry(
 
     # Squeeze-before-expansion: the breakout must release a coil. Structural,
     # no param -- see ``_SQUEEZE_LOOK`` / ``_SQUEEZE_RATIO``.
-    if not _squeezed(v_d, base_now, p, nd):
+    if not _squeezed(_SqueezeInputs(v_d, base_now, nd, p.slope_bars)):
         return
 
     # Breadth gate: only take breakouts while the universe is in a leg up
@@ -758,7 +774,9 @@ def _entry(
         score *= _BOOK_SLOTS / book
     risk_eff = p.risk_pct * score
     qty = risk_sized_qty(
-        equity=equity, price=px, stop_dist=stop_price, risk_pct=risk_eff
+        RiskSizingRequest(
+            equity=equity, price=px, stop_dist=stop_price, risk_pct=risk_eff
+        )
     )
     if qty <= 0:
         return
@@ -785,10 +803,12 @@ def _entry(
     # from the price the fill is timed off instead of passing it as a fraction.
     ctx.long(
         sym,
-        size=size,
-        size_mode="equity",
-        reason=reason,
-        sl=px - stop_price,
+        OrderSpec(
+            size=size,
+            size_mode="equity",
+            reason=reason,
+            sl=px - stop_price,
+        ),
     )
 
 
@@ -806,7 +826,7 @@ def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> None:
     # read length unconditionally, so the baseline is adopted on the first bar
     # even while flat and never re-baselines later. Always True on the daily
     # venue, where the read IS the base feed.
-    new_bucket = _new_daily_bucket(ctx, holder, sym, nd)
+    new_bucket = _new_daily_bucket(ctx, sym, nd)
     state = holder[sym]
 
     base = ctx.ohlcv(sym)
@@ -824,15 +844,15 @@ def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> None:
             # rule, so re-arming it at base cadence is idempotent
             # (``set_stops`` ratchets tighten-only) and keeps the position
             # covered until the next bucket closes.
-            holder[sym] = _rearm_trail(ctx, p, sym, state, px)
+            holder[sym] = _rearm_trail(ctx, sym, state)
             return
-        holder[sym] = _exit_daily(ctx, p, sym, state, px)
+        holder[sym] = _exit_daily(ctx, sym, state)
         return
 
     if not new_bucket:
         return  # entry is a DAILY decision: once per completed bucket
 
-    _entry(ctx, p, sym, px, holder)
+    _entry(ctx, sym, px)
 
 
 def _shift(values: np.ndarray, bars: int) -> np.ndarray:

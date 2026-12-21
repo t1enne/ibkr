@@ -17,9 +17,11 @@ from src.exec.ports import Broker, Exchange
 from src.exec.refs import order_ref
 from src.exec.types import (
     IBKR_FIXED_COMMISSION,
+    BarPrices,
     CommissionModel,
     Fill,
     FixedCommission,
+    FrictionRequest,
     FrictionResult,
     OrderAck,
     OrderRequest,
@@ -33,11 +35,13 @@ from src.exec.types import (
 
 __all__ = [
     "IBKR_FIXED_COMMISSION",
+    "BarPrices",
     "Broker",
     "CommissionModel",
     "Exchange",
     "Fill",
     "FixedCommission",
+    "FrictionRequest",
     "FrictionResult",
     "OrderAck",
     "OrderRequest",

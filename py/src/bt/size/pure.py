@@ -23,7 +23,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from src.bt.portfolio.pure import calculate_positions_value
-from src.bt.state.types import Candle, PortfolioView, TradeSignal
+from src.bt.state.types import PortfolioView, TradeSignal
 
 #: Allowed capital bases for size-based sizing.
 SizingMode = Literal["equity", "cash", "fixed"]
@@ -64,6 +64,25 @@ class SizingParams:
         )
 
 
+@dataclass(frozen=True)
+class SizingInputs:
+    """Account and price inputs shared by the sizing functions."""
+
+    equity: float
+    cash: float
+    price: float
+
+
+@dataclass(frozen=True)
+class RiskSizingRequest:
+    """Risk-targeted sizing request: risk budget over the stop distance."""
+
+    equity: float
+    price: float
+    stop_dist: float
+    risk_pct: float
+
+
 def equity_of(portfolio: PortfolioView) -> float:
     """Total equity = cash + value of open positions.
 
@@ -76,31 +95,24 @@ def equity_of(portfolio: PortfolioView) -> float:
     return portfolio.cash + calculate_positions_value(portfolio.positions)
 
 
-def risk_sized_qty(
-    *,
-    equity: float,
-    price: float,
-    stop_dist: float,
-    risk_pct: float,
-) -> float:
+def risk_sized_qty(request: RiskSizingRequest) -> float:
     """Risk-targeted share count: ``qty = equity * risk_pct / stop_dist``.
 
     Strategy-owned risk sizing — the caller supplies the stop distance
     (ATR * mult, price - stop, etc.), keeping risk semantics out of the shared
     sizing layer. Returns 0.0 for invalid inputs; never negative.
     """
-    if equity <= 0 or price <= 0 or stop_dist <= 0 or risk_pct <= 0:
+    if (
+        request.equity <= 0
+        or request.price <= 0
+        or request.stop_dist <= 0
+        or request.risk_pct <= 0
+    ):
         return 0.0
-    return round(equity * risk_pct / stop_dist, 4)
+    return round(request.equity * request.risk_pct / request.stop_dist, 4)
 
 
-def compute_qty(
-    *,
-    equity: float,
-    cash: float,
-    price: float,
-    params: SizingParams,
-) -> float:
+def compute_qty(inputs: SizingInputs, params: SizingParams) -> float:
     """Compute an absolute share count for a position sized per ``params``.
 
     Rules:
@@ -109,61 +121,48 @@ def compute_qty(
         ``qty*price <= equity*max_symbol_allocation``.
       - Returns 0.0 on invalid inputs; never negative; rounded to 4 dp.
     """
-    if price <= 0:
+    if inputs.price <= 0:
         return 0.0
     return _clamp(
-        _size_based_qty(equity, cash, price, params),
-        equity,
-        cash,
-        price,
+        _size_based_qty(inputs, params),
+        inputs,
         params,
     )
 
 
-def _size_based_qty(
-    equity: float,
-    cash: float,
-    price: float,
-    params: SizingParams,
-) -> float:
+def _size_based_qty(inputs: SizingInputs, params: SizingParams) -> float:
     """Fixed-fraction / equal-weight / fixed-dollar qty before caps."""
     if params.size <= 0:
         return 0.0
     if params.sizing_mode == "cash":
-        base = cash
+        base = inputs.cash
     elif params.sizing_mode == "fixed":
         # ``size`` is a fixed nominal dollar amount per trade.
-        return params.size / price
+        return params.size / inputs.price
     else:  # equity
-        base = equity
+        base = inputs.equity
     if base <= 0:
         return 0.0
-    return base * params.size / price
+    return base * params.size / inputs.price
 
 
-def _clamp(
-    qty: float,
-    equity: float,
-    cash: float,
-    price: float,
-    params: SizingParams,
-) -> float:
+def _clamp(qty: float, inputs: SizingInputs, params: SizingParams) -> float:
     """Apply cash clamp and per-symbol allocation cap; round to 4 dp."""
-    if qty <= 0 or price <= 0:
+    if qty <= 0 or inputs.price <= 0:
         return 0.0
     cap_share = math.inf
-    if cash > 0:
-        cap_share = min(cap_share, cash / price)
-    if equity > 0 and params.max_symbol_allocation > 0:
-        cap_share = min(cap_share, equity * params.max_symbol_allocation / price)
+    if inputs.cash > 0:
+        cap_share = min(cap_share, inputs.cash / inputs.price)
+    if inputs.equity > 0 and params.max_symbol_allocation > 0:
+        cap_share = min(
+            cap_share, inputs.equity * params.max_symbol_allocation / inputs.price
+        )
     return round(min(qty, cap_share), 4)
 
 
 def sized_signal(
     signal: TradeSignal,
-    equity: float,
-    cash: float,
-    candle: Candle,
+    inputs: SizingInputs,
     params: SizingParams,
 ) -> TradeSignal:
     """Fill ``signal.qty`` via ``compute_qty`` when the signal requests it.
@@ -174,11 +173,6 @@ def sized_signal(
     """
     if signal.qty > 0:
         return signal
-    price = signal.price if signal.price > 0 else candle.close
-    qty = compute_qty(
-        equity=equity,
-        cash=cash,
-        price=price,
-        params=params,
-    )
+    price = signal.price if signal.price > 0 else inputs.price
+    qty = compute_qty(replace(inputs, price=price), params)
     return replace(signal, qty=qty)

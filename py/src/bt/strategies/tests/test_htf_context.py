@@ -19,6 +19,7 @@ import pandas as pd
 from src.bt.engine.candle_store import CandleRows, CandleStore
 from src.bt.engine.utils import build_htf_feeds
 from src.bt.strategies.ta_context import TaContext
+from src.bt.strategies.types import TaInit
 
 
 def _ts(s: str) -> pd.Timestamp:
@@ -81,7 +82,10 @@ def _rows_from_frames(
 
 
 def _context(base: pd.DataFrame, htf: dict[str, pd.DataFrame], sym: str) -> TaContext:
-    ta = TaContext.from_data(base, [sym], "1h", htf_feeds=htf)
+    ta = TaContext.from_data(
+        base,
+        TaInit(symbols=[sym], base_interval="1h", htf_feeds=htf),
+    )
     store = CandleStore(_rows_from_frames(base, htf, sym), htf_intervals=frozenset(htf))
     ta.bind(store)
     return ta

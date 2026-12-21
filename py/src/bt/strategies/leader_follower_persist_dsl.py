@@ -40,6 +40,7 @@ from src.bt.strategies._leader_follower_common import (
     VOL_WINDOW,
     BaseParams,
     Book,
+    LeaderPick,
     Lot,
     catch_up_gaps,
     fcf_positive,
@@ -50,6 +51,7 @@ from src.bt.strategies._leader_follower_common import (
     vix_stress,
 )
 from src.bt.strategies.dsl import StrategyContext, strategy
+from src.bt.strategies.types import CloseSpec, OrderSpec, PartialCloseSpec
 
 STRATEGY_TYPE = "leader_follower_persist_dsl"
 
@@ -77,34 +79,33 @@ def on_candle(ctx: StrategyContext):
     book.bar += 1
     book.closed.clear()
 
-    k = params.impulse_bars
     closes = panel(ctx, HISTORY_MIN)
-    sig = _signal(closes, k, params.gate_rank, book)
+    sig = _signal(closes, params, book)
 
-    _manage(ctx, book, params, sig)
+    _manage(ctx, book, sig)
     if sig is None:
         return
 
     side = _side(ctx, params, sig)
     if side is None:
         return
-    picks = _select(ctx, sig.gaps, params.top_n, side)
+    picks = _select(ctx, sig.gaps, side)
     if not picks:
         return
 
-    rows: list[tuple[str, float, float, float]] = []  # (sym, gap, atr, px)
+    rows: list[_Row] = []
     for sym, gap in picks:
         atr = ctx.ta.atr(sym, ATR_PERIOD)[-1]
         px = ctx.price(sym)
         if not np.isfinite(atr) or atr <= 0 or not np.isfinite(px):
             continue
-        rows.append((sym, gap, float(atr), float(px)))
+        rows.append(_Row(sym=sym, gap=gap, atr=float(atr), px=float(px)))
     if not rows:
         return
-    for sym, gap, atr, px, weight in _weights(rows, params, closes, k):
-        if abs(ctx.quantity(sym)) > 1e-6 or sym in book.closed:
+    for leg in _legs(_weights(rows, params, closes), side, sig.leader):
+        if abs(ctx.quantity(leg.row.sym)) > 1e-6 or leg.row.sym in book.closed:
             continue
-        _open(ctx, book, sym, side, atr, px, weight, sig.leader, gap)
+        _open(ctx, leg)
 
 
 # ---------------------------------------------------------------------------
@@ -120,30 +121,50 @@ class _Signal:
     gaps: dict[str, float]  # positive = lagging (long candidates)
 
 
+@dataclass(frozen=True)
+class _Row:
+    """One follower candidate's gap, ATR and price on the signal bar."""
+
+    sym: str
+    gap: float
+    atr: float
+    px: float
+
+
+@dataclass(frozen=True)
+class _Leg:
+    """A weighted follower candidate plus the bar's side and elected leader."""
+
+    row: _Row
+    side: str
+    weight: float
+    leader: str
+
+
 def _signal(
-    closes: dict[str, np.ndarray], k: int, gate_rank: float, book: Book
+    closes: dict[str, np.ndarray], params: Params, book: Book
 ) -> _Signal | None:
     """Persisted leader election -> gated impulse -> catch-up gaps.
 
     The elected name is remembered every bar, so persistence is measured
     against the previous bar's leader even when that bar produced no signal.
     """
-    picked = leader_rank(closes, k)
+    picked: LeaderPick | None = leader_rank(closes, params.impulse_bars)
     if picked is None:
         return None
-    sym, t = picked
+    sym = picked.sym
     repeat = sym == book.prev_leader
     book.prev_leader = sym
     if not repeat:
         return None
-    thresh = gate_threshold(closes[sym], k, gate_rank)
+    thresh = gate_threshold(closes[sym], params.impulse_bars, params.gate_rank)
     if not np.isfinite(thresh):
         return None
     return _Signal(
         leader=sym,
-        up_strong=bool(t > thresh),
-        down_strong=bool(-t > thresh),
-        gaps=catch_up_gaps(closes, sym, t, k),
+        up_strong=bool(picked.t > thresh),
+        down_strong=bool(-picked.t > thresh),
+        gaps=catch_up_gaps(closes, picked, params.impulse_bars),
     )
 
 
@@ -158,9 +179,10 @@ def _side(ctx: StrategyContext, params: Params, sig: _Signal) -> str | None:
 
 
 def _select(
-    ctx: StrategyContext, gaps: dict[str, float], top_n: int, side: str
+    ctx: StrategyContext, gaps: dict[str, float], side: str
 ) -> list[tuple[str, float]]:
     """Gap-ranked names whose FCF-sign side agrees with ``side``."""
+    params: Params = ctx.params
     want_pos = side == "long"
     ordered = sorted(
         (s for s in gaps if (gaps[s] > 0) == want_pos),
@@ -173,18 +195,17 @@ def _select(
         if ok is None or ok is not want_pos:
             continue
         picked.append((sym, gaps[sym]))
-        if len(picked) == top_n:
+        if len(picked) == params.top_n:
             break
     return picked
 
 
 def _weights(
-    rows: list[tuple[str, float, float, float]],
+    rows: list[_Row],
     params: Params,
     closes: dict[str, np.ndarray],
-    k: int,
-) -> list[tuple[str, float, float, float, float]]:
-    """``(sym, gap, atr, px, weight)``, gap-proportional gross times rank amplification.
+) -> list[tuple[_Row, float]]:
+    """``(_Row, weight)``, gap-proportional gross times rank amplification.
 
     The base book holds gross at ``size * n`` split by |gap|, so the gap decides
     the mix; a bar whose gaps are all zero falls back to a flat ``size``. Each
@@ -194,17 +215,17 @@ def _weights(
     leaves the base book untouched.
     """
     n = len(rows)
-    total = sum(abs(gap) for _s, gap, _a, _p in rows)
+    total = sum(abs(row.gap) for row in rows)
     gross = params.size * n
     base = (
         [params.size] * n
         if total <= 0
-        else [gross * abs(gap) / total for _s, gap, _a, _p in rows]
+        else [gross * abs(row.gap) / total for row in rows]
     )
-    scores = _rank_scores(rows, closes, k)
+    scores = _rank_scores(rows, closes, params.impulse_bars)
     return [
-        (sym, gap, atr, px, w * (1.0 + params.amp * score))
-        for (sym, gap, atr, px), w, score in zip(rows, base, scores, strict=True)
+        (row, w * (1.0 + params.amp * score))
+        for row, w, score in zip(rows, base, scores, strict=True)
     ]
 
 
@@ -232,7 +253,7 @@ def _sigma(own_r: np.ndarray) -> float:
 
 
 def _rank_scores(
-    rows: list[tuple[str, float, float, float]],
+    rows: list[_Row],
     closes: dict[str, np.ndarray],
     k: int,
 ) -> list[float]:
@@ -247,11 +268,11 @@ def _rank_scores(
     (scores average 0.5), and every read is at the signal bar.
     """
     raw: list[float] = []
-    for sym, gap, _atr, _px in rows:
-        c = closes.get(sym)
+    for row in rows:
+        c = closes.get(row.sym)
         sig = _sigma(log_returns(c)) if c is not None else float("nan")
         raw.append(
-            abs(gap) / (sig * np.sqrt(k))
+            abs(row.gap) / (sig * np.sqrt(k))
             if np.isfinite(sig) and sig > 0
             else float("nan")
         )
@@ -263,33 +284,37 @@ def _rank_scores(
 # ---------------------------------------------------------------------------
 
 
-def _open(
-    ctx: StrategyContext,
-    book: Book,
-    sym: str,
-    side: str,
-    atr: float,
-    px: float,
-    weight: float,
-    leader: str,
-    gap: float,
-) -> None:
+def _legs(weighted: list[tuple[_Row, float]], side: str, leader: str) -> list[_Leg]:
+    """Pair each weighted row with the bar's side and elected leader."""
+    return [
+        _Leg(row=row, side=side, weight=weight, leader=leader)
+        for row, weight in weighted
+    ]
+
+
+def _open(ctx: StrategyContext, leg: _Leg) -> None:
     """Open one follower leg; the stop is a level, not an engine order."""
-    if weight <= 0:
+    if leg.weight <= 0:
         return
-    stop = px - SL_ATR * atr if side == "long" else px + SL_ATR * atr
-    reason = f"[lfq] {side} {sym} vs {leader} gap={gap:+.3f}"
-    if side == "long":
-        ctx.long(sym, size=weight, tag=_TAG, reason=reason, size_mode="equity")
+    book: Book = ctx.shared.setdefault(_CTX_KEY, Book())
+    row = leg.row
+    stop = (
+        row.px - SL_ATR * row.atr if leg.side == "long" else row.px + SL_ATR * row.atr
+    )
+    reason = f"[lfq] {leg.side} {row.sym} vs {leg.leader} gap={row.gap:+.3f}"
+    spec = OrderSpec(size=leg.weight, tag=_TAG, reason=reason, size_mode="equity")
+    if leg.side == "long":
+        ctx.long(row.sym, spec)
     else:
-        ctx.short(sym, size=weight, tag=_TAG, reason=reason, size_mode="equity")
-    book.lots[sym] = Lot(side=side, entered_bar=book.bar, atr=atr, stop=stop)
+        ctx.short(row.sym, spec)
+    book.lots[row.sym] = Lot(
+        side=leg.side, entered_bar=book.bar, atr=row.atr, stop=stop
+    )
 
 
-def _manage(
-    ctx: StrategyContext, book: Book, params: Params, sig: _Signal | None
-) -> None:
+def _manage(ctx: StrategyContext, book: Book, sig: _Signal | None) -> None:
     """Invalidate, stop, harvest and clock every open follower leg."""
+    params: Params = ctx.params
     up_strong = sig.up_strong if sig is not None else False
     down_strong = sig.down_strong if sig is not None else False
     leader = sig.leader if sig is not None else ""
@@ -301,17 +326,19 @@ def _manage(
         px = ctx.price(sym)
         reversed_against = down_strong if lot.side == "long" else up_strong
         if reversed_against:
-            ctx.close(sym, reason=f"[lfq] leader {leader} impulse reversed")
+            ctx.close(sym, CloseSpec(reason=f"[lfq] leader {leader} impulse reversed"))
         elif _stop_hit(lot, px):
-            ctx.close(sym, reason=f"[lfq] stop {SL_ATR:.1f}xATR")
+            ctx.close(sym, CloseSpec(reason=f"[lfq] stop {SL_ATR:.1f}xATR"))
         elif book.bar - lot.entered_bar >= params.hold_bars:
-            ctx.close(sym, reason=f"[lfq] clock {params.hold_bars} bars")
-        elif not lot.harvested and _in_profit(ctx, sym, lot, params.harvest_atr):
+            ctx.close(sym, CloseSpec(reason=f"[lfq] clock {params.hold_bars} bars"))
+        elif not lot.harvested and _in_profit(ctx, sym, lot):
             ctx.partial_close(
                 sym,
-                HARVEST_FRACTION,
-                tag=_TAG,
-                reason=f"[lfq] harvest {HARVEST_FRACTION:.0%} into strength",
+                PartialCloseSpec(
+                    qty=HARVEST_FRACTION,
+                    tag=_TAG,
+                    reason=f"[lfq] harvest {HARVEST_FRACTION:.0%} into strength",
+                ),
             )
             lot.harvested = True
             continue
@@ -320,13 +347,14 @@ def _manage(
             book.closed.add(sym)
 
 
-def _in_profit(ctx: StrategyContext, sym: str, lot: Lot, harvest_atr: float) -> bool:
+def _in_profit(ctx: StrategyContext, sym: str, lot: Lot) -> bool:
     """Lot has gained ``harvest_atr`` entry ATRs from its average entry."""
+    params: Params = ctx.params
     entry = ctx.avg_entry(sym)
     if entry is None:
         return False
     px = ctx.price(sym)
-    edge = harvest_atr * lot.atr
+    edge = params.harvest_atr * lot.atr
     return px >= entry + edge if lot.side == "long" else px <= entry - edge
 
 

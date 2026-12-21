@@ -16,6 +16,7 @@ never read or written.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import peewee
@@ -27,16 +28,23 @@ from src.db.models.broker_symbol import BrokerSymbolSchema
 from src.live.adapters.ibkr import broker as broker_mod
 
 
-def _contract(
-    conid: str,
-    symbol: str,
-    *,
-    venue: str = "NASDAQ",
-    restricted: bool | None = None,
-) -> SecdefSearchResponseItem:
+@dataclass(frozen=True)
+class _ListingCase:
+    """One secdef candidate's facts: conid, ticker, listing venue, restricted."""
+
+    conid: str
+    symbol: str
+    venue: str = "NASDAQ"
+    restricted: bool | None = None
+
+
+def _contract(case: _ListingCase) -> SecdefSearchResponseItem:
     """A search candidate: ``description`` is the venue the row is listed on."""
     return SecdefSearchResponseItem(
-        conid=conid, symbol=symbol, description=venue, restricted=restricted
+        conid=case.conid,
+        symbol=case.symbol,
+        description=case.venue,
+        restricted=case.restricted,
     )
 
 
@@ -87,13 +95,23 @@ def symbol_db(tmp_path: Path) -> Iterator[peewee.SqliteDatabase]:
         yield database
 
 
-def _mapped(ticker: str, broker_id: str, market: str, currency: str = "USD") -> None:
+@dataclass(frozen=True)
+class _MappedRow:
+    """One stored symbol listing plus the IBKR id that names its contract."""
+
+    ticker: str
+    broker_id: str
+    market: str
+    currency: str = "USD"
+
+
+def _mapped(row: _MappedRow) -> None:
     """A stored listing plus the IBKR id that names its contract."""
-    SymbolSchema.create(ticker=ticker, market=market, currency=currency)
+    SymbolSchema.create(ticker=row.ticker, market=row.market, currency=row.currency)
     BrokerSymbolSchema.create(
         broker="ibkr",
-        ticker=ticker,
-        broker_id=broker_id,
+        ticker=row.ticker,
+        broker_id=row.broker_id,
         updated_at="t",
         source="seed",
     )
@@ -109,7 +127,7 @@ async def test_default_conid_lookup_refuses_ambiguity_without_a_db_match(
         broker_mod,
         "search_contracts",
         lambda _t, _venue=None: _candidates(
-            _contract("1", "AAPL"), _contract("2", "AAPL")
+            _contract(_ListingCase("1", "AAPL")), _contract(_ListingCase("2", "AAPL"))
         ),
     )
     monkeypatch.setattr(broker_mod, "_db_broker_id_for_listing", lambda _t, _v: None)
@@ -125,7 +143,7 @@ async def test_default_conid_lookup_refuses_a_mismatched_symbol(
     monkeypatch.setattr(
         broker_mod,
         "search_contracts",
-        lambda _t, _venue=None: _candidates(_contract("1", "MSFT")),
+        lambda _t, _venue=None: _candidates(_contract(_ListingCase("1", "MSFT"))),
     )
     with pytest.raises(ValueError, match="naming AAPL"):
         await broker_mod._default_conid_lookup("AAPL")
@@ -138,7 +156,9 @@ async def test_default_conid_lookup_refuses_a_restricted_contract(
     monkeypatch.setattr(
         broker_mod,
         "search_contracts",
-        lambda _t, _venue=None: _candidates(_contract("1", "AAPL", restricted=True)),
+        lambda _t, _venue=None: _candidates(
+            _contract(_ListingCase("1", "AAPL", restricted=True))
+        ),
     )
     with pytest.raises(ValueError, match="restricted"):
         await broker_mod._default_conid_lookup("AAPL")
@@ -153,9 +173,9 @@ async def test_a_cross_listed_ticker_resolves_the_requested_venue(
     _stub_search(
         monkeypatch,
         (
-            _contract("100", "ENI", venue="NYSE"),
-            _contract("200", "ENI", venue="BVME"),
-            _contract("300", "ENI", venue="SBF"),
+            _contract(_ListingCase("100", "ENI", venue="NYSE")),
+            _contract(_ListingCase("200", "ENI", venue="BVME")),
+            _contract(_ListingCase("300", "ENI", venue="SBF")),
         ),
         seen,
     )
@@ -171,7 +191,7 @@ async def test_a_venue_with_no_listing_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """No listing on the asked venue is a refusal, never another venue's conid."""
-    _stub_search(monkeypatch, (_contract("100", "ENI", venue="NYSE"),))
+    _stub_search(monkeypatch, (_contract(_ListingCase("100", "ENI", venue="NYSE")),))
 
     with pytest.raises(ValueError, match="No BVME listing"):
         await broker_mod._default_conid_lookup("ENI", "BVME")
@@ -188,14 +208,14 @@ async def test_a_same_venue_duplicate_still_resolves_via_the_db_tie_break(
     series key ``SHOP``) rather than the bare ticker, so a cross-listed ticker
     cannot be tie-broken onto another venue's conid.
     """
-    _mapped("SHOP", "2", "SMART")
+    _mapped(_MappedRow("SHOP", "2", "SMART"))
 
     with pytest.MonkeyPatch.context() as patch:
         _stub_search(
             patch,
             (
-                _contract("1", "SHOP", venue="NASDAQ"),
-                _contract("2", "SHOP", venue="NASDAQ"),
+                _contract(_ListingCase("1", "SHOP", venue="NASDAQ")),
+                _contract(_ListingCase("2", "SHOP", venue="NASDAQ")),
             ),
         )
         assert await broker_mod._default_conid_lookup("SHOP") == 2
@@ -210,8 +230,8 @@ def test_the_db_tie_break_reads_the_venue_series_key(
     The mapping row is what the tie-break reads, so the id is TEXT here and is only
     cast where a caller needs an int (the gateway request).
     """
-    _mapped("ENI.MI", "200", "BVME", "EUR")
-    _mapped("ENI", "100", "SMART")
+    _mapped(_MappedRow("ENI.MI", "200", "BVME", "EUR"))
+    _mapped(_MappedRow("ENI", "100", "SMART"))
 
     assert broker_mod._db_broker_id_for_listing("ENI", "BVME") == "200"
     assert broker_mod._db_broker_id_for_listing("ENI", None) == "100"

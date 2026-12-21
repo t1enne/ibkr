@@ -8,6 +8,7 @@ applies it.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -23,8 +24,10 @@ from src.live import ledger as ledger_module
 from src.live.adapters.ibkr.trades import Execution, StrategyBook, reconcile
 from src.live.lease import CycleInProgressError
 from src.live.ledger import (
+    BookSave,
     LedgerReadError,
     SqliteLedger,
+    StrategySeed,
 )
 from src.live.pure import OrderResult, intent_to_signal
 from src.live.tests.ledgers import live_ledger
@@ -41,27 +44,33 @@ def ledger(tmp_path: Path) -> SqliteLedger:
     return live_ledger(tmp_path / "ledger.sqlite")
 
 
-def _exec(
-    execution_id: str,
-    *,
-    conid: int = 265598,
-    side: OrderSide = OrderSide.BUY,
-    qty: float = 10.0,
-    price: float = 100.0,
-    scope: str = "S1",
-    ts: pd.Timestamp = TS,
-) -> Execution:
+@dataclass(frozen=True)
+class _ExecSpec:
+    """The execution fixture defaults (tests replace only their deltas)."""
+
+    conid: int = 265598
+    side: OrderSide = OrderSide.BUY
+    qty: float = 10.0
+    price: float = 100.0
+    scope: str = "S1"
+    ts: pd.Timestamp = TS
+
+
+_EXEC = _ExecSpec()
+
+
+def _exec(execution_id: str, spec: _ExecSpec = _EXEC) -> Execution:
     return Execution(
         execution_id=execution_id,
         order_id="o" + execution_id,
-        order_ref=f"{scope_tag(scope)}-1a2b3c4d",  # 2-part live ref, no attempt tail
-        conid=conid,
+        order_ref=f"{scope_tag(spec.scope)}-1a2b3c4d",
+        conid=spec.conid,
         symbol="AAPL",
-        side=side,
-        qty=qty,
-        price=price,
+        side=spec.side,
+        qty=spec.qty,
+        price=spec.price,
         commission=1.0,
-        ts=ts,
+        ts=spec.ts,
     )
 
 
@@ -93,7 +102,9 @@ def test_a_write_on_an_unmigrated_file_fails_loud_and_writes_no_ddl(
     db = tmp_path / "unmigrated.sqlite"
     ledger = SqliteLedger(db)
     with pytest.raises(peewee.OperationalError, match="live_strategy"):
-        ledger.ensure_strategy("h", "S1", "n", 1000.0)
+        ledger.ensure_strategy(
+            StrategySeed(strategy_id="h", scope="S1", name="n", initial_capital=1000.0)
+        )
     assert _tables(db) == set()
 
 
@@ -138,7 +149,9 @@ def test_cycle_lease_releases_on_exit(tmp_path: Path) -> None:
 def test_save_then_load_round_trips_one_row(ledger: SqliteLedger) -> None:
     ex = _exec("e1")
     book, _ = reconcile("S1", (ex,), StrategyBook())
-    ledger.save_book("S1", book, (ex,), 100_000.0)
+    ledger.save_book(
+        BookSave(scope="S1", book=book, executions=(ex,), initial_capital=100_000.0)
+    )
 
     loaded = ledger.load_book("S1")
     assert len(loaded.rows) == 1
@@ -148,12 +161,16 @@ def test_save_then_load_round_trips_one_row(ledger: SqliteLedger) -> None:
 
 
 def test_scopes_do_not_leak(ledger: SqliteLedger) -> None:
-    a = _exec("e1", scope="alpha", conid=1)
-    b = _exec("e2", scope="beta", conid=2)
+    a = _exec("e1", replace(_EXEC, scope="alpha", conid=1))
+    b = _exec("e2", replace(_EXEC, scope="beta", conid=2))
     abook, _ = reconcile("alpha", (a,), StrategyBook())
     bbook, _ = reconcile("beta", (b,), StrategyBook())
-    ledger.save_book("alpha", abook, (a,), 1000.0)
-    ledger.save_book("beta", bbook, (b,), 2000.0)
+    ledger.save_book(
+        BookSave(scope="alpha", book=abook, executions=(a,), initial_capital=1000.0)
+    )
+    ledger.save_book(
+        BookSave(scope="beta", book=bbook, executions=(b,), initial_capital=2000.0)
+    )
     assert {r.conid for r in ledger.load_book("alpha").rows} == {1}
     assert {r.conid for r in ledger.load_book("beta").rows} == {2}
 
@@ -174,10 +191,31 @@ def test_two_ledgers_on_two_paths_do_not_retarget_each_other(tmp_path: Path) -> 
     # second SqliteLedger silently retarget the first's connection (writes landing
     # in the wrong file, or a half-created schema). Each instance owns its db now.
     a = live_ledger(tmp_path / "a.sqlite")
-    a.ensure_strategy("h", "S1", "n", 111.0)
+    a.ensure_strategy(
+        StrategySeed(
+            strategy_id="h",
+            scope="S1",
+            name="n",
+            initial_capital=111.0,
+        )
+    )
     b = live_ledger(tmp_path / "b.sqlite")
-    b.ensure_strategy("h", "S1", "n", 222.0)
-    a.ensure_strategy("h", "S2", "n", 333.0)  # a still writes to its OWN file
+    b.ensure_strategy(
+        StrategySeed(
+            strategy_id="h",
+            scope="S1",
+            name="n",
+            initial_capital=222.0,
+        )
+    )
+    a.ensure_strategy(
+        StrategySeed(
+            strategy_id="h",
+            scope="S2",
+            name="n",
+            initial_capital=333.0,
+        )
+    )  # a still writes to its OWN file
 
     assert a.initial_capital_of("S1") == 111.0
     assert b.initial_capital_of("S1") == 222.0
@@ -189,8 +227,22 @@ def test_a_later_ensure_strategy_never_resets_the_cash_seed(
     ledger: SqliteLedger,
 ) -> None:
     """The FIRST write seeds ``initial_capital``; a later cycle keeps it (plan §4)."""
-    ledger.ensure_strategy("h1", "S1", "first", 1000.0)
-    ledger.ensure_strategy("h2", "S1", "second", 9999.0)  # a config edit
+    ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id="h1",
+            scope="S1",
+            name="first",
+            initial_capital=1000.0,
+        )
+    )
+    ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id="h2",
+            scope="S1",
+            name="second",
+            initial_capital=9999.0,
+        )
+    )  # a config edit
 
     assert ledger.initial_capital_of("S1") == 1000.0
     (audit,) = ledger.strategies_of("S1")
@@ -198,7 +250,14 @@ def test_a_later_ensure_strategy_never_resets_the_cash_seed(
 
 
 def test_touch_cycle_stamps_the_scope_row(ledger: SqliteLedger) -> None:
-    ledger.ensure_strategy("h", "S1", "n", 1000.0)
+    ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id="h",
+            scope="S1",
+            name="n",
+            initial_capital=1000.0,
+        )
+    )
     ledger.touch_cycle("S1", TS)
     (audit,) = ledger.strategies_of("S1")
     assert audit.last_cycle_at == TS

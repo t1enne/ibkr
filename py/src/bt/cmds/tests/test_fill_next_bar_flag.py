@@ -12,6 +12,8 @@ temp file via the patched ``src.config.CONFIG_PATH``.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,6 +21,7 @@ import pytest
 from click.testing import CliRunner, Result
 
 from src.bt.cli import bt_group
+from src.bt.sweep import SweepRequest
 from src.bt.types import StrategyConfig
 
 _STRATEGY = {
@@ -43,7 +46,26 @@ def test_every_bt_command_offers_both_flag_directions(command: str) -> None:
     assert "--no-fill-next-bar" in result.output
 
 
-def _strategy_file(tmp_path: Path, **overrides: object) -> str:
+@dataclass(frozen=True)
+class _RunCase:
+    """One ``--fill-next-bar`` precedence case: config file, strategy JSON, flags."""
+
+    settings: str | None
+    overrides: Mapping[str, object]
+    extra: tuple[str, ...]
+    expected: bool
+
+
+_CASES = [
+    _RunCase(None, {}, (), True),  # code default
+    _RunCase("[bt]\nfill_next_bar = false\n", {}, (), False),  # config.toml
+    _RunCase("[bt]\nfill_next_bar = false\n", {}, ("--fill-next-bar",), True),  # flag
+    _RunCase(None, {"fill_next_bar": False}, (), False),  # strategy JSON
+    _RunCase(None, {"fill_next_bar": True}, ("--no-fill-next-bar",), False),  # flag
+]
+
+
+def _strategy_file(tmp_path: Path, overrides: Mapping[str, object]) -> str:
     path = tmp_path / "strat.json"
     path.write_text(json.dumps({**_STRATEGY, **overrides}))
     return str(path)
@@ -52,14 +74,12 @@ def _strategy_file(tmp_path: Path, **overrides: object) -> str:
 def _invoke_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    settings: str | None,
-    extra: list[str],
-    **overrides: object,
+    case: _RunCase,
 ) -> tuple[Result, StrategyConfig | None]:
     """Invoke ``bt run`` and return (result, the config it ran with)."""
     toml = tmp_path / "config.toml"
-    if settings is not None:
-        toml.write_text(settings)
+    if case.settings is not None:
+        toml.write_text(case.settings)
     monkeypatch.setattr("src.config.CONFIG_PATH", toml)
     seen: dict[str, StrategyConfig] = {}
 
@@ -71,42 +91,29 @@ def _invoke_run(
     monkeypatch.setattr(
         "src.bt.output.render_result_json", lambda results, include_trades: {}
     )
-    path = _strategy_file(tmp_path, **overrides)
-    result = CliRunner().invoke(bt_group, ["run", path, "-F", "json", *extra])
+    path = _strategy_file(tmp_path, case.overrides)
+    result = CliRunner().invoke(bt_group, ["run", path, "-F", "json", *case.extra])
     return result, seen.get("cfg")
 
 
-@pytest.mark.parametrize(
-    ("settings", "overrides", "extra", "expected"),
-    [
-        (None, {}, [], True),  # code default
-        ("[bt]\nfill_next_bar = false\n", {}, [], False),  # config.toml
-        ("[bt]\nfill_next_bar = false\n", {}, ["--fill-next-bar"], True),  # flag wins
-        (None, {"fill_next_bar": False}, [], False),  # strategy JSON
-        (None, {"fill_next_bar": True}, ["--no-fill-next-bar"], False),  # flag wins
-    ],
-)
+@pytest.mark.parametrize("case", _CASES)
 def test_run_stamps_the_resolved_value_onto_the_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    settings: str | None,
-    overrides: dict[str, object],
-    extra: list[str],
-    expected: bool,
+    case: _RunCase,
 ) -> None:
-    result, cfg = _invoke_run(tmp_path, monkeypatch, settings, extra, **overrides)
+    result, cfg = _invoke_run(tmp_path, monkeypatch, case)
     assert result.exit_code == 0, result.output
     assert cfg is not None
-    assert cfg.fill_next_bar is expected
+    assert cfg.fill_next_bar is case.expected
 
 
 def test_bad_config_toml_value_is_a_usage_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A typo in ``[bt]`` exits 2 with the reason, never a traceback."""
-    result, cfg = _invoke_run(
-        tmp_path, monkeypatch, '[bt]\nfill_next_bar = "yes"\n', []
-    )
+    broken = _RunCase('[bt]\nfill_next_bar = "yes"\n', {}, (), True)
+    result, cfg = _invoke_run(tmp_path, monkeypatch, broken)
     assert result.exit_code == 2, result.output
     assert "bt.fill_next_bar must be true/false" in result.output
     assert cfg is None
@@ -121,15 +128,15 @@ def test_sweep_hands_the_resolved_value_to_the_sweep(
     monkeypatch.setattr("src.config.CONFIG_PATH", toml)
     seen: dict[str, StrategyConfig] = {}
 
-    def _capture(cfg: StrategyConfig, *_args: object, **_kwargs: object) -> list:
-        seen["cfg"] = cfg
+    def _capture(request: SweepRequest, *_args: object, **_kwargs: object) -> list:
+        seen["cfg"] = request.cfg
         return []
 
     monkeypatch.setattr("src.bt.sweep.run_sweep", _capture)
     monkeypatch.setattr(
         "src.bt.sweep.render_sweep_report", lambda *_args, **_kwargs: ""
     )
-    path = _strategy_file(tmp_path)
+    path = _strategy_file(tmp_path, {})
     result = CliRunner().invoke(bt_group, ["sweep", path, "{}", "--no-fill-next-bar"])
     assert result.exit_code == 0, result.output
     assert seen["cfg"].fill_next_bar is False

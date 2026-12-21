@@ -32,6 +32,8 @@ from src.live.adapters.sim.adapter import (
     build_sim_adapter,
 )
 from src.live.adapters.sim.protect import (
+    BracketPlacement,
+    BracketScope,
     apply_bracket,
     resting_rows,
     sim_resting_legs,
@@ -39,12 +41,12 @@ from src.live.adapters.sim.protect import (
 from src.live.adapters.sim.store import SimBook, SimBookStore, synthetic_conid
 from src.live.identity import OrderOutcome
 from src.live.ledger import SqliteLedger
-from src.live.pipeline import run_cycle
+from src.live.pipeline import CycleInputs, run_cycle
 from src.live.protect import kind_of
 from src.live.pure import OrderResult
 from src.live.result import Err, Ok
 from src.live.tests.ledgers import live_ledger
-from src.live.types import LiveConfig, LiveSignal, OrderIntent
+from src.live.types import AdapterBuildRequest, LiveConfig, LiveSignal, OrderIntent
 
 TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03T14:30:00Z"))
 SCOPE = "sim_t_protect"
@@ -52,6 +54,8 @@ TAG = scope_tag(SCOPE)
 CONID = synthetic_conid("AAPL")
 
 _NO_LOG: Callable[[str], None] = lambda _m: None
+_SCOPE = BracketScope(scope_tag=TAG, log=_NO_LOG)
+_PLACEMENT = BracketPlacement(scope=_SCOPE, conid=CONID, anchor=TS)
 
 
 def _config() -> LiveConfig:
@@ -70,12 +74,11 @@ def _child(
     kind: str,
     level: float,
     position_side: ActionType = ActionType.long,
-    qty: float = 10.0,
 ) -> OrderIntent:
     return OrderIntent(
         symbol="AAPL",
         action=ActionType.close,
-        qty=qty,
+        qty=10.0,
         ref_price=level,
         reason=f"protect AAPL {kind}",
         position_id="L1",
@@ -112,8 +115,14 @@ def _long_lot_book(mark: float = 100.0) -> SimBook:
     )
 
 
+def _request(ledger: SqliteLedger, *, dry_run: bool = False) -> AdapterBuildRequest:
+    return AdapterBuildRequest(
+        cfg=_config(), scope=SCOPE, ledger=ledger, dry_run=dry_run, log=_NO_LOG
+    )
+
+
 def _adapter(ledger: SqliteLedger, store: SimBookStore) -> SimAdapter:
-    return build_sim_adapter(_config(), SCOPE, ledger, False, _NO_LOG, store=store)
+    return build_sim_adapter(_request(ledger), store=store)
 
 
 def _open_long_with_levels() -> OrderIntent:
@@ -140,7 +149,7 @@ async def test_a_confirmed_entry_rests_a_pair_in_the_working_surface() -> None:
     adapter = _adapter(ledger, store)
 
     placed = await adapter.place_cohort(
-        build_account_book(store, ledger, SCOPE, _config()),
+        build_account_book(store, _request(ledger)),
         (_open_long_with_levels(),),
     )
     assert isinstance(placed, Ok)
@@ -174,7 +183,7 @@ async def test_a_second_cycle_does_not_duplicate_a_resting_pair() -> None:
 
     for _ in range(2):
         placed = await adapter.place_cohort(
-            build_account_book(store, ledger, SCOPE, _config()),
+            build_account_book(store, _request(ledger)),
             (_open_long_with_levels(),),
         )
         assert isinstance(placed, Ok)
@@ -194,9 +203,7 @@ async def test_a_second_cycle_does_not_duplicate_a_resting_pair() -> None:
 def _pair_book(mark: float) -> SimBook:
     """The broker's view after a pair rests: parent lot + both legs."""
     book = _long_lot_book(mark=mark)
-    results, resting = apply_bracket(
-        book, _pair(), scope_tag=TAG, conid=CONID, anchor=TS, log=_NO_LOG
-    )
+    results, resting = apply_bracket(book, _pair(), _PLACEMENT)
     assert len(results) == 2
     return resting
 
@@ -271,9 +278,7 @@ async def test_a_breached_short_stop_fires_and_debits_cash() -> None:
         _child(kind="stop", level=128.0, position_side=ActionType.short),
         _child(kind="take_profit", level=80.0, position_side=ActionType.short),
     )
-    results, resting = apply_bracket(
-        book, children, scope_tag=TAG, conid=CONID, anchor=TS, log=_NO_LOG
-    )
+    results, resting = apply_bracket(book, children, _PLACEMENT)
     assert len(results) == 2
     store.write(SCOPE, resting)
 
@@ -294,17 +299,13 @@ async def test_a_breached_short_stop_fires_and_debits_cash() -> None:
 
 def test_replace_cancels_both_legs_then_rests_the_new_pair() -> None:
     book = _long_lot_book()
-    _, resting = apply_bracket(
-        book, _pair(), scope_tag=TAG, conid=CONID, anchor=TS, log=_NO_LOG
-    )
+    _, resting = apply_bracket(book, _pair(), _PLACEMENT)
     old = resting_rows(resting, scope_tag=TAG, conid=CONID)
     assert old is not None
     old_refs = {leg.order_ref for leg in old}
 
     tightened = _pair(sl=94.0, tp=106.0)
-    results, replaced = apply_bracket(
-        resting, tightened, scope_tag=TAG, conid=CONID, anchor=TS, log=_NO_LOG
-    )
+    results, replaced = apply_bracket(resting, tightened, _PLACEMENT)
     assert len(results) == 2
     new = resting_rows(replaced, scope_tag=TAG, conid=CONID)
     assert new is not None
@@ -323,9 +324,7 @@ def test_replace_of_a_lone_sl_replaces_that_one_leg() -> None:
     assert [kind_of(leg) for leg in old] == ["stop"]
 
     tightened = (_child(kind="stop", level=94.0),)
-    results, replaced = apply_bracket(
-        resting, tightened, scope_tag=TAG, conid=CONID, anchor=TS, log=_NO_LOG
-    )
+    results, replaced = apply_bracket(resting, tightened, _PLACEMENT)
     assert len(results) == 1
     new = sim_resting_legs(replaced, scope_tag=TAG, conid=CONID)
     assert [kind_of(leg) for leg in new] == ["stop"]
@@ -341,12 +340,7 @@ def _lone_sl_book(mark: float = 100.0) -> SimBook:
     """The broker's view for a STOP-ONLY lot: parent long lot + ONE resting ``sl``."""
     book = _long_lot_book(mark=mark)
     results, resting = apply_bracket(
-        book,
-        (_child(kind="stop", level=92.0),),
-        scope_tag=TAG,
-        conid=CONID,
-        anchor=TS,
-        log=_NO_LOG,
+        book, (_child(kind="stop", level=92.0),), _PLACEMENT
     )
     assert len(results) == 1
     return resting
@@ -394,16 +388,18 @@ async def test_a_fired_stop_advances_the_durable_fold_without_diverging(
     adapter = _adapter(ledger, store)
 
     first = await run_cycle(
-        _config(),
-        adapter,
-        ledger=ledger,
-        strategy_id="S1",
-        scope=SCOPE,
-        config_path="x.json",
-        now=TS,
-        db_path=tmp_path / "c.sqlite",
-        signal_source=_long_source,
-        max_age_days=0,
+        CycleInputs(
+            config=_config(),
+            adapter=adapter,
+            ledger=ledger,
+            strategy_id="S1",
+            scope=SCOPE,
+            config_path="x.json",
+            max_age_days=0,
+            db_path=tmp_path / "c.sqlite",
+            now=TS,
+            signal_source=_long_source,
+        )
     )
     assert first.divergences == ()
     assert resting_rows(store.read(SCOPE), scope_tag=TAG, conid=CONID) is not None
@@ -426,16 +422,18 @@ async def test_a_fired_stop_advances_the_durable_fold_without_diverging(
     )
 
     fired = await run_cycle(
-        _config(),
-        _adapter(ledger, store),
-        ledger=ledger,
-        strategy_id="S1",
-        scope=SCOPE,
-        config_path="x.json",
-        now=TS,
-        db_path=tmp_path / "c.sqlite",
-        signal_source=_long_source,
-        max_age_days=0,
+        CycleInputs(
+            config=_config(),
+            adapter=_adapter(ledger, store),
+            ledger=ledger,
+            strategy_id="S1",
+            scope=SCOPE,
+            config_path="x.json",
+            max_age_days=0,
+            db_path=tmp_path / "c.sqlite",
+            now=TS,
+            signal_source=_long_source,
+        )
     )
     # Resync fired the stop; the fold now holds the close, so the cycle is clean.
     assert any(r.fill is not None for r in fired.results)
@@ -448,16 +446,18 @@ async def test_a_fired_stop_advances_the_durable_fold_without_diverging(
 
     # Cycle 3: our fold and the account book both read flat — still clean.
     third = await run_cycle(
-        _config(),
-        _adapter(ledger, store),
-        ledger=ledger,
-        strategy_id="S1",
-        scope=SCOPE,
-        config_path="x.json",
-        now=TS,
-        db_path=tmp_path / "c.sqlite",
-        signal_source=_long_source,
-        max_age_days=0,
+        CycleInputs(
+            config=_config(),
+            adapter=_adapter(ledger, store),
+            ledger=ledger,
+            strategy_id="S1",
+            scope=SCOPE,
+            config_path="x.json",
+            max_age_days=0,
+            db_path=tmp_path / "c.sqlite",
+            now=TS,
+            signal_source=_long_source,
+        )
     )
     assert third.divergences == ()
 
@@ -469,10 +469,10 @@ async def test_a_fired_stop_advances_the_durable_fold_without_diverging(
 async def test_dry_run_places_no_pair_and_writes_no_json(tmp_path: Path) -> None:
     ledger = live_ledger(tmp_path / "l.sqlite")
     store = SimBookStore(tmp_path / "sim.json")
-    adapter = build_sim_adapter(_config(), SCOPE, ledger, True, _NO_LOG, store=store)
+    adapter = build_sim_adapter(_request(ledger, dry_run=True), store=store)
 
     placed = await adapter.place_cohort(
-        build_account_book(store, ledger, SCOPE, _config()),
+        build_account_book(store, _request(ledger)),
         (_open_long_with_levels(),),
     )
     assert isinstance(
@@ -499,16 +499,18 @@ async def test_backstop_reports_a_lot_resting_nothing_as_unprotected(
     adapter = _adapter(ledger, store)
 
     await run_cycle(
-        _config(),
-        adapter,
-        ledger=ledger,
-        strategy_id="S1",
-        scope=SCOPE,
-        config_path="x.json",
-        now=TS,
-        db_path=tmp_path / "c.sqlite",
-        signal_source=_long_source,
-        max_age_days=0,
+        CycleInputs(
+            config=_config(),
+            adapter=adapter,
+            ledger=ledger,
+            strategy_id="S1",
+            scope=SCOPE,
+            config_path="x.json",
+            max_age_days=0,
+            db_path=tmp_path / "c.sqlite",
+            now=TS,
+            signal_source=_long_source,
+        )
     )
     assert resting_rows(store.read(SCOPE), scope_tag=TAG, conid=CONID) is not None
 
@@ -517,16 +519,18 @@ async def test_backstop_reports_a_lot_resting_nothing_as_unprotected(
     store.write(SCOPE, replace(book, orders=()))
 
     second = await run_cycle(
-        _config(),
-        _adapter(ledger, store),
-        ledger=ledger,
-        strategy_id="S1",
-        scope=SCOPE,
-        config_path="x.json",
-        now=TS,
-        db_path=tmp_path / "c.sqlite",
-        signal_source=_long_source,
-        max_age_days=0,
+        CycleInputs(
+            config=_config(),
+            adapter=_adapter(ledger, store),
+            ledger=ledger,
+            strategy_id="S1",
+            scope=SCOPE,
+            config_path="x.json",
+            max_age_days=0,
+            db_path=tmp_path / "c.sqlite",
+            now=TS,
+            signal_source=_long_source,
+        )
     )
 
     assert second.is_unsafe()
@@ -566,17 +570,19 @@ async def test_guard_refusal_fires_no_stop_and_mutates_nothing(
 
     with pytest.raises(BotLiveRefusal, match="bot appeared"):
         await run_cycle(
-            _config(),
-            _adapter(ledger, store),
-            ledger=ledger,
-            strategy_id="S1",
-            scope=SCOPE,
-            config_path="x.json",
-            now=TS,
-            db_path=tmp_path / "c.sqlite",
-            signal_source=_long_source,
-            max_age_days=0,
-            pre_place=guard,
+            CycleInputs(
+                config=_config(),
+                adapter=_adapter(ledger, store),
+                ledger=ledger,
+                strategy_id="S1",
+                scope=SCOPE,
+                config_path="x.json",
+                max_age_days=0,
+                db_path=tmp_path / "c.sqlite",
+                now=TS,
+                signal_source=_long_source,
+                pre_place=guard,
+            )
         )
 
     assert store.path.read_bytes() == before

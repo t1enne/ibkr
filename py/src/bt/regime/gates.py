@@ -36,11 +36,20 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from src.bt.regime.types import TrendRegime
+from src.bt.regime.types import (
+    AboveSmaSpec,
+    SmaTrendSpec,
+    TrendRegime,
+    WeeklySmaSpec,
+)
 from src.bt.state import BacktestState
 
 # Caching key separator for strategy-owned cache dicts.
 _CACHE_SEP = "\x00"
+
+#: Frozen default specs — module-level so a call in a default is avoided.
+_DEFAULT_SMA_TREND_SPEC = SmaTrendSpec()
+_DEFAULT_WEEKLY_SMA_SPEC = WeeklySmaSpec()
 
 
 def _closes(state: BacktestState, symbol: str, bar: str) -> pd.Series | None:
@@ -144,10 +153,7 @@ class TrendGate:
 def sma_trend(
     state: BacktestState,
     symbol: str,
-    fast: int = 50,
-    slow: int = 200,
-    bar: str = "1d",
-    range_threshold_pct: float = 0.005,
+    spec: SmaTrendSpec = _DEFAULT_SMA_TREND_SPEC,
 ) -> TrendGate:
     """Classify BULL/BEAR/RANGE via fast/slow SMA crossover.
 
@@ -159,17 +165,17 @@ def sma_trend(
     ``bar`` selects the timeframe to classify (e.g. "1d" trend while trading
     "1h"; default "1d").
     """
-    closes = _closes(state, symbol, bar)
-    if closes is None or len(closes) < slow:
+    closes = _closes(state, symbol, spec.bar)
+    if closes is None or len(closes) < spec.slow:
         return TrendGate(None)
 
-    fast_sma = float(closes.rolling(fast).mean().iloc[-1])
-    slow_sma = float(closes.rolling(slow).mean().iloc[-1])
+    fast_sma = float(closes.rolling(spec.fast).mean().iloc[-1])
+    slow_sma = float(closes.rolling(spec.slow).mean().iloc[-1])
     if slow_sma <= 0 or pd.isna(fast_sma) or pd.isna(slow_sma):
         return TrendGate(None)
 
     spread = abs(fast_sma - slow_sma) / slow_sma
-    if spread <= range_threshold_pct:
+    if spread <= spec.range_threshold_pct:
         label: TrendRegime = "RANGE"
     elif fast_sma > slow_sma:
         label = "BULL"
@@ -194,31 +200,23 @@ def series_above_sma(closes: pd.Series, window: int) -> bool:
     return last > sma
 
 
-def above_sma(
-    state: BacktestState,
-    symbol: str,
-    window: int,
-    bar: str = "1d",
-) -> bool:
+def above_sma(state: BacktestState, symbol: str, spec: AboveSmaSpec) -> bool:
     """True if the symbol's last close is above its ``window``-SMA.
 
     The generic structural-trend test — the basis of the sector bear gate
     (proxy symbol close < SMA) and the daily trend filter. No classification,
     just the boolean, so callers decide direction.
     """
-    closes = _closes(state, symbol, bar)
+    closes = _closes(state, symbol, spec.bar)
     if closes is None:
         return False
-    return series_above_sma(closes, window)
+    return series_above_sma(closes, spec.window)
 
 
 def weekly_above_sma(
     state: BacktestState,
     symbol: str,
-    window: int = 50,
-    bar: str = "1d",
-    min_weekly_return: float = -99.0,
-    cache: dict | None = None,
+    spec: WeeklySmaSpec = _DEFAULT_WEEKLY_SMA_SPEC,
 ) -> bool:
     """True if the symbol's weekly structure is bullish (close > weekly SMA).
 
@@ -236,11 +234,13 @@ def weekly_above_sma(
     when a new week actually starts. Like the previous resampled gate the
     caller controls lifetime and reset, exactly like its other caches.
     """
-    closes = _closes(state, symbol, bar)
+    window = spec.window
+    cache = spec.cache
+    closes = _closes(state, symbol, spec.bar)
     if closes is None or len(closes) < window * 5 + 1:
         return False
 
-    key = f"{symbol}{_CACHE_SEP}{bar or ''}{_CACHE_SEP}{window}"
+    key = f"{symbol}{_CACHE_SEP}{spec.bar or ''}{_CACHE_SEP}{window}"
     iso = closes.index[-1].isocalendar()
     wk = (iso.year, iso.week)
 
@@ -262,9 +262,9 @@ def weekly_above_sma(
     sma = float(sum(weekly[:window]) / window)
     result = float(weekly[0]) > sma
 
-    if min_weekly_return > -99.0 and len(weekly) >= 2:
+    if spec.min_weekly_return > -99.0 and len(weekly) >= 2:
         weekly_ret = (weekly[0] - weekly[1]) / weekly[1]
-        result = result and float(weekly_ret) > min_weekly_return
+        result = result and float(weekly_ret) > spec.min_weekly_return
 
     return result
 

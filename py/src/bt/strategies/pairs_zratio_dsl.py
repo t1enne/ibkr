@@ -29,7 +29,7 @@ import numpy as np
 
 from src.bt.state import ActionType
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 
 STRATEGY_TYPE = "pairs_zratio_dsl"
 
@@ -51,13 +51,15 @@ def _pair(ctx: StrategyContext, params: Params) -> tuple[str, str] | None:
     return (symbols[0], symbols[1]) if len(symbols) >= 2 else None
 
 
-def _spread_z(ctx: StrategyContext, s1: str, s2: str, window: int) -> float | None:
+def _spread_z(ctx: StrategyContext, s1: str, s2: str) -> float | None:
     """Z-score of the latest log-ratio spread within the last ``window`` bars.
 
     Both close series are cursor-truncated, so only bars up to the current
     candle enter — no lookahead. ``None`` until ``window`` aligned bars exist
     or the window's spread is degenerate (zero/non-finite variance).
     """
+    params = ctx.params
+    window = params.window
     assert window >= 2, "window must span at least 2 bars for a sample std"
     c1 = ctx.ta.close(s1).to_array()
     c2 = ctx.ta.close(s2).to_array()
@@ -77,9 +79,9 @@ def _spread_z(ctx: StrategyContext, s1: str, s2: str, window: int) -> float | No
     return float((spread[-1] - float(np.mean(spread))) / std)
 
 
-def _close_pair(ctx: StrategyContext, s1: str, s2: str, reason: str) -> None:
-    for sym in (s1, s2):
-        ctx.close(sym, reason=reason)
+def _close_pair(ctx: StrategyContext, pair: tuple[str, str], reason: str) -> None:
+    for sym in pair:
+        ctx.close(sym, CloseSpec(reason=reason))
 
 
 @strategy()
@@ -95,7 +97,7 @@ def on_candle(ctx: StrategyContext):
     if pair is None:
         return
     s1, s2 = pair
-    z = _spread_z(ctx, s1, s2, params.window)
+    z = _spread_z(ctx, s1, s2)
     if z is None:
         return
 
@@ -107,14 +109,14 @@ def on_candle(ctx: StrategyContext):
         # Direction is ``type``, not qty sign: Position.qty is unsigned.
         assert pos1 is not None and pos2 is not None, "pair legs must be held together"
         if pos1.type == ActionType.long and z >= params.exit_z:
-            _close_pair(ctx, s1, s2, f"zratio exit long-spread z={z:.2f}")
+            _close_pair(ctx, pair, f"zratio exit long-spread z={z:.2f}")
         elif pos1.type == ActionType.short and z <= params.exit_z:
-            _close_pair(ctx, s1, s2, f"zratio exit short-spread z={z:.2f}")
+            _close_pair(ctx, pair, f"zratio exit short-spread z={z:.2f}")
         return
 
     if z > params.entry_z:
-        ctx.short(s1, size=params.position_size, reason="zratio overpriced")
-        ctx.long(s2, size=params.position_size, reason="zratio hedge")
+        ctx.short(s1, OrderSpec(size=params.position_size, reason="zratio overpriced"))
+        ctx.long(s2, OrderSpec(size=params.position_size, reason="zratio hedge"))
     elif z < -params.entry_z:
-        ctx.long(s1, size=params.position_size, reason="zratio underpriced")
-        ctx.short(s2, size=params.position_size, reason="zratio hedge")
+        ctx.long(s1, OrderSpec(size=params.position_size, reason="zratio underpriced"))
+        ctx.short(s2, OrderSpec(size=params.position_size, reason="zratio hedge"))

@@ -16,6 +16,8 @@ prints the offending rows, also writing nothing.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import click
 from peewee import SqliteDatabase
 
@@ -24,6 +26,7 @@ from src.db.migrations.runner import pending, run_down, run_pending, status
 from src.db.migrations.types import MigrationRefused, Registry
 from src.db.migrations.versions import DATA_MIGRATIONS, LIVE_MIGRATIONS
 from src.db.path import resolve_db_path, resolve_live_db_path
+from src.shared.cli import TypedCommand
 
 
 @click.group(name="db")
@@ -53,7 +56,17 @@ def _connect(path: str) -> SqliteDatabase:
     return SqliteDatabase(path, pragmas={"journal_mode": "wal"})
 
 
-@db_group.command("migrate")
+@dataclass(frozen=True)
+class DbMigrateCli:
+    """Click payload for ``db migrate`` (field names == click parameter names)."""
+
+    down: bool
+    target: str | None
+    confirmed: bool
+    dry_run: bool
+
+
+@db_group.command("migrate", cls=TypedCommand)
 @click.option(
     "--down",
     "down",
@@ -76,13 +89,14 @@ def _connect(path: str) -> SqliteDatabase:
     is_flag=True,
     help="List what would run; write nothing.",
 )
-def db_migrate(down: bool, target: str | None, confirmed: bool, dry_run: bool) -> None:
+def db_migrate(args: DbMigrateCli) -> None:
     """Apply pending migrations (or unwind with ``--down``) on both files.
 
     The two files carry SEPARATE histories and are migrated separately: the live
     book must never be made to wait behind a bulk candle rewrite.
     """
-    if down and not confirmed:
+    down = args.down
+    if down and not args.confirmed:
         raise click.UsageError(
             "--down rewrites the schema of a durable file. Verify a backup exists, "
             "then re-run with --yes."
@@ -92,11 +106,11 @@ def db_migrate(down: bool, target: str | None, confirmed: bool, dry_run: bool) -
         path = _path_for(label)
         db = _connect(path)
         try:
-            if dry_run:
+            if args.dry_run:
                 names = [m.name for m in pending(db, registry)]
                 click.echo(f"{label:4} {path}: {len(names)} pending {names}")
             elif down:
-                names = run_down(db, registry, target)
+                names = run_down(db, registry, args.target)
                 click.echo(f"{label:4} {path}: unwound {list(names)}")
             else:
                 names = run_pending(db, registry)

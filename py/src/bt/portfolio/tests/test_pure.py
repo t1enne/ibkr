@@ -1,5 +1,6 @@
 """Tests for pure portfolio functions — critical paths only."""
 
+from dataclasses import dataclass
 from typing import cast
 
 import pandas as pd
@@ -160,53 +161,63 @@ def test_close_requires_position_id():
 # ---------------------------------------------------------------------------
 
 
-def _long_position(pid: str, qty: float, price: float, tag: str = "") -> Position:
+@dataclass(frozen=True)
+class _FillSpec:
+    """Shared inputs for the position/fill test builders."""
+
+    qty: float
+    price: float
+    position_id: str
+    tag: str = ""
+
+
+def _long_position(spec: _FillSpec) -> Position:
     return Position(
         symbol="AAPL",
-        qty=qty,
-        entry_price=price,
+        qty=spec.qty,
+        entry_price=spec.price,
         entry_time=_ts("2024-01-01"),
         stop_loss=None,
         take_profit=None,
-        last_price=price,
+        last_price=spec.price,
         type=ActionType.long,
-        position_id=pid,
-        tag=tag,
+        position_id=spec.position_id,
+        tag=spec.tag,
     )
 
 
-def _fill_long(qty: float, price: float, position_id: str, tag: str = "") -> FillEvent:
+def _fill_long(spec: _FillSpec) -> FillEvent:
     return FillEvent(
         signal=TradeSignal(
             action=ActionType.long,
             symbol="AAPL",
             timestamp=_ts("2024-01-01"),
-            price=price,
-            qty=qty,
-            position_id=position_id,
-            tag=tag,
+            price=spec.price,
+            qty=spec.qty,
+            position_id=spec.position_id,
+            tag=spec.tag,
         ),
-        filled_qty=qty,
-        executed_price=price,
+        filled_qty=spec.qty,
+        executed_price=spec.price,
         commission=1.0,
         slippage=0.0,
         timestamp=_ts("2024-01-01"),
     )
 
 
-def _fill_short(qty: float, price: float, position_id: str, tag: str = "") -> FillEvent:
+def _fill_short(spec: _FillSpec) -> FillEvent:
     return FillEvent(
         signal=TradeSignal(
             action=ActionType.short,
             symbol="AAPL",
             timestamp=_ts("2024-01-01"),
-            price=price,
-            qty=qty,
-            position_id=position_id,
-            tag=tag,
+            price=spec.price,
+            qty=spec.qty,
+            position_id=spec.position_id,
+            tag=spec.tag,
         ),
-        filled_qty=qty,
-        executed_price=price,
+        filled_qty=spec.qty,
+        executed_price=spec.price,
         commission=1.0,
         slippage=0.0,
         timestamp=_ts("2024-01-01"),
@@ -219,7 +230,9 @@ def test_open_stores_tag_on_position():
     portfolio = create_initial_portfolio(
         initial_capital=10000, start_timestamp=_ts("2024-01-01")
     )
-    portfolio = apply_fill(portfolio, _fill_long(10.0, 100.0, "AAPL_1", tag="spy-r1"))
+    portfolio = apply_fill(
+        portfolio, _fill_long(_FillSpec(10.0, 100.0, "AAPL_1", tag="spy-r1"))
+    )
     pos = get_symbol_positions(portfolio, "AAPL")[0]
     assert pos.tag == "spy-r1"
     assert resolve_lot((pos,), tag="spy-r1") is pos
@@ -239,7 +252,7 @@ def test_short_partial_then_full_cover_mirror_equity():
     portfolio = create_initial_portfolio(
         initial_capital=100000, start_timestamp=_ts("2024-01-01")
     )
-    portfolio = apply_fill(portfolio, _fill_short(10.0, 100.0, "SNPS_1"))
+    portfolio = apply_fill(portfolio, _fill_short(_FillSpec(10.0, 100.0, "SNPS_1")))
     partial = FillEvent(
         signal=TradeSignal(
             action=ActionType.rebalance,
@@ -293,7 +306,7 @@ def test_long_partial_reduce_cash_and_equity():
     portfolio = create_initial_portfolio(
         initial_capital=100000, start_timestamp=_ts("2024-01-01")
     )
-    portfolio = apply_fill(portfolio, _fill_long(10.0, 100.0, "AAPL_1"))
+    portfolio = apply_fill(portfolio, _fill_long(_FillSpec(10.0, 100.0, "AAPL_1")))
     reduce = FillEvent(
         signal=TradeSignal(
             action=ActionType.rebalance,

@@ -24,6 +24,7 @@ import pytest
 from src.bt.parallel import (
     MAX_WORKERS,
     WORKER_STATE,
+    ProcessPoolOptions,
     effective_worker_count,
     run_in_processes,
 )
@@ -52,7 +53,11 @@ def _expected(tasks: list[tuple[int, str]], byte: int) -> list[tuple[str, int]]:
 
 def test_worker_state_broadcast_to_clean_worker():
     """A fresh worker (no init_data seen before) reads the broadcast cache."""
-    res = run_in_processes(_echo_worker, _tasks(), workers=1, init_data={"byte": 5})
+    res = run_in_processes(
+        _echo_worker,
+        _tasks(),
+        ProcessPoolOptions(workers=1, init_data={"byte": 5}),
+    )
     assert res == _expected(_tasks(), 5)
 
 
@@ -62,12 +67,18 @@ def test_workers_capped_at_task_count():
     tasks = [(1, "a"), (2, "b")]  # 2 tasks
     # An oversized request is clamped to the task count -> effectively 2 workers.
     res = run_in_processes(
-        _echo_worker, tasks, workers=MAX_WORKERS, init_data={"byte": 0}
+        _echo_worker,
+        tasks,
+        ProcessPoolOptions(workers=MAX_WORKERS, init_data={"byte": 0}),
     )
     assert res == [("a", 1), ("b", 2)]
 
     # And equals the sequential result.
-    seq = run_in_processes(_echo_worker, tasks, workers=1, init_data={"byte": 0})
+    seq = run_in_processes(
+        _echo_worker,
+        tasks,
+        ProcessPoolOptions(workers=1, init_data={"byte": 0}),
+    )
     assert res == seq
 
 

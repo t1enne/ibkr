@@ -19,6 +19,10 @@ from src.data.fundamentals import dl as dl_mod
 from src.data.fundamentals import sec_client
 from src.data.fundamentals.dl import is_sec_listed
 from src.data.fundamentals.normalize import sec_payload_to_rows
+from src.data.fundamentals.types import (
+    FundamentalsDownloadRequest,
+    SecFetchConfig,
+)
 
 
 def _no_http_client() -> httpx.Client:
@@ -53,9 +57,7 @@ async def test_download_skips_qualified_with_a_reason_and_zero_requests(
 ) -> None:
     submitted: list[str] = []
 
-    async def _fetch(
-        symbols: list[str], cache: object = None, refresh: bool = False
-    ) -> dict[str, object]:
+    async def _fetch(symbols: list[str], config: object) -> dict[str, object]:
         submitted.extend(symbols)
         return {}
 
@@ -65,7 +67,7 @@ async def test_download_skips_qualified_with_a_reason_and_zero_requests(
     lines: list[str] = []
     monkeypatch.setattr(dl_mod.click, "echo", lambda msg, err=False: lines.append(msg))
 
-    recaps = await dl_mod.download(["aapl", "BTC@etoro"])
+    recaps = await dl_mod.download(FundamentalsDownloadRequest(("aapl", "BTC@etoro")))
 
     assert submitted == ["AAPL"]
     assert [r.symbol for r in recaps] == ["AAPL"]
@@ -76,9 +78,7 @@ async def test_download_skips_qualified_with_a_reason_and_zero_requests(
 async def test_download_reports_ifrs_only_as_unsupported_not_not_found(
     monkeypatch,
 ) -> None:
-    async def _fetch(
-        symbols: list[str], cache: object = None, refresh: bool = False
-    ) -> dict[str, object]:
+    async def _fetch(symbols: list[str], config: object) -> dict[str, object]:
         return {symbol: {"facts": {"ifrs-full": {"Assets": {}}}} for symbol in symbols}
 
     monkeypatch.setattr(dl_mod, "_stored_market", lambda _symbol: None)
@@ -87,7 +87,7 @@ async def test_download_reports_ifrs_only_as_unsupported_not_not_found(
     lines: list[str] = []
     monkeypatch.setattr(dl_mod.click, "echo", lambda msg, err=False: lines.append(msg))
 
-    recaps = await dl_mod.download(["AZN"])
+    recaps = await dl_mod.download(FundamentalsDownloadRequest(("AZN",)))
 
     assert [r.rows for r in recaps] == [0]
     assert any("Unsupported (IFRS-only): 1 (AZN)" in line for line in lines)
@@ -126,23 +126,25 @@ def test_cik_for_ticker_folds_bare_lowercase_and_refuses_qualified(
         json.dumps({"0": {"cik_str": 320193, "ticker": "AAPL", "title": "Apple"}})
     )
 
-    assert sec_client.cik_for_ticker("aapl", cache=directory) == "0000320193"
+    assert sec_client.cik_for_ticker("aapl", SecFetchConfig(cache=directory)) == (
+        "0000320193"
+    )
     with pytest.raises(ValueError, match="broker-qualified"):
-        sec_client.cik_for_ticker("BTC@etoro", cache=directory)
+        sec_client.cik_for_ticker("BTC@etoro", SecFetchConfig(cache=directory))
 
 
 @pytest.mark.asyncio
 async def test_download_fundamentals_skips_qualified_without_fetch(monkeypatch) -> None:
     calls: list[str] = []
 
-    def _fetch(ticker: str, **kwargs: object) -> dict[str, str]:
+    def _fetch(ticker: str, config: object) -> dict[str, str]:
         calls.append(ticker)
         return {"ticker": ticker}
 
     monkeypatch.setattr(sec_client, "fetch_companyfacts", _fetch)
 
     out = await sec_client.download_fundamentals(
-        ["aapl", "BTC@etoro"], batch_delay_s=0.0
+        ["aapl", "BTC@etoro"], SecFetchConfig(batch_delay_s=0.0)
     )
 
     assert calls == ["AAPL"]
@@ -157,7 +159,9 @@ def test_cache_filename_round_trips_for_a_qualified_key(tmp_path: Path) -> None:
     sec_client._write_cache(path, payload)
 
     with _no_http_client() as client:
-        out = sec_client.fetch_companyfacts("btc@etoro", cache=directory, client=client)
+        out = sec_client.fetch_companyfacts(
+            "btc@etoro", SecFetchConfig(cache=directory, client=client)
+        )
 
     assert out == payload
 
@@ -169,4 +173,6 @@ def test_fetch_companyfacts_qualified_cache_miss_never_hits_network(
         _no_http_client() as client,
         pytest.raises(ValueError, match="broker-qualified"),
     ):
-        sec_client.fetch_companyfacts("BTC@etoro", cache=tmp_path, client=client)
+        sec_client.fetch_companyfacts(
+            "BTC@etoro", SecFetchConfig(cache=tmp_path, client=client)
+        )

@@ -51,17 +51,16 @@ from src.bt.strategies.fundamentals_context import Fundamentals
 from src.bt.strategies.macro_context import Macro
 from src.bt.strategies.series import SeriesView
 from src.bt.strategies.ta_context import OhlcvView, TaContext
+from src.bt.strategies.types import (
+    CloseSpec,
+    DslEnv,
+    OrderSpec,
+    PartialCloseSpec,
+    PlotView,
+    ResizeSpec,
+    StopSpec,
+)
 
-#: Headroom a :meth:`StrategyContext.resize` BUY leaves inside cash. The engine
-#: cash-guards only ``long``/``short`` opens, so a net-delta add has to size
-#: itself off cash. It is not merely a spread haircut: the qty is computed at the
-#: DECISION bar's close and the fill lands at the NEXT OPEN, so the dollar cost
-#: of a fully-funded order is ``cash * (1 - reserve) * (1 + gap)``. 1% therefore
-#: rejects on any overnight gap above 1% -- measured on SPY daily, three entries
-#: at +1.10%, +1.11% and +1.83% were dropped for exactly that. 2% covers the
-#: largest gap seen on that feed with margin, and costs at most 2% of the entry
-#: weight (a capped fill lands UNDER the requested weight, never over).
-_RESIZE_CASH_RESERVE = 0.02
 #: Cash an add must leave UNTOUCHED, in dollars. The proportional reserve above
 #: cannot bound a FIXED per-fill cost: 1% of a 3-cent stub is nothing, so an add
 #: capped at 99% of a sub-cent surplus still costs more than the cash it has
@@ -74,6 +73,13 @@ _RESIZE_MIN_ADD_NOTIONAL = 1.0
 #: (``portfolio.pure._open_position``/``_rebalance_position``). An emitted qty is
 #: truncated to a whole number of these so the order never exceeds its budget.
 _QTY_TICK = 0.0001
+
+#: The frozen default payloads below are immutable, so one shared instance per
+#: type is the exact equivalent of constructing one per call -- and it keeps the
+#: defaults off the no-call-in-defaults lint (B008).
+_DEFAULT_ORDER = OrderSpec()
+_DEFAULT_CLOSE = CloseSpec()
+_DEFAULT_STOPS = StopSpec()
 
 
 class WarmupTradeError(RuntimeError):
@@ -111,43 +117,23 @@ class StrategyContext:
 
     __slots__ = (
         "_candle",
-        "_fundamentals",
-        "_interval",
-        "_macro",
-        "_params",
+        "_env",
         "_phase",
         "_readonly",
         "_shared",
         "_signals",
         "_state",
-        "_symbols",
-        "_ta",
     )
 
-    def __init__(
-        self,
-        state: BacktestState,
-        candle: Candle,
-        params: Any,
-        ta: TaContext,
-        symbols: tuple[str, ...],
-        interval: str,
-        fundamentals: Fundamentals | None = None,
-        macro: Macro | None = None,
-    ) -> None:
+    def __init__(self, state: BacktestState, candle: Candle, env: DslEnv) -> None:
         self._state = state
         self._candle = candle
-        self._ta = ta
-        self._fundamentals = fundamentals
+        self._env = env
         # ``ctx.fundamentals.<metric>()`` needs the bar feed to place filings
         # on bars; bind the same store into TaContext so it can hand the
         # store a bar-aligned reader. Both surfaces read one row set.
-        if fundamentals is not None and isinstance(ta, TaContext):
-            ta.bind_fundamentals(fundamentals)
-        self._macro = macro
-        self._params = params
-        self._symbols = symbols
-        self._interval = interval
+        if env.fundamentals is not None and isinstance(env.ta, TaContext):
+            env.ta.bind_fundamentals(env.fundamentals)
         self._signals: list[TradeSignal] = []
         self._shared: dict | None = None
         # Post-run plot contexts are read-only (set by ``for_plot``); mutating
@@ -161,10 +147,7 @@ class StrategyContext:
     def for_plot(
         cls,
         results: Any,  # BacktestResults — Any avoids a state-layer import cycle
-        *,
-        symbol: str,
-        interval: str,
-        params: Any,
+        view: PlotView,
     ) -> StrategyContext:
         """Read-only context for a post-run ``plot(ctx, params)`` call.
 
@@ -172,6 +155,7 @@ class StrategyContext:
         history. ``ctx.shared`` is bound unconditionally to the run's strategy
         state (a stateful strategy's pivot cache) and exposed write-protected.
         """
+        symbol, interval = view.symbol, view.interval
         data = results.data
         ta = getattr(data, "ta", None)
         if not isinstance(ta, TaContext):
@@ -200,14 +184,14 @@ class StrategyContext:
             interval=interval,
         )
         ctx = cls(
-            state=state,
-            candle=candle,
-            params=params,
-            ta=ta,
-            symbols=symbols_from(state),
-            interval=interval,
-            fundamentals=None,
-            macro=None,
+            state,
+            candle,
+            DslEnv(
+                params=view.params,
+                ta=ta,
+                symbols=symbols_from(state),
+                interval=interval,
+            ),
         )
         ctx.shared = data.strategy_state or {}
         ctx._readonly = True
@@ -283,19 +267,19 @@ class StrategyContext:
 
     @property
     def params(self) -> Any:
-        return self._params
+        return self._env.params
 
     @property
     def symbols(self) -> tuple[str, ...]:
-        return self._symbols
+        return self._env.symbols
 
     @property
     def interval(self) -> str:
-        return self._interval
+        return self._env.interval
 
     @property
     def ta(self) -> TaContext:
-        return self._ta
+        return self._env.ta
 
     @property
     def fundamentals(self) -> Fundamentals:
@@ -306,13 +290,13 @@ class StrategyContext:
         know the data channel is absent (empty series would look like "this
         company has no filings" and silently disable its filter).
         """
-        if self._fundamentals is None:
+        if self._env.fundamentals is None:
             raise RuntimeError(
                 "ctx.fundamentals requires a fundamentals store; run through "
                 "`src.bt.engine.backtest.run` (it loads one per config symbol "
                 "set) so `state.candles.fundamentals` is set."
             )
-        return self._fundamentals
+        return self._env.fundamentals
 
     @property
     def macro(self) -> Macro:
@@ -322,22 +306,22 @@ class StrategyContext:
         empty one: an empty series would look like "this macro series has no
         prints yet" and silently disable a regime filter.
         """
-        if self._macro is None:
+        if self._env.macro is None:
             raise RuntimeError(
                 "ctx.macro requires a macro store; run through "
                 "`src.bt.engine.backtest.run` (it loads one per run) so "
                 "`state.candles.macro` is set."
             )
-        return self._macro
+        return self._env.macro
 
     # -- data access -----------------------------------------------------------
 
     def ohlcv(self, sym: str, interval: str | None = None) -> OhlcvView:
-        return self._ta.ohlcv(sym, interval or self._interval)
+        return self._env.ta.ohlcv(sym, interval or self._env.interval)
 
     def price(self, sym: str) -> float:
         """Current close for ``sym`` (cursor-safe O(1))."""
-        return self._ta.close(sym, self._interval)[-1]
+        return self._env.ta.close(sym, self._env.interval)[-1]
 
     def position(self, sym: str) -> Position | None:
         """In-position? Returns the newest open :class:`Position` for ``sym``.
@@ -408,32 +392,25 @@ class StrategyContext:
 
     # -- lot-targeted mutation -------------------------------------------------
 
-    def partial_close(
-        self,
-        sym: str,
-        qty: float,
-        lot: str = "",
-        tag: str = "",
-        reason: str = "partial close",
-    ) -> None:
+    def partial_close(self, sym: str, spec: PartialCloseSpec) -> None:
         """Release a fraction of a specific lot in ``sym``.
 
-        ``qty`` is a fraction ``(0, 1]`` of the target lot's current quantity
-        to shed (``0.25`` = release a quarter of the lot's shares). ``lot``
-        targets by ``position_id``; ``tag`` targets by the ``ctx.long(...,
+        ``spec.qty`` is a fraction ``(0, 1]`` of the target lot's current quantity
+        to shed (``0.25`` = release a quarter of the lot's shares). ``spec.lot``
+        targets by ``position_id``; ``spec.tag`` targets by the ``ctx.long(...,
         tag=...)`` label; for neither, the newest lot is used. Fills as a
         ``rebalance`` reduce, realizing PnL on the released shares and keeping
         the surviving shares' cost basis (see ``_rebalance_position``). A no-op
-        when the lot is flat or ``qty`` <= 0.
+        when the lot is flat or ``spec.qty`` <= 0.
         """
         lots = self._state.portfolio.positions.get(sym, ())
         from src.bt.portfolio.pure import resolve_lot
 
         assert not self._readonly, "plot() must be read-only"
-        target = resolve_lot(lots, lot=lot, tag=tag)
-        if target is None or qty <= 0:
+        target = resolve_lot(lots, lot=spec.lot, tag=spec.tag)
+        if target is None or spec.qty <= 0:
             return
-        release = round(target.qty * qty, 4)
+        release = round(target.qty * spec.qty, 4)
         if release <= 0:
             return
         price = self.price(sym)
@@ -444,29 +421,22 @@ class StrategyContext:
                 timestamp=self._candle.timestamp,
                 price=price,
                 qty=-release,
-                reason=reason,
+                reason=spec.reason,
                 position_id=target.position_id,
             )
         )
 
-    def resize(
-        self,
-        sym: str,
-        size: float,
-        reason: str = "resize",
-        tag: str = "",
-        cash_reserve: float = _RESIZE_CASH_RESERVE,
-    ) -> None:
-        """Set ``sym``'s net LONG exposure to ``size`` (0..1) of live equity.
+    def resize(self, sym: str, spec: ResizeSpec) -> None:
+        """Set ``sym``'s net LONG exposure to ``spec.size`` (0..1) of live equity.
 
         CONTRACT (one paragraph). ``resize`` is a *long-only target-weight*
         primitive: it drives this symbol's NET LONG share count to
-        ``size * current_equity() / price`` at the decision bar's close and
+        ``spec.size * current_equity() / price`` at the decision bar's close and
         emits the difference as fills. It never shorts, never leverages and
-        never expresses a dollar target -- ``size`` is a fraction of live MTM
-        equity in ``[0, 1]``, so a flat book emits one ordinary cash-guarded
-        ``long`` and a held book emits ``rebalance`` DELTAS against the existing
-        lots (``portfolio.pure._rebalance_position``: TWAC, same
+        never expresses a dollar target -- ``spec.size`` is a fraction of live
+        MTM equity in ``[0, 1]``, so a flat book emits one ordinary
+        cash-guarded ``long`` and a held book emits ``rebalance`` DELTAS against
+        the existing lots (``portfolio.pure._rebalance_position``: TWAC, same
         ``position_id``, a reduce when the target is smaller), which is why a
         daily allocator holds ONE lot and pays friction on the traded delta
         only. Reduces walk the lots newest-first; an add lands on the newest
@@ -490,8 +460,8 @@ class StrategyContext:
         :meth:`partial_close`); adds land on the newest lot. Both fill at the
         next open like every other signal.
 
-        ``cash_reserve`` bounds a BUY so the fill cannot overspend cash: the
-        dollar delta is capped at ``cash - max(cash * cash_reserve,
+        ``spec.cash_reserve`` bounds a BUY so the fill cannot overspend cash: the
+        dollar delta is capped at ``cash - max(cash * spec.cash_reserve,
         _RESIZE_MIN_ADD_NOTIONAL)``, i.e. it is sized off cash rather than equity
         when cash is the binding constraint. Two things make the cap an
         INVARIANT rather than a heuristic: an add whose fundable surplus is
@@ -501,11 +471,11 @@ class StrategyContext:
         so the emitted qty can never exceed the budget it was capped to. A
         ``rebalance`` add is cash-guarded by the engine too; this cap is the
         sizing decision, the engine's guard is the invariant, and the cap lands
-        a buy at most ``cash_reserve`` under the requested weight.
+        a buy at most ``spec.cash_reserve`` under the requested weight.
         """
         assert not self._readonly, "plot() must be read-only"
-        assert 0.0 <= size <= 1.0, f"resize takes a 0..1 weight, got {size}"
-        assert 0.0 <= cash_reserve < 0.5
+        assert 0.0 <= spec.size <= 1.0, f"resize takes a 0..1 weight, got {spec.size}"
+        assert 0.0 <= spec.cash_reserve < 0.5
         lots = self._state.portfolio.positions.get(sym, ())
         if any(lot.type != ActionType.long for lot in lots):
             raise ValueError(
@@ -517,7 +487,7 @@ class StrategyContext:
         price = self.price(sym)
         assert price > 0.0, f"resize needs a price for {sym!r}"
 
-        target = round(size * equity / price, 4)
+        target = round(spec.size * equity / price, 4)
         delta = round(target - sum(lot.qty for lot in lots), 4)
         if delta == 0.0:
             return
@@ -526,7 +496,7 @@ class StrategyContext:
             cash = self._state.portfolio.cash
             # Reserve the proportional headroom OR the absolute floor, whichever
             # is larger: the floor is what stops a dust-stub add loop.
-            budget = cash - max(cash * cash_reserve, _RESIZE_MIN_ADD_NOTIONAL)
+            budget = cash - max(cash * spec.cash_reserve, _RESIZE_MIN_ADD_NOTIONAL)
             if budget <= 0.0:
                 return
             # TRUNCATE to the share tick, never ``round``: rounding a sub-tick
@@ -544,12 +514,12 @@ class StrategyContext:
                 self._emit(
                     ActionType.long,
                     sym,
-                    delta * price / equity,
-                    None,
-                    None,
-                    reason,
-                    tag,
-                    size_mode="equity",
+                    OrderSpec(
+                        size=delta * price / equity,
+                        reason=spec.reason,
+                        tag=spec.tag,
+                        size_mode="equity",
+                    ),
                 )
                 return
             self._signals.append(
@@ -559,7 +529,7 @@ class StrategyContext:
                     timestamp=self._candle.timestamp,
                     price=price,
                     qty=delta,
-                    reason=reason,
+                    reason=spec.reason,
                     position_id=lots[-1].position_id,
                 )
             )
@@ -579,7 +549,7 @@ class StrategyContext:
                     timestamp=self._candle.timestamp,
                     price=price,
                     qty=-round(take, 4),
-                    reason=reason,
+                    reason=spec.reason,
                     position_id=lot.position_id,
                 )
             )
@@ -587,88 +557,69 @@ class StrategyContext:
 
     # -- signal emission ---------------------------------------------------------
 
-    def long(
-        self,
-        sym: str,
-        size: float | None = None,
-        sl: float | None = None,
-        tp: float | None = None,
-        tag: str = "",
-        reason: Any = "long",
-        size_mode: Literal["capital", "equity"] = "equity",
-    ) -> None:
-        """Open a long position in ``sym`` ``size`` fraction of capital.
+    def long(self, sym: str, spec: OrderSpec = _DEFAULT_ORDER) -> None:
+        """Open a long position in ``sym`` ``spec.size`` fraction of capital.
 
         Always opens a **fresh lot** — this is Pine ``entry`` semantics, never
-        a netting adjust. ``size`` is a 0..1 fraction of a capital base
+        a netting adjust. ``spec.size`` is a 0..1 fraction of a capital base
         converted to an absolute share count (``size * base / price``) before
         emission — a fixed-size order, not scaled by available cash.
 
-        ``size_mode='equity'`` (default) sizes off *current* MTM equity so a
+        ``spec.size_mode='equity'`` (default) sizes off *current* MTM equity so a
         ``size`` is a live fraction that grows/shrinks with PnL and keeps
         capital utilization high — the share count is recomputed from the live
-        book at emit time. ``size_mode='capital'`` sizes off *initial* capital
-        (legacy; fixed dollar amount). When ``size`` is omitted the engine's shared
-        sizing layer sizes the position (signal emitted with ``qty=0``),
-        regardless of ``size_mode``.
-        ``sl``/``tp`` are ABSOLUTE PRICES (same convention as
+        book at emit time. ``spec.size_mode='capital'`` sizes off *initial*
+        capital (legacy; fixed dollar amount). When ``spec.size`` is omitted the
+        engine's shared sizing layer sizes the position (signal emitted with
+        ``qty=0``), regardless of ``spec.size_mode``.
+        ``spec.sl``/``spec.tp`` are ABSOLUTE PRICES (same convention as
         :meth:`set_stops`), not fractions of the entry. A strategy holding a
         fractional stop distance converts it itself
         (``px * (1 - pct)`` long, ``px * (1 + pct)`` short); ``None``
         (the default) leaves that leg unarmed. The level is fixed at SIGNAL
         time — the fill can land at a later open, so a level derived from
         ``ctx.price(sym)`` is a convention, not a guarantee.
-        ``tag`` is an optional strategy-facing lot label (Pine entry-name
+        ``spec.tag`` is an optional strategy-facing lot label (Pine entry-name
         analogue, e.g. ``"spy-r1"``) stored on the :class:`Position` so
         ``partial_close(..., tag=...)`` is readable lot targeting instead of
-        raw ``position_id`` strings.
+        raw ``position_id`` strings. ``spec.reason=None`` (the default) emits
+        ``"long"``.
         """
         assert not self._readonly, "plot() must be read-only"
-        self._emit(ActionType.long, sym, size, sl, tp, reason, tag, size_mode)
+        self._emit(ActionType.long, sym, spec)
 
-    def short(
-        self,
-        sym: str,
-        size: float | None = None,
-        sl: float | None = None,
-        tp: float | None = None,
-        tag: str = "",
-        reason: Any = "short",
-        size_mode: Literal["capital", "equity"] = "equity",
-    ) -> None:
-        """Open a short position in ``sym`` ``size`` fraction of capital.
+    def short(self, sym: str, spec: OrderSpec = _DEFAULT_ORDER) -> None:
+        """Open a short position in ``sym`` ``spec.size`` fraction of capital.
 
-        ``size`` is a 0..1 fraction of a capital base converted to an absolute
-        share count (``size * base / price``) before emission — a fixed-size
-        order, not scaled by available cash.
+        ``spec.size`` is a 0..1 fraction of a capital base converted to an
+        absolute share count (``size * base / price``) before emission — a
+        fixed-size order, not scaled by available cash.
 
-        ``size_mode='equity'`` (default) sizes off *current* MTM equity so
-        ``size`` is a live fraction that grows/shrinks with PnL and keeps
+        ``spec.size_mode='equity'`` (default) sizes off *current* MTM equity so
+        ``spec.size`` is a live fraction that grows/shrinks with PnL and keeps
         capital utilization high — the share count is recomputed from the live
-        book at emit time. ``size_mode='capital'`` sizes off *initial* capital
-        (legacy; fixed dollar amount). When ``size`` is omitted the engine's shared
-        sizing layer sizes the position (signal emitted with ``qty=0``),
-        regardless of ``size_mode``. ``sl``/``tp`` are ABSOLUTE PRICES (same
-        convention as :meth:`set_stops`) — the short leg's ``sl`` is ABOVE the
-        entry and ``tp`` BELOW it; a strategy holding fractional distances
-        converts them itself.
-        ``tag`` is an optional strategy-facing lot label (Pine entry-name
+        book at emit time. ``spec.size_mode='capital'`` sizes off *initial*
+        capital (legacy; fixed dollar amount). When ``spec.size`` is omitted the
+        engine's shared sizing layer sizes the position (signal emitted with
+        ``qty=0``), regardless of ``spec.size_mode``. ``spec.sl``/``spec.tp`` are
+        ABSOLUTE PRICES (same convention as :meth:`set_stops`) — the short leg's
+        ``sl`` is ABOVE the entry and ``tp`` BELOW it; a strategy holding
+        fractional distances converts them itself.
+        ``spec.tag`` is an optional strategy-facing lot label (Pine entry-name
         analogue) stored on the :class:`Position` for readable ``partial_close``
-        lot targeting.
+        lot targeting. ``spec.reason=None`` (the default) emits ``"short"``.
         """
         assert not self._readonly, "plot() must be read-only"
-        self._emit(ActionType.short, sym, size, sl, tp, reason, tag, size_mode)
+        self._emit(ActionType.short, sym, spec)
 
-    def close(
-        self, sym: str, reason: Any = "close", guard_price: float | None = None
-    ) -> None:
+    def close(self, sym: str, spec: CloseSpec = _DEFAULT_CLOSE) -> None:
         """Close **every** open lot in ``sym`` (invoke-all).
 
         Emits one position-targeted ``close`` signal per open lot — matching
         the design's "``close`` = invoke-all, ``long`` = always-new" rule with no
         ``exclusive_orders`` ambiguity. A no-op when ``sym`` is flat.
 
-        ``guard_price``, when given, models an intra-bar stop trigger: each
+        ``spec.guard_price``, when given, models an intra-bar stop trigger: each
         close signal carries it plus the position side so the engine fills at
         the adverse worse-of ``(guard, next_open)`` (see ``execute_signal``)
         instead of naively at next open.
@@ -696,29 +647,22 @@ class StrategyContext:
                     symbol=sym,
                     timestamp=self._candle.timestamp,
                     price=price,
-                    reason=reason,
+                    reason=spec.reason,
                     position_id=pos.position_id,
                     position_side=pos.type,
-                    fill_guard_price=guard_price,
+                    fill_guard_price=spec.guard_price,
                 )
             )
 
-    def set_stops(
-        self,
-        sym: str,
-        sl: float | None = None,
-        tp: float | None = None,
-        reason: Any = "stops",
-        tag: str = "",
-    ) -> None:
+    def set_stops(self, sym: str, spec: StopSpec = _DEFAULT_STOPS) -> None:
         """Arm/adjust SL/TP levels for EVERY open lot in ``sym`` (invoke-all).
 
         Emits one ``stop_update`` ``TradeSignal`` per open lot, each targeting
         its own ``position_id``; the portfolio layer ratchets the levels
-        (tighten-only, never widen). ``sl``/``tp`` here are ABSOLUTE PRICES —
-        the same convention as ``ctx.long(sl=, tp=)``. For a short, ``sl`` is
-        above and ``tp`` below the entry. ``None`` for a leg leaves it
-        unchanged. A no-op when ``sym`` is flat.
+        (tighten-only, never widen). ``spec.sl``/``spec.tp`` here are ABSOLUTE
+        PRICES — the same convention as ``ctx.long(OrderSpec(sl=, tp=))``. For a
+        short, ``sl`` is above and ``tp`` below the entry. ``None`` for a leg
+        leaves it unchanged. A no-op when ``sym`` is flat.
 
         Timing: the level takes effect from the NEXT bar. The engine drains the
         update out of the fill path and applies it AFTER the current bar's own
@@ -739,45 +683,37 @@ class StrategyContext:
                     timestamp=self._candle.timestamp,
                     price=price,
                     qty=0.0,
-                    stop_loss=sl,
-                    take_profit=tp,
-                    reason=reason,
+                    stop_loss=spec.sl,
+                    take_profit=spec.tp,
+                    reason=spec.reason,
                     fill_at_next_open=False,
                     position_side=pos.type,
                     position_id=pos.position_id,
-                    tag=tag,
+                    tag=spec.tag,
                 )
             )
 
-    def _emit(
-        self,
-        action: ActionType,
-        sym: str,
-        size: float | None,
-        sl: float | None,
-        tp: float | None,
-        reason: Any,
-        tag: str = "",
-        size_mode: Literal["capital", "equity"] = "equity",
-    ) -> None:
+    def _emit(self, action: ActionType, sym: str, spec: OrderSpec) -> None:
         self._assert_tradable(action, sym)
         price = self.price(sym)
-        # ``sl``/``tp`` are ABSOLUTE PRICES, passed through verbatim: the
-        # portfolio layer reads ``signal.stop_loss``/``take_profit`` directly
+        # ``spec.sl``/``spec.tp`` are ABSOLUTE PRICES, passed through verbatim:
+        # the portfolio layer reads ``signal.stop_loss``/``take_profit`` directly
         # (see ``pure.py``), exactly as it does for ``set_stops``. A strategy
         # holding a fractional distance converts it before emitting.
-        # Explicit ``size`` -> 0..1 fraction of a capital base -> absolute share
-        # count. ``size_mode`` picks the base: ``"equity"`` (default) = live
-        # MTM equity, so a ``size`` tracks the growing/shrinking book (compounds
-        # with PnL, keeps utilization high); ``"capital"`` = initial capital
-        # (legacy fixed-dollar behavior). Omitted ``size`` -> qty=0, sized by the
-        # engine's shared sizing layer regardless of ``size_mode``.
+        # Explicit ``spec.size`` -> 0..1 fraction of a capital base -> absolute
+        # share count. ``spec.size_mode`` picks the base: ``"equity"`` (default)
+        # = live MTM equity, so a ``size`` tracks the growing/shrinking book
+        # (compounds with PnL, keeps utilization high); ``"capital"`` = initial
+        # capital (legacy fixed-dollar behavior). Omitted ``size`` -> qty=0, sized
+        # by the engine's shared sizing layer regardless of ``size_mode``.
         base = (
             self._state.portfolio.initial_capital
-            if size_mode == "capital"
+            if spec.size_mode == "capital"
             else self.current_equity()
         )
-        qty = 0.0 if size is None else round(size * base / price, 4)
+        qty = 0.0 if spec.size is None else round(spec.size * base / price, 4)
+        # ``spec.reason=None`` is the leg default: the action's own name.
+        reason = action.value if spec.reason is None else spec.reason
         self._signals.append(
             TradeSignal(
                 action=action,
@@ -786,9 +722,9 @@ class StrategyContext:
                 price=price,
                 qty=qty,
                 reason=reason,
-                stop_loss=sl,
-                take_profit=tp,
-                tag=tag,
+                stop_loss=spec.sl,
+                take_profit=spec.tp,
+                tag=spec.tag,
             )
         )
 
@@ -940,14 +876,16 @@ class _StrategyAdapter:
             "on_candle fired on a candle with no interval"
         )
         ctx = StrategyContext(
-            state=state,
-            candle=candle,
-            params=params,
-            ta=ta,
-            symbols=symbols_from(state),
-            interval=candle.interval,
-            fundamentals=fundamentals,
-            macro=macro,
+            state,
+            candle,
+            DslEnv(
+                params=params,
+                ta=ta,
+                symbols=symbols_from(state),
+                interval=candle.interval,
+                fundamentals=fundamentals,
+                macro=macro,
+            ),
         )
         if holder is not None:
             ctx.shared = holder

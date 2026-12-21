@@ -18,7 +18,7 @@ from ib_rest_api_client.models.single_historical_bar_bid_ask import (
     SingleHistoricalBarBidAsk,
 )
 
-from src.data.types import CandleDict
+from src.data.types import CandleDict, CandleRequest, CandleSinks, CandleWindow
 
 _candles = importlib.import_module("src.data.ibkr.candles")
 
@@ -39,6 +39,9 @@ class _Resp:
     def __init__(self, status_code: int, parsed: Any = None) -> None:
         self.status_code = status_code
         self.parsed = parsed
+        # The chunk loop reads Retry-After from throttle responses; an empty
+        # header set exercises the doubling fallback.
+        self.headers: dict[str, str] = {}
 
 
 class _FakeEndpoint:
@@ -79,7 +82,8 @@ def throttle(monkeypatch: pytest.MonkeyPatch) -> Any:
 
 async def _run() -> list[CandleDict]:
     return await _candles._fetch_candles_iterative(
-        conid=1, ticker="A2A.MI", bar="1h", from_datetime=_FROM, to_datetime=_TO
+        CandleRequest(1, "A2A.MI", CandleWindow(_FROM, _TO, "1h")),
+        CandleSinks(),
     )
 
 

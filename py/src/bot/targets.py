@@ -46,30 +46,37 @@ def registry_rows(registry: BotLiveness) -> tuple[BotRecord, ...]:
     return tuple(registry.list_bots())
 
 
+@dataclass(frozen=True)
+class TargetOptions:
+    """How TARGET tokens resolve: the mint seam plus the adapter match rules."""
+
+    mint: Callable[[str], str]
+    adapter: AdapterName | None = None
+    adapter_fallback: bool = False
+
+
 def resolve_targets(
     registry: BotLiveness,
     tokens: Sequence[str],
-    *,
-    mint: Callable[[str], str],
-    adapter: AdapterName | None = None,
-    adapter_fallback: bool = False,
+    options: TargetOptions,
 ) -> tuple[BotTarget, ...]:
     """Resolve every TARGET token, in the order given, without duplicates.
 
-    *mint* is the ONE function that derives a scope from a config on disk
-    (``load_scope``); it is called only when no registry row matches a token, so
-    a read-only command can never re-mint a scope a live bot does not hold.
+    ``options.mint`` is the ONE function that derives a scope from a config on
+    disk (``load_scope``); it is called only when no registry row matches a
+    token, so a read-only command can never re-mint a scope a live bot does not
+    hold.
 
-    *adapter* restricts row matching to that adapter's scopes, so a row from
-    another adapter never satisfies a target for a different one. With
-    *adapter_fallback* (``inspect`` only) a name/scope with no row on that
-    adapter still resolves to the existing row; a config path never does.
+    ``options.adapter`` restricts row matching to that adapter's scopes, so a
+    row from another adapter never satisfies a target for a different one. With
+    ``options.adapter_fallback`` (``inspect`` only) a name/scope with no row on
+    that adapter still resolves to the existing row; a config path never does.
     """
     rows = registry_rows(registry)
     resolved: list[BotTarget] = []
     seen: set[str] = set()
     for token in tokens:
-        target = _resolve_one(token, rows, mint, adapter, adapter_fallback)
+        target = _resolve_one(token, rows, options)
         if target.scope in seen:
             continue
         seen.add(target.scope)
@@ -85,12 +92,10 @@ def name_of(config_path: str) -> str:
 def _resolve_one(
     token: str,
     rows: Sequence[BotRecord],
-    mint: Callable[[str], str],
-    adapter: AdapterName | None,
-    adapter_fallback: bool,
+    options: TargetOptions,
 ) -> BotTarget:
     """One token: a registry row when any matches, else minted from the config."""
-    matched = _match(token, rows, adapter, adapter_fallback)
+    matched = _match(token, rows, options)
     if len(matched) == 1:
         row = matched[0]
         return BotTarget(row.config_path, row.scope, True)
@@ -98,14 +103,13 @@ def _resolve_one(
         raise TargetError(_ambiguous(token, matched))
     if not Path(token).is_file():
         raise TargetError(f"no bot or config matches {token!r}")
-    return BotTarget(token, mint(token), False)
+    return BotTarget(token, options.mint(token), False)
 
 
 def _match(
     token: str,
     rows: Sequence[BotRecord],
-    adapter: AdapterName | None,
-    adapter_fallback: bool,
+    options: TargetOptions,
 ) -> tuple[BotRecord, ...]:
     """Rows a token names, adapter-restricted when one is given.
 
@@ -114,11 +118,12 @@ def _match(
     adapter's scope. ``adapter_fallback`` lets a scope/name still reach an
     existing row, never a config path (which must mint for the requested one).
     """
+    adapter = options.adapter
     if adapter is None:
         return _match_rows(token, rows)
     scoped = tuple(row for row in rows if _scope_adapter(row.scope) == adapter)
     found = _match_rows(token, scoped)
-    if found or not adapter_fallback:
+    if found or not options.adapter_fallback:
         return found
     return _match_rows(token, rows, allow_config_path=False)
 
@@ -165,6 +170,7 @@ def _ambiguous(token: str, rows: Sequence[BotRecord]) -> str:
 __all__ = [
     "BotTarget",
     "TargetError",
+    "TargetOptions",
     "name_of",
     "registry_rows",
     "resolve_targets",

@@ -5,8 +5,8 @@ base, rim-matched rims), a breakout that must be the bar that *crosses* the rim
 on expanding volume, and a chandelier exit.
 
 * The detector (``detect_cup_and_handle``) and the trend gate
-  (``is_bull_market`` / ``uptrend_aligned``) are inlined so the module is
-  self-contained; shape invariants are module constants, not parameters.
+  (``is_bull_market``) are inlined so the module is self-contained; shape
+  invariants are module constants, not parameters.
 * Data is read cursor-safe through ``ctx.ohlcv`` (cursor-truncated arrays ->
   ``pd.Series`` for the pure detector) and ``ctx.ta.atr`` (one full-series ATR
   compute, O(1) per-candle reads).
@@ -16,11 +16,10 @@ on expanding volume, and a chandelier exit.
 
 Sizing / exit semantics (DSL convention):
 
-* ``ctx.long(...)`` omits ``size`` so the engine's **shared sizing layer**
-  (``SizingParams``: ``sizing_mode`` / ``size`` / ``max_symbol_allocation``)
-  derives the share count; the strategy bounds its stop distance to the risk
-  budget via ``cap_stop_dist`` against that same equity-scaled notional.
-* ``ctx.long(sl=)`` takes an ABSOLUTE price (same convention as
+* ``ctx.long(sym, OrderSpec(...))`` with ``size`` sets the equity-scaled lot
+  fraction directly (``size_mode="equity"``); the strategy bounds its stop
+  distance to the risk budget via ``cap_stop_dist`` against that same notional.
+* ``OrderSpec.sl`` is an ABSOLUTE price (same convention as ``StopSpec`` in
   ``ctx.set_stops``). No take-profit is armed: a level fixed at entry caps the
   advance the pattern exists to capture, so the chandelier owns the exit.
 """
@@ -36,7 +35,7 @@ import pandas as pd
 
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.fundamentals_context import SeriesPIT
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 from src.indicators import ta
 
 STRATEGY_TYPE = "cup_handle_dsl"
@@ -78,66 +77,79 @@ class CupHandleResult:
     reason: str
 
 
-def cap_stop_dist(
-    natural_dist: float,
-    risk_cap_dollars: float,
-    qty: float,
-    *,
-    atr_val: float,
-    min_stop_atr: float = 0.5,
-) -> float:
+@dataclass(frozen=True)
+class CupBars:
+    """Cursor-truncated OHLCV series handed to the pure detector."""
+
+    high: pd.Series
+    low: pd.Series
+    close: pd.Series
+    volume: pd.Series | None = None
+
+
+@dataclass(frozen=True)
+class _CupPrices:
+    """Close/low numpy arrays shared by a candidate scan on one bar."""
+
+    closes: np.ndarray
+    lows: np.ndarray
+
+
+@dataclass(frozen=True)
+class _CupShape:
+    """One candidate cup: the three pivots and the base's true low."""
+
+    seg_low: float
+    left: Swing
+    bottom: Swing
+    right: Swing
+
+
+@dataclass(frozen=True)
+class MaGate:
+    """Long-MA regime gate knobs: MA span, slope span, minimum slope."""
+
+    ma_span: int = 200
+    slope_span: int = 20
+    min_slope_frac: float = 0.0
+
+
+_DEFAULT_MA_GATE = MaGate()
+_SYM_MA_GATE = MaGate(ma_span=100)
+
+
+def cap_stop_dist(natural_dist: float, cap_dist: float, floor_dist: float) -> float:
     """Bounded stop distance so a long's stop-out can never over-lose."""
-    cap_dist = risk_cap_dollars / qty if qty > 0 else float("inf")
-    dist = min(natural_dist, cap_dist)
-    return max(dist, min_stop_atr * atr_val)
+    return max(min(natural_dist, cap_dist), floor_dist)
 
 
-def is_bull_market(
-    closes: pd.Series,
-    *,
-    ma_span: int = 200,
-    slope_span: int = 20,
-    min_slope_frac: float = 0.0,
-) -> bool:
+def is_bull_market(closes: pd.Series, gate: MaGate = _DEFAULT_MA_GATE) -> bool:
     """Is the broad market in a bullish regime (price above a long MA)?"""
-    if len(closes) < ma_span + slope_span:
+    if len(closes) < gate.ma_span + gate.slope_span:
         return False
-    ma = ta.sma(closes, ma_span)
+    ma = ta.sma(closes, gate.ma_span)
     last_ma = float(ma.iloc[-1])
     if math.isnan(last_ma) or last_ma <= 0:
         return False
-    if min_slope_frac > 0:
-        past_ma = float(ma.iloc[-slope_span - 1])
+    if gate.min_slope_frac > 0:
+        past_ma = float(ma.iloc[-gate.slope_span - 1])
         if math.isnan(past_ma):
             return False
         slope = (last_ma - past_ma) / past_ma
-        if slope < min_slope_frac:
+        if slope < gate.min_slope_frac:
             return False
     return float(closes.iloc[-1]) > last_ma
 
 
-def uptrend_aligned(
-    sym_close: pd.Series,
-    mkt_close: pd.Series,
-    *,
-    sym_span: int = 100,
-    mkt_span: int = 200,
-) -> bool:
-    """Both symbol and market proxy close above their own long MA."""
-    return is_bull_market(
-        sym_close, ma_span=sym_span, slope_span=20, min_slope_frac=0.0
-    ) and is_bull_market(mkt_close, ma_span=mkt_span, slope_span=20, min_slope_frac=0.0)
-
-
-def _find_swings(highs: pd.Series, lows: pd.Series, lookback: int) -> list[Swing]:
+def _find_swings(bars: CupBars, lookback: int) -> list[Swing]:
     """Return pivot highs/lows using a symmetric fractal window."""
-    n = len(highs)
+    n = len(bars.high)
     if n < 2 * lookback + 1:
         return []
 
     swings: list[Swing] = []
-    highs_np = highs.to_numpy()
-    lows_np = lows.to_numpy()
+    highs_np = bars.high.to_numpy()
+    lows_np = bars.low.to_numpy()
     for i in range(lookback, n - lookback):
         lo, hi = i - lookback, i + lookback
         hi_max = float(highs_np[lo:i].max()) if lo < i else float(highs_np[i])
@@ -158,8 +170,7 @@ def _find_swings(highs: pd.Series, lows: pd.Series, lookback: int) -> list[Swing
 
 
 def _swings_incremental(
-    highs: pd.Series,
-    lows: pd.Series,
+    bars: CupBars,
     lookback: int,
     entry: tuple[int, list[Swing]] | None,
 ) -> tuple[int, list[Swing]]:
@@ -181,7 +192,7 @@ def _swings_incremental(
     appending adds exactly one decidable index per bar). ``None`` (no prior)
     falls back to a cold full scan.
     """
-    n = len(highs)
+    n = len(bars.high)
     if n < 2 * lookback + 1:
         return (n, [])
     if entry is not None:
@@ -189,15 +200,15 @@ def _swings_incremental(
         if prev_n == n:
             return (n, list(prev))  # exact repeat within the same bar
         if prev_n < 2 * lookback + 1 or n < prev_n:
-            return (n, _find_swings(highs, lows, lookback))
+            return (n, _find_swings(bars, lookback))
         kept = [s for s in prev if s.idx < prev_n - lookback]
         start = max(lookback, prev_n - lookback)
     else:
         kept = []
         start = lookback
     out = list(kept)
-    highs_np = highs.to_numpy()
-    lows_np = lows.to_numpy()
+    highs_np = bars.high.to_numpy()
+    lows_np = bars.low.to_numpy()
     for i in range(start, n - lookback):
         lo, hi = i - lookback, i + lookback
         hi_max = float(highs_np[lo:i].max()) if lo < i else float(highs_np[i])
@@ -241,16 +252,7 @@ def _lowest_low(swings: Sequence[Swing], start: int, stop: int) -> Swing | None:
     return lowest
 
 
-def _check_cup(
-    seg_low: float,
-    left: Swing,
-    bottom: Swing,
-    right: Swing,
-    *,
-    max_cup_depth_pct: float,
-    min_cup_depth_pct: float,
-    rim_tolerance_pct: float,
-) -> bool:
+def _check_cup(shape: _CupShape, params: Params) -> bool:
     """Validate a cup's geometry between a left rim, a bottom low and a right rim.
 
     Three invariants the depth/rim gates alone did not catch:
@@ -263,33 +265,24 @@ def _check_cup(
     * **the base low is roughly centred**, so a cliff-then-crawl or a
       ramp-then-spike is not read as a cup.
     """
+    left, bottom, right = shape.left, shape.bottom, shape.right
     if not (left.idx < bottom.idx < right.idx):
         return False
     span = right.idx - left.idx
     if span < MIN_CUP_BARS:
         return False
-    if bottom.level > seg_low + 1e-9:
+    if bottom.level > shape.seg_low + 1e-9:
         return False
     depth = (left.level - bottom.level) / left.level
-    if not (min_cup_depth_pct <= depth <= max_cup_depth_pct):
+    if not (params.min_cup_depth_pct <= depth <= params.max_cup_depth_pct):
         return False
-    if abs(right.level - left.level) / left.level > rim_tolerance_pct:
+    if abs(right.level - left.level) / left.level > params.rim_tolerance_pct:
         return False
     pos = (bottom.idx - left.idx) / span
     return MIN_BASE_POS <= pos <= 1.0 - MIN_BASE_POS
 
 
-def _find_handle(
-    closes_np: np.ndarray,
-    lows_np: np.ndarray,
-    right: Swing,
-    n: int,
-    *,
-    cup_left_idx: int,
-    cup_depth: float,
-    max_handle_bars: int,
-    max_handle_drop_pct: float,
-) -> Handle | None:
+def _find_handle(prices: _CupPrices, shape: _CupShape, params: Params) -> Handle | None:
     """Locate the pullback (handle) that coils under the right rim before now.
 
     Measured on raw bars over ``[rim + 2, n - 1)`` -- the current bar is the
@@ -301,19 +294,24 @@ def _find_handle(
     * the retrace exceeds half the cup depth or ``max_handle_drop_pct`` -- a
       handle may not cut into the lower half of the base.
 
-    Width is capped by ``max_handle_bars`` and by half the parent cup's width.
+    Width is capped by ``params.max_handle_bars`` and by half the parent cup's
+    width.
     """
+    right = shape.right
+    cup_left_idx = shape.left.idx
+    cup_depth = shape.left.level - shape.bottom.level
+    n = prices.closes.size
     if cup_depth <= 0 or right.level <= 0:
         return None
     cup_bars = max(1, n - 1 - cup_left_idx)
-    window = min(max_handle_bars, max(2, int(HANDLE_MAX_WIDTH_FRAC * cup_bars)))
+    window = min(params.max_handle_bars, max(2, int(HANDLE_MAX_WIDTH_FRAC * cup_bars)))
     start = right.idx + 2
     end = min(right.idx + window, n - 1)
     if end <= start:
         return None
-    if float(closes_np[start:end].max()) > right.level:
+    if float(prices.closes[start:end].max()) > right.level:
         return None  # already back above resistance: nothing coiled
-    lo_seg = lows_np[start:end]
+    lo_seg = prices.lows[start:end]
     lo_idx = start + int(lo_seg.argmin())
     lo_level = float(lo_seg.min())
     retrace = right.level - lo_level
@@ -321,7 +319,7 @@ def _find_handle(
         return None  # no pullback off the rim -> nothing to call a handle
     if retrace > HANDLE_MAX_DEPTH_FRAC * cup_depth:
         return None  # handle sliced into the lower half of the base
-    if retrace / right.level > max_handle_drop_pct:
+    if retrace / right.level > params.max_handle_drop_pct:
         return None
     return Handle(
         start_idx=right.idx,
@@ -334,12 +332,13 @@ def _find_handle(
     )
 
 
-def _volume_picks_up(volumes: pd.Series, left_idx: int, n: int) -> bool:
+def _volume_picks_up(volume: pd.Series, handle: Handle) -> bool:
     """Breakout bar volume should expand over the cup-body average."""
-    vol = volumes.to_numpy()
+    vol = volume.to_numpy()
+    n = vol.size
     if n < 2 or vol[-1] != vol[-1]:  # NaN guard
         return False
-    base = vol[left_idx : n - 1]
+    base = vol[handle.cup_left_idx : n - 1]
     if len(base) == 0:
         return False
     avg = float(np.mean(base))
@@ -347,50 +346,39 @@ def _volume_picks_up(volumes: pd.Series, left_idx: int, n: int) -> bool:
 
 
 def detect_cup_and_handle(
-    highs: pd.Series,
-    lows: pd.Series,
-    closes: pd.Series,
-    volumes: pd.Series | None,
-    *,
-    swing_lookback: int = 3,
-    max_cup_depth_pct: float = 0.40,
-    min_cup_depth_pct: float = 0.10,
-    rim_tolerance_pct: float = 0.05,
-    max_cup_bars: int = 260,
-    max_handle_bars: int = 40,
-    max_handle_drop_pct: float = 0.12,
-    volume_confirm_breakout: bool = True,
-    # Incremental hook: precomputed swing list for the FULL history ``highs``
-    # (valid at this exact length). When supplied the O(n) re-fractal scan is
-    # skipped; when omitted the detector falls back to a fresh ``_find_swings``
-    # so its pure-function contract is unchanged.
+    bars: CupBars,
+    params: Params,
     swings: Sequence[Swing] | None = None,
 ) -> CupHandleResult:
-    """Detect a cup-and-handle formation ending at (breaking on) the last bar."""
-    n = len(highs)
-    if not (len(lows) == n and len(closes) == n):
+    """Detect a cup-and-handle formation ending at (breaking on) the last bar.
+
+    ``swings`` is the precomputed swing list for the FULL history ``bars.high``
+    (valid at this exact length). When supplied the O(n) re-fractal scan is
+    skipped; when omitted the detector falls back to a fresh ``_find_swings``
+    so its pure-function contract is unchanged.
+    """
+    n = len(bars.high)
+    if not (len(bars.low) == n and len(bars.close) == n):
         return CupHandleResult(False, False, False, None, "length mismatch")
-    if volumes is not None and len(volumes) != n:
+    if bars.volume is not None and len(bars.volume) != n:
         return CupHandleResult(False, False, False, None, "volume length mismatch")
-    if n < 2 * swing_lookback + 1:
+    if n < 2 * params.swing_lookback + 1:
         return CupHandleResult(False, False, False, None, "insufficient data")
 
     if swings is None:
-        swings = _find_swings(highs, lows, swing_lookback)
-    closes_np = closes.to_numpy()
-    last_close = float(closes_np[-1])
+        swings = _find_swings(bars, params.swing_lookback)
+    prices = _CupPrices(closes=bars.close.to_numpy(), lows=bars.low.to_numpy())
+    last_close = float(prices.closes[-1])
 
     best: Handle | None = None
     cup_found = False
-
-    lows_np = lows.to_numpy()
 
     # Iterate candidate right rims from most recent backwards.
     for j in range(len(swings) - 1, -1, -1):
         right = swings[j]
         if not right.high:
             continue
-        if right.idx > n - 1 - swing_lookback - 1:
+        if right.idx > n - 1 - params.swing_lookback - 1:
             continue
         # Running raw low over ``[left.idx, right.idx]``. The left rims are
         # visited right-to-left, so each step only absorbs the newly covered
@@ -400,37 +388,21 @@ def detect_cup_and_handle(
         for i in range(j - 1, -1, -1):
             left = swings[i]
             if left.idx < seg_from:
-                seg_low = min(seg_low, float(lows_np[left.idx : seg_from].min()))
+                seg_low = min(seg_low, float(prices.lows[left.idx : seg_from].min()))
                 seg_from = left.idx
             if not left.high:
                 continue
-            if right.idx - left.idx > max_cup_bars:
+            if right.idx - left.idx > params.max_cup_bars:
                 break
             bottom = _lowest_low(swings, i + 1, j)
             if bottom is None:
                 continue
-            if not _check_cup(
-                seg_low,
-                left,
-                bottom,
-                right,
-                max_cup_depth_pct=max_cup_depth_pct,
-                min_cup_depth_pct=min_cup_depth_pct,
-                rim_tolerance_pct=rim_tolerance_pct,
-            ):
+            shape = _CupShape(seg_low=seg_low, left=left, bottom=bottom, right=right)
+            if not _check_cup(shape, params):
                 continue
 
             cup_found = True
-            handle = _find_handle(
-                closes_np,
-                lows_np,
-                right,
-                n,
-                cup_left_idx=left.idx,
-                cup_depth=left.level - bottom.level,
-                max_handle_bars=max_handle_bars,
-                max_handle_drop_pct=max_handle_drop_pct,
-            )
+            handle = _find_handle(prices, shape, params)
             if handle is None:
                 continue
             if best is None or right.idx > best.start_idx:
@@ -446,13 +418,13 @@ def detect_cup_and_handle(
     # same advance. Without this the trigger fires on an already-extended move
     # (the cached formation stays valid for as long as price holds above the
     # rim), which turns the entry into a chase.
-    if float(closes_np[-2]) > best.breakout_level:
+    if float(prices.closes[-2]) > best.breakout_level:
         return CupHandleResult(True, True, False, best, "already above the rim")
 
     if (
-        volume_confirm_breakout
-        and volumes is not None
-        and not _volume_picks_up(volumes, best.cup_left_idx, n)
+        params.volume_confirm_breakout
+        and bars.volume is not None
+        and not _volume_picks_up(bars.volume, best)
     ):
         return CupHandleResult(True, True, False, best, "no volume confirmation")
 
@@ -497,7 +469,7 @@ class Params(StrategyParams):
 # ---------------------------------------------------------------------------
 
 
-def _volume_contracts(volumes: pd.Series, left_idx: int, rim_idx: int, n: int) -> bool:
+def _volume_contracts(volume: pd.Series, handle: Handle) -> bool:
     """Handle volume must dry up relative to the cup body.
 
     The breakout test already demands expansion ON the breakout bar. This is the
@@ -505,12 +477,12 @@ def _volume_contracts(volumes: pd.Series, left_idx: int, rim_idx: int, n: int) -
     the base it came out of. A handle on *rising* volume is distribution, not
     accumulation.
     """
-    vol = volumes.to_numpy()
-    cup = vol[left_idx : rim_idx + 1]
-    handle = vol[rim_idx + 2 : n - 1]
-    if len(cup) == 0 or len(handle) == 0:
+    vol = volume.to_numpy()
+    cup = vol[handle.cup_left_idx : handle.start_idx + 1]
+    coil = vol[handle.start_idx + 2 : vol.size - 1]
+    if len(cup) == 0 or len(coil) == 0:
         return False
-    return float(np.mean(handle)) < float(np.mean(cup))
+    return float(np.mean(coil)) < float(np.mean(cup))
 
 
 def _vix_calm(ctx: StrategyContext) -> bool:
@@ -571,15 +543,15 @@ def _fundamentals_grow(ctx: StrategyContext, sym: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _arrays(ctx: StrategyContext, sym: str) -> dict[str, pd.Series]:
+def _arrays(ctx: StrategyContext, sym: str) -> CupBars:
     """Cursor-truncated OHLCV as pandas Series (matches pure fn inputs)."""
     o = ctx.ohlcv(sym)
-    return {
-        "close": pd.Series(o.close.to_array()),
-        "high": pd.Series(o.high.to_array()),
-        "low": pd.Series(o.low.to_array()),
-        "volume": pd.Series(o.volume.to_array()),
-    }
+    return CupBars(
+        high=pd.Series(o.high.to_array()),
+        low=pd.Series(o.low.to_array()),
+        close=pd.Series(o.close.to_array()),
+        volume=pd.Series(o.volume.to_array()),
+    )
 
 
 def _spy_closes(ctx: StrategyContext) -> pd.Series | None:
@@ -599,7 +571,9 @@ def _market_regime_ok(ctx: StrategyContext) -> bool:
 def _symbol_market_aligned(ctx: StrategyContext, closes: pd.Series) -> bool:
     """Symbol + SPY long-MA uptrend alignment (level-based)."""
     spy = _spy_closes(ctx)
-    return True if spy is None else bool(uptrend_aligned(closes, spy))
+    if spy is None:
+        return True
+    return is_bull_market(closes, _SYM_MA_GATE) and is_bull_market(spy)
 
 
 def _atr_val(ctx: StrategyContext, sym: str, period: int) -> float:
@@ -612,9 +586,9 @@ def _atr_val(ctx: StrategyContext, sym: str, period: int) -> float:
 # ---------------------------------------------------------------------------
 
 
-def _maybe_enter(ctx: StrategyContext, sym: str, arr: dict[str, pd.Series]) -> None:
-    params = ctx.params
-    closes = arr["close"]
+def _maybe_enter(ctx: StrategyContext, sym: str, bars: CupBars) -> None:
+    params: Params = ctx.params
+    closes = bars.close
     if len(closes) < params.warmup_bars:
         return
 
@@ -630,31 +604,15 @@ def _maybe_enter(ctx: StrategyContext, sym: str, arr: dict[str, pd.Series]) -> N
     # bar that can trigger an entry) must therefore close above all three. A bar
     # that fails this cannot be a breakout, so nothing is lost by skipping it —
     # and the O(rims x lefts) geometry scan is skipped on most bars.
-    if float(closes.iloc[-1]) <= float(arr["close"].iloc[-4:-1].max()):
+    if float(closes.iloc[-1]) <= float(bars.close.iloc[-4:-1].max()):
         return
 
     cache = ctx.shared.setdefault("_cup_swings", {})
     entry = cache.get(sym)
-    _, swings = _swings_incremental(
-        arr["high"], arr["low"], params.swing_lookback, entry
-    )
-    cache[sym] = (len(arr["high"]), swings)
+    _, swings = _swings_incremental(bars, params.swing_lookback, entry)
+    cache[sym] = (len(bars.high), swings)
 
-    result = detect_cup_and_handle(
-        arr["high"],
-        arr["low"],
-        closes,
-        arr["volume"],
-        swing_lookback=params.swing_lookback,
-        max_cup_depth_pct=params.max_cup_depth_pct,
-        min_cup_depth_pct=params.min_cup_depth_pct,
-        rim_tolerance_pct=params.rim_tolerance_pct,
-        max_cup_bars=params.max_cup_bars,
-        max_handle_bars=params.max_handle_bars,
-        max_handle_drop_pct=params.max_handle_drop_pct,
-        volume_confirm_breakout=params.volume_confirm_breakout,
-        swings=swings,
-    )
+    result = detect_cup_and_handle(bars, params, swings)
     if not result.entry_ok or result.handle is None:
         return
     handle = result.handle
@@ -671,11 +629,8 @@ def _maybe_enter(ctx: StrategyContext, sym: str, arr: dict[str, pd.Series]) -> N
     gates_passed = 0
     if params.boost_volume_dryup:
         gates_enabled += 1
-        gates_passed += int(
-            _volume_contracts(
-                arr["volume"], handle.cup_left_idx, handle.start_idx, len(closes)
-            )
-        )
+        if bars.volume is not None:
+            gates_passed += int(_volume_contracts(bars.volume, handle))
     if params.boost_vix_calm:
         gates_enabled += 1
         gates_passed += int(_vix_calm(ctx))
@@ -709,13 +664,8 @@ def _maybe_enter(ctx: StrategyContext, sym: str, arr: dict[str, pd.Series]) -> N
         params.chandelier_atr_mult * atr_val, (entry_price - handle.low) * 1.05
     )
     risk_cap_dollars = initial * params.max_risk_pct
-    stop_dist = cap_stop_dist(
-        natural_dist,
-        risk_cap_dollars,
-        qty,
-        atr_val=atr_val,
-        min_stop_atr=params.min_stop_atr,
-    )
+    cap_dist = risk_cap_dollars / qty if qty > 0 else float("inf")
+    stop_dist = cap_stop_dist(natural_dist, cap_dist, params.min_stop_atr * atr_val)
 
     # No take-profit: the cup's whole edge is the post-breakout advance, and a
     # level armed at entry caps it. The chandelier (``_manage_position``) owns
@@ -728,17 +678,19 @@ def _maybe_enter(ctx: StrategyContext, sym: str, arr: dict[str, pd.Series]) -> N
     # ``max_symbol_allocation`` in the strategy config.
     ctx.long(
         sym,
-        size=params.per_symbol_size * size_mult,
-        size_mode="equity",
-        sl=sl_abs,
-        reason=(
-            f"breakout above {handle.breakout_level:.2f} "
-            f"(depth={handle.cup_depth:.2f} · {result.reason} · {size_mult:.2f}x)"
+        OrderSpec(
+            size=params.per_symbol_size * size_mult,
+            size_mode="equity",
+            sl=sl_abs,
+            reason=(
+                f"breakout above {handle.breakout_level:.2f} "
+                f"(depth={handle.cup_depth:.2f} · {result.reason} · {size_mult:.2f}x)"
+            ),
         ),
     )
 
 
-def _manage_position(ctx: StrategyContext, sym: str, arr: dict[str, pd.Series]) -> None:
+def _manage_position(ctx: StrategyContext, sym: str, bars: CupBars) -> None:
     """Chandelier exit: trail ``chandelier_atr_mult`` ATRs under the highest high.
 
     The stop is ``running_high - mult * ATR`` where ``running_high`` is the
@@ -755,8 +707,8 @@ def _manage_position(ctx: StrategyContext, sym: str, arr: dict[str, pd.Series]) 
         return
     params = ctx.params
     pid = pos.position_id
-    close_price = float(arr["close"].iloc[-1])
-    high_price = float(arr["high"].iloc[-1])
+    close_price = float(bars.close.iloc[-1])
+    high_price = float(bars.high.iloc[-1])
 
     atr_val = _atr_val(ctx, sym, params.chandelier_period)
     if atr_val <= 0:
@@ -780,9 +732,11 @@ def _manage_position(ctx: StrategyContext, sym: str, arr: dict[str, pd.Series]) 
     ctx.shared["cooldowns"][sym] = params.cooldown_bars
     ctx.close(
         sym,
-        reason=(
-            f"chandelier exit (close {close_price:.2f} <= {trail_stop:.2f}, "
-            f"high {run_high:.2f} - {params.chandelier_atr_mult:g}xATR)"
+        CloseSpec(
+            reason=(
+                f"chandelier exit (close {close_price:.2f} <= {trail_stop:.2f}, "
+                f"high {run_high:.2f} - {params.chandelier_atr_mult:g}xATR)"
+            )
         ),
     )
 

@@ -16,6 +16,7 @@ import ``src.bot``) and ``SyncPort``. Other seams stay beside their owners.
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from datetime import date
 from typing import Literal, Protocol
 
@@ -26,6 +27,22 @@ from src.live.types import LiveConfig
 
 #: A bot record's reportable state (``live`` = its lifetime lock is held).
 BotStateView = Literal["live", "exited", "stale"]
+
+
+@dataclass(frozen=True)
+class LifeStamp:
+    """The identity of ONE bot life: the scope it owns, its pid, and its start.
+
+    This trio IS the identity proof a registry write carries: the pid row and
+    the exit-code stamp both key on ``scope`` and both prove ownership with
+    ``pid`` + ``started_at``, so a write from a dead life can never stamp over
+    the live one. ``config_path`` (the pid row's extra field) and ``code`` (the
+    exit stamp's) travel beside it, not inside it.
+    """
+
+    scope: str
+    pid: int
+    started_at: pd.Timestamp
 
 
 class BotStartInProgressError(RuntimeError):
@@ -60,15 +77,11 @@ class RegistryPort(Protocol):
         """The scope's current row; ``None`` when the registry holds none."""
         ...
 
-    def write_pid_record(
-        self, scope: str, *, pid: int, started_at: pd.Timestamp, config_path: str
-    ) -> None:
-        """Atomically (re)write the scope's pid row."""
+    def write_pid_record(self, life: LifeStamp, config_path: str) -> None:
+        """Atomically (re)write the life's pid row."""
         ...
 
-    def record_exit_code(
-        self, scope: str, code: int, *, pid: int, started_at: pd.Timestamp
-    ) -> bool:
+    def record_exit_code(self, life: LifeStamp, code: int) -> bool:
         """Stamp *code* onto this life's row; ``False`` if another life owns it."""
         ...
 

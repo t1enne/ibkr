@@ -33,13 +33,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Literal, cast
 
 import pandas as pd
 
 from src.bt.exchange import execute_signal
-from src.bt.portfolio.pure import apply_fills
-from src.bt.size.pure import SizingParams, equity_of, sized_signal
+from src.bt.portfolio.pure import SettlementOptions, apply_fills
+from src.bt.size.pure import SizingInputs, SizingParams, equity_of, sized_signal
 from src.bt.state import (
     ActionType,
     Candle,
@@ -59,10 +60,43 @@ from src.live.types import (
     LiveSignal,
     OrderIntent,
     PortfolioView,
+    SignalSpec,
     exec_params_of,
 )
 
 Side = Literal["long", "short", "flat"]
+
+
+@dataclass(frozen=True)
+class _OpenSpec:
+    """One symbol's open: the signal that asked for it, and the sides it diffed.
+
+    ``cur``/``tgt`` are the posture the diff saw and the posture the signal
+    wants; both appear in the intent's ``reason``. Travels as ONE value from
+    :func:`_plan_symbol` to :func:`_open_intent` so neither grows a scalar list.
+    """
+
+    sig: LiveSignal
+    cur: Side
+    tgt: Side
+
+
+@dataclass(frozen=True)
+class ReconcileInputs:
+    """Everything one posture diff consumes, stated once.
+
+    ``signals`` is the cycle's sources (last signal per symbol wins);
+    ``portfolio`` the pre-cycle book; ``config`` the resolved live config whose
+    ``symbols`` order fixes the output order; ``owned`` scopes closes to lots
+    this strategy opened (``None`` = every lot); ``pricing`` prices the closes
+    that free cash for opens (the same seam the broker fills with).
+    """
+
+    signals: tuple[LiveSignal, ...]
+    portfolio: PortfolioView
+    config: LiveConfig
+    owned: frozenset[str] | None = None
+    pricing: PricingFn = execute_signal
 
 
 class UnknownSignalSymbol(ValueError):
@@ -102,18 +136,13 @@ def target_side(sig: LiveSignal) -> Side:
     return "flat" if sig.action == "close" else sig.action
 
 
-def reconcile(
-    signals: tuple[LiveSignal, ...],
-    portfolio: PortfolioView,
-    config: LiveConfig,
-    owned: frozenset[str] | None = None,
-    pricing: PricingFn = execute_signal,
-) -> tuple[OrderIntent, ...]:
+def reconcile(request: ReconcileInputs) -> tuple[OrderIntent, ...]:
     """Posture diff → orders. Deterministic, closes-before-opens, config order.
 
-    ``owned`` scopes closes to lots this strategy opened (``position_id`` in the
-    set); ``None`` means every lot. Only the first ``config.symbols`` entry per
-    symbol is considered. Duplicate signals: last wins.
+    ``request.owned`` scopes closes to lots this strategy opened
+    (``position_id`` in the set); ``None`` means every lot. Only the first
+    ``config.symbols`` entry per symbol is considered. Duplicate signals: last
+    wins.
 
     ``current_side`` nets the WHOLE book (posture semantics — the broker account
     is the truth for what a symbol's net exposure is), while close intents are
@@ -125,6 +154,7 @@ def reconcile(
     opposite-side open is SKIPPED (HOLD) — opening it would double gross
     exposure without ever reaching the target posture.
     """
+    signals, portfolio, config = request.signals, request.portfolio, request.config
     by_symbol = {sig.symbol: sig for sig in signals}
     extra = set(by_symbol) - set(config.symbols)
     if extra:
@@ -133,7 +163,7 @@ def reconcile(
         )
 
     closes: list[OrderIntent] = []
-    specs: list[tuple[LiveSignal, Side, Side]] = []
+    specs: list[_OpenSpec] = []
     seen: set[str] = set()
     for symbol in config.symbols:
         if symbol in seen:
@@ -142,21 +172,21 @@ def reconcile(
         sig = by_symbol.get(symbol)
         if sig is None:
             continue
-        symbol_closes, spec = _plan_symbol(portfolio, sig, owned)
+        symbol_closes, spec = _plan_symbol(portfolio, sig, request.owned)
         closes.extend(symbol_closes)
         if spec is not None:
             specs.append(spec)
     # Only settle this cycle's closes if an open actually needs sizing against
     # them; a closes-only cycle never has to lift the (possibly minimal) view to
     # a full PortfolioState.
-    view = _settled_book(portfolio, closes, config, pricing) if specs else portfolio
-    opens = [_open_intent(sig, view, config, cur, tgt) for sig, cur, tgt in specs]
+    view = _settled_book(request, closes) if specs else portfolio
+    opens = [_open_intent(spec, view, config) for spec in specs]
     return tuple(closes + opens)
 
 
 def _plan_symbol(
     portfolio: PortfolioView, sig: LiveSignal, owned: frozenset[str] | None
-) -> tuple[list[OrderIntent], tuple[LiveSignal, Side, Side] | None]:
+) -> tuple[list[OrderIntent], _OpenSpec | None]:
     """One symbol's posture diff: its close intents plus an open spec (or ``None``).
 
     HOLD (``[], None``) when the target already matches the current side, or
@@ -173,25 +203,21 @@ def _plan_symbol(
     if tgt == cur:
         return [], None
     lots = _lots(portfolio, symbol, owned)
+    spec = _OpenSpec(sig=sig, cur=cur, tgt=tgt)
     if tgt == "flat":
-        return _close_intents(symbol, sig, lots, f"{cur}->flat"), None
+        return _close_intents(sig, lots, f"{cur}->flat"), None
     if cur == "flat":
-        return [], (sig, cur, tgt)
-    flips = _close_intents(symbol, sig, lots, f"{cur}->{tgt}")
+        return [], spec
+    flips = _close_intents(sig, lots, f"{cur}->{tgt}")
     # Foreign-only book on this symbol: closing is not ours to do, so opening
     # the opposite side would add exposure without closing the old one. HOLD
     # instead of doubling gross exposure.
     if not flips:
         return [], None
-    return flips, (sig, cur, tgt)
+    return flips, spec
 
 
-def _settled_book(
-    portfolio: PortfolioView,
-    closes: list[OrderIntent],
-    config: LiveConfig,
-    pricing: PricingFn = execute_signal,
-) -> PortfolioView:
+def _settled_book(request: ReconcileInputs, closes: list[OrderIntent]) -> PortfolioView:
     """The book opens are sized against: this cycle's closes settled for real.
 
     Each close is priced with the same ``execute_signal`` the broker fills with
@@ -202,6 +228,7 @@ def _settled_book(
     ``cash``/``positions`` are needed downstream, so the view is lifted to a
     ``PortfolioState`` with empty trades/equity to reuse the shared settler.
     """
+    portfolio = request.portfolio
     if not closes:
         return portfolio
     state = PortfolioState(
@@ -211,9 +238,9 @@ def _settled_book(
         equity_curve=(),
         initial_capital=portfolio.initial_capital,
     )
-    params = exec_params_of(config)
+    params = exec_params_of(request.config)
     fills = tuple(
-        pricing(
+        request.pricing(
             intent_to_signal(intent, _SETTLE_TS, state),
             ref_candle(intent.ref_price, intent.symbol, _SETTLE_TS),
             params,
@@ -221,7 +248,7 @@ def _settled_book(
         for intent in closes
     )
     settled, _rejections, _scales = apply_fills(
-        state, fills, commission_model=params.commission_model
+        state, fills, SettlementOptions(commission_model=params.commission_model)
     )
     # ``apply_fills`` stamps its settlements at ``_SETTLE_TS`` (the epoch probe),
     # so the returned book's ``trades``/``equity_curve`` are artifacts. Only
@@ -252,7 +279,7 @@ def _lots(
 
 
 def _close_intents(
-    symbol: str, sig: LiveSignal, lots: tuple[Position, ...], transition: str
+    sig: LiveSignal, lots: tuple[Position, ...], transition: str
 ) -> list[OrderIntent]:
     """One close intent per targeted lot; each carries its lot's ``position_id``.
 
@@ -260,6 +287,7 @@ def _close_intents(
     side flip) closes every lot. ``_close_position`` requires the id and the
     positive lot qty.
     """
+    symbol = sig.symbol
     if sig.action == "close" and sig.position_id:
         lots = tuple(p for p in lots if p.position_id == sig.position_id)
     return [
@@ -277,11 +305,9 @@ def _close_intents(
 
 
 def _open_intent(
-    sig: LiveSignal,
+    spec: _OpenSpec,
     portfolio: PortfolioView,
     config: LiveConfig,
-    cur: Side,
-    tgt: Side,
 ) -> OrderIntent:
     """A single open intent, sized from the signal or config; never <= 0 shares.
 
@@ -289,24 +315,29 @@ def _open_intent(
     the branch lives in ONE place (``src/bt/size/pure.py``), not here. An open
     that still sizes to ``<= 0`` raises — never place an order sized by accident.
     """
+    sig, cur, tgt = spec.sig, spec.cur, spec.tgt
     action = ActionType.long if tgt == "long" else ActionType.short
     price = sig.price if math.isfinite(sig.price) and sig.price > 0 else 0.0
     signal = trade_signal(
-        symbol=sig.symbol,
-        action=action,
-        price=price,
-        qty=sig.qty,
-        ts=_SETTLE_TS,
-        stop_loss=sig.stop_loss,
-        take_profit=sig.take_profit,
-        tag=sig.tag,
-        reason=f"open {tgt} ({cur}->{tgt})",
+        SignalSpec(
+            symbol=sig.symbol,
+            action=action,
+            price=price,
+            qty=sig.qty,
+            ts=_SETTLE_TS,
+            stop_loss=sig.stop_loss,
+            take_profit=sig.take_profit,
+            tag=sig.tag,
+            reason=f"open {tgt} ({cur}->{tgt})",
+        )
     )
     sized = sized_signal(
         signal,
-        equity_of(portfolio),
-        portfolio.cash,
-        ref_candle(price, sig.symbol, _SETTLE_TS),
+        SizingInputs(
+            equity=equity_of(portfolio),
+            cash=portfolio.cash,
+            price=ref_candle(price, sig.symbol, _SETTLE_TS).close,
+        ),
         _sizing_params(config),
     )
     if sized.qty <= 0:

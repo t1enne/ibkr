@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import Any
 
 import pandas as pd
@@ -195,6 +195,30 @@ def render_plot_json(
     return out
 
 
+@dataclass(frozen=True)
+class _PlotSource:
+    """Resolved plot callable + params for one results object."""
+
+    fn: Callable[..., Any]
+    results: Any
+    params: Any
+
+
+def _plot_source(results: Any) -> _PlotSource | None:
+    """Resolve ``results.config`` to its plot fn + params, or None."""
+    from src.bt.strategies import plot_fn_for, resolve_params
+
+    config = getattr(results, "config", None)
+    strat_type = getattr(config, "strategy_type", None) if config is not None else None
+    if strat_type is None:
+        return None
+    fn = plot_fn_for(strat_type)
+    if fn is None:
+        return None
+    params = resolve_params(strat_type, getattr(config, "strategy_params", {}))
+    return _PlotSource(fn=fn, results=results, params=params)
+
+
 def _splice_plot_specs(results: Any, symbols: dict[str, list[dict[str, Any]]]) -> None:
     """Attach each symbol's ``plot`` spec to its signal-interval frame in place.
 
@@ -202,23 +226,16 @@ def _splice_plot_specs(results: Any, symbols: dict[str, list[dict[str, Any]]]) -
     untouched -- the regression guarantee. A failure inside ``plot`` is logged
     and dropped: plotting must never fail an already-computed backtest.
     """
-    from src.bt.strategies import plot_fn_for, resolve_params
-
-    config = getattr(results, "config", None)
-    strat_type = getattr(config, "strategy_type", None) if config is not None else None
-    if strat_type is None:
+    source = _plot_source(results)
+    if source is None:
         return
-    fn = plot_fn_for(strat_type)
-    if fn is None:
-        return
-    params = resolve_params(strat_type, getattr(config, "strategy_params", {}))
-    bars = getattr(config, "bars", None)
+    bars = getattr(getattr(results, "config", None), "bars", None)
     interval = bars[0] if bars else None
     for sym, frames in symbols.items():
         target = _plot_frame(frames, interval)
         if target is None:
             continue
-        _call_plot(fn, results, sym, target["interval"], params, target)
+        _call_plot(source, sym, target)
 
 
 def _plot_frame(
@@ -233,21 +250,18 @@ def _plot_frame(
 
 
 def _call_plot(
-    fn: Callable[..., Any],
-    results: Any,
+    source: _PlotSource,
     sym: str,
-    interval: str,
-    params: Any,
     frame: dict[str, Any],
 ) -> None:
     """Invoke ``plot`` under the guard and splice ``asdict(spec)`` into ``frame``."""
     from src.bt.strategies.dsl import StrategyContext
+    from src.bt.strategies.types import PlotView
 
     try:
-        ctx = StrategyContext.for_plot(
-            results, symbol=sym, interval=interval, params=params
-        )
-        frame["plot"] = asdict(fn(ctx, params))
+        view = PlotView(symbol=sym, interval=frame["interval"], params=source.params)
+        ctx = StrategyContext.for_plot(source.results, view)
+        frame["plot"] = asdict(source.fn(ctx, source.params))
     except Exception as exc:  # plotting must never fail a computed backtest  # noqa: BLE001  # plot spec must never fail a computed backtest
         logger.warning("plot spec failed for %s (%s); omitting", sym, exc)
 

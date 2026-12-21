@@ -24,23 +24,23 @@ typed :class:`BookRefusal`, never a traceback.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from src.data.ibkr.client import IbkrClient, IbkrError
 from src.data.ibkr.gateway import IbkrGateway
 from src.live.adapters.etoro.adapter import (
+    EtoroReadRequest,
     build_etoro_adapter,
     read_etoro_account,
 )
-from src.live.adapters.ibkr.account import read_ibkr_account
+from src.live.adapters.ibkr.account import AccountQuery, read_ibkr_account
 from src.live.adapters.ibkr.mapping import SeriesSymbols
 from src.live.adapters.ibkr.stable_positions import ExpectedLot
 from src.live.adopt import BookPosition
 from src.live.book import AccountBook, AccountLot
-from src.live.ledger import SqliteLedger
 from src.live.result import Err, Ok, Result
 from src.live.scope import AdapterName
-from src.live.types import LiveConfig
+from src.live.types import AdapterBuildRequest
 
 
 @dataclass(frozen=True)
@@ -72,24 +72,22 @@ BookReader = Callable[[], Awaitable[Result[PositionBook, BookRefusal]]]
 
 def position_book_reader(
     adapter: AdapterName,
-    cfg: LiveConfig,
-    ledger: SqliteLedger,
-    scope: str,
-    *,
-    dry_run: bool,
+    request: AdapterBuildRequest,
     expected: tuple[ExpectedLot, ...] = (),
 ) -> BookReader:
     """The position-book reader for *adapter* (a value, not a live session yet).
 
-    *dry_run* is what an eToro read hands ``ensure_portfolio_mappings``: a
-    plan-only run resolves a missing mapping IN MEMORY only and writes nothing
-    (``--yes`` is the only writer of the fold and of the mapping row). *expected*
+    *request* is the SAME frame the adapter factories take, so the plan's read and
+    the cycle's adapter are built from one description of the scope; its
+    ``dry_run`` is what an eToro read hands ``ensure_portfolio_mappings`` (a
+    plan-only run resolves a missing mapping IN MEMORY only and writes nothing —
+    ``--yes`` is the only writer of the fold and of the mapping row). *expected*
     is our own open book, which the IBKR stable read cross-checks against.
     """
     if adapter == "ibkr":
         return lambda: _read_ibkr_book(expected)
     if adapter == "etoro":
-        return lambda: _read_etoro_book(cfg, scope, ledger, dry_run)
+        return lambda: _read_etoro_book(request)
     raise ValueError(f"adapter {adapter!r} has no broker position book to adopt from")
 
 
@@ -108,9 +106,7 @@ async def _read_ibkr_book(
         account = await gateway.client.resolve_account()
         read = await read_ibkr_account(
             gateway.client,
-            account,
-            symbols=SeriesSymbols(),
-            expected=expected,
+            AccountQuery(account=account, symbols=SeriesSymbols(), expected=expected),
         )
     except IbkrError as exc:
         return Err(BookRefusal(message=str(exc)))
@@ -132,17 +128,23 @@ async def _read_ibkr_book(
 
 
 async def _read_etoro_book(
-    cfg: LiveConfig, scope: str, ledger: SqliteLedger, dry_run: bool
+    request: AdapterBuildRequest,
 ) -> Result[PositionBook, BookRefusal]:
     """ONE eToro demo portfolio read through the adapter's own read path.
 
-    The adapter is built with *dry_run*, so a plan-only run resolves mappings in
-    memory and writes nothing. There is no stability retry: the basis line states
-    the single read.
+    The adapter is built from the request's *dry_run* (a plan-only run resolves
+    mappings in memory and writes nothing) and with the no-op log — a read-only
+    position book has nothing to say to the operator's console. There is no
+    stability retry: the basis line states the single read.
     """
-    adapter = build_etoro_adapter(cfg, scope, ledger, dry_run, _no_log)
+    adapter = build_etoro_adapter(replace(request, log=_no_log))
     read = await read_etoro_account(
-        adapter.client, adapter.data_db_path, dry_run=dry_run, marks=False
+        EtoroReadRequest(
+            client=adapter.client,
+            data_db_path=adapter.data_db_path,
+            dry_run=request.dry_run,
+            marks=False,
+        )
     )
     if isinstance(read, Err):
         return Err(BookRefusal(message=read.error.message))

@@ -8,6 +8,7 @@ confirm that would duplicate a live order, and a reply-loop overflow.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import cast
 
 import httpx
@@ -18,6 +19,7 @@ import respx
 from src.live.adapters.ibkr.tests.conftest import (
     BASE,
     CONID,
+    DEFAULT_BROKER,
     ORDER_ID,
     SCOPE,
     STATUS,
@@ -73,7 +75,10 @@ async def test_later_bar_adopts_an_order_minted_on_an_earlier_bar() -> None:
     )
     respx.get(STATUS).mock(return_value=httpx.Response(200, json=filled_status()))
     wired = broker(
-        now=lambda: cast("pd.Timestamp", pd.Timestamp("2024-06-05T09:00:00Z"))
+        replace(
+            DEFAULT_BROKER,
+            now=lambda: cast("pd.Timestamp", pd.Timestamp("2024-06-05T09:00:00Z")),
+        )
     )
 
     placed = ok_result(await wired.place(open_intent(decision_ts=late_bar)))
@@ -106,7 +111,9 @@ async def test_adopted_resting_order_stays_pending_with_allow_oth() -> None:
         )
     )
 
-    placed = ok_result(await broker(allow_oth=True).place(intent))
+    placed = ok_result(
+        await broker(replace(DEFAULT_BROKER, allow_oth=True)).place(intent)
+    )
 
     assert placed.ok is True and placed.outcome is OrderOutcome.PENDING
     assert placed.fill is None and placed.position_id is None
@@ -130,7 +137,9 @@ async def test_ambiguous_submit_adopts_a_working_order() -> None:
     )
     respx.get(STATUS).mock(return_value=httpx.Response(200, json=filled_status()))
 
-    placed = ok_result(await broker(allow_oth=True).place(intent))
+    placed = ok_result(
+        await broker(replace(DEFAULT_BROKER, allow_oth=True)).place(intent)
+    )
 
     assert placed.ok and placed.position_id == str(CONID)
 
@@ -157,7 +166,9 @@ async def test_confirm_post_adopts_when_a_working_order_appears() -> None:
     )
     respx.get(STATUS).mock(return_value=httpx.Response(200, json=filled_status()))
 
-    placed = ok_result(await broker(allow_oth=True).place(intent))
+    placed = ok_result(
+        await broker(replace(DEFAULT_BROKER, allow_oth=True)).place(intent)
+    )
 
     assert placed.ok
     assert not confirm.called  # the working order was adopted, not re-confirmed
@@ -187,7 +198,9 @@ async def test_reply_loop_overflow_adopts_a_live_order() -> None:
     )
     respx.get(STATUS).mock(return_value=httpx.Response(200, json=filled_status()))
 
-    placed = ok_result(await broker(allow_oth=True).place(intent))
+    placed = ok_result(
+        await broker(replace(DEFAULT_BROKER, allow_oth=True)).place(intent)
+    )
 
     assert placed.ok and placed.position_id == str(CONID)
 

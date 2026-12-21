@@ -25,6 +25,7 @@ import pandas as pd
 from hmmlearn import hmm
 
 from src.indicators.hmm.hmm import rank_states_by_vol
+from src.indicators.hmm.types import HmmOnlineConfig
 
 _LOG_2PI = float(np.log(2.0 * np.pi))
 
@@ -56,30 +57,21 @@ class MarketRegimeHMMOnline:
     with the reference article's ``predict(prefix)[-1]``.
     """
 
-    def __init__(
-        self,
-        n_regimes: int = 3,
-        window_size: int = 500,
-        vol_window: int = 20,
-        momentum_window: int = 10,
-        retrain_interval: int = 50,
-        random_state: int = 42,
-        bars_per_year: int = 252,
-        fit_once: bool = False,
-    ) -> None:
-        self.n_regimes = n_regimes
-        self.window_size = window_size
-        self.vol_window = vol_window
-        self.momentum_window = momentum_window
-        self.retrain_interval = retrain_interval
-        self.random_state = random_state
-        self.bars_per_year = bars_per_year
+    def __init__(self, config: HmmOnlineConfig | None = None) -> None:
+        cfg = config if config is not None else HmmOnlineConfig()
+        self.n_regimes = cfg.n_regimes
+        self.window_size = cfg.window_size
+        self.vol_window = cfg.vol_window
+        self.momentum_window = cfg.momentum_window
+        self.retrain_interval = cfg.retrain_interval
+        self.random_state = cfg.random_state
+        self.bars_per_year = cfg.bars_per_year
         #: Freeze the model at its first fit (the reference's "fit once, never
         #: retrain"). OFF keeps the counter-driven rolling refit untouched.
-        self.fit_once = fit_once
+        self.fit_once = cfg.fit_once
 
         # Rolling window of prices
-        self._prices: deque[float] = deque(maxlen=window_size)
+        self._prices: deque[float] = deque(maxlen=cfg.window_size)
 
         # Fitted model (None until first refit)
         self._model: hmm.GaussianHMM | None = None
@@ -89,7 +81,7 @@ class MarketRegimeHMMOnline:
 
         # Step counter
         self._n: int = 0
-        self._last_refit: int = -window_size  # force refit at bar 0
+        self._last_refit: int = -self.window_size  # force refit at bar 0
 
         # Running Viterbi (log-domain) score per state since the last fit; None
         # until the first labelled bar after it.

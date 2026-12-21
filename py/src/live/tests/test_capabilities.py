@@ -22,7 +22,7 @@ from src.live.capabilities import capabilities_of
 from src.live.options import adapter_names
 from src.live.scope import AdapterName
 from src.live.tests.ledgers import live_ledger
-from src.live.types import LiveConfig
+from src.live.types import AdapterBuildRequest, LiveConfig
 
 _CFG = LiveConfig(
     strategy_type="momentum",
@@ -54,7 +54,14 @@ def test_gateway_is_built_exactly_for_gateway_requiring_adapters(
     for name in adapter_names():
         adapter_name = cast("AdapterName", name)
         _adapter, gateway = run_once._build_backend(
-            _CFG, adapter_name, f"{name}_cfg", ledger, True
+            adapter_name,
+            AdapterBuildRequest(
+                cfg=_CFG,
+                scope=f"{name}_cfg",
+                ledger=ledger,
+                dry_run=True,
+                log=lambda _m: None,
+            ),
         )
         assert (gateway is not None) == capabilities_of(adapter_name).requires_gateway
         if gateway is not None:

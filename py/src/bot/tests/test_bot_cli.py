@@ -17,6 +17,7 @@ import json
 import os
 import threading
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Self
 
@@ -26,15 +27,16 @@ from click.testing import CliRunner
 
 from src.bot import cli as bot_cli
 from src.bot.cli import bot_group, load_scope
-from src.bot.logs import follow
+from src.bot.logs import FollowStart, follow
 from src.bot.loop import BotOptions
-from src.bot.plan import resolve_plan
+from src.bot.plan import PlanRequest, resolve_plan
 from src.bot.registry import BotRegistry, runtime_dir
 from src.bot.spawn import adapter_flag_of, ready_fd_of, run_config_of
-from src.bot.targets import resolve_targets
+from src.bot.targets import TargetOptions, resolve_targets
 from src.config import read_live_config
 from src.db.path import resolve_live_db_path
-from src.live.options import LiveOptions, merge_live_options
+from src.live.options import LiveOptionOverrides, LiveOptions, merge_live_options
+from src.live.ports import LifeStamp
 
 BASE_CONFIG = {
     "name": "bot_test",
@@ -77,7 +79,7 @@ def seed_row(scope: str, config_path: str) -> None:
     started_at = pd.Timestamp(0)
     assert isinstance(started_at, pd.Timestamp)  # narrows Timestamp | NaTType
     BotRegistry(resolve_live_db_path()).write_pid_record(
-        scope, pid=4242, started_at=started_at, config_path=config_path
+        LifeStamp(scope, 4242, started_at), config_path
     )
 
 
@@ -127,17 +129,15 @@ class StopAwareSpawner:
         adapter = adapter_flag_of(argv)
         assert adapter is not None, "child argv must carry its resolved --adapter"
         child_options = merge_live_options(
-            adapter, None, read_live_config(), LiveOptions()
+            LiveOptionOverrides(adapter=adapter), read_live_config(), LiveOptions()
         )
         _, scope = load_scope(cfg, child_options)
         assert scope not in self.held, "a second bot spawned over a live one"
         pid = os.getpid() + self.calls
         self.held[scope] = self.registry.acquire_lifetime(scope)
         self.registry.write_pid_record(
-            scope,
-            pid=pid,
-            started_at=pd.Timestamp.now(),
-            config_path=str(Path(cfg).resolve()),
+            LifeStamp(scope, pid, pd.Timestamp.now()),
+            str(Path(cfg).resolve()),
         )
         ready = ready_fd_of(argv)
         if ready is not None:
@@ -355,17 +355,19 @@ def test_bot_start_etoro_dry_run_mints_etoro_scope_and_spawns_nothing(
     ``--dry-run`` spawns nothing and writes no registry row.
     """
     config = write_config(tmp_path / "bot_test.json", name="bot_test")
-    live_options = merge_live_options("etoro", None, read_live_config(), LiveOptions())
+    live_options = merge_live_options(
+        LiveOptionOverrides(adapter="etoro"), read_live_config(), LiveOptions()
+    )
     registry = BotRegistry(resolve_live_db_path())
     targets = resolve_targets(
         registry,
         (config,),
-        mint=lambda p: bot_cli.load_scope(p, live_options)[1],
+        TargetOptions(mint=lambda p: bot_cli.load_scope(p, live_options)[1]),
     )
     assert targets[0].scope == "etoro_bot_test"
     assert targets[0].from_registry is False
 
-    plan = resolve_plan(registry, targets[0], live_options, BotOptions())
+    plan = resolve_plan(PlanRequest(registry, targets[0], live_options, BotOptions()))
     assert plan.adapter == "etoro"
     assert plan.target.scope == "etoro_bot_test"
 
@@ -404,7 +406,9 @@ def test_three_adapter_rows_for_one_config_coexist_and_resolve_by_scope(
     config = write_config(tmp_path / "bot_test.json", name="bot_test")
     scopes = []
     for adapter in ("etoro", "ibkr", "sim"):
-        options = merge_live_options(adapter, None, read_live_config(), LiveOptions())
+        options = merge_live_options(
+            LiveOptionOverrides(adapter=adapter), read_live_config(), LiveOptions()
+        )
         scope = load_scope(config, options)[1]
         seed_row(scope, config)
         scopes.append(scope)
@@ -428,7 +432,9 @@ def test_bare_config_path_with_three_adapter_rows_is_a_usage_error(
     """
     config = write_config(tmp_path / "bot_test.json", name="bot_test")
     for adapter in ("etoro", "ibkr", "sim"):
-        options = merge_live_options(adapter, None, read_live_config(), LiveOptions())
+        options = merge_live_options(
+            LiveOptionOverrides(adapter=adapter), read_live_config(), LiveOptions()
+        )
         seed_row(load_scope(config, options)[1], config)
 
     for command in ("ls", "inspect", "logs"):
@@ -442,7 +448,9 @@ def test_row_from_another_adapter_does_not_satisfy_adapter_flag(
 ) -> None:
     """An eToro row never satisfies ``--adapter sim``; the sim scope is minted."""
     config = write_config(tmp_path / "bot_test.json", name="bot_test")
-    etoro_options = merge_live_options("etoro", None, read_live_config(), LiveOptions())
+    etoro_options = merge_live_options(
+        LiveOptionOverrides(adapter="etoro"), read_live_config(), LiveOptions()
+    )
     etoro_scope = load_scope(config, etoro_options)[1]
     seed_row(etoro_scope, config)
 
@@ -468,7 +476,9 @@ def test_restart_scope_token_from_other_adapter_resolves_without_adapter_flag(
     to the resolved default would bury the sim row and exit 2.
     """
     config = write_config(tmp_path / "bot_test.json", name="bot_test")
-    options = merge_live_options("sim", None, read_live_config(), LiveOptions())
+    options = merge_live_options(
+        LiveOptionOverrides(adapter="sim"), read_live_config(), LiveOptions()
+    )
     scope = load_scope(config, options)[1]
     assert scope == "sim_bot_test"
     seed_row(scope, config)
@@ -487,7 +497,9 @@ def test_restart_bare_config_path_with_three_adapter_rows_is_a_usage_error(
     config = write_config(tmp_path / "bot_test.json", name="bot_test")
     scopes: list[str] = []
     for adapter in ("etoro", "ibkr", "sim"):
-        options = merge_live_options(adapter, None, read_live_config(), LiveOptions())
+        options = merge_live_options(
+            LiveOptionOverrides(adapter=adapter), read_live_config(), LiveOptions()
+        )
         scope = load_scope(config, options)[1]
         seed_row(scope, config)
         scopes.append(scope)
@@ -507,7 +519,9 @@ def test_start_bare_config_path_with_three_adapter_rows_is_a_usage_error(
     config = write_config(tmp_path / "bot_test.json", name="bot_test")
     scopes: list[str] = []
     for adapter in ("etoro", "ibkr", "sim"):
-        options = merge_live_options(adapter, None, read_live_config(), LiveOptions())
+        options = merge_live_options(
+            LiveOptionOverrides(adapter=adapter), read_live_config(), LiveOptions()
+        )
         scope = load_scope(config, options)[1]
         seed_row(scope, config)
         scopes.append(scope)
@@ -558,14 +572,18 @@ def test_restart_all_mixed_adapter_rows_spawns_each_with_its_own_adapter(
     assert (
         load_scope(
             sim_config,
-            merge_live_options("sim", None, read_live_config(), LiveOptions()),
+            merge_live_options(
+                LiveOptionOverrides(adapter="sim"), read_live_config(), LiveOptions()
+            ),
         )[1]
         == "sim_sim_bot"
     )
     assert (
         load_scope(
             etoro_config,
-            merge_live_options("etoro", None, read_live_config(), LiveOptions()),
+            merge_live_options(
+                LiveOptionOverrides(adapter="etoro"), read_live_config(), LiveOptions()
+            ),
         )[1]
         == "etoro_etoro_bot"
     )
@@ -631,20 +649,28 @@ def test_logs_missing_under_json_is_a_parseable_object(
     assert payload["missing"] is True
 
 
-@pytest.mark.parametrize(("tail_arg", "expected"), [("2", 2), ("all", 5), ("999", 5)])
-def test_logs_tail_window(
-    tmp_path: Path, runner: CliRunner, tail_arg: str, expected: int
-) -> None:
+@dataclass(frozen=True)
+class _TailCase:
+    """One ``--tail`` assertion row: the flag text and the line count it prints."""
+
+    tail_arg: str
+    expected: int
+
+
+@pytest.mark.parametrize(
+    "case", [_TailCase("2", 2), _TailCase("all", 5), _TailCase("999", 5)]
+)
+def test_logs_tail_window(tmp_path: Path, runner: CliRunner, case: _TailCase) -> None:
     """Pins the tail window: N lines, ``all`` and N > size for the whole file."""
     config = write_config(tmp_path / "cfg.json")
     _, scope = load_scope(config)
     seed_log(scope, 5)
 
-    result = runner.invoke(bot_group, ["logs", config, "--tail", tail_arg])
+    result = runner.invoke(bot_group, ["logs", config, "--tail", case.tail_arg])
 
     assert result.exit_code == 0, result.output
     emitted = [line for line in result.output.splitlines() if line]
-    assert len(emitted) == expected
+    assert len(emitted) == case.expected
     assert emitted[-1] == "cycle exit 0"
 
 
@@ -712,7 +738,9 @@ def test_logs_follow_emits_appended_lines_and_stops_on_signal(
         with plain.open("a") as handle:
             handle.write("cycle exit 1\n")
 
-    assert list(follow(plain, seeded, tick=once(append))) == ["cycle exit 1"]
+    assert list(follow(FollowStart(plain, seeded), tick=once(append))) == [
+        "cycle exit 1"
+    ]
 
     rotated = tmp_path / "rotated.log"
     rotated.write_text("old line one\nold line two\n")
@@ -720,9 +748,9 @@ def test_logs_follow_emits_appended_lines_and_stops_on_signal(
     def truncate() -> None:
         rotated.write_text("new line\n")  # truncated (or rotated) in place
 
-    assert list(follow(rotated, rotated.stat().st_size, tick=once(truncate))) == [
-        "new line"
-    ]
+    assert list(
+        follow(FollowStart(rotated, rotated.stat().st_size), tick=once(truncate))
+    ) == ["new line"]
 
     first = write_config(tmp_path / "a.json", name="bot_a")
     second = write_config(tmp_path / "b.json", name="bot_b")

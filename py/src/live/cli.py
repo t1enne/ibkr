@@ -38,9 +38,10 @@ from src.exec.refs import scope_tag
 from src.live.adapters.etoro.adapter import (
     EtoroClient,
     EtoroError,
+    EtoroReadRequest,
     read_etoro_account,
 )
-from src.live.adapters.ibkr.account import read_ibkr_account
+from src.live.adapters.ibkr.account import AccountQuery, read_ibkr_account
 from src.live.adapters.ibkr.adapter import IbkrAdapter
 from src.live.adapters.ibkr.mapping import (
     SeriesSymbols,
@@ -53,6 +54,7 @@ from src.live.adapters.ibkr.stable_positions import (
 from src.live.adapters.sim.adapter import read_sim_account, read_sim_account_flat
 from src.live.adapters.sim.store import SimBookStore, resolve_sim_book_path
 from src.live.adopt import (
+    AdoptionRequest,
     AdoptPlan,
     AdoptRow,
     BookPosition,
@@ -69,12 +71,19 @@ from src.live.book import (
     ownership_table,
 )
 from src.live.capabilities import capabilities_of
+from src.live.console import console_log
 from src.live.cycle import BotLiveRefusal, CycleSyncError
 from src.live.freshness import StaleDataError
 from src.live.identity import ref_is_tag
 from src.live.lease import CycleInProgressError
-from src.live.ledger import AdoptConflictError, LedgerReadError, SqliteLedger
+from src.live.ledger import (
+    AdoptConflictError,
+    LedgerReadError,
+    SqliteLedger,
+    StrategySeed,
+)
 from src.live.options import (
+    LiveOptionOverrides,
     LiveOptions,
     adapter_names,
     format_names,
@@ -98,6 +107,7 @@ from src.live.result import Err
 # Importing the names here keeps ONE definition for ``live run``/``live pf``
 # and their tests, rather than a second copy that would drift.
 from src.live.run_once import (
+    RunOnceRequest,
     _build_backend,
     load_strat_config,
     run_once,
@@ -108,7 +118,14 @@ from src.live.scope import (
     parse_scope,
 )
 from src.live.scope import config_hash as intent_config_hash
-from src.live.types import FeedError, LiveConfig, LiveSignal, feed_error
+from src.live.types import (
+    AdapterBuildRequest,
+    FeedError,
+    LiveConfig,
+    LiveSignal,
+    feed_error,
+)
+from src.shared.cli import TypedCommand
 from src.shared.style import COLOR, PLAIN, Styler
 
 #: Adapters ``--adapter`` accepts, DERIVED from the ONE typing definition
@@ -132,12 +149,161 @@ class SessionNotReady(RuntimeError):
         self.error = error
 
 
+@dataclass(frozen=True)
+class LiveRunCli:
+    """Click payload for ``live run`` (fields == Click parameter names)."""
+
+    config_path: str
+    dry_run: bool | None
+    max_age: int | None
+    fmt: str | None
+    adapter: str | None
+    allow_unsafe: bool
+    allow_oth: bool | None
+    force_with_bot: bool
+    accept_intent_change: bool
+    sync: bool
+
+
+@dataclass(frozen=True)
+class LivePfCli:
+    """Click payload for ``live pf`` (fields == Click parameter names)."""
+
+    config_path: str | None
+    fmt: str | None
+    adapter: str | None
+    all_scopes: bool
+    show_closed: bool
+    watch_seconds: float | None
+
+
+@dataclass(frozen=True)
+class LiveCloseCli:
+    """Click payload for ``live close`` (fields == Click parameter names)."""
+
+    config_path: str
+    scope: str
+    symbol: str
+    dry_run: bool | None
+    max_age: int | None
+
+
+@dataclass(frozen=True)
+class LiveFlattenCli:
+    """Click payload for ``live flatten`` (fields == Click parameter names)."""
+
+    config_path: str
+    scope: str
+    dry_run: bool | None
+    max_age: int | None
+
+
+@dataclass(frozen=True)
+class LiveCancelCli:
+    """Click payload for ``live cancel`` (fields == Click parameter names)."""
+
+    config_path: str
+    scope: str
+    order_ref: str
+    dry_run: bool
+
+
+@dataclass(frozen=True)
+class _PfQuery:
+    """One ``pf``/watch read: the ledger, the selection and report flags."""
+
+    ledger: SqliteLedger
+    config_path: str | None
+    adapter: AdapterName | None
+    all_scopes: bool = False
+    show_closed: bool = False
+
+
+@dataclass(frozen=True)
+class _WatchSpec:
+    """A watch's fixed inputs, shared by the session/frame builders."""
+
+    query: _PfQuery
+    style: Styler
+    interval: float = 0.0
+    wait: WaitFn | None = None
+
+
+@dataclass(frozen=True)
+class _WatchDisplay:
+    """Where one watch tick paints and how it sleeps between frames."""
+
+    tty: bool
+    out: TextIO
+    sleeper: SleepFn = time.sleep
+
+
+@dataclass(frozen=True)
+class _BrokerReadSpec:
+    """One broker read's account, scopes and adapter ownership."""
+
+    account: AccountBook
+    scopes: tuple[str, ...]
+    owned: AdapterOwnership
+
+
+@dataclass(frozen=True)
+class _ManualCloseSpec:
+    """One manual close/flatten invocation."""
+
+    config_path: str
+    scope: str
+    symbol: str | None
+    dry_run: bool | None
+    max_age: int | None
+
+
+@dataclass(frozen=True)
+class _RmRequest:
+    """One ``live rm`` guard check."""
+
+    ledger: SqliteLedger
+    registry: BotRegistry
+    scope: str
+    force_flat: bool
+
+
+@dataclass(frozen=True)
+class _ScopeMove:
+    """One confirmed ``live migrate-scope`` execution."""
+
+    ledger: SqliteLedger
+    registry: BotRegistry
+    source: str
+    target: str
+
+
+@dataclass(frozen=True)
+class _AdoptContext:
+    """The locked scope one adoption plan/write runs against."""
+
+    ledger: SqliteLedger
+    cfg: LiveConfig
+    scope: str
+    adapter: AdapterName
+    confirmed: bool
+
+
+@dataclass(frozen=True)
+class _PlanHeader:
+    """The plan's account name, read basis and cash-seed label."""
+
+    account: str
+    basis: str
+    base_note: str
+
+
 @click.group(name="live")
 def live_group() -> None:
     """Live trading — one-shot reconcile cycles (cron it)."""
 
 
-@click.command("run")
+@click.command("run", cls=TypedCommand)
 @click.argument("config_path", type=click.Path(exists=True, dir_okay=False))
 @click.option(
     "--dry-run",
@@ -212,18 +378,7 @@ def live_group() -> None:
     is_flag=True,
     help="Download the config's bars before the cycle (same sync bots run every tick).",
 )
-def live_run(
-    config_path: str,
-    dry_run: bool | None,
-    max_age: int | None,
-    fmt: str | None,
-    adapter: str | None,
-    allow_unsafe: bool,
-    allow_oth: bool | None,
-    force_with_bot: bool,
-    accept_intent_change: bool,
-    sync: bool,
-) -> None:
+def live_run(args: LiveRunCli) -> None:
     """Run ONE live cycle (cron-friendly). --dry-run reconciles without placing.
 
     Every knob except ``--allow-unsafe`` may also come from ``config.toml``'s
@@ -233,20 +388,24 @@ def live_run(
         # The merge is INSIDE the guard: a typo in ``[live] adapter`` is a config
         # error and must map to exit 1, not a traceback on a cron line.
         options = _live_options(
-            adapter=adapter,
-            allow_oth=allow_oth,
-            max_age=max_age,
-            dry_run=dry_run,
-            fmt=fmt,
+            LiveOptionOverrides(
+                adapter=args.adapter,
+                allow_oth=args.allow_oth,
+                max_age=args.max_age,
+                dry_run=args.dry_run,
+                fmt=args.fmt,
+            )
         )
         code = run_once(
-            config_path,
-            options=options,
-            allow_unsafe=allow_unsafe,
-            registry=BotRegistry(resolve_live_db_path()),
-            force_with_bot=force_with_bot,
-            accept_intent_change=accept_intent_change,
-            sync=sync_cfg if sync else None,
+            RunOnceRequest(
+                config_path=args.config_path,
+                options=options,
+                allow_unsafe=args.allow_unsafe,
+                registry=BotRegistry(resolve_live_db_path()),
+                force_with_bot=args.force_with_bot,
+                accept_intent_change=args.accept_intent_change,
+                sync=sync_cfg if args.sync else None,
+            )
         )
     except (
         ValueError,
@@ -268,7 +427,7 @@ def live_run(
 live_group.add_command(live_run)
 
 
-@click.command("pf")
+@click.command("pf", cls=TypedCommand)
 @click.argument(
     "config_path",
     required=False,
@@ -314,14 +473,7 @@ live_group.add_command(live_run)
         "Absent = one-shot, exactly as before."
     ),
 )
-def live_pf(
-    config_path: str | None,
-    fmt: str | None,
-    adapter: str | None,
-    all_scopes: bool,
-    show_closed: bool,
-    watch_seconds: float | None,
-) -> None:
+def live_pf(args: LivePfCli) -> None:
     """Show scopes, their P&L and one merged positions table, plus the broker.
 
     With CONFIG_PATH the report covers that config's scope. WITHOUT it, every
@@ -367,28 +519,35 @@ def live_pf(
     # one merge feeds the report format AND the adapter the broker read uses.
     try:
         options = merge_live_options(
-            adapter, None, read_live_config(), LiveOptions(), fmt=fmt
+            LiveOptionOverrides(adapter=args.adapter, fmt=args.fmt),
+            read_live_config(),
+            LiveOptions(),
         )
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     fmt = options.format
     adapter = options.adapter
 
-    if watch_seconds is not None and fmt == "json":
+    if args.watch_seconds is not None and fmt == "json":
         raise click.ClickException("--watch cannot be combined with --format json")
-    if all_scopes and config_path is not None:
+    if args.all_scopes and args.config_path is not None:
         raise click.ClickException("--all applies to the no-config report only")
     try:
         ledger = SqliteLedger()
-        if watch_seconds is not None:
-            _watch_pf(
-                ledger, config_path, adapter, watch_seconds, all_scopes, show_closed
-            )
+        query = _PfQuery(
+            ledger=ledger,
+            config_path=args.config_path,
+            adapter=adapter,
+            all_scopes=args.all_scopes,
+            show_closed=args.show_closed,
+        )
+        if args.watch_seconds is not None:
+            _watch_pf(query, args.watch_seconds)
             return
         report = (
-            _all_scopes_report(ledger, adapter, all_scopes, show_closed)
-            if config_path is None
-            else _config_report(ledger, config_path, adapter, show_closed)
+            _all_scopes_report(query)
+            if args.config_path is None
+            else _config_report(query)
         )
         _warn_legacy_scopes(ledger)
         click.echo(render_pf(report, fmt, _styler(fmt, sys.stdout.isatty())))
@@ -396,12 +555,7 @@ def live_pf(
         raise click.ClickException(str(exc)) from exc
 
 
-def _all_scopes_report(
-    ledger: SqliteLedger,
-    adapter: AdapterName | None,
-    all_scopes: bool = False,
-    show_closed: bool = False,
-) -> PfReport:
+def _all_scopes_report(query: _PfQuery) -> PfReport:
     """Every scope that holds exposure (or every scope, with *all_scopes*).
 
     Only the resolved adapter's OWN scopes: another adapter's book is a
@@ -414,23 +568,18 @@ def _all_scopes_report(
     empty store every broker lot renders as a ``foreign`` row (no divergence
     lines — there is no store book to compare against).
     """
-    scopes = _store_scopes(ledger, adapter, all_scopes)
-    stores = tuple(read_store(ledger, scope) for scope in scopes)
-    reads = _read_broker(ledger, adapter, stores)
+    scopes = _store_scopes(query.ledger, query.adapter, query.all_scopes)
+    stores = tuple(read_store(query.ledger, scope) for scope in scopes)
+    reads = _read_broker(query.ledger, query.adapter, stores)
     return PfReport(
         as_of=pd.Timestamp.now(tz="UTC"),
         stores=stores,
         reads=reads,
-        show_closed=show_closed,
+        show_closed=query.show_closed,
     )
 
 
-def _config_report(
-    ledger: SqliteLedger,
-    config_path: str,
-    adapter: str | None,
-    show_closed: bool = False,
-) -> PfReport:
+def _config_report(query: _PfQuery) -> PfReport:
     """The config's scope, plus a broker read when one is resolved.
 
     ONE resolution feeds both halves: the scope minted from ``[live] adapter``
@@ -438,21 +587,24 @@ def _config_report(
     than the one it addresses (``pf`` after ``run --adapter sim`` reads the sim
     scope AND the sim book).
     """
-    cfg = load_strat_config(config_path)
+    assert query.config_path is not None  # Config branch always carries its path.
+    cfg = load_strat_config(query.config_path)
     resolved = merge_live_options(
-        adapter, None, read_live_config(), LiveOptions()
+        LiveOptionOverrides(adapter=query.adapter),
+        read_live_config(),
+        LiveOptions(),
     ).adapter
     store = read_store(
-        ledger,
-        _config_scope(config_path, resolved),
+        query.ledger,
+        _config_scope(query.config_path, resolved),
         initial_capital=cfg.initial_capital,
     )
-    reads = _read_broker(ledger, resolved, (store,))
+    reads = _read_broker(query.ledger, resolved, (store,))
     return PfReport(
         as_of=pd.Timestamp.now(tz="UTC"),
         stores=(store,),
         reads=reads,
-        show_closed=show_closed,
+        show_closed=query.show_closed,
     )
 
 
@@ -531,17 +683,12 @@ def _adapter_scopes(
     return tuple(scopes)
 
 
-def _broker_read(
-    ledger: SqliteLedger,
-    account: AccountBook,
-    scopes: tuple[str, ...],
-    owned: AdapterOwnership,
-) -> BrokerRead:
+def _broker_read(ledger: SqliteLedger, spec: _BrokerReadSpec) -> BrokerRead:
     """One account read paired with the scopes it answers for, adapter-filtered."""
     return BrokerRead(
-        account=account,
-        ownership=tuple(ledger.ownership_of(scope) for scope in scopes),
-        adapter_net=net_by_lot(owned),
+        account=spec.account,
+        ownership=tuple(ledger.ownership_of(scope) for scope in spec.scopes),
+        adapter_net=net_by_lot(spec.owned),
     )
 
 
@@ -572,7 +719,7 @@ def _read_broker(
         if adapter == "ibkr"
         else asyncio.run(_read_etoro_pf())
     )
-    return (_broker_read(ledger, account, scopes, owned),)
+    return (_broker_read(ledger, _BrokerReadSpec(account, scopes, owned)),)
 
 
 def _sim_broker_reads(
@@ -588,14 +735,14 @@ def _sim_broker_reads(
         return tuple(_sim_broker_read(ledger, scope) for scope in scopes)
     owned = adapter_ownership(ledger, "sim", ())
     account = read_sim_account_flat(SimBookStore(resolve_sim_book_path()))
-    return (_broker_read(ledger, account, (), owned),)
+    return (_broker_read(ledger, _BrokerReadSpec(account, (), owned)),)
 
 
 def _sim_broker_read(ledger: SqliteLedger, scope: str) -> BrokerRead:
     """One sim scope's JSON account book plus that scope's ownership."""
     owned = adapter_ownership(ledger, "sim", (scope,))
     account = read_sim_account(SimBookStore(resolve_sim_book_path()), scope)
-    return _broker_read(ledger, account, (scope,), owned)
+    return _broker_read(ledger, _BrokerReadSpec(account, (scope,), owned))
 
 
 async def _open_ibkr_session() -> tuple[IbkrGateway, str]:
@@ -617,16 +764,9 @@ async def _open_ibkr_session() -> tuple[IbkrGateway, str]:
         raise
 
 
-async def _ibkr_account(
-    client: IbkrClient,
-    account: str,
-    expected: tuple[ExpectedLot, ...],
-    wait: WaitFn | None = None,
-) -> AccountBook:
+async def _ibkr_account(client: IbkrClient, query: AccountQuery) -> AccountBook:
     """Read one IBKR account book; a gateway failure becomes ``SessionNotReady``."""
-    read = await read_ibkr_account(
-        client, account, symbols=SeriesSymbols(), expected=expected, wait=wait
-    )
+    read = await read_ibkr_account(client, query)
     if isinstance(read, Err):
         raise SessionNotReady(read.error)
     return read.value
@@ -644,7 +784,14 @@ async def _read_ibkr_pf(expected: tuple[ExpectedLot, ...]) -> AccountBook:
     """
     gateway, account = await _open_ibkr_session()
     try:
-        return await _ibkr_account(gateway.client, account, expected)
+        return await _ibkr_account(
+            gateway.client,
+            AccountQuery(
+                account=account,
+                symbols=SeriesSymbols(),
+                expected=expected,
+            ),
+        )
     except IbkrError as exc:
         raise SessionNotReady(feed_error(exc.kind, str(exc))) from exc
     finally:
@@ -661,7 +808,12 @@ async def _read_etoro_pf() -> AccountBook:
     """
     try:
         read = await read_etoro_account(
-            EtoroClient.from_env(), resolve_db_path(), dry_run=True, marks=True
+            EtoroReadRequest(
+                client=EtoroClient.from_env(),
+                data_db_path=resolve_db_path(),
+                dry_run=True,
+                marks=True,
+            )
         )
     except EtoroError as exc:
         raise SessionNotReady(feed_error(exc.kind, exc.message)) from exc
@@ -690,14 +842,7 @@ def _styler(fmt: str, tty: bool) -> Styler:
     return COLOR if fmt == "text" and tty else PLAIN
 
 
-def _watch_pf(
-    ledger: SqliteLedger,
-    config_path: str | None,
-    adapter: AdapterName,
-    interval: float,
-    all_scopes: bool = False,
-    show_closed: bool = False,
-) -> None:
+def _watch_pf(query: _PfQuery, interval: float) -> None:
     """Re-read the store + broker and re-render every *interval* until Ctrl-C.
 
     The one-shot plumbing runs ONCE — the ledger is reused (so no tick can DDL),
@@ -708,15 +853,13 @@ def _watch_pf(
     """
     tty = sys.stdout.isatty()
     session = _open_watch_session(
-        ledger, config_path, adapter, _styler("text", tty), all_scopes, show_closed
+        _WatchSpec(query=query, style=_styler("text", tty), interval=interval)
     )
     try:
         watch_pf_loop(
             session.frame,
             interval,
-            tty=tty,
-            sleeper=time.sleep,
-            out=sys.stdout,
+            _WatchDisplay(tty=tty, out=sys.stdout, sleeper=time.sleep),
         )
     finally:
         session.close()
@@ -730,14 +873,7 @@ class _WatchSession:
     close: Callable[[], None]
 
 
-def _open_watch_session(
-    ledger: SqliteLedger,
-    config_path: str | None,
-    adapter: AdapterName,
-    style: Styler = PLAIN,
-    all_scopes: bool = False,
-    show_closed: bool = False,
-) -> _WatchSession:
+def _open_watch_session(spec: _WatchSpec) -> _WatchSession:
     """Resolve the watch's frame + teardown ONCE, before the loop starts.
 
     An ``ibkr`` read (with or without a config) holds ONE gateway on ONE
@@ -751,42 +887,25 @@ def _open_watch_session(
     *adapter* is ALREADY resolved by the caller, so the watch and the one-shot
     report always address the same backend and mint the same scope.
     """
+    query = spec.query
+    config_path = query.config_path
+    adapter = query.adapter
+    assert adapter is not None  # The watch always resolves an adapter.
     if config_path is None:
         if capabilities_of(adapter).requires_gateway:
             return _ibkr_watch_session(
-                ledger,
-                _scopes_fn(ledger, adapter, all_scopes),
+                spec,
+                _scopes_fn(query.ledger, adapter, query.all_scopes),
                 0.0,
-                style,
-                show_closed=show_closed,
             )
-        return _WatchSession(
-            _store_frame(
-                ledger, None, adapter, adapter, style, all_scopes, show_closed
-            ),
-            _noop,
-        )
+        return _WatchSession(_store_frame(spec, None), _noop)
     cfg = load_strat_config(config_path)
     if not capabilities_of(adapter).requires_gateway:
-        return _WatchSession(
-            _store_frame(
-                ledger,
-                cfg,
-                adapter,
-                adapter,
-                style,
-                all_scopes,
-                show_closed,
-                config_path,
-            ),
-            _noop,
-        )
+        return _WatchSession(_store_frame(spec, cfg), _noop)
     return _ibkr_watch_session(
-        ledger,
+        spec,
         lambda: (_config_scope(config_path, adapter),),
         cfg.initial_capital,
-        style,
-        show_closed=show_closed,
     )
 
 
@@ -807,12 +926,9 @@ def _scopes_fn(
 
 
 def _ibkr_watch_session(
-    ledger: SqliteLedger,
+    spec: _WatchSpec,
     scopes_fn: Callable[[], tuple[str, ...]],
     initial_capital: float,
-    style: Styler = PLAIN,
-    show_closed: bool = False,
-    wait: WaitFn | None = None,
 ) -> _WatchSession:
     """Hold ONE ibkr session open on a persistent loop, then read only the book.
 
@@ -824,6 +940,8 @@ def _ibkr_watch_session(
     the stable read's pause seam, forwarded to every tick, so a test drives an
     unstable read without the real interval sleeping inside the loop.
     """
+    query = spec.query
+    ledger = query.ledger
     loop = asyncio.new_event_loop()
     try:
         gateway, account = loop.run_until_complete(_open_ibkr_session())
@@ -840,17 +958,29 @@ def _ibkr_watch_session(
         ibkr_scopes = _adapter_scopes(stores, "ibkr")
         owned = adapter_ownership(ledger, "ibkr", ibkr_scopes)
         account_book = loop.run_until_complete(
-            _ibkr_account(gateway.client, account, owned.expected, wait=wait)
+            _ibkr_account(
+                gateway.client,
+                AccountQuery(
+                    account=account,
+                    symbols=SeriesSymbols(),
+                    expected=owned.expected,
+                    wait=spec.wait,
+                ),
+            )
         )
         return render_pf(
             PfReport(
                 as_of=pd.Timestamp.now(tz="UTC"),
                 stores=stores,
-                reads=(_broker_read(ledger, account_book, ibkr_scopes, owned),),
-                show_closed=show_closed,
+                reads=(
+                    _broker_read(
+                        ledger, _BrokerReadSpec(account_book, ibkr_scopes, owned)
+                    ),
+                ),
+                show_closed=query.show_closed,
             ),
             "text",
-            style,
+            spec.style,
         )
 
     def close() -> None:
@@ -860,16 +990,7 @@ def _ibkr_watch_session(
     return _WatchSession(frame, close)
 
 
-def _store_frame(
-    ledger: SqliteLedger,
-    cfg: LiveConfig | None,
-    adapter: AdapterName | None,
-    resolved_adapter: AdapterName,
-    style: Styler = PLAIN,
-    all_scopes: bool = False,
-    show_closed: bool = False,
-    config_path: str | None = None,
-) -> Callable[[], str]:
+def _store_frame(spec: _WatchSpec, cfg: LiveConfig | None) -> Callable[[], str]:
     """A store (+ sim/etoro broker) frame builder for the scopes a watch covers.
 
     *adapter* is the broker to read per tick; *resolved_adapter* is the scope-
@@ -878,30 +999,23 @@ def _store_frame(
     """
 
     def frame() -> str:
-        stores, reads = _store_and_broker(
-            ledger, cfg, adapter, resolved_adapter, all_scopes, config_path
-        )
+        stores, reads = _store_and_broker(spec, cfg)
         return render_pf(
             PfReport(
                 as_of=pd.Timestamp.now(tz="UTC"),
                 stores=stores,
                 reads=reads,
-                show_closed=show_closed,
+                show_closed=spec.query.show_closed,
             ),
             "text",
-            style,
+            spec.style,
         )
 
     return frame
 
 
 def _store_and_broker(
-    ledger: SqliteLedger,
-    cfg: LiveConfig | None,
-    adapter: AdapterName | None,
-    resolved_adapter: AdapterName,
-    all_scopes: bool = False,
-    config_path: str | None = None,
+    spec: _WatchSpec, cfg: LiveConfig | None
 ) -> tuple[tuple[StoreSide, ...], tuple[BrokerRead, ...]]:
     """Re-read the store side, then the broker book via the shared dispatcher.
 
@@ -913,25 +1027,31 @@ def _store_and_broker(
     the store half, INCLUDING the ungated broker read: a tick with no scope still
     renders the broker's lots.
     """
+    query = spec.query
+    adapter = query.adapter
+    assert adapter is not None  # The watch always resolves an adapter.
     if cfg is None:
         stores = tuple(
-            read_store(ledger, scope)
-            for scope in _store_scopes(ledger, resolved_adapter, all_scopes)
+            read_store(query.ledger, scope)
+            for scope in _store_scopes(query.ledger, adapter, query.all_scopes)
         )
     else:
-        assert config_path is not None  # a cfg frame always carries its path
-        scope = _config_scope(config_path, resolved_adapter)
-        stores = (read_store(ledger, scope, initial_capital=cfg.initial_capital),)
-    return stores, _read_broker(ledger, adapter, stores)
+        assert query.config_path is not None  # a cfg frame always carries its path
+        scope = _config_scope(query.config_path, adapter)
+        stores = (
+            read_store(
+                query.ledger,
+                scope,
+                initial_capital=cfg.initial_capital,
+            ),
+        )
+    return stores, _read_broker(query.ledger, adapter, stores)
 
 
 def watch_pf_loop(
     frame: Callable[[], str],
     interval: float,
-    *,
-    tty: bool,
-    out: TextIO,
-    sleeper: SleepFn = time.sleep,
+    display: _WatchDisplay,
 ) -> None:
     """Paint *frame* every *interval* seconds until Ctrl-C, then exit 0.
 
@@ -942,15 +1062,16 @@ def watch_pf_loop(
     The screen and cursor are restored in ``finally``, so Ctrl-C (and any exit
     path) leaves the terminal as it was found. *sleeper* is the cadence seam.
     """
+    tty, out = display.tty, display.out
     first = True
     try:
         if tty:
             out.write(_ALT_SCREEN_ON + _CURSOR_HIDE)
             out.flush()
         while True:
-            _paint(_safe_frame(frame), tty=tty, first=first, out=out)
+            _paint(_safe_frame(frame), first, display)
             first = False
-            sleeper(interval)
+            display.sleeper(interval)
     except KeyboardInterrupt:
         return
     finally:
@@ -959,14 +1080,14 @@ def watch_pf_loop(
         out.flush()
 
 
-def _paint(text: str, *, tty: bool, first: bool, out: TextIO) -> None:
+def _paint(text: str, first: bool, display: _WatchDisplay) -> None:
     """Draw one frame: a cleared alternate screen, or an appended rule + frame."""
-    if tty:
-        out.write(_CLEAR_HOME + text + "\n")
+    if display.tty:
+        display.out.write(_CLEAR_HOME + text + "\n")
     else:
         prefix = "" if first else _TICK_SEPARATOR + "\n"
-        out.write(prefix + text + "\n")
-    out.flush()
+        display.out.write(prefix + text + "\n")
+    display.out.flush()
 
 
 def _safe_frame(frame: Callable[[], str]) -> str:
@@ -1031,7 +1152,7 @@ def live_rm(scopes: tuple[str, ...], confirmed: bool, force_flat: bool) -> None:
                 click.style(f"{scope}: unknown scope, nothing to delete", fg="yellow")
             )
             continue
-        refused = _rm_refusal(ledger, registry, scope, force_flat)
+        refused = _rm_refusal(_RmRequest(ledger, registry, scope, force_flat))
         if refused is not None:
             click.echo(click.style(f"{scope}: REFUSED {refused}", fg="red"), err=True)
             failures += 1
@@ -1047,22 +1168,19 @@ def live_rm(scopes: tuple[str, ...], confirmed: bool, force_flat: bool) -> None:
         raise click.exceptions.Exit(1)
 
 
-def _rm_refusal(
-    ledger: SqliteLedger,
-    registry: BotRegistry,
-    scope: str,
-    force_flat: bool,
-) -> str | None:
+def _rm_refusal(request: _RmRequest) -> str | None:
     """Why *scope* must not be deleted, or ``None`` when it is safe.
 
     Two independent guards, both reporting the reason so the operator can act on
     it: stop the bot, or flatten the book. Order matters only for the message —
     a live bot is reported before the flat check, since it is the fixable one.
     """
-    record = registry.probe(scope)
+    record = request.registry.probe(request.scope)
     if record is not None and record.state == "live":
         return f"(bot is LIVE, pid {record.pid}) — `ibkr bot stop` it first"
-    if not force_flat and scope_holds_positions(read_store(ledger, scope)):
+    if not request.force_flat and scope_holds_positions(
+        read_store(request.ledger, request.scope)
+    ):
         return (
             "(book holds OPEN lots) — flatten it first (`ibkr live flatten "
             "<config> --scope <scope>`), or pass --force-flat to forget the "
@@ -1074,14 +1192,7 @@ def _rm_refusal(
 live_group.add_command(live_rm)
 
 
-def _live_options(
-    *,
-    adapter: str | None = None,
-    allow_oth: bool | None = None,
-    max_age: int | None = None,
-    dry_run: bool | None = None,
-    fmt: str | None = None,
-) -> LiveOptions:
+def _live_options(overrides: LiveOptionOverrides) -> LiveOptions:
     """One command's resolved options: CLI flag > ``[live]`` file > code default.
 
     The ONE seam every live command resolves through, so no command can invent a
@@ -1090,21 +1201,12 @@ def _live_options(
     gate fell back to the bar-derived 1-day default, and a stale tape then blocked
     a close forever — the one direction an operator must always be able to take.
     """
-    return merge_live_options(
-        adapter,
-        allow_oth,
-        read_live_config(),
-        LiveOptions(),
-        max_age=max_age,
-        dry_run=dry_run,
-        fmt=fmt,
-    )
+    return merge_live_options(overrides, read_live_config(), LiveOptions())
 
 
 def _manual_close_source(
+    spec: _ManualCloseSpec,
     ledger: SqliteLedger,
-    scope: str,
-    symbol: str | None,
     ownership: BookOwnership,
 ) -> SignalSource:
     """Synthetic closes for *scope*'s owned lots (scoped per ``BookOwnership``)."""
@@ -1118,22 +1220,16 @@ def _manual_close_source(
         if book is None:
             return ()
         owned = (
-            ledger.ownership_of(scope).lot_ids
+            ledger.ownership_of(spec.scope).lot_ids
             if closes_scoped_by_owned(ownership)
             else None
         )
-        return manual_close_signals(book, owned, symbol=symbol)
+        return manual_close_signals(book, owned, symbol=spec.symbol)
 
     return source
 
 
-def _manual_close(
-    config_path: str,
-    scope: str,
-    symbol: str | None,
-    dry_run: bool | None,
-    max_age: int | None,
-) -> None:
+def _manual_close(spec: _ManualCloseSpec) -> None:
     """Run one cycle whose signals are synthetic closes for *scope*'s lots.
 
     The identical pipeline tail as a strategy cycle (lease, divergence,
@@ -1147,30 +1243,36 @@ def _manual_close(
     the config no longer sizes, so flatten cannot rescue it; re-add the
     symbol, flatten, then remove it.
     """
-    parts = parse_scope(scope)
+    parts = parse_scope(spec.scope)
     if parts is None:
-        raise click.ClickException(f"unparseable scope: {scope!r}")
+        raise click.ClickException(f"unparseable scope: {spec.scope!r}")
     ledger = SqliteLedger()
-    resolved_scope = filename_scope(config_path, parts.adapter)
-    if resolved_scope != scope:
+    resolved_scope = filename_scope(spec.config_path, parts.adapter)
+    if resolved_scope != spec.scope:
         raise click.ClickException(
-            f"config resolves to {resolved_scope!r}, not {scope!r}; "
+            f"config resolves to {resolved_scope!r}, not {spec.scope!r}; "
             "pass the config that owns this scope"
         )
 
-    source = _manual_close_source(ledger, scope, symbol, ownership_table(parts.adapter))
+    source = _manual_close_source(spec, ledger, ownership_table(parts.adapter))
     try:
         # The scope's adapter WINS over ``[live] adapter``: the scope names the
         # backend this book lives in, so it is passed in the flag position. Every
         # other knob resolves exactly as a strategy cycle's does.
         code = run_once(
-            config_path,
-            options=_live_options(
-                adapter=parts.adapter, max_age=max_age, dry_run=dry_run
-            ),
-            registry=BotRegistry(resolve_live_db_path()),
-            accept_intent_change=True,
-            signal_source=source,
+            RunOnceRequest(
+                config_path=spec.config_path,
+                options=_live_options(
+                    LiveOptionOverrides(
+                        adapter=parts.adapter,
+                        max_age=spec.max_age,
+                        dry_run=spec.dry_run,
+                    )
+                ),
+                registry=BotRegistry(resolve_live_db_path()),
+                accept_intent_change=True,
+                signal_source=source,
+            )
         )
     except (
         ValueError,
@@ -1186,7 +1288,7 @@ def _manual_close(
         raise click.exceptions.Exit(code)
 
 
-@click.command("close")
+@click.command("close", cls=TypedCommand)
 @click.argument("config_path", type=click.Path(exists=True, dir_okay=False))
 @click.option("--scope", required=True, help="The scope whose lots to close.")
 @click.option("--symbol", required=True, help="Symbol whose owned lots to close.")
@@ -1207,18 +1309,20 @@ def _manual_close(
         "same resolution `live run` uses. An old tape must not block a CLOSE."
     ),
 )
-def live_close(
-    config_path: str,
-    scope: str,
-    symbol: str,
-    dry_run: bool | None,
-    max_age: int | None,
-) -> None:
+def live_close(args: LiveCloseCli) -> None:
     """Close every lot *scope* owns in *symbol*, through the normal cycle."""
-    _manual_close(config_path, scope, symbol, dry_run, max_age)
+    _manual_close(
+        _ManualCloseSpec(
+            config_path=args.config_path,
+            scope=args.scope,
+            symbol=args.symbol,
+            dry_run=args.dry_run,
+            max_age=args.max_age,
+        )
+    )
 
 
-@click.command("flatten")
+@click.command("flatten", cls=TypedCommand)
 @click.argument("config_path", type=click.Path(exists=True, dir_okay=False))
 @click.option("--scope", required=True, help="The scope to flatten.")
 @click.option(
@@ -1238,18 +1342,24 @@ def live_close(
         "same resolution `live run` uses. An old tape must not block a CLOSE."
     ),
 )
-def live_flatten(
-    config_path: str, scope: str, dry_run: bool | None, max_age: int | None
-) -> None:
+def live_flatten(args: LiveFlattenCli) -> None:
     """Close every lot *scope* owns, all symbols, through the normal cycle."""
-    _manual_close(config_path, scope, None, dry_run, max_age)
+    _manual_close(
+        _ManualCloseSpec(
+            config_path=args.config_path,
+            scope=args.scope,
+            symbol=None,
+            dry_run=args.dry_run,
+            max_age=args.max_age,
+        )
+    )
 
 
 live_group.add_command(live_close)
 live_group.add_command(live_flatten)
 
 
-@click.command("cancel")
+@click.command("cancel", cls=TypedCommand)
 @click.argument("config_path", type=click.Path(exists=True, dir_okay=False))
 @click.option("--scope", required=True, help="Owning scope; the ref must be its own.")
 @click.option(
@@ -1258,7 +1368,7 @@ live_group.add_command(live_flatten)
     help="Bar-free client order ref to cancel (needs an adapter with cancel-by-ref, i.e. `ibkr`).",
 )
 @click.option("--dry-run", is_flag=True, help="Print the resolved broker order id.")
-def live_cancel(config_path: str, scope: str, order_ref: str, dry_run: bool) -> None:
+def live_cancel(args: LiveCancelCli) -> None:
     """Cancel one working order by ref, under the scope's cycle lease.
 
     Foreign refs are refused by exact scope-tag segment — never by symbol/side.
@@ -1270,11 +1380,12 @@ def live_cancel(config_path: str, scope: str, order_ref: str, dry_run: bool) -> 
     capability refuses too: eToro echoes no client order ref, so a ref cannot
     resolve to a broker orderId.
     """
+    scope = args.scope
     parts = parse_scope(scope)
     if parts is None:
         raise click.ClickException(f"unparseable scope: {scope!r}")
-    if not ref_is_tag(order_ref, scope_tag(scope)):
-        raise click.ClickException(f"order ref {order_ref!r} is not {scope!r}'s")
+    if not ref_is_tag(args.order_ref, scope_tag(scope)):
+        raise click.ClickException(f"order ref {args.order_ref!r} is not {scope!r}'s")
     if not capabilities_of(parts.adapter).cancel_by_ref:
         if parts.adapter == "sim":
             raise click.ClickException("cancel is broker-only; sim orders do not rest")
@@ -1284,32 +1395,39 @@ def live_cancel(config_path: str, scope: str, order_ref: str, dry_run: bool) -> 
             "Cancel market-open orders from the eToro UI; the adapter's "
             "by-orderId cancel stays internal."
         )
-    cfg = load_strat_config(config_path)
+    cfg = load_strat_config(args.config_path)
     ledger = SqliteLedger()
-    adapter, gateway = _build_backend(cfg, parts.adapter, scope, ledger, True)
+    backend_request = AdapterBuildRequest(
+        cfg=cfg,
+        scope=scope,
+        ledger=ledger,
+        dry_run=True,
+        log=console_log,
+    )
+    adapter, gateway = _build_backend(parts.adapter, backend_request)
     try:
         assert isinstance(adapter, IbkrAdapter)  # build guarantees ibkr here
         broker = adapter.broker
-        if dry_run:
-            found = asyncio.run(broker.find_working(order_ref))
+        if args.dry_run:
+            found = asyncio.run(broker.find_working(args.order_ref))
             if isinstance(found, Err):
                 raise click.ClickException(str(found.error.message))
             click.echo(
-                f"{order_ref}: broker order id "
+                f"{args.order_ref}: broker order id "
                 f"{found.value.order_id if found.value else '(not working)'}"
             )
             return
         with ledger.cycle_lease(scope):
-            found = asyncio.run(broker.find_working(order_ref))
+            found = asyncio.run(broker.find_working(args.order_ref))
             if isinstance(found, Err) or found.value is None:
                 msg = (
                     "not working" if not isinstance(found, Err) else found.error.message
                 )
-                raise click.ClickException(f"{order_ref}: {msg}")
+                raise click.ClickException(f"{args.order_ref}: {msg}")
             cancelled = asyncio.run(adapter.cancel_order(found.value.order_id))
             if isinstance(cancelled, Err):
                 raise click.ClickException(str(cancelled.error.message))
-        click.echo(f"{order_ref}: cancelled (broker order {found.value.order_id})")
+        click.echo(f"{args.order_ref}: cancelled (broker order {found.value.order_id})")
     finally:
         if gateway is not None:
             asyncio.run(gateway.aclose())
@@ -1355,7 +1473,7 @@ def live_migrate_scope(source: str, target: str, confirmed: bool) -> None:
     if not confirmed:  # plan mode: no lease, no writes (probe above is read-only)
         click.echo("(dry run — pass --yes to execute)")
         return
-    moved = _execute_migrate_scope(ledger, registry, source, target)
+    moved = _execute_migrate_scope(_ScopeMove(ledger, registry, source, target))
     click.echo(f"moved {moved} fills {source} -> {target}")
 
 
@@ -1368,9 +1486,7 @@ def _refuse_live_bot_row(registry: BotRegistry, scope: str) -> None:
         )
 
 
-def _execute_migrate_scope(
-    ledger: SqliteLedger, registry: BotRegistry, source: str, target: str
-) -> int:
+def _execute_migrate_scope(move: _ScopeMove) -> int:
     """Execute a confirmed migrate-scope; return fills moved.
 
     Holds BOTH scopes' cycle leases (acquired in fixed sorted order, so two
@@ -1381,14 +1497,15 @@ def _execute_migrate_scope(
     rename error is ever swallowed. A missing pid row / sim entry is not a
     failure (nothing to rename), but a present-but-unreadable one is.
     """
+    source, target = move.source, move.target
     try:
         with ExitStack() as stack:
             for scope in sorted({source, target}):
-                stack.enter_context(ledger.cycle_lease(scope))
+                stack.enter_context(move.ledger.cycle_lease(scope))
             for scope in (source, target):
-                _refuse_live_bot_row(registry, scope)
+                _refuse_live_bot_row(move.registry, scope)
             try:
-                moved, _ = ledger.move_scope(source, target)
+                moved, _ = move.ledger.move_scope(source, target)
             except ValueError as exc:
                 raise click.ClickException(str(exc)) from exc
             try:
@@ -1535,7 +1652,7 @@ def live_adopt(config_path: str, adapter: str | None, confirmed: bool) -> None:
 def _adopt(config_path: str, adapter: str | None, confirmed: bool) -> None:
     """Hold the scope's cycle lease, then plan its adoption and maybe write it."""
     resolved = merge_live_options(
-        adapter, None, read_live_config(), LiveOptions()
+        LiveOptionOverrides(adapter=adapter), read_live_config(), LiveOptions()
     ).adapter
     if not capabilities_of(resolved).adoptable:
         raise click.ClickException(
@@ -1551,16 +1668,18 @@ def _adopt(config_path: str, adapter: str | None, confirmed: bool) -> None:
     # registry row still reads 'stale', so a cycle could mutate the book between
     # the check and the write. Holding the lease makes that cycle refuse instead.
     with ledger.cycle_lease(scope):
-        _adopt_locked(ledger, cfg, scope, resolved, confirmed)
+        _adopt_locked(
+            _AdoptContext(
+                ledger=ledger,
+                cfg=cfg,
+                scope=scope,
+                adapter=resolved,
+                confirmed=confirmed,
+            )
+        )
 
 
-def _adopt_locked(
-    ledger: SqliteLedger,
-    cfg: LiveConfig,
-    scope: str,
-    adapter: AdapterName,
-    confirmed: bool,
-) -> None:
+def _adopt_locked(ctx: _AdoptContext) -> None:
     """Print one scope's adoption plan, and write it only when *confirmed*.
 
     The caller holds ``ledger.cycle_lease(scope)``: every read below and the one
@@ -1569,17 +1688,21 @@ def _adopt_locked(
     (typed, no traceback) and writes nothing, because a plan drawn from a
     partial read would book an incomplete book.
     """
+    ledger, cfg, scope = ctx.ledger, ctx.cfg, ctx.scope
     _refuse_live_bot(scope)
     symbols = series_symbols(cfg.symbols)
     scopes = ledger.scopes_of_store()
     _warn_unreadable_scopes(scopes)
-    owned = adapter_ownership(ledger, adapter, scopes)
+    owned = adapter_ownership(ledger, ctx.adapter, scopes)
     reader: BookReader = position_book_reader(
-        adapter,
-        cfg,
-        ledger,
-        scope,
-        dry_run=not confirmed,
+        ctx.adapter,
+        AdapterBuildRequest(
+            cfg=cfg,
+            scope=scope,
+            ledger=ledger,
+            dry_run=not ctx.confirmed,
+            log=console_log,
+        ),
         expected=owned.expected,
     )
     read = asyncio.run(reader())
@@ -1592,28 +1715,29 @@ def _adopt_locked(
     # symbol the gateway reports (``ENI``) must not become two symbol spaces.
     base, base_note = _cash_base(ledger, scope, cfg)
     plan = plan_adoption(
-        scope=scope,
-        universe=frozenset(symbols.by_key),
-        positions=_series_positions(book.positions, symbols.key_of),
-        owned_by_key=net_by_lot(owned),
-        owned_lots=_lot_owners(owned),
-        # The live row's seed when it exists, else the config's `initial_capital`:
-        # a re-minted scope has no row, and `cash_of`'s 0.0 default would plan a
-        # book whose PERMANENT base is zero (see `_cash_base`).
-        cash=ledger.cash_of(scope, default_initial=base),
+        AdoptionRequest(
+            scope=scope,
+            universe=frozenset(symbols.by_key),
+            positions=_series_positions(book.positions, symbols.key_of),
+            owned_by_key=net_by_lot(owned),
+            owned_lots=_lot_owners(owned),
+            # The live row's seed when it exists, else the config's
+            # `initial_capital`: a re-minted scope has no row, and `cash_of`'s
+            # 0.0 default would plan a book whose PERMANENT base is zero.
+            cash=ledger.cash_of(scope, default_initial=base),
+        )
     )
-    click.echo(_plan_text(plan, book.account, book.basis, base_note))
+    header = _PlanHeader(account=book.account, basis=book.basis, base_note=base_note)
+    click.echo(_plan_text(plan, header))
     if not plan.rows:
         return
-    if not confirmed:
+    if not ctx.confirmed:
         click.echo("\ndry run: nothing written — re-run with --yes to adopt.")
         return
-    _write_adoption(ledger, cfg, scope, plan)
+    _write_adoption(ctx, plan)
 
 
-def _write_adoption(
-    ledger: SqliteLedger, cfg: LiveConfig, scope: str, plan: AdoptPlan
-) -> None:
+def _write_adoption(ctx: _AdoptContext, plan: AdoptPlan) -> None:
     """Seed the scope, write *plan*'s rows, and echo the adopted summary."""
     # Seed the scope the way a cycle does, BEFORE the fills land, and only here
     # (a dry run writes nothing, not even the strategy row). A re-minted scope —
@@ -1623,13 +1747,18 @@ def _write_adoption(
     # keeps its original seed untouched: that method never re-seeds.
     # Seed with the INTENT hash (the audit identity cycles diff against):
     # a whole-document hash would trip the exposed-intent guard spuriously.
-    ledger.ensure_strategy(
-        intent_config_hash(cfg), scope, cfg.config_name, cfg.initial_capital
+    ctx.ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id=intent_config_hash(ctx.cfg),
+            scope=ctx.scope,
+            name=ctx.cfg.config_name,
+            initial_capital=ctx.cfg.initial_capital,
+        )
     )
-    written = ledger.adopt_executions(scope, plan.rows)
-    store = read_store(ledger, scope)
+    written = ctx.ledger.adopt_executions(ctx.scope, plan.rows)
+    store = read_store(ctx.ledger, ctx.scope)
     click.echo(
-        f"\nadopted {len(written)} fills into {scope}: "
+        f"\nadopted {len(written)} fills into {ctx.scope}: "
         f"cash {store.cash:.2f}, {len(store.lots)} open lots"
     )
 
@@ -1707,9 +1836,9 @@ _PLAN_COLUMNS: tuple[Col, ...] = (
 )
 
 
-def _plan_text(plan: AdoptPlan, account: str, basis: str, base_note: str) -> str:
+def _plan_text(plan: AdoptPlan, header: _PlanHeader) -> str:
     """The plan as text: the read basis, the fills, the skips and the caveats."""
-    lines = [f"scope: {plan.scope}", f"account: {account}", basis]
+    lines = [f"scope: {plan.scope}", f"account: {header.account}", header.basis]
     if plan.rows:
         lines.extend(
             render(Table(_PLAN_COLUMNS, tuple(_plan_cells(row) for row in plan.rows)))
@@ -1717,7 +1846,9 @@ def _plan_text(plan: AdoptPlan, account: str, basis: str, base_note: str) -> str
     else:
         lines.append("nothing to adopt: the fold already books every position")
     lines.extend(f"skipped {skip}" for skip in plan.skipped)
-    lines.append(f"cash: {plan.cash_before:.2f} ({base_note}) -> {plan.cash_after:.2f}")
+    lines.append(
+        f"cash: {plan.cash_before:.2f} ({header.base_note}) -> {plan.cash_after:.2f}"
+    )
     lines.append(
         "price: the position's average cost — a PARTIAL residual reuses the whole "
         "position's average, so it is an estimate"

@@ -12,6 +12,7 @@ import pytest
 
 from src.bt.portfolio.pure import (
     ScaleRecord,
+    SettlementOptions,
     _scale_opens,
     apply_fills,
     next_position_id,
@@ -41,15 +42,7 @@ def _portfolio(cash: float = 10_000.0) -> PortfolioState:
     )
 
 
-def _open(
-    symbol: str,
-    qty: float,
-    price: float,
-    *,
-    commission: float = 0.0,
-    sl: float | None = None,
-    tp: float | None = None,
-) -> FillEvent:
+def _open(symbol: str, qty: float, price: float) -> FillEvent:
     return FillEvent(
         signal=TradeSignal(
             action=ActionType.long,
@@ -57,12 +50,10 @@ def _open(
             timestamp=_ts("2024-01-02"),
             price=price,
             qty=qty,
-            stop_loss=sl,
-            take_profit=tp,
         ),
         filled_qty=qty,
         executed_price=price,
-        commission=commission,
+        commission=0.0,
         slippage=0.0,
         timestamp=_ts("2024-01-02"),
     )
@@ -98,7 +89,9 @@ def test_two_opens_share_cash_and_both_fill():
     b = _open("BBB", 100.0, 100.0)  # requests 10_000
     # Pin the flat 0.5 model so the scaling arithmetic stays independent of the
     # engine default commission schedule.
-    result, rejections, scales = apply_fills(portfolio, (a, b), commission_model=_MODEL)
+    result, rejections, scales = apply_fills(
+        portfolio, (a, b), SettlementOptions(commission_model=_MODEL)
+    )
     assert rejections == ()
     assert set(result.positions) == {"AAA", "BBB"}
     for lots in result.positions.values():
@@ -118,7 +111,9 @@ def test_scale_cohorts_false_rejects_overflow_instead_of_scaling():
     portfolio = _portfolio(cash=10_000.0)
     a = _open("AAA", 100.0, 100.0)  # requests 10_000 -> fills full
     b = _open("BBB", 100.0, 100.0)  # no cash left -> rejected
-    result, rejections, scales = apply_fills(portfolio, (a, b), scale_cohorts=False)
+    result, rejections, scales = apply_fills(
+        portfolio, (a, b), SettlementOptions(scale_cohorts=False)
+    )
     assert set(result.positions) == {"AAA"}
     assert result.positions["AAA"][0].qty == pytest.approx(100.0, abs=1e-4)
     assert tuple(r.symbol for r in rejections) == ("BBB",)
@@ -129,8 +124,8 @@ def test_scale_cohorts_false_lone_open_unchanged():
     """A one-open cohort is identical with scaling on or off."""
     portfolio = _portfolio(cash=10_000.0)
     fill = _open("AAA", 50.0, 100.0)
-    on, _, _ = apply_fills(portfolio, (fill,), scale_cohorts=True)
-    off, _, _ = apply_fills(portfolio, (fill,), scale_cohorts=False)
+    on, _, _ = apply_fills(portfolio, (fill,), SettlementOptions(scale_cohorts=True))
+    off, _, _ = apply_fills(portfolio, (fill,), SettlementOptions(scale_cohorts=False))
     assert on == off
 
 
@@ -297,8 +292,9 @@ def test_next_position_id_shape_and_uniqueness():
 # ---------------------------------------------------------------------------
 
 
-def _add(symbol: str, qty: float, price: float, pid: str) -> FillEvent:
+def _add(symbol: str, qty: float, pid: str) -> FillEvent:
     """A ``rebalance`` fill with a POSITIVE delta: a cash-consuming add."""
+    price = 100.0
     return FillEvent(
         signal=TradeSignal(
             action=ActionType.rebalance,
@@ -328,7 +324,7 @@ def test_rebalance_add_that_does_not_fit_is_rejected_not_applied():
     funded, _, _ = apply_fills(_portfolio(cash=1_000.0), (_open("AAA", 10.0, 100.0),))
     pid = funded.positions["AAA"][0].position_id
     assert funded.cash == pytest.approx(0.0)
-    result, rejections, _ = apply_fills(funded, (_add("AAA", 10.0, 100.0, pid),))
+    result, rejections, _ = apply_fills(funded, (_add("AAA", 10.0, pid),))
     assert result.cash == funded.cash, "an unfundable add must not spend cash"
     assert result.cash >= 0.0
     assert result.positions["AAA"][0].qty == 10.0, "the add must not be applied"
@@ -346,7 +342,7 @@ def test_two_rebalance_adds_share_one_cash_pool():
     pid_b = funded.positions["BBB"][0].position_id
     # 100 of cash left; each add asks for 75, so the second cannot be funded.
     assert funded.cash == pytest.approx(100.0)
-    adds = (_add("AAA", 0.75, 100.0, pid_a), _add("BBB", 0.75, 100.0, pid_b))
+    adds = (_add("AAA", 0.75, pid_a), _add("BBB", 0.75, pid_b))
     result, rejections, _ = apply_fills(funded, adds)
     assert result.cash >= 0.0, "the cohort must not lever the book"
     assert len(rejections) == 1, "one add fits, the second is refused"
@@ -362,8 +358,8 @@ def test_reduce_frees_cash_for_an_add_in_the_same_cohort():
     )
     pid_a = funded.positions["AAA"][0].position_id
     pid_b = funded.positions["BBB"][0].position_id
-    reduce_a = _add("AAA", -10.0, 100.0, pid_a)  # sells the lot: +1,000 cash
-    add_b = _add("BBB", 10.0, 100.0, pid_b)  # needs 1,000
+    reduce_a = _add("AAA", -10.0, pid_a)  # sells the lot: +1,000 cash
+    add_b = _add("BBB", 10.0, pid_b)  # needs 1,000
     result, rejections, _ = apply_fills(funded, (add_b, reduce_a))
     assert rejections == (), "the reduce's proceeds must fund the add"
     assert result.cash >= 0.0

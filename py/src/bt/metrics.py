@@ -7,7 +7,12 @@ from scipy import stats
 
 from src.bt.state import Trade
 from src.bt.table import Col, Table, render
-from src.bt.types import ActionType, PortfolioResult
+from src.bt.types import (
+    ActionType,
+    AnalysisOptions,
+    PortfolioResult,
+    PortfolioResultInputs,
+)
 
 
 @dataclass
@@ -412,32 +417,21 @@ def capital_utilization(
     return float(np.mean(ratios))
 
 
-def calculate_portfolio_result(
-    equity_curve: pd.Series,
-    trades,
-    initial_capital: float,
-    benchmark_curve: pd.Series | None = None,
-    equity_points: tuple[Any, ...] | None = None,
-    scaled_trades: int = 0,
-    rejected_trades: int = 0,
-) -> PortfolioResult:
-    """Calculate portfolio result from equity curve and trades.
+def calculate_portfolio_result(inputs: PortfolioResultInputs) -> PortfolioResult:
+    """Calculate portfolio result from an equity curve and trades.
 
-    Args:
-        equity_curve: Equity curve as pandas Series
-        trades: Iterable of Trade objects
-        initial_capital: Starting capital
-        benchmark_curve: Optional benchmark equity curve for alpha/beta
-        equity_points: Optional per-candle EquityPoint snapshots
-        scaled_trades: Count of opening fills whose qty was reduced by the
-            shared cohort cash scale (engine ``ScaleRecord`` members); surfaced
-            so the report shows a partially-scaled (advisory) run.
-        rejected_trades: Count of fills dropped for cash exhaustion (engine
-            ``rejections``); surfaced so the report shows a non-solid run.
+    ``inputs`` carries the run's equity curve, trades, starting capital,
+    optional benchmark/equity-point series, and the engine's scaled/rejected
+    fill counts.
 
     Returns:
         PortfolioResult with all calculated metrics
     """
+    equity_curve = inputs.equity_curve
+    trades = inputs.trades
+    initial_capital = inputs.initial_capital
+    benchmark_curve = inputs.benchmark_curve
+    equity_points = inputs.equity_points
     returns = equity_curve.pct_change().dropna()
     ppy = periods_per_year(equity_curve)
 
@@ -466,8 +460,8 @@ def calculate_portfolio_result(
         alpha=alpha,
         beta=beta,
         capital_utilization=capital_utilization(equity_points),
-        scaled_trades=int(scaled_trades),
-        rejected_trades=int(rejected_trades),
+        scaled_trades=int(inputs.scaled_trades),
+        rejected_trades=int(inputs.rejected_trades),
     )
 
 
@@ -741,11 +735,14 @@ def _render_trades_section(
 
 def get_backtest_results_analysis(
     result: PortfolioResult,
-    metrics: PerformanceMetrics | None = None,
-    title: str = "Backtest Results",
-    benchmark_curves: dict[str, pd.Series] | None = None,
-    include_trades: bool = True,
+    options: AnalysisOptions | None = None,
 ) -> str:
+    if options is None:
+        options = AnalysisOptions()
+    metrics = options.metrics
+    title = options.title
+    benchmark_curves = options.benchmark_curves
+    include_trades = options.include_trades
     if metrics is None:
         metrics = analyze_portfolio(result)
 

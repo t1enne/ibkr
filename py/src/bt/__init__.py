@@ -6,7 +6,13 @@ import json
 import pandas as pd
 
 from src.bt.cli import bt_group
-from src.bt.engine.backtest import Backtest, candle_generator, run, run_backtest
+from src.bt.engine.backtest import (
+    Backtest,
+    BacktestInputs,
+    candle_generator,
+    run,
+    run_backtest,
+)
 from src.bt.exchange import (  # noqa: F401
     SimExchange,
     default_exchange,
@@ -19,7 +25,7 @@ from src.bt.risk.handlers import (  # noqa: F401
     default_risk_handler,
 )
 from src.bt.strategies import init_strat
-from src.bt.types import PortfolioResult, StrategyConfig
+from src.bt.types import AnalysisOptions, PortfolioResult, StrategyConfig
 
 
 def load_strategy(path: str) -> StrategyConfig:
@@ -59,25 +65,28 @@ def run_backtest_results(
     check byte-for-byte; pass a ``pd.Timedelta`` to widen it, or
     ``pd.Timedelta.max`` to skip it (see ``load_candles``).
     """
-    from src.bt.data_feed import DEFAULT_MAX_GAP, load_candles
+    from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy, load_candles
+    from src.data.types import CandleWindow
 
     bt = Backtest(strategy_conf)
     df = load_candles(
         strategy_conf.symbols,
-        warmup_load_start(strategy_conf, bt.window.test_start),
-        bt.window.test_end,
-        strategy_conf.bars[0],
-        max_gap=DEFAULT_MAX_GAP if max_gap is None else max_gap,
+        CandleWindow(
+            from_datetime=warmup_load_start(strategy_conf, bt.window.test_start),
+            to_datetime=bt.window.test_end,
+            bar=strategy_conf.bars[0],
+        ),
+        GapPolicy(max_gap=DEFAULT_MAX_GAP if max_gap is None else max_gap),
     )
     strat_mod = init_strat(strategy_conf.strategy_type)
-    return run(bt, df, strat_mod=strat_mod)
+    return run(bt, df, BacktestInputs(strategy_mod=strat_mod))
 
 
 async def backtest_async(strategy_conf: StrategyConfig) -> str:
     """Backtest a trading strategy (async version). Returns text report."""
     results = run_backtest_results(strategy_conf)
     return get_backtest_results_analysis(
-        results.pf, benchmark_curves=results.benchmark_curves
+        results.pf, AnalysisOptions(benchmark_curves=results.benchmark_curves)
     )
 
 
@@ -88,6 +97,7 @@ def backtest(strategy_conf: StrategyConfig) -> str:
 
 __all__ = [
     "Backtest",
+    "BacktestInputs",
     "PortfolioResult",
     "StrategyConfig",
     "backtest",

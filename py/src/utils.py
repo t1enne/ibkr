@@ -4,12 +4,13 @@ Only functions with >= 1 consumer remain. Visualization, live-trading, and ORM h
 were moved to their respective modules or deleted.
 """
 
+from dataclasses import dataclass
 from typing import Any, cast
 
 import numpy as np
 import pandas as pd
 
-from src.data.resample import resample_ohlcv
+from src.data.resample import ResampleOptions, resample_ohlcv
 
 # Only the BASE of a series key is folded, and the qualifier is preserved exactly
 # (``btc@ibkr`` -> ``BTC@ibkr``). ``UPPER(?)`` in the query below cannot express
@@ -32,16 +33,26 @@ _DEFAULT_START = pd.Timestamp("2020-01-01")
 _DEFAULT_END = pd.Timestamp("2099-01-01")
 
 
-def get_local_candles(
-    symbol: str,
-    start_date: pd.Timestamp | None = None,
-    end_date: pd.Timestamp | None = None,
-    bar: str = "1h",
-) -> pd.DataFrame:
+@dataclass(frozen=True)
+class LocalCandleRequest:
+    """One local-candle read: which symbol, over which window, at which bar size.
+
+    A ``None`` start/end falls back to the module sentinels (the old keyword
+    defaults); the resolved end is also what drops the still-forming bucket on a
+    resampled read, so it travels with the request instead of being re-derived.
+    """
+
+    symbol: str
+    start_date: pd.Timestamp | None = None
+    end_date: pd.Timestamp | None = None
+    bar: str = "1h"
+
+
+def get_local_candles(request: LocalCandleRequest) -> pd.DataFrame:
     con = get_connection()
     cur = con.cursor()
-    _start = start_date if start_date else _DEFAULT_START
-    _end = end_date if end_date else _DEFAULT_END
+    _start = request.start_date if request.start_date else _DEFAULT_START
+    _end = request.end_date if request.end_date else _DEFAULT_END
     _start = cast(pd.Timestamp, _start)
     _end = cast(pd.Timestamp, _end)
     _sd = int(_start.timestamp() * 1000) if _start else 0
@@ -49,7 +60,7 @@ def get_local_candles(
 
     # The stored spelling comes from the grammar (base folded, qualifier verbatim),
     # never from SQL ``UPPER``: a parameter is involved, so no quoting is at stake.
-    key = qualify(*split(symbol))
+    key = qualify(*split(request.symbol))
     q = """
         select ticker as symbol,
                timestamp,
@@ -73,11 +84,15 @@ def get_local_candles(
     df = pd.DataFrame(data, columns=columns)
     df = df.assign(Date=pd.to_datetime(df["timestamp"], unit="ms"))
     df = df.set_index("Date").drop(columns=["timestamp"])
-    if bar != "1h":
+    if request.bar != "1h":
         # ``_end`` is the request's end instant (or the 2099 sentinel when
         # ``end_date`` is None), so the bucket still open at that instant is
         # dropped instead of being returned as a completed bar.
-        return resample_ohlcv(df, bar, completed_only=True, current_ts=_end)
+        return resample_ohlcv(
+            df,
+            request.bar,
+            ResampleOptions(completed_only=True, current_ts=_end),
+        )
     return df
 
 

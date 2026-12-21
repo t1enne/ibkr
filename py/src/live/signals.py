@@ -33,7 +33,7 @@ from dataclasses import replace
 import pandas as pd
 
 from src.bt import load_strategy
-from src.bt.screen import ScreenRow, run_screen_from_strategy
+from src.bt.screen import ScreenRequest, ScreenRow, run_screen_from_strategy
 from src.bt.state import BacktestState, PortfolioState, create_initial_backtest_state
 from src.bt.types import StrategyConfig
 from src.live.types import LiveSignal, SignalAction
@@ -67,9 +67,11 @@ def live_signals(
     """
     config = load_strategy(config_path)
     screen = run_screen_from_strategy(
-        config_path,
-        max_age_days=None,
-        initial_state=None if book is None else _seed_state(book, config),
+        ScreenRequest(
+            config_path=config_path,
+            max_age_days=None,
+            initial_state=None if book is None else _seed_state(book, config),
+        )
     )
     rows, state = screen.rows, screen.state
     base_iv = config.bars[0]
@@ -98,7 +100,6 @@ def _seed_state(book: PortfolioState, config: StrategyConfig) -> BacktestState:
         symbols=list(config.symbols),
         initial_capital=config.initial_capital,
         start_timestamp=parse_timestamp(config.trading_start),
-        rolling_window_size=config.rolling_window_size,
     )
     return replace(state, portfolio=book)
 

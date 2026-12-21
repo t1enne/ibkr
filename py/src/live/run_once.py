@@ -45,16 +45,22 @@ from src.live.cycle import (
     run_live_cycle,
 )
 from src.live.divergence import Divergence, book_from_executions
-from src.live.ledger import SqliteLedger
+from src.live.ledger import SqliteLedger, StrategySeed
 from src.live.options import LiveOptions, effective_max_age
-from src.live.pipeline import SignalSource, run_cycle
-from src.live.ports import BotStartInProgressError, RegistryPort, SyncPort
+from src.live.pipeline import CycleInputs, SignalSource, run_cycle
+from src.live.ports import BotStartInProgressError, LifeStamp, RegistryPort, SyncPort
 from src.live.pure import OrderResult
 from src.live.report import CycleReport, skipped_wake_at
 from src.live.scope import AdapterName, filename_scope
 from src.live.scope import config_hash as intent_config_hash
 from src.live.signals import live_signals
-from src.live.types import CostProvenance, LiveConfig, cost_provenance
+from src.live.types import (
+    AdapterBuildRequest,
+    CostProvenance,
+    IntentGuardRequest,
+    LiveConfig,
+    cost_provenance,
+)
 from src.shared.runtime_log import info as _log_info
 
 #: Sizing modes the shared ``SizingParams`` layer accepts.
@@ -68,17 +74,21 @@ _UNSAFE_EXIT_CODE = UNSAFE_EXIT_CODE
 _stderr_log = console_log
 
 
-def run_once(
-    config_path: str,
-    *,
-    options: LiveOptions,
-    allow_unsafe: bool = False,
-    registry: RegistryPort | None = None,
-    force_with_bot: bool = False,
-    accept_intent_change: bool = False,
-    sync: SyncPort | None = None,
-    signal_source: SignalSource | None = None,
-) -> int:
+@dataclass(frozen=True)
+class RunOnceRequest:
+    """The manual ``live run`` invocation, stated once (options already merged)."""
+
+    config_path: str
+    options: LiveOptions
+    allow_unsafe: bool = False
+    registry: RegistryPort | None = None
+    force_with_bot: bool = False
+    accept_intent_change: bool = False
+    sync: SyncPort | None = None
+    signal_source: SignalSource | None = None
+
+
+def run_once(request: RunOnceRequest) -> int:
     """Run ONE live cycle for *config_path*; return its machine exit code.
 
     ``0`` for a clean cycle, ``_UNSAFE_EXIT_CODE`` for a cycle that may hold
@@ -106,22 +116,22 @@ def run_once(
     """
     outcome = run_live_cycle(
         CycleRequest(
-            config_path=config_path,
-            options=options,
-            allow_unsafe=allow_unsafe,
-            accept_intent_change=accept_intent_change,
-            sync=sync,
-            registry=registry,
-            force_with_bot=force_with_bot,
+            config_path=request.config_path,
+            options=request.options,
+            allow_unsafe=request.allow_unsafe,
+            accept_intent_change=request.accept_intent_change,
+            sync=request.sync,
+            registry=request.registry,
+            force_with_bot=request.force_with_bot,
             refuse_if_bot_live=True,
             manual=True,
-            signal_source=signal_source,
+            signal_source=request.signal_source,
         )
     )
     if outcome.report is None:
         click.echo(render_refusal(outcome))
         return outcome.exit_code
-    click.echo(render_report(outcome.report, options.format, outcome.scope))
+    click.echo(render_report(outcome.report, request.options.format, outcome.scope))
     _log_info(f"cycle exit {outcome.exit_code}")
     return outcome.exit_code
 
@@ -159,13 +169,15 @@ def _run_cycle_core(req: CycleRequest) -> CycleOutcome:
     scope = filename_scope(req.config_path, resolved)
     existing_hash = ledger.audit_hash_of(scope)
     changed = existing_hash is not None and existing_hash != strategy_id
-    exposed, removed = _exposure(ledger, scope, changed, cfg)
+    exposed, removed = _exposure(ledger, scope, cfg) if changed else (False, ())
     refusal = intent_guard(
-        existing_hash,
-        strategy_id,
-        exposed,
-        removed,
-        req.accept_intent_change,
+        IntentGuardRequest(
+            existing_hash=existing_hash,
+            new_hash=strategy_id,
+            exposed=exposed,
+            removed_symbols=removed,
+            accept=req.accept_intent_change,
+        )
     )
     if refusal is not None:  # dry previews the refusal too (same exit 3)
         return CycleOutcome(UNSAFE_EXIT_CODE, None, scope, refusal)
@@ -178,36 +190,45 @@ def _run_cycle_core(req: CycleRequest) -> CycleOutcome:
     manual: _ManualRun | None = None
     if not dry_run:  # a dry run writes nothing (not even the strategy row)
         if req.manual and req.registry is not None:
-            manual = _register_manual_run(
-                scope,
-                req.config_path,
-                req.registry,
-                refuse_if_live=req.refuse_if_bot_live,
-                force_with_bot=req.force_with_bot,
+            manual = _register_manual_run(req, scope)
+        ledger.ensure_strategy(
+            StrategySeed(
+                strategy_id=strategy_id,
+                scope=scope,
+                name=strategy.name,
+                initial_capital=cfg.initial_capital,
             )
-        ledger.ensure_strategy(strategy_id, scope, strategy.name, cfg.initial_capital)
-    backend, gateway = _build_backend(
-        cfg, resolved, scope, ledger, dry_run, allow_oth=options.allow_oth
+        )
+    backend_request = AdapterBuildRequest(
+        cfg=cfg,
+        scope=scope,
+        ledger=ledger,
+        dry_run=dry_run,
+        log=_stderr_log,
+        allow_oth=options.allow_oth,
     )
+    backend, gateway = _build_backend(resolved, backend_request)
     # Plan §7.3: label which source produced this run's costs. A resolved IBKR run
     # books the broker's exact per-execution commission but still SIZES on the sim
     # model — the report states both, so the mix is never ambiguous.
     cost = cost_provenance(resolved)
     allow_oth = options.allow_oth and capabilities_of(resolved).honours_allow_oth
     report = _execute(
-        cfg,
-        backend=backend,
-        ledger=ledger,
-        strategy=strategy,
-        strategy_id=strategy_id,
-        scope=scope,
-        max_age_days=effective_max_age(cfg, options),
-        dry_run=dry_run,
-        gateway=gateway,
-        cost=cost,
-        signal_source=req.signal_source,
-        pre_place=_pre_place_guard(req, scope, dry_run),
-        allow_oth=allow_oth,
+        _CyclePlan(
+            config=cfg,
+            backend=backend,
+            ledger=ledger,
+            strategy=strategy,
+            strategy_id=strategy_id,
+            scope=scope,
+            max_age_days=effective_max_age(cfg, options),
+            dry_run=dry_run,
+            gateway=gateway,
+            cost=cost,
+            signal_source=req.signal_source,
+            pre_place=_pre_place_guard(req, scope, dry_run),
+            allow_oth=allow_oth,
+        )
     )
     code = exit_code_of(report, req.allow_unsafe)
     if manual is not None:
@@ -218,16 +239,9 @@ def _run_cycle_core(req: CycleRequest) -> CycleOutcome:
 def _exposure(
     ledger: SqliteLedger,
     scope: str,
-    changed: bool,
     cfg: LiveConfig,
 ) -> tuple[bool, tuple[str, ...]]:
-    """(exposed, removed_symbols) from the fill fold — only when hash changed.
-
-    Unchanged audits short-circuit with NO ledger read: the common path
-    pays nothing for the guard, and test fakes need no fold stub.
-    """
-    if not changed:
-        return False, ()
+    """(exposed, removed_symbols) from the fill fold (only called when changed)."""
     book = book_from_executions(ledger.executions_of(scope))
     open_symbols = tuple(
         symbol
@@ -255,7 +269,8 @@ class _ManualRun:
     def record_exit(self, code: int) -> bool:
         """Stamp *code* onto this life's row; ``False`` if another life owns it."""
         return self.registry.record_exit_code(
-            self.scope, code, pid=self.pid, started_at=self.started_at
+            LifeStamp(scope=self.scope, pid=self.pid, started_at=self.started_at),
+            code,
         )
 
 
@@ -297,14 +312,7 @@ def _pre_place_guard(
     return _guard
 
 
-def _register_manual_run(
-    scope: str,
-    config_path: str,
-    registry: RegistryPort,
-    *,
-    refuse_if_live: bool = False,
-    force_with_bot: bool = False,
-) -> _ManualRun | None:
+def _register_manual_run(req: CycleRequest, scope: str) -> _ManualRun | None:
     """Register a manual ``live run``'s scope; ``None`` when it must not.
 
     A one-shot run is tracked exactly like a bot-owned scope: the registry row is
@@ -333,16 +341,19 @@ def _register_manual_run(
     cycle that RAISES leaves the row unstamped, which reads as ``stale`` — the
     honest report of a run that never reached a verdict.
     """
+    assert req.registry is not None  # Caller checks before registering.
+    registry = req.registry
     try:
         with registry.claim(scope):
             record = registry.probe(scope)
             if record is not None and record.state == "live":
-                if refuse_if_live and not force_with_bot:
+                if req.refuse_if_bot_live and not req.force_with_bot:
                     _refuse_if_bot_live(registry, scope)
                 return None
             run = _ManualRun(registry, scope, os.getpid(), pd.Timestamp.now())
             registry.write_pid_record(
-                scope, pid=run.pid, started_at=run.started_at, config_path=config_path
+                LifeStamp(scope=scope, pid=run.pid, started_at=run.started_at),
+                req.config_path,
             )
             return run
     except BotStartInProgressError:
@@ -355,12 +366,8 @@ def _exit_code(report: CycleReport, allow_unsafe: bool) -> int:
 
 
 def _build_backend(
-    cfg: LiveConfig,
     resolved: AdapterName,
-    scope: str,
-    ledger: SqliteLedger,
-    dry_run: bool,
-    allow_oth: bool = False,
+    request: AdapterBuildRequest,
 ) -> tuple[LiveAdapter, IbkrGateway | None]:
     """The adapter plus the IBKR gateway whose client it shares (or ``None``).
 
@@ -373,78 +380,44 @@ def _build_backend(
     if capabilities_of(resolved).requires_gateway:
         gateway = IbkrGateway(IbkrClient())
         client = gateway.client
-    adapter = resolve_adapter(
-        cfg,
-        resolved,
-        scope,
-        ledger,
-        dry_run,
-        _stderr_log,
-        client=client,
-        allow_oth=allow_oth,
-    )
+    adapter = resolve_adapter(resolved, request, client)
     return adapter, gateway
 
 
-def _execute(
-    cfg: LiveConfig,
-    *,
-    backend: LiveAdapter,
-    ledger: SqliteLedger,
-    strategy: StrategyConfig,
-    strategy_id: str,
-    scope: str,
-    max_age_days: int,
-    dry_run: bool,
-    gateway: IbkrGateway | None,
-    cost: CostProvenance,
-    signal_source: SignalSource | None = None,
-    pre_place: Callable[[], None] | None = None,
-    allow_oth: bool = False,
-) -> CycleReport:
+@dataclass(frozen=True)
+class _CyclePlan:
+    """The one cycle invocation shared by ``_execute`` and ``_run_cycle``."""
+
+    config: LiveConfig
+    backend: LiveAdapter
+    ledger: SqliteLedger
+    strategy: StrategyConfig
+    strategy_id: str
+    scope: str
+    max_age_days: int
+    dry_run: bool
+    gateway: IbkrGateway | None
+    cost: CostProvenance
+    signal_source: SignalSource | None = None
+    pre_place: Callable[[], None] | None = None
+    allow_oth: bool = False
+
+
+def _execute(plan: _CyclePlan) -> CycleReport:
     """Run one cycle over a strategy-only projection of the config, with costs.
 
     The live file carries live-only keys that ``load_strategy`` rejects, so it
     gets a strategy-only projection written to a temp dir and cleaned up on exit.
     """
     with tempfile.TemporaryDirectory(prefix="ibkr-live-") as tmp:
-        normalized_path = _write_strategy_config(strategy, tmp)
+        normalized_path = _write_strategy_config(plan.strategy, tmp)
         return replace(
-            asyncio.run(
-                _run_cycle(
-                    cfg,
-                    adapter=backend,
-                    ledger=ledger,
-                    strategy_id=strategy_id,
-                    scope=scope,
-                    config_path=normalized_path,
-                    max_age_days=max_age_days,
-                    dry_run=dry_run,
-                    gateway=gateway,
-                    signal_source=signal_source,
-                    pre_place=pre_place,
-                    allow_oth=allow_oth,
-                )
-            ),
-            cost=cost,
+            asyncio.run(_run_cycle(plan, normalized_path)),
+            cost=plan.cost,
         )
 
 
-async def _run_cycle(
-    cfg: LiveConfig,
-    *,
-    adapter: LiveAdapter,
-    ledger: SqliteLedger,
-    strategy_id: str,
-    scope: str,
-    config_path: str,
-    max_age_days: int,
-    dry_run: bool,
-    gateway: IbkrGateway | None,
-    signal_source: SignalSource | None = None,
-    pre_place: Callable[[], None] | None = None,
-    allow_oth: bool = False,
-) -> CycleReport:
+async def _run_cycle(plan: _CyclePlan, config_path: str) -> CycleReport:
     """Run the cycle, closing the gateway client when it is done.
 
     Reachability, login and session freshness are ``ibkr gw``'s job: this only
@@ -453,23 +426,25 @@ async def _run_cycle(
     """
     try:
         return await run_cycle(
-            cfg,
-            adapter,
-            ledger=ledger,
-            strategy_id=strategy_id,
-            scope=scope,
-            config_path=config_path,
-            max_age_days=max_age_days,
-            dry_run=dry_run,
-            signal_source=signal_source or live_signals,
-            pre_place=pre_place,
-            allow_oth=allow_oth,
+            CycleInputs(
+                config=plan.config,
+                adapter=plan.backend,
+                ledger=plan.ledger,
+                strategy_id=plan.strategy_id,
+                scope=plan.scope,
+                config_path=config_path,
+                max_age_days=plan.max_age_days,
+                dry_run=plan.dry_run,
+                signal_source=plan.signal_source or live_signals,
+                pre_place=plan.pre_place,
+                allow_oth=plan.allow_oth,
+            )
         )
     finally:
         # The client is shared with the portfolio source and outlives the read;
         # close it when the cycle is done rather than leaking the pool.
-        if gateway is not None:
-            await gateway.aclose()
+        if plan.gateway is not None:
+            await plan.gateway.aclose()
 
 
 def _write_strategy_config(strategy: StrategyConfig, tmp: str) -> str:

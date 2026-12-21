@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -31,9 +32,11 @@ from click.testing import CliRunner
 from src.live.adapters.ibkr.trades import StrategyBook, reconcile
 from src.live.cli import live_group
 from src.live.cycle import intent_guard
+from src.live.ledger import BookSave, StrategySeed
 from src.live.scope import filename_scope, parse_scope, scope_of
 from src.live.tests.ledgers import live_ledger
-from src.live.tests.test_ledger import _exec
+from src.live.tests.test_ledger import _EXEC, _exec
+from src.live.types import IntentGuardRequest
 
 
 def test_scope_ignores_config_content(tmp_path: Path) -> None:
@@ -82,12 +85,58 @@ def test_legacy_hash_scope_still_parses() -> None:
 
 def test_intent_guard_over_existing_audit_hash() -> None:
     """Cats 1/2: changed+exposed refuses; accept/flat proceeds; removed refuses."""
-    assert intent_guard("oldhash", "newhash", True, (), False) is not None
-    assert intent_guard("oldhash", "newhash", True, (), True) is None
-    assert intent_guard("oldhash", "newhash", False, (), False) is None
-    assert intent_guard("samehash", "samehash", True, (), False) is None
-    assert intent_guard(None, "newhash", True, (), False) is None
-    refused = intent_guard("oldhash", "newhash", True, ("MSFT",), True)
+
+    def _guard(request: IntentGuardRequest):
+        return intent_guard(request)
+
+    assert (
+        _guard(
+            IntentGuardRequest(
+                existing_hash="oldhash", new_hash="newhash", exposed=True
+            )
+        )
+        is not None
+    )
+    assert (
+        _guard(
+            IntentGuardRequest(
+                existing_hash="oldhash",
+                new_hash="newhash",
+                exposed=True,
+                accept=True,
+            )
+        )
+        is None
+    )
+    assert (
+        _guard(
+            IntentGuardRequest(
+                existing_hash="oldhash", new_hash="newhash", exposed=False
+            )
+        )
+        is None
+    )
+    assert (
+        _guard(
+            IntentGuardRequest(
+                existing_hash="samehash", new_hash="samehash", exposed=True
+            )
+        )
+        is None
+    )
+    assert (
+        _guard(IntentGuardRequest(existing_hash=None, new_hash="newhash", exposed=True))
+        is None
+    )
+    refused = _guard(
+        IntentGuardRequest(
+            existing_hash="oldhash",
+            new_hash="newhash",
+            exposed=True,
+            removed_symbols=("MSFT",),
+            accept=True,
+        )
+    )
     assert refused is not None
     assert refused.stranded_symbols == ("MSFT",)
 
@@ -95,13 +144,27 @@ def test_intent_guard_over_existing_audit_hash() -> None:
 def test_move_scope_preserves_fills_and_refuses_reused_source(tmp_path: Path) -> None:
     """Cats 3/6: fills move byte-count-identical; source rows are gone after."""
     ledger = live_ledger(tmp_path / "live.db")
-    ledger.ensure_strategy("hash1", "ibkr_old_deadbeef", "strat", 100_000.0)
+    ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id="hash1",
+            scope="ibkr_old_deadbeef",
+            name="strat",
+            initial_capital=100_000.0,
+        )
+    )
     ex1, ex2 = (
-        _exec("e1", scope="ibkr_old_deadbeef"),
-        _exec("e2", scope="ibkr_old_deadbeef"),
+        _exec("e1", replace(_EXEC, scope="ibkr_old_deadbeef")),
+        _exec("e2", replace(_EXEC, scope="ibkr_old_deadbeef")),
     )
     book, _ = reconcile("ibkr_old_deadbeef", (ex1, ex2), StrategyBook())
-    ledger.save_book("ibkr_old_deadbeef", book, (ex1, ex2), 100_000.0)
+    ledger.save_book(
+        BookSave(
+            scope="ibkr_old_deadbeef",
+            book=book,
+            executions=(ex1, ex2),
+            initial_capital=100_000.0,
+        )
+    )
 
     moved, strategies = ledger.move_scope("ibkr_old_deadbeef", "ibkr_strat")
     assert (moved, strategies) == (2, 1)

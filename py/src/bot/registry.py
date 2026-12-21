@@ -32,6 +32,7 @@ from src.bot.liveness import (
 )
 from src.bot.types import BotRecord, BotState
 from src.exec.refs import scope_tag
+from src.live.ports import LifeStamp
 
 #: Env override for the bot runtime dir (logs). Read at CALL time so tests can
 #: repoint it in-process.
@@ -141,47 +142,33 @@ def read_pid_row(db: str | Path, scope: str) -> PidRecord | None:
         return None
 
 
-def write_pid_row(
-    db: str | Path,
-    scope: str,
-    *,
-    pid: int,
-    started_at: pd.Timestamp,
-    config_path: str,
-) -> None:
-    """Atomically write the scope's pid row.
+def write_pid_row(db: str | Path, life: LifeStamp, config_path: str) -> None:
+    """Atomically write the scope's pid row for one bot life.
 
     A restart flips ``exit_code`` back to ``None``: the new life starts clean,
     and a crash leaves the row stale rather than inheriting the old code.
     """
     record = PidRecord(
-        scope=scope,
-        pid=pid,
-        started_at=started_at,
+        scope=life.scope,
+        pid=life.pid,
+        started_at=life.started_at,
         config_path=config_path,
         exit_code=None,
     )
-    _atomic_write(Path(bot_pid_path(db, scope)), _row_to_json(record))
+    _atomic_write(Path(bot_pid_path(db, life.scope)), _row_to_json(record))
 
 
-def write_exit_code(
-    db: str | Path,
-    scope: str,
-    code: int,
-    *,
-    pid: int,
-    started_at: pd.Timestamp,
-) -> bool:
+def write_exit_code(db: str | Path, life: LifeStamp, code: int) -> bool:
     """Stamp *code* onto the row, but ONLY when the row is still THIS life's.
 
     A restart racing a dying bot must not let the old life clobber the new one:
     the caller proves identity with ``pid`` + ``started_at`` captured when it
     wrote its own row, and a mismatch is a no-op. Returns whether it stamped.
     """
-    record = read_pid_row(db, scope)
+    record = read_pid_row(db, life.scope)
     if record is None:
         return False
-    if record.pid != pid or record.started_at != started_at:
+    if record.pid != life.pid or record.started_at != life.started_at:
         return False
     updated = PidRecord(
         scope=record.scope,
@@ -190,7 +177,7 @@ def write_exit_code(
         config_path=record.config_path,
         exit_code=code,
     )
-    _atomic_write(Path(bot_pid_path(db, scope)), _row_to_json(updated))
+    _atomic_write(Path(bot_pid_path(db, life.scope)), _row_to_json(updated))
     return True
 
 
@@ -290,24 +277,13 @@ class BotRegistry:
         """
         return acquire_lifetime_fd(self.db, scope, cast("Flock", self.flock))
 
-    def write_pid_record(
-        self, scope: str, *, pid: int, started_at: pd.Timestamp, config_path: str
-    ) -> None:
+    def write_pid_record(self, life: LifeStamp, config_path: str) -> None:
         """Atomically (re)write the scope's pid row."""
-        write_pid_row(
-            self.db, scope, pid=pid, started_at=started_at, config_path=config_path
-        )
+        write_pid_row(self.db, life, config_path)
 
-    def record_exit_code(
-        self,
-        scope: str,
-        code: int,
-        *,
-        pid: int,
-        started_at: pd.Timestamp,
-    ) -> bool:
+    def record_exit_code(self, life: LifeStamp, code: int) -> bool:
         """Stamp this life's exit code; a no-op when the row is a newer life's."""
-        return write_exit_code(self.db, scope, code, pid=pid, started_at=started_at)
+        return write_exit_code(self.db, life, code)
 
     def forget(self, scope: str) -> bool:
         """Drop the scope's registry row and stop flag (never touches a live bot).

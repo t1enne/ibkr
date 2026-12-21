@@ -17,10 +17,16 @@ from src.db.migrations.runner import (
     run_pending,
     status,
 )
-from src.db.migrations.types import IrreversibleMigrationError, Migration, Registry
+from src.db.migrations.types import (
+    ColumnSpec,
+    IrreversibleMigrationError,
+    Migration,
+    Registry,
+)
 
 __all__ = [
     "MIGRATION_TABLE",
+    "ColumnSpec",
     "IrreversibleMigrationError",
     "Migration",
     "MigrationStatus",

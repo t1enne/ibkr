@@ -148,16 +148,19 @@ from typing import cast
 
 import numpy as np
 
-from src.bt.strategies._fund_amp import FundKind, fund_score
+from src.bt.strategies._fund_amp import FundKind, FundTilt, fund_score
 from src.bt.strategies.divergence_geometry import (
+    DivergenceInputs,
     DivergenceParams,
+    FractalSpec,
+    PivotPair,
     PivotScanner,
     Side,
     evaluate_from_pivots,
 )
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.ta_context import OhlcvView
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 from src.indicators.macro._shared import load_daily
 
 STRATEGY_TYPE = "mfi_pivotdiv_dsl"
@@ -305,11 +308,7 @@ def on_candle(ctx: StrategyContext):
     # The VIX band depends only on the bar timestamp, so it is read at most ONCE
     # per bar, and only while either edge is on: both-default never touches the
     # series (no disk, no array op, no extra float op on the control path).
-    vix_band = (
-        _vix_band_score(ctx, p.vix_band_lo, p.vix_hi, p.vix_band_factor)
-        if p.vix_band_lo > 0.0 or p.vix_hi < 1.0
-        else 1.0
-    )
+    vix_band = _vix_band_score(ctx) if p.vix_band_lo > 0.0 or p.vix_hi < 1.0 else 1.0
     # Every symbol is scanned and managed on this bar; only the ENTRY emission
     # is deferred to the end of the cross-section, so ranking and the cash
     # affordability test see the whole cohort before the first lot is emitted.
@@ -325,12 +324,14 @@ def on_candle(ctx: StrategyContext):
     cohort = buckets["long"] + buckets["short"]
     sides = int(p.allow_longs) + int(p.allow_shorts)
     pad = max((e.atr / e.close for e in cohort if e.close > 0), default=0.0)
+    equity = ctx.current_equity()
+    if equity <= 0 or p.risk_pct <= 0:
+        return
+    lot_unit = p.risk_pct * equity * (1.0 + max(pad, 0.0))
     allowance = _affordable(
         cash=float(ctx.state.portfolio.cash),
-        equity=ctx.current_equity(),
-        risk_pct=p.risk_pct,
         sides=sides,
-        pad=pad,
+        lot_unit=lot_unit,
     )
     if allowance <= 0:
         return
@@ -340,13 +341,8 @@ def on_candle(ctx: StrategyContext):
     # _affordable), so slots*lot <= cash/sides keeps the cash guarantee intact.
     slots = min(topk, allowance)
     cohort_entries = _rank(buckets["long"], slots) + _rank(buckets["short"], slots)
-    # The fundamentals tilt is read per emitted entry, and only while the knob
-    # is live: the cross-section itself is cached in ``ctx.shared`` per
-    # (kind, strength, bar timestamp), so this is one lookup per entry.
-    fund_on = p.fund_kind != "off" and p.fund_tilt != 0.0
     for entry in cohort_entries:
-        fund = _fund_mult(ctx, p, entry.sym) if fund_on else 1.0
-        _enter(ctx, p, entry, _tilt_size(p, entry, vix_band, fund))
+        _enter(ctx, entry, _tilt_size(ctx, entry, vix_band))
 
 
 #: Bars of history the participation percentile is measured over (structural,
@@ -409,14 +405,15 @@ def _percentile_rank(series: np.ndarray, i: int, window: int) -> float:
     return float(np.mean(hist < current))
 
 
-def _vix_band_score(ctx: StrategyContext, lo: float, hi: float, factor: float) -> float:
+def _vix_band_score(ctx: StrategyContext) -> float:
     """``factor`` at either opt-in edge of the VIX percentile band, else 1.0.
 
-    ``lo`` damps the calm end (pct < lo); ``hi`` damps the elevated end
-    (pct > hi, so hi == 1.0 can never fire -- structurally OFF). Neutral too
+    ``vix_band_lo`` damps the calm end (pct < lo); ``vix_hi`` damps the elevated
+    end (pct > hi, so hi == 1.0 can never fire -- structurally OFF). Neutral too
     when the series is missing or the cursor precedes it -- a missing print is
     not a vol signal. Lookahead-free at any cursor resolution.
     """
+    p: Params = ctx.params
     series = _vix_series(ctx)
     if series is None:
         return 1.0
@@ -425,10 +422,10 @@ def _vix_band_score(ctx: StrategyContext, lo: float, hi: float, factor: float) -
     if j < 0 or not np.isfinite(values[j]):
         return 1.0
     pct = _percentile_rank(values, j, _VIX_WIN)
-    if lo > 0.0 and pct < lo:
-        return factor
-    if hi < 1.0 and pct > hi:
-        return factor
+    if p.vix_band_lo > 0.0 and pct < p.vix_band_lo:
+        return p.vix_band_factor
+    if p.vix_hi < 1.0 and pct > p.vix_hi:
+        return p.vix_band_factor
     return 1.0
 
 
@@ -559,7 +556,7 @@ def _rank(entries: list[_Entry], topk: int) -> list[_Entry]:
     return ranked[:topk] if topk > 0 else ranked
 
 
-def _fund_mult(ctx: StrategyContext, p: Params, sym: str) -> float:
+def _fund_mult(ctx: StrategyContext, sym: str) -> float:
     """Shrink-only fundamentals multiplier for ``sym``; 1.0 while the knob is OFF.
 
     A neutral knob must SKIP the read entirely -- ``fund_score`` builds a whole
@@ -569,13 +566,14 @@ def _fund_mult(ctx: StrategyContext, p: Params, sym: str) -> float:
     cash-affordability guarantee in :func:`_affordable` and ``_tilt_size``'s
     ``assert 0.0 <= size <= base``.
     """
+    p: Params = ctx.params
     if p.fund_kind == "off" or p.fund_tilt == 0.0:
         return 1.0
     kind = cast(FundKind, p.fund_kind)  # membership asserted in __post_init__
-    return min(1.0, fund_score(ctx, kind, p.fund_tilt, sym))
+    return min(1.0, fund_score(ctx, sym, FundTilt(kind, p.fund_tilt)))
 
 
-def _tilt_size(p: Params, entry: _Entry, vix_band: float, fund: float = 1.0) -> float:
+def _tilt_size(ctx: StrategyContext, entry: _Entry, vix_band: float) -> float:
     """Cash lot for one candidate: ``risk_pct`` times the shrink-only tilts.
 
     Every multiplier is <= 1 (capped, or convex on [0, 1]), so the
@@ -584,35 +582,33 @@ def _tilt_size(p: Params, entry: _Entry, vix_band: float, fund: float = 1.0) -> 
     it re-lever or flip the lot negative. Each tilt is skipped while neutral,
     so the control path adds no float op.
     """
+    p: Params = ctx.params
     base = p.risk_pct * _size_amp(entry.vol_pct)
     size = base
     if p.spread_amp > 0.0:
         size *= 1.0 - min(1.0, p.spread_amp) * entry.spread_pct
     if vix_band != 1.0:
         size *= vix_band
+    fund = _fund_mult(ctx, entry.sym)
     if fund != 1.0:
         size *= fund
     assert 0.0 <= size <= base
     return size
 
 
-def _affordable(
-    *, cash: float, equity: float, risk_pct: float, sides: int, pad: float
-) -> int:
+def _affordable(*, cash: float, sides: int, lot_unit: float) -> int:
     """How many full-size lots this bar can fund, PER ADMITTED SIDE.
 
-    A lot is ``risk_pct * equity`` of notional and fills at the NEXT open, not at
-    the close it was sized on, so each is padded by the cohort's largest one-bar
-    move (``pad`` = max ATR/close -- a data-derived gap reserve, not a knob).
-    Cash is split evenly across ``sides`` so a long-rich bar cannot starve the
-    short book. Entering only what this returns keeps the bar's whole cohort
-    inside cash by construction: the engine's shared cohort scale stays at 1 and
-    no fill is scaled or rejected.
+    ``lot_unit`` is one lot's padded notional -- ``risk_pct * equity * (1 + pad)``,
+    ``pad`` being the cohort's largest one-bar ATR/close move (a data-derived gap
+    reserve, not a knob). Cash is split evenly across ``sides`` so a long-rich bar
+    cannot starve the short book. Entering only what this returns keeps the bar's
+    whole cohort inside cash by construction: the engine's shared cohort scale
+    stays at 1 and no fill is scaled or rejected.
     """
-    if equity <= 0 or cash <= 0 or risk_pct <= 0 or sides <= 0:
+    if cash <= 0 or sides <= 0 or lot_unit <= 0:
         return 0
-    lot = risk_pct * equity * (1.0 + max(pad, 0.0))
-    return int(cash / (sides * lot))
+    return int(cash / (sides * lot_unit))
 
 
 def _geometry(p: Params) -> DivergenceParams:
@@ -629,23 +625,21 @@ def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> _Entry | None:
     """Advance one symbol on this bar: manage an open lot, else return its entry
     candidate (``None`` when flat with no trigger)."""
     holder: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
-    bar = _prepare(ctx, p, sym, holder)
+    bar = _prepare(ctx, p, sym)
     if bar is None:
         return None
     state = holder[sym]
     qty = ctx.quantity(sym)
     if qty != 0:
         _save(holder, sym, state, was_in_position=True)
-        _trail(ctx, p, holder, state, bar, side="long" if qty > 0 else "short")
+        _trail(ctx, state, bar)
         return None
-    if _exit_blocked(holder, sym, state, p, bar.n):
+    if _exit_blocked(ctx, bar):
         return None
     return _divergence_entry(p, holder[sym], bar)
 
 
-def _prepare(
-    ctx: StrategyContext, p: Params, sym: str, holder: dict[str, _State]
-) -> _Bar | None:
+def _prepare(ctx: StrategyContext, p: Params, sym: str) -> _Bar | None:
     """Build this symbol's :class:`_Bar`, or ``None`` while it is still warming.
 
     Pivot scanners are the expensive-once, cheap-per-bar cache. They must be
@@ -653,6 +647,7 @@ def _prepare(
     rebuild them from scratch and undo the optimisation. Feeding them on every
     bar (even while in a position) keeps them warm across an exit.
     """
+    holder: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
     state = holder.get(sym) or _State()
     holder[sym] = state
     o = ctx.ohlcv(sym)
@@ -665,13 +660,12 @@ def _prepare(
     if mfi.size != n:
         return None
     prices = o.close.to_array()
-    holder[sym] = _scanners(state, p, prices, mfi)
     atr = ctx.ta.atr(sym, period=p.atr_period).last()
     volumes = o.volume.to_array()
     # Each own-name read is computed ONLY while its knob is live (see
     # _liquidity_reads): a neutral param stores the 0.5 neutral percentile.
     spread_pct = _liquidity_reads(p, o)
-    return _Bar(
+    bar = _Bar(
         sym=sym,
         n=n,
         close=float(prices[-1]),
@@ -681,6 +675,8 @@ def _prepare(
         volumes=volumes,
         spread_pct=spread_pct,
     )
+    holder[sym] = _scanners(state, p, bar)
+    return bar
 
 
 def _save(holder: dict[str, _State], sym: str, state: _State, **kw: object) -> None:
@@ -688,20 +684,21 @@ def _save(holder: dict[str, _State], sym: str, state: _State, **kw: object) -> N
     holder[sym] = dataclasses.replace(state, **kw)
 
 
-def _exit_blocked(
-    holder: dict[str, _State], sym: str, state: _State, p: Params, n: int
-) -> bool:
+def _exit_blocked(ctx: StrategyContext, bar: _Bar) -> bool:
     """True while an exit cooldown still blocks re-entry on this symbol.
 
     The bar that discovers the flat book stamps ``last_exit_bar`` (the trail
     close or the stop fired on the previous bar), so the cooldown starts here.
     """
-    last = n if state.was_in_position else state.last_exit_bar
+    p: Params = ctx.params
+    holder: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
+    state = holder[bar.sym]
+    last = bar.n if state.was_in_position else state.last_exit_bar
     if state.was_in_position:
-        _save(holder, sym, state, was_in_position=False, last_exit_bar=n)
+        _save(holder, bar.sym, state, was_in_position=False, last_exit_bar=bar.n)
     if p.cooldown_bars <= 0 or last < 0:
         return False
-    return n - last < p.cooldown_bars
+    return bar.n - last < p.cooldown_bars
 
 
 def _divergence_entry(p: Params, state: _State, bar: _Bar) -> _Entry | None:
@@ -711,7 +708,9 @@ def _divergence_entry(p: Params, state: _State, bar: _Bar) -> _Entry | None:
     geo = _geometry(p)
     if p.allow_longs:
         new = evaluate_from_pivots(
-            lows, highs, bar.prices, bar.mfi, "long", geo, atr=bar.atr
+            PivotPair(pivots=lows, opposite=highs, side="long"),
+            DivergenceInputs(prices=bar.prices, osc=bar.mfi, atr=bar.atr),
+            geo,
         )
         if new is not None:
             return _Entry(
@@ -727,7 +726,9 @@ def _divergence_entry(p: Params, state: _State, bar: _Bar) -> _Entry | None:
             )
     if p.allow_shorts:
         new = evaluate_from_pivots(
-            highs, lows, bar.prices, bar.mfi, "short", geo, atr=bar.atr
+            PivotPair(pivots=highs, opposite=lows, side="short"),
+            DivergenceInputs(prices=bar.prices, osc=bar.mfi, atr=bar.atr),
+            geo,
         )
         if new is not None:
             return _Entry(
@@ -744,7 +745,7 @@ def _divergence_entry(p: Params, state: _State, bar: _Bar) -> _Entry | None:
     return None
 
 
-def _scanners(state: _State, p: Params, prices: np.ndarray, mfi: np.ndarray) -> _State:
+def _scanners(state: _State, p: Params, bar: _Bar) -> _State:
     """Return ``state`` with its pivot scanners created and fed up to date.
 
     Scanners are rebuilt whenever the pivot width changes, so a sweep that
@@ -758,25 +759,20 @@ def _scanners(state: _State, p: Params, prices: np.ndarray, mfi: np.ndarray) -> 
     if rebuild:
         state = dataclasses.replace(
             state,
-            lows=PivotScanner(p.pivot_bars, high=False),
-            highs=PivotScanner(p.pivot_bars, high=True),
+            lows=PivotScanner(FractalSpec(p.pivot_bars, high=False)),
+            highs=PivotScanner(FractalSpec(p.pivot_bars, high=True)),
         )
     assert state.lows is not None and state.highs is not None
-    state.lows.extend(prices, mfi)
-    state.highs.extend(prices, mfi)
+    state.lows.extend(bar.prices, bar.mfi)
+    state.highs.extend(bar.prices, bar.mfi)
     return state
 
 
-def _trail(
-    ctx: StrategyContext,
-    p: Params,
-    holder: dict[str, _State],
-    state: _State,
-    bar: _Bar,
-    *,
-    side: Side,
-) -> None:
+def _trail(ctx: StrategyContext, state: _State, bar: _Bar) -> None:
     """Ratchet the chandelier trail; close the lot when it trips."""
+    p: Params = ctx.params
+    holder: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
+    side: Side = "long" if ctx.quantity(bar.sym) > 0 else "short"
     long = side == "long"
     best = state.best_long if long else state.best_short
     key = "best_long" if long else "best_short"
@@ -799,15 +795,18 @@ def _trail(
     _save(holder, bar.sym, state, **{key: None})
     ctx.close(
         bar.sym,
-        reason=(
-            f"[pivotdiv] trail {side} {bar.sym}: close {bar.close:.2f} "
-            f"{p.trail_atr_mult:.1f}ATR off best {best:.2f}"
+        CloseSpec(
+            reason=(
+                f"[pivotdiv] trail {side} {bar.sym}: close {bar.close:.2f} "
+                f"{p.trail_atr_mult:.1f}ATR off best {best:.2f}"
+            )
         ),
     )
 
 
-def _enter(ctx: StrategyContext, p: Params, entry: _Entry, size: float) -> None:
+def _enter(ctx: StrategyContext, entry: _Entry, size: float) -> None:
     """Emit one candidate at the bar's cash-derived lot fraction."""
+    p: Params = ctx.params
     close, atr = entry.close, entry.atr
     if not (atr > 0 and close > 0 and 0 < size <= 1):
         return
@@ -819,16 +818,20 @@ def _enter(ctx: StrategyContext, p: Params, entry: _Entry, size: float) -> None:
     if entry.side == "long":
         ctx.long(
             entry.sym,
-            size=size,
-            size_mode="equity",
-            sl=close - stop_dist,
-            reason=reason,
+            OrderSpec(
+                size=size,
+                size_mode="equity",
+                sl=close - stop_dist,
+                reason=reason,
+            ),
         )
     else:
         ctx.short(
             entry.sym,
-            size=size,
-            size_mode="equity",
-            sl=close + stop_dist,
-            reason=reason,
+            OrderSpec(
+                size=size,
+                size_mode="equity",
+                sl=close + stop_dist,
+                reason=reason,
+            ),
         )

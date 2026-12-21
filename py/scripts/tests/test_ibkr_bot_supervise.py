@@ -8,6 +8,7 @@ structural refusals never).
 from __future__ import annotations
 
 import importlib.util
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType
@@ -22,6 +23,7 @@ def _load() -> ModuleType:
     spec = importlib.util.spec_from_file_location("ibkr_bot_supervise", MOD_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    sys.modules["ibkr_bot_supervise"] = mod
     spec.loader.exec_module(mod)
     return mod
 
@@ -121,8 +123,9 @@ def test_exit3_structural_never_restarts_and_alerts_once(
     state: dict[str, Any] = {"scopes": {}}
     row = {"scope": "ibkr_momo_breadth_div_us", "state": "exited", "exit_code": 3}
 
-    assert mod._handle(tmp_path, "ibkr", "momo_breadth_div_us", row, state, NOW)
-    assert mod._handle(tmp_path, "ibkr", "momo_breadth_div_us", row, state, NOW)
+    target = mod._target(tmp_path, "ibkr", "momo_breadth_div_us")
+    assert mod._handle(target, row, mod._SupervisorRun(state, NOW, {}))
+    assert mod._handle(target, row, mod._SupervisorRun(state, NOW, {}))
 
     assert calls == []
     out = capsys.readouterr().out
@@ -142,15 +145,9 @@ def test_exit3_self_heals_once_on_a_clean_book(
     state: dict[str, Any] = {"scopes": {}}
     row = {"scope": "ibkr_mfi_pivotdiv_vixband", "state": "exited", "exit_code": 3}
 
-    mod._handle(tmp_path, "ibkr", "mfi_pivotdiv_vixband", row, state, NOW)
-    mod._handle(
-        tmp_path,
-        "ibkr",
-        "mfi_pivotdiv_vixband",
-        row,
-        state,
-        NOW + timedelta(minutes=20),
-    )
+    target = mod._target(tmp_path, "ibkr", "mfi_pivotdiv_vixband")
+    mod._handle(target, row, mod._SupervisorRun(state, NOW, {}))
+    mod._handle(target, row, mod._SupervisorRun(state, NOW + timedelta(minutes=20), {}))
 
     assert len(calls) == 1
     out = capsys.readouterr().out
@@ -175,8 +172,9 @@ def test_exit3_dirty_book_never_restarts_and_alerts_once(
     state: dict[str, Any] = {"scopes": {}}
     row = {"scope": "ibkr_mfi_pivotdiv_vixband", "state": "exited", "exit_code": 3}
 
+    target = mod._target(tmp_path, "ibkr", "mfi_pivotdiv_vixband")
     for _ in range(3):
-        mod._handle(tmp_path, "ibkr", "mfi_pivotdiv_vixband", row, state, NOW)
+        mod._handle(target, row, mod._SupervisorRun(state, NOW, {}))
 
     assert calls == []
     out = capsys.readouterr().out
@@ -200,8 +198,9 @@ def test_exit3_blocked_alert_dedupes_across_volatile_reasons(
     state: dict[str, Any] = {"scopes": {}}
     row = {"scope": "ibkr_mfi_pivotdiv_vixband", "state": "exited", "exit_code": 3}
 
+    target = mod._target(tmp_path, "ibkr", "mfi_pivotdiv_vixband")
     for _ in range(3):
-        mod._handle(tmp_path, "ibkr", "mfi_pivotdiv_vixband", row, state, NOW)
+        mod._handle(target, row, mod._SupervisorRun(state, NOW, {}))
 
     out = capsys.readouterr().out
     assert out.count("ALERT ") == 1
@@ -217,18 +216,16 @@ def test_crash_loop_quarantines_after_max_restarts(
     state: dict[str, Any] = {"scopes": {}}
     row = {"scope": "sim_momo_breadth_div_us", "state": "stale", "exit_code": None}
 
+    target = mod._target(tmp_path, "sim", "momo_breadth_div_us")
     for i in range(4):
         mod._handle(
-            tmp_path,
-            "sim",
-            "momo_breadth_div_us",
+            target,
             row,
-            state,
-            NOW + timedelta(minutes=20 * i),
+            mod._SupervisorRun(state, NOW + timedelta(minutes=20 * i), {}),
         )
     # A later tick inside the window stays quarantined and silent.
     mod._handle(
-        tmp_path, "sim", "momo_breadth_div_us", row, state, NOW + timedelta(minutes=100)
+        target, row, mod._SupervisorRun(state, NOW + timedelta(minutes=100), {})
     )
 
     assert len(calls) == mod.MAX_RESTARTS
@@ -258,9 +255,10 @@ def test_stopped_scope_is_skipped_silently(
     state: dict[str, Any] = {"scopes": {scope: {"alert": "unsafe:structural"}}}
     row = {"scope": scope, "state": "exited", "exit_code": 3}
 
-    assert mod._handle(tmp_path, "ibkr", "momo_breadth_div_us", row, state, NOW)
+    target = mod._target(tmp_path, "ibkr", "momo_breadth_div_us")
+    assert mod._handle(target, row, mod._SupervisorRun(state, NOW, {}))
     # Also skipped when the row is gone (a stopped bot may be forgotten).
-    assert mod._handle(tmp_path, "ibkr", "momo_breadth_div_us", None, state, NOW)
+    assert mod._handle(target, None, mod._SupervisorRun(state, NOW, {}))
 
     assert calls == []
     assert scope not in state["scopes"]
@@ -277,5 +275,6 @@ def test_live_row_clears_supervisor_state(
     }
     row = {"scope": "sim_momo_breadth_div_us", "state": "live", "exit_code": 0}
 
-    assert mod._handle(tmp_path, "sim", "momo_breadth_div_us", row, state, NOW)
+    target = mod._target(tmp_path, "sim", "momo_breadth_div_us")
+    assert mod._handle(target, row, mod._SupervisorRun(state, NOW, {}))
     assert "sim_momo_breadth_div_us" not in state["scopes"]

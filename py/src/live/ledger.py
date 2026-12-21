@@ -41,6 +41,7 @@ import logging
 import math
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -75,9 +76,11 @@ from src.live.types import Execution, ExecutionRecord, StrategyAudit, StrategyBo
 
 __all__ = [
     "AdoptConflictError",
+    "BookSave",
     "ExecutionRecord",
     "SqliteLedger",
     "StrategyAudit",
+    "StrategySeed",
     "execution_cash_delta",
 ]
 
@@ -97,6 +100,26 @@ _MODELS = LIVE_MODELS
 #: Relative/absolute slack when comparing two adoptions of the same lot: an
 #: identical re-plan must be a no-op, a re-sized one must be refused.
 _ADOPT_TOLERANCE = 1e-9
+
+
+@dataclass(frozen=True)
+class StrategySeed:
+    """The scope's first-write seed + audit identity (``live_strategy`` upsert)."""
+
+    strategy_id: str
+    scope: str
+    name: str
+    initial_capital: float
+
+
+@dataclass(frozen=True)
+class BookSave:
+    """One scope book write: the fill batch plus the cash-seed floor."""
+
+    scope: str
+    book: StrategyBook
+    executions: tuple[Execution, ...]
+    initial_capital: float
 
 
 class AdoptConflictError(RuntimeError):
@@ -148,9 +171,7 @@ class MetadataStore(_SqliteOps):
             found.update(str(row.scope) for row in rows)
         return tuple(sorted(found))
 
-    def ensure_strategy(
-        self, strategy_id: str, scope: str, name: str, initial_capital: float
-    ) -> None:
+    def ensure_strategy(self, seed: StrategySeed) -> None:
         """Upsert the scope's row: first write seeds, later writes only audit.
 
         Ownership is the ``scope`` (one book, one cash seed, one cOID prefix);
@@ -168,22 +189,22 @@ class MetadataStore(_SqliteOps):
         """
         now = _ms(pd.Timestamp.now())
         with self._write():
-            _warn_rival_configs(scope, strategy_id)
-            existing = LiveStrategy.get_or_none(LiveStrategy.scope == scope)
+            _warn_rival_configs(seed.scope, seed.strategy_id)
+            existing = LiveStrategy.get_or_none(LiveStrategy.scope == seed.scope)
             if existing is None:
                 LiveStrategy.insert(
-                    scope=scope,
-                    strategy_id=strategy_id,
-                    name=name,
-                    initial_capital=initial_capital,
+                    scope=seed.scope,
+                    strategy_id=seed.strategy_id,
+                    name=seed.name,
+                    initial_capital=seed.initial_capital,
                     created_at=now,
                     last_cycle_at=None,
                     updated_at=now,
                 ).execute()
                 return
             LiveStrategy.update(
-                strategy_id=strategy_id, name=name, updated_at=now
-            ).where(LiveStrategy.scope == scope).execute()
+                strategy_id=seed.strategy_id, name=seed.name, updated_at=now
+            ).where(LiveStrategy.scope == seed.scope).execute()
 
     def audit_hash_of(self, scope: str) -> str | None:
         """The stored audit hash (``live_strategy.strategy_id``) for *scope*.
@@ -350,13 +371,7 @@ class BookStore(_SqliteOps):
             applied=frozenset(e.execution_id for e in executions),
         )
 
-    def save_book(
-        self,
-        scope: str,
-        book: StrategyBook,
-        executions: tuple[Execution, ...],
-        initial_capital: float,
-    ) -> None:
+    def save_book(self, save: BookSave) -> None:
         """Persist the newly applied executions and upsert the cash seed.
 
         Executions are inserted ``OR IGNORE`` keyed ``(scope, execution_id)``, so
@@ -366,19 +381,19 @@ class BookStore(_SqliteOps):
         """
         with self._write():
             LiveStrategy.insert(
-                scope=scope,
+                scope=save.scope,
                 strategy_id="",
                 name="",
-                initial_capital=initial_capital,
+                initial_capital=save.initial_capital,
                 created_at=_ms(pd.Timestamp.now()),
                 last_cycle_at=None,
                 updated_at=_ms(pd.Timestamp.now()),
             ).on_conflict("IGNORE").execute()
-            for execution in executions:
-                if execution.execution_id not in book.applied:
+            for execution in save.executions:
+                if execution.execution_id not in save.book.applied:
                     continue
                 LiveExecution.insert(
-                    scope=scope,
+                    scope=save.scope,
                     execution_id=execution.execution_id,
                     position_id=str(execution.conid),
                     symbol=execution.symbol,
@@ -731,7 +746,7 @@ def _model_to_execution(row: LiveExecution) -> ExecutionRecord:
         side=side,
         qty=qty,
         price=price,
-        commission=commission_of(side, qty, price, cash_delta),
+        commission=commission_of(side, qty * price, cash_delta),
         cash_delta=cash_delta,
         ts=_ts(cast("int | None", row.ts)),
     )

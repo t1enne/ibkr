@@ -39,8 +39,9 @@ from collections import deque
 from dataclasses import dataclass
 
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 from src.indicators.kalman.strategy import OnlinePairs
+from src.indicators.kalman.types import PairsKalmanConfig
 
 STRATEGY_TYPE = "kalman_pairs_dsl"
 
@@ -103,11 +104,13 @@ def _filter(ctx: StrategyContext, params: Params) -> OnlinePairs:
     kf = shared.get(_KF_SHARED_KEY)
     if not isinstance(kf, OnlinePairs):
         kf = OnlinePairs(
-            process_noise=params.process_noise,
-            measurement_noise=params.measurement_noise,
-            ols_warmup=params.ols_warmup,
-            adaptive=params.adaptive,
-            vol_window=params.vol_window,
+            PairsKalmanConfig(
+                process_noise=params.process_noise,
+                measurement_noise=params.measurement_noise,
+                mean_halflife=params.ols_warmup,
+                adaptive=params.adaptive,
+                vol_window=params.vol_window,
+            ),
             z_window=params.z_window,
             warmup_bars=params.warmup_bars,
         )
@@ -126,7 +129,7 @@ def on_candle(ctx: StrategyContext):
     # OnlinePairs filter held in ctx.shared, not from any engine ModelState.
     # ``observe`` is the accumulator feed, so it must run on warmup bars too.
     kf = _filter(ctx, ctx.params)
-    result = kf.observe(ctx.state, s1, s2, ctx.interval)
+    result = kf.observe(ctx.state, (s1, s2), ctx.interval)
     # Warmup bars fill strategy state only — no fill can happen there, so the
     # DSL raises on any entry emitted during them.
     if ctx.phase == "warmup":
@@ -154,7 +157,7 @@ def on_candle(ctx: StrategyContext):
     pos2 = ctx.position(s2)
     has_pos = pos1 is not None or pos2 is not None
 
-    _exit_if_due(ctx, s1, s2, z, has_pos, spread_now, spread_atr)
+    _exit_if_due(ctx, _ExitInput((s1, s2), z, has_pos, spread_now, spread_atr))
 
     # Re-check position after possible exit.
     has_pos = ctx.position(s1) is not None or ctx.position(s2) is not None
@@ -171,12 +174,12 @@ def on_candle(ctx: StrategyContext):
         ctx.shared[_FAV_KEY] = spread_now
     if z > 0:
         ctx.shared[_ENTRY_SIGN_KEY] = 1.0
-        ctx.short(s1, size=base, reason="kalman overpriced")
-        ctx.long(s2, size=base * abs(beta), reason="kalman hedge")
+        ctx.short(s1, OrderSpec(size=base, reason="kalman overpriced"))
+        ctx.long(s2, OrderSpec(size=base * abs(beta), reason="kalman hedge"))
     else:
         ctx.shared[_ENTRY_SIGN_KEY] = -1.0
-        ctx.long(s1, size=base, reason="kalman underprice")
-        ctx.short(s2, size=base * abs(beta), reason="kalman hedge")
+        ctx.long(s1, OrderSpec(size=base, reason="kalman underprice"))
+        ctx.short(s2, OrderSpec(size=base * abs(beta), reason="kalman hedge"))
 
 
 def _size_mult(params: Params, z: float) -> float:
@@ -237,9 +240,18 @@ def _push_spread(ctx: StrategyContext, spread_now: float) -> float | None:
     return atr if atr > 0 else None
 
 
-def _chandelier_due(
-    ctx: StrategyContext, z: float, spread_now: float, spread_atr: float | None
-) -> str | None:
+@dataclass(frozen=True)
+class _ExitInput:
+    """Per-bar inputs the pair exit regimes read."""
+
+    pair: tuple[str, str]
+    z: float
+    has_pos: bool
+    spread_now: float = 0.0
+    spread_atr: float | None = None
+
+
+def _chandelier_due(ctx: StrategyContext, req: _ExitInput) -> str | None:
     """Update the favourable extreme; return an exit reason if retraced.
 
     Favourable direction follows the entry side: a ``z > 0`` entry (short
@@ -249,36 +261,28 @@ def _chandelier_due(
     tests its own retrace (``chandelier_rebound_dsl`` lookahead rule).
     """
     sign = ctx.shared.get(_ENTRY_SIGN_KEY)
-    if sign is None or spread_atr is None:
+    if sign is None or req.spread_atr is None:
         return None
     fav = ctx.shared.get(_FAV_KEY)
     if fav is None:
         # Position predates this run: seed from the current spread, never
         # fire on a stale/none channel this bar.
-        ctx.shared[_FAV_KEY] = spread_now
+        ctx.shared[_FAV_KEY] = req.spread_now
         return None
     if sign > 0:
-        fav = min(fav, spread_now)
+        fav = min(fav, req.spread_now)
         ctx.shared[_FAV_KEY] = fav
-        retrace = spread_now - fav
+        retrace = req.spread_now - fav
     else:
-        fav = max(fav, spread_now)
+        fav = max(fav, req.spread_now)
         ctx.shared[_FAV_KEY] = fav
-        retrace = fav - spread_now
-    if retrace >= ctx.params.chandelier_mult * spread_atr:
-        return f"kalman chandelier retrace z={z:.2f}"
+        retrace = fav - req.spread_now
+    if retrace >= ctx.params.chandelier_mult * req.spread_atr:
+        return f"kalman chandelier retrace z={req.z:.2f}"
     return None
 
 
-def _exit_if_due(
-    ctx: StrategyContext,
-    s1: str,
-    s2: str,
-    z: float,
-    has_pos: bool,
-    spread_now: float = 0.0,
-    spread_atr: float | None = None,
-) -> None:
+def _exit_if_due(ctx: StrategyContext, req: _ExitInput) -> None:
     """Apply the pair's exit regimes; **hold** when none of them fires.
 
     Four regimes, in order:
@@ -301,34 +305,34 @@ def _exit_if_due(
     fall-through close (B1 — the unconditional close made every pair a one-bar
     round trip).
     """
-    if not has_pos:
+    if not req.has_pos:
         return
-    if abs(z) > ctx.params.z_exit_stop:
-        _close_pair(ctx, s1, s2, f"kalman divergence stop z={z:.2f}")
+    if abs(req.z) > ctx.params.z_exit_stop:
+        _close_pair(ctx, req.pair, f"kalman divergence stop z={req.z:.2f}")
         return
     if ctx.params.chandelier_mult > 0:
-        reason = _chandelier_due(ctx, z, spread_now, spread_atr)
+        reason = _chandelier_due(ctx, req)
         if reason is not None:
-            _close_pair(ctx, s1, s2, reason)
+            _close_pair(ctx, req.pair, reason)
             return
     if ctx.params.z_exit > 0:
-        if abs(z) < ctx.params.z_exit:
-            _close_pair(ctx, s1, s2, f"kalman convergence z={z:.2f}")
+        if abs(req.z) < ctx.params.z_exit:
+            _close_pair(ctx, req.pair, f"kalman convergence z={req.z:.2f}")
             return
         return  # between the exit band and the stop: hold
 
     entry_sign = ctx.shared.get(_ENTRY_SIGN_KEY)
     if entry_sign is None:
         return  # entry side unknown (position predates this run): hold, never blind-close
-    if z * entry_sign < 0.0:
-        _close_pair(ctx, s1, s2, f"kalman zero-cross z={z:.2f}")
+    if req.z * entry_sign < 0.0:
+        _close_pair(ctx, req.pair, f"kalman zero-cross z={req.z:.2f}")
         return
     return  # same side of zero as entry: hold
 
 
-def _close_pair(ctx: StrategyContext, s1: str, s2: str, reason: str) -> None:
-    for sym in (s1, s2):
-        ctx.close(sym, reason=reason)
+def _close_pair(ctx: StrategyContext, pair: tuple[str, str], reason: str) -> None:
+    for sym in pair:
+        ctx.close(sym, CloseSpec(reason=reason))
     # The pair is flat again: the next entry re-records its own z sign and
     # re-seeds its trail channel (a surviving extreme would restart the
     # next position's channel on the previous pair's low/high).

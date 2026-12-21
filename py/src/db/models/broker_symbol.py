@@ -26,6 +26,7 @@ from datetime import UTC, datetime
 from peewee import CharField, Check, CompositeKey, Model, SqliteDatabase
 
 from src.db.connection import db
+from src.db.types import MappingClaim
 
 #: ASCII decimal only. ``str.isdigit()`` also passes Unicode digits
 #: (``'١٢٣'``, ``'²'``), which must never canonicalize into an instrument id.
@@ -106,16 +107,14 @@ def source_rank(source: str) -> int:
 
 
 def decide_mapping_write(
-    *,
     ticker: str,
-    existing: tuple[str, str] | None,
-    broker_id: str,
-    source: str,
-) -> tuple[str, str] | None:
-    """The ``(broker_id, source)`` to store for *ticker*, or ``None`` to write none.
+    existing: MappingClaim | None,
+    incoming: MappingClaim,
+) -> MappingClaim | None:
+    """The claim to store for *ticker*, or ``None`` to write none.
 
-    *existing* is the stored ``(broker_id, source)`` pair, or ``None`` when the
-    ticker is unmapped. The rules, all fail-closed:
+    *existing* is the stored claim, or ``None`` when the ticker is unmapped.
+    The rules, all fail-closed:
 
     * unmapped -> insert;
     * same id -> relabel only when the new source is STRONGER (provenance is
@@ -131,17 +130,17 @@ def decide_mapping_write(
             least as strong. The message names both ids and both sources.
     """
     if existing is None:
-        return (broker_id, source)
-    stored_id, stored_source = existing
-    stronger = source_rank(source) > source_rank(stored_source)
-    if stored_id == broker_id:
-        return (broker_id, source) if stronger else None
+        return incoming
+    stored_id, stored_source = existing.broker_id, existing.source
+    stronger = source_rank(incoming.source) > source_rank(stored_source)
+    if str(stored_id) == str(incoming.broker_id):
+        return incoming if stronger else None
     if stronger:
-        return (broker_id, source)
+        return incoming
     raise SourceConflict(
         f"refusing to re-point {ticker}: stored {stored_id} ({stored_source}) is at "
-        f"least as strong as {broker_id} ({source}). Correct the stored row with "
-        "evidence that outranks it, or verify it first."
+        f"least as strong as {incoming.broker_id} ({incoming.source}). Correct the "
+        "stored row with evidence that outranks it, or verify it first."
     )
 
 
@@ -255,9 +254,8 @@ def ticker_for_broker_id(broker_id: object, broker: str = IBKR) -> str | None:
 
 def record_broker_id(
     ticker: str,
-    broker_id: object,
+    claim: MappingClaim,
     *,
-    source: str,
     broker: str = IBKR,
 ) -> str:
     """Upsert *ticker*'s instrument id for *broker*; return the canonical id.
@@ -272,35 +270,37 @@ def record_broker_id(
     poisoning), and an equal-or-weaker claim on a different id refuses by name.
 
     Raises:
-        ValueError: *broker_id* is not canonical ASCII decimal.
+        ValueError: *claim.broker_id* is not canonical ASCII decimal.
         SourceConflict: the write would replace a stored id with equal or weaker
             evidence.
     """
-    canon = canonical_broker_id(broker_id)
+    canon = canonical_broker_id(claim.broker_id)
     if canon is None:
         raise ValueError(
-            f"broker id {broker_id!r} for {ticker} is not canonical ASCII decimal"
+            f"broker id {claim.broker_id!r} for {ticker} is not canonical ASCII decimal"
         )
     key = _key(ticker)
+    incoming = MappingClaim(canon, claim.source)
     # One transaction per decision: the read that proves the source is strong
     # enough and the write it allows must not be split by another writer.
     with BrokerSymbolSchema._meta.database.atomic():
         stored = BrokerSymbolSchema.get_or_none(
             (BrokerSymbolSchema.broker == broker) & (BrokerSymbolSchema.ticker == key)
         )
-        existing = None if stored is None else (str(stored.broker_id), stored.source)
-        decided = decide_mapping_write(
-            ticker=key, existing=existing, broker_id=canon, source=source
+        existing = (
+            None
+            if stored is None
+            else MappingClaim(str(stored.broker_id), str(stored.source))
         )
+        decided = decide_mapping_write(key, existing, incoming)
         if decided is not None:
-            stored_id, stored_source = decided
             BrokerSymbolSchema._meta.database.execute_sql(
                 "INSERT INTO broker_symbol (broker, ticker, broker_id, updated_at, "
                 "source) VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(broker, ticker) DO UPDATE SET "
                 "broker_id=excluded.broker_id, updated_at=excluded.updated_at, "
                 "source=excluded.source",
-                (broker, key, stored_id, _now_iso(), stored_source),
+                (broker, key, decided.broker_id, _now_iso(), decided.source),
             )
     return canon
 

@@ -86,7 +86,6 @@ def bracket_children(
     *,
     conid: int,
     filled_qty: float,
-    tif: str = "GTC",
 ) -> tuple[OrderIntent, ...]:
     """The OCA pair protecting *entry*; empty when the entry carries no level.
 
@@ -123,56 +122,60 @@ def bracket_children(
         children.append(
             _child(
                 entry,
-                kind=StopKind,
-                order_type=OrderType.STP,
-                price=stop,
-                tif=tif,
-                conid=conid,
-                filled_qty=filled_qty,
-                anchor=anchored,
+                _ChildSpec(
+                    kind=StopKind,
+                    order_type=OrderType.STP,
+                    price=stop,
+                    conid=conid,
+                    filled_qty=filled_qty,
+                    anchor=anchored,
+                ),
             )
         )
     if take is not None:
         children.append(
             _child(
                 entry,
-                kind=TakeKind,
-                order_type=OrderType.LMT,
-                price=take,
-                tif=tif,
-                conid=conid,
-                filled_qty=filled_qty,
-                anchor=anchored,
+                _ChildSpec(
+                    kind=TakeKind,
+                    order_type=OrderType.LMT,
+                    price=take,
+                    conid=conid,
+                    filled_qty=filled_qty,
+                    anchor=anchored,
+                ),
             )
         )
     return tuple(children)
 
 
-def _child(
-    entry: OrderIntent,
-    *,
-    kind: LevelKind,
-    order_type: OrderType,
-    price: float,
-    tif: str,
-    conid: int,
-    filled_qty: float,
-    anchor: pd.Timestamp,
-) -> OrderIntent:
+@dataclass(frozen=True)
+class _ChildSpec:
+    """One protective child's kind, wire price and lot anchor."""
+
+    kind: LevelKind
+    order_type: OrderType
+    price: float
+    conid: int
+    filled_qty: float
+    anchor: pd.Timestamp
+
+
+def _child(entry: OrderIntent, spec: _ChildSpec) -> OrderIntent:
     """ONE protective child: LOT side, confirmed qty, kind-shaped ref."""
-    pid = entry.position_id if entry.position_id is not None else str(conid)
+    pid = entry.position_id if entry.position_id is not None else str(spec.conid)
     return OrderIntent(
         symbol=entry.symbol,
         action=ActionType.close,
-        qty=filled_qty,
-        ref_price=price,
-        reason=f"protect {entry.symbol} {kind}",
+        qty=spec.filled_qty,
+        ref_price=spec.price,
+        reason=f"protect {entry.symbol} {spec.kind}",
         position_id=pid,
-        stop_loss=price if kind == StopKind else None,
-        take_profit=price if kind == TakeKind else None,
+        stop_loss=spec.price if spec.kind is StopKind else None,
+        take_profit=spec.price if spec.kind is TakeKind else None,
         tag=entry.tag,
         decision_ts=entry.decision_ts,
-        order_type=order_type,
+        order_type=spec.order_type,
         protective=True,
         position_side=entry.action,
     )
@@ -191,15 +194,26 @@ def _lot_time(entry: OrderIntent) -> pd.Timestamp:
     return ts
 
 
-def protective_ref(
-    scope_tag: str,
-    *,
-    symbol: str,
-    conid: int,
-    anchor: pd.Timestamp,
-    kind: LevelKind,
-    level: float,
-) -> str:
+@dataclass(frozen=True)
+class ProtectiveRefSpec:
+    """The lot+level identity one protective ref is minted from."""
+
+    symbol: str
+    conid: int
+    anchor: pd.Timestamp
+    kind: LevelKind
+    level: float
+
+
+@dataclass(frozen=True)
+class RefAnchor:
+    """The lot identity (conid + own open/fill time) a child ref anchors on."""
+
+    conid: int
+    anchor: pd.Timestamp
+
+
+def protective_ref(scope_tag: str, spec: ProtectiveRefSpec) -> str:
     """The cOID of one protective leg: distinct per ``(lot, level)``, stable per re-send.
 
     The token is the full 32-bit crc32 of the lot+level identity rendered as
@@ -209,20 +223,16 @@ def protective_ref(
     REPLACE is never swallowed as a duplicate). The lot-anchored ``anchor`` is
     the lot's own open/fill time — never the decision bar or wall clock.
     """
-    assert kind in _LEVEL_KINDS, f"unknown protective kind {kind!r}"
-    assert _finite_positive(level), f"level {level!r} must be finite and > 0"
-    identity = f"{symbol}|{conid}|{anchor.value}|{kind}|{level}"
+    assert spec.kind in _LEVEL_KINDS, f"unknown protective kind {spec.kind!r}"
+    assert _finite_positive(spec.level), f"level {spec.level!r} must be finite and > 0"
+    identity = (
+        f"{spec.symbol}|{spec.conid}|{spec.anchor.value}|{spec.kind}|{spec.level}"
+    )
     token = f"{zlib.crc32(identity.encode('utf-8')):08x}"
     return f"{scope_tag}-{token}"
 
 
-def child_ref(
-    scope_tag: str,
-    child: OrderIntent,
-    *,
-    conid: int,
-    anchor: pd.Timestamp,
-) -> str:
+def child_ref(scope_tag: str, child: OrderIntent, target: RefAnchor) -> str:
     """The ref of ONE protective *child* (the shared minting for both edges).
 
     The child's kind and level decide the token; the ``anchor`` is the lot's OWN
@@ -239,11 +249,13 @@ def child_ref(
     assert level is not None
     return protective_ref(
         scope_tag,
-        symbol=child.symbol,
-        conid=conid,
-        anchor=anchor,
-        kind=kind,
-        level=level,
+        ProtectiveRefSpec(
+            symbol=child.symbol,
+            conid=target.conid,
+            anchor=target.anchor,
+            kind=kind,
+            level=level,
+        ),
     )
 
 
@@ -433,7 +445,7 @@ def level_bracket_intents(
             continue  # equal/wider: ratchet, silent
         entry = _level_entry(signal, lot)
         conid = _lot_conid(signal.symbol, lot)
-        out.extend(bracket_children(entry, conid=conid, filled_qty=lot.qty, tif="GTC"))
+        out.extend(bracket_children(entry, conid=conid, filled_qty=lot.qty))
     return tuple(out)
 
 
@@ -527,6 +539,8 @@ def _lot_conid(symbol: str, lot: Position) -> int:
 
 __all__ = [
     "ProtectionTarget",
+    "ProtectiveRefSpec",
+    "RefAnchor",
     "bracket_children",
     "child_ref",
     "is_resting_status",

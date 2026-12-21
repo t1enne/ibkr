@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 
 from src.bt.engine.backtest import build_benchmark_curves
-from src.bt.types import StrategyConfig
+from src.bt.types import EngineWindow, StrategyConfig
 
 
 def _wide_frame(
@@ -60,7 +60,8 @@ def test_benchmark_curve_drops_missing_bars_before_normalising() -> None:
     df = _wide_frame(a_close, b_close, idx)
 
     start, end = idx[0], idx[-1]
-    curves = build_benchmark_curves(df, _config(), start, end)
+    window = EngineWindow(warmup_bars=0, test_start=start, test_end=end)
+    curves = build_benchmark_curves(df, _config(), window)
 
     assert "A" in curves
     assert "B" in curves

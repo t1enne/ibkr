@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -135,7 +136,7 @@ def test_seed_upsert_corrects_a_wrong_row(data_db: Path) -> None:
     ``seed`` row is what the matrix in ``test_seed_source_strength`` refuses).
     """
     seed_symbol_row(data_db, "SPY")
-    seed_broker_row(data_db, "etoro", "SPY", "999", source="search:2026-12-01")
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "999", "search:2026-12-01"))
     conn = _conn(data_db)
     try:
         rows = validate_rows([_raw(broker_id="03000", source="seed")], conn)
@@ -151,8 +152,8 @@ def test_seed_upsert_corrects_a_wrong_row(data_db: Path) -> None:
 
 def test_seed_apply_is_atomic_on_unique_violation(data_db: Path) -> None:
     """An id-swap trips UNIQUE mid-apply: NOTHING from the batch lands."""
-    seed_broker_row(data_db, "etoro", "SPY", "3000")
-    seed_broker_row(data_db, "etoro", "QQQ", "3006")
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "3000", "seed"))
+    seed_broker_row(data_db, SeedRow("etoro", "QQQ", "3006", "seed"))
     before = broker_rows(data_db)
     swap = (
         SeedRow(broker="etoro", ticker="SPY", broker_id="3006", source="seed"),
@@ -204,8 +205,8 @@ async def test_ibkr_poisoned_row_resolution_async(
     from src.db.models.broker_symbol import BrokerSymbolSchema
     from src.live.adapters.ibkr import broker as broker_mod
 
-    seed_broker_row(data_db, "ibkr", "AAPL", "7654321")
-    seed_broker_row(data_db, "etoro", "AAPL", "424242")
+    seed_broker_row(data_db, SeedRow("ibkr", "AAPL", "7654321", "seed"))
+    seed_broker_row(data_db, SeedRow("etoro", "AAPL", "424242", "seed"))
     seed_symbol_row(data_db, "AAPL")
 
     async def _search(ticker: str, venue: str | None = None):
@@ -259,12 +260,32 @@ def _rank(source: str) -> int:
     return source_rank(source)
 
 
-@pytest.mark.parametrize("stored_source", _SOURCES)
-@pytest.mark.parametrize("new_source", _SOURCES)
-@pytest.mark.parametrize("same_id", [True, False])
-def test_seed_source_strength_matrix(
-    data_db: Path, stored_source: str, new_source: str, same_id: bool
-) -> None:
+@dataclass(frozen=True)
+class _StrengthCase:
+    """One cell of the (stored source x new source x same-id) matrix."""
+
+    stored_source: str
+    new_source: str
+    same_id: bool
+
+
+_MATRIX = tuple(
+    _StrengthCase(stored, new, same)
+    for stored in _SOURCES
+    for new in _SOURCES
+    for same in (True, False)
+)
+
+
+@pytest.mark.parametrize(
+    "case",
+    _MATRIX,
+    ids=[
+        f"{c.stored_source}-{c.new_source}-{'same' if c.same_id else 'diff'}"
+        for c in _MATRIX
+    ],
+)
+def test_seed_source_strength_matrix(data_db: Path, case: _StrengthCase) -> None:
     """M4: ``DO UPDATE`` is gated by source strength, not unconditional.
 
     ``(stored source, new source) × (same id, different id)``. A stronger source may
@@ -272,10 +293,15 @@ def test_seed_source_strength_matrix(
     refused by name when the ids differ — that refusal is what would have stopped
     the live ``search:`` write that put ``7`` on ``ENI.MI``.
     """
+    stored_source, new_source, same_id = (
+        case.stored_source,
+        case.new_source,
+        case.same_id,
+    )
     seed_symbol_row(data_db, "SPY")
     stored_id = "999"
     new_id = stored_id if same_id else "3000"
-    seed_broker_row(data_db, "etoro", "SPY", stored_id, source=stored_source)
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", stored_id, stored_source))
     conn = _conn(data_db)
     try:
         stronger = _rank(new_source) > _rank(stored_source)
@@ -298,7 +324,7 @@ def test_seed_source_strength_matrix(
 def test_seed_cannot_downgrade_a_capture_with_a_search(data_db: Path) -> None:
     """The real poisoning shape: a live search must not move a captured id."""
     seed_symbol_row(data_db, "SPY")
-    seed_broker_row(data_db, "etoro", "SPY", "100000", source="capture:2026-12-13")
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "100000", "capture:2026-12-13"))
     conn = _conn(data_db)
     try:
         with pytest.raises(SeedRejected, match="100000"):

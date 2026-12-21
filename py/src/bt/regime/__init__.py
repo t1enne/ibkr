@@ -47,14 +47,21 @@ from src.bt.regime.gates import (
     sma_trend,
     weekly_above_sma,
 )
+from src.bt.regime.tf_consensus import AlignSpec, weighted_align
 from src.bt.regime.types import (
     TREND_INT_TO_LABEL,
     TREND_LABEL_TO_INT,
     VOL_INT_TO_LABEL,
     VOL_LABEL_TO_INT,
+    AboveSmaSpec,
+    HmmVolDetectorConfig,
     RegimeDetector,
+    SmaDetectorConfig,
+    SmaTrendSpec,
     TrendRegime,
+    VolatilityDetectorConfig,
     VolRegime,
+    WeeklySmaSpec,
 )
 
 __all__ = [  # noqa: RUF022  # grouped by kind, comments mark sections
@@ -78,4 +85,13 @@ __all__ = [  # noqa: RUF022  # grouped by kind, comments mark sections
     "above_sma",
     "series_above_sma",
     "weekly_above_sma",
+    # Knob sets
+    "AboveSmaSpec",
+    "AlignSpec",
+    "HmmVolDetectorConfig",
+    "SmaDetectorConfig",
+    "SmaTrendSpec",
+    "VolatilityDetectorConfig",
+    "WeeklySmaSpec",
+    "weighted_align",
 ]

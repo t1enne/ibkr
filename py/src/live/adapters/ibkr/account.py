@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass
 
 import pandas as pd
 
@@ -35,6 +36,7 @@ from src.live.adapters.ibkr.mapping import (
 from src.live.adapters.ibkr.orders import parse_working_order
 from src.live.adapters.ibkr.stable_positions import (
     ExpectedLot,
+    StableReadOptions,
     StableSnapshot,
     UnstableSnapshot,
     WaitFn,
@@ -66,6 +68,42 @@ def _cache_dropper(client: IbkrClient, account: str) -> Callable[[], Awaitable[N
     return drop
 
 
+@dataclass(frozen=True)
+class AccountQuery:
+    """The caller-controlled inputs of ``read_ibkr_account``.
+
+    ``account`` is the gateway account id the summary/positions are read for;
+    ``symbols`` translates broker spellings to series keys; ``expected`` is our
+    own open book the stable read cross-checks against; ``working_orders=False``
+    skips the open-orders GET for a caller that never reads them (the cycle);
+    ``wait`` is the retry pause seam so a test drives a sequence without sleeping.
+    """
+
+    account: str
+    symbols: SeriesSymbols
+    expected: tuple[ExpectedLot, ...] = ()
+    working_orders: bool = True
+    wait: WaitFn | None = None
+
+
+@dataclass(frozen=True)
+class AccountSource:
+    """Where an account read's rows came from: account id, URL base, symbol map."""
+
+    account: str
+    source: str
+    symbols: SeriesSymbols
+
+
+@dataclass(frozen=True)
+class _AccountParts:
+    """The summary + parsed working orders + parser notes one read fetched."""
+
+    summary: IbkrSummary
+    working: tuple[WorkingOrder, ...]
+    warnings: tuple[str, ...]
+
+
 def _working_orders(entries: list[dict[str, object]]) -> tuple[WorkingOrder, ...]:
     """Parse the open-orders rows, dropping the ones with no ``order_ref``.
 
@@ -92,153 +130,113 @@ def account_lot(position: IbkrPosition, symbols: SeriesSymbols) -> AccountLot:
 
 def positions_book(
     raw: Iterable[object],
-    *,
-    account: str,
-    source: str,
+    source: AccountSource,
     as_of: pd.Timestamp,
-    symbols: SeriesSymbols,
 ) -> AccountBook:
     """One raw positions read -> the account's lots, translated once (no summary)."""
     positions, _warnings = parse_positions(raw)
     return AccountBook(
         adapter="ibkr",
-        account=account,
-        source=source,
+        account=source.account,
+        source=source.source,
         as_of=as_of,
-        lots=tuple(account_lot(pos, symbols) for pos in positions),
+        lots=tuple(account_lot(pos, source.symbols) for pos in positions),
         cash=None,
         net_liquidation=None,
     )
 
 
 def _unstable_book(
-    account: str,
-    source: str,
-    summary: IbkrSummary,
-    working: tuple[WorkingOrder, ...],
-    summary_warnings: tuple[str, ...],
-    message: str,
+    source: AccountSource, parts: _AccountParts, message: str
 ) -> AccountBook:
     """The refusal as DATA: ``lots`` empty, ``snapshot_unstable`` set, summary kept."""
     return AccountBook(
         adapter="ibkr",
-        account=account,
-        source=source,
+        account=source.account,
+        source=source.source,
         as_of=pd.Timestamp.now(tz="UTC"),
         lots=(),
-        cash=summary.total_cash,
-        net_liquidation=summary.net_liquidation,
-        working_orders=working,
-        warnings=summary_warnings + (message,),
+        cash=parts.summary.total_cash,
+        net_liquidation=parts.summary.net_liquidation,
+        working_orders=parts.working,
+        warnings=parts.warnings + (message,),
         snapshot_unstable=message,
     )
 
 
 def _stable_book(
-    account: str,
-    source: str,
-    summary: IbkrSummary,
-    working: tuple[WorkingOrder, ...],
-    summary_warnings: tuple[str, ...],
+    source: AccountSource,
+    parts: _AccountParts,
     snapshot: StableSnapshot,
-    symbols: SeriesSymbols,
 ) -> AccountBook:
     """A verified stable read as the ``AccountBook`` (symbols translated once)."""
     return AccountBook(
         adapter="ibkr",
-        account=account,
-        source=source,
+        account=source.account,
+        source=source.source,
         as_of=snapshot.read_at,
-        lots=tuple(account_lot(pos, symbols) for pos in snapshot.positions),
-        cash=summary.total_cash,
-        net_liquidation=summary.net_liquidation,
-        working_orders=working,
-        warnings=summary_warnings + snapshot.warnings,
+        lots=tuple(account_lot(pos, source.symbols) for pos in snapshot.positions),
+        cash=parts.summary.total_cash,
+        net_liquidation=parts.summary.net_liquidation,
+        working_orders=parts.working,
+        warnings=parts.warnings + snapshot.warnings,
     )
 
 
 async def _fetch_parts(
-    client: IbkrClient,
-    account: str,
-    *,
-    expected: tuple[ExpectedLot, ...],
-    working_orders: bool,
-    wait: WaitFn | None,
-) -> tuple[
-    IbkrSummary,
-    tuple[str, ...],
-    tuple[WorkingOrder, ...],
-    Result[StableSnapshot, UnstableSnapshot],
-]:
+    client: IbkrClient, query: AccountQuery
+) -> tuple[_AccountParts, Result[StableSnapshot, UnstableSnapshot]]:
     """Summary, working orders (when asked) and the stable positions read."""
-    if working_orders:
+    if query.working_orders:
         summary_raw, orders_raw = await asyncio.gather(
-            client.portfolio_summary(account), client.open_orders()
+            client.portfolio_summary(query.account), client.open_orders()
         )
         working = _working_orders(orders_raw)
     else:
-        summary_raw = await client.portfolio_summary(account)
+        summary_raw = await client.portfolio_summary(query.account)
         working = ()
-    summary, summary_warnings = parse_summary(summary_raw, account)
+    summary, summary_warnings = parse_summary(summary_raw, query.account)
     read = await read_stable_positions(
-        _positions_reader(client, account),
-        invalidate=_cache_dropper(client, account),
-        expected=expected,
-        wait=wait,
+        _positions_reader(client, query.account),
+        StableReadOptions(
+            invalidate=_cache_dropper(client, query.account),
+            expected=query.expected,
+            wait=query.wait,
+        ),
     )
-    return summary, summary_warnings, working, read
+    return _AccountParts(
+        summary=summary, working=working, warnings=summary_warnings
+    ), read
 
 
 async def read_ibkr_account(
-    client: IbkrClient,
-    account: str,
-    *,
-    symbols: SeriesSymbols,
-    expected: tuple[ExpectedLot, ...] = (),
-    working_orders: bool = True,
-    wait: WaitFn | None = None,
+    client: IbkrClient, query: AccountQuery
 ) -> Result[AccountBook, FeedError]:
     """Summary + working orders + the 2-agree STABLE positions read -> ``AccountBook``.
 
-    *expected* is our own open book, which the stable read cross-checks against
-    an empty/omitting snapshot. *working_orders=False* skips the open-orders GET
-    for a caller that never reads them (the cycle); the field stays empty.
-    *wait* is the retry pause seam, so a test drives a sequence without sleeping.
-    An unstable snapshot is ``Ok(AccountBook)`` with ``snapshot_unstable`` set
-    and ``lots`` empty; a gateway failure is ``Err``.
+    ``query.expected`` is our own open book, which the stable read cross-checks
+    against an empty/omitting snapshot. ``query.working_orders=False`` skips the
+    open-orders GET for a caller that never reads them (the cycle); the field
+    stays empty. ``query.wait`` is the retry pause seam, so a test drives a
+    sequence without sleeping. An unstable snapshot is ``Ok(AccountBook)`` with
+    ``snapshot_unstable`` set and ``lots`` empty; a gateway failure is ``Err``.
     """
+    source = AccountSource(
+        account=query.account, source=client.base_url, symbols=query.symbols
+    )
     try:
-        summary, summary_warnings, working, read = await _fetch_parts(
-            client,
-            account,
-            expected=expected,
-            working_orders=working_orders,
-            wait=wait,
-        )
+        parts, read = await _fetch_parts(client, query)
     except IbkrError as exc:
         return Err(feed_error(exc.kind, str(exc)))
     if isinstance(read, Err):
-        return Ok(
-            _unstable_book(
-                account,
-                client.base_url,
-                summary,
-                working,
-                summary_warnings,
-                read.error.message,
-            )
-        )
-    return Ok(
-        _stable_book(
-            account,
-            client.base_url,
-            summary,
-            working,
-            summary_warnings,
-            read.value,
-            symbols,
-        )
-    )
+        return Ok(_unstable_book(source, parts, read.error.message))
+    return Ok(_stable_book(source, parts, read.value))
 
 
-__all__ = ["account_lot", "positions_book", "read_ibkr_account"]
+__all__ = [
+    "AccountQuery",
+    "AccountSource",
+    "account_lot",
+    "positions_book",
+    "read_ibkr_account",
+]

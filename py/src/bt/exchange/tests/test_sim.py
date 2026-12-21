@@ -5,6 +5,7 @@ from __future__ import annotations
 import pandas as pd
 
 from src.bt.exchange import SimExchange, default_exchange
+from src.bt.state import ExecutionParams
 from src.exec.types import (
     Fill,
     FixedCommission,
@@ -16,6 +17,11 @@ from src.exec.types import (
 )
 
 TS = pd.Timestamp("2025-01-02 15:00")
+_MATCH_PARAMS = ExecutionParams(
+    spread_bps=0.0,
+    slippage_bps=0.0,
+    commission_model=FixedCommission(0.5),
+)
 
 
 def _order(
@@ -40,13 +46,7 @@ def _bars(open_: float, high: float, low: float) -> pd.DataFrame:
 
 def _match(ex: SimExchange, order: OrderRequest) -> Fill | None:
     """Match with zero spread/slippage so executed price == the base price."""
-    return ex.match_bar(
-        order,
-        _bars(100.0, 105.0, 95.0),
-        spread_bps=0.0,
-        slippage_bps=0.0,
-        commission_model=FixedCommission(0.5),
-    )
+    return ex.match_bar(order, _bars(100.0, 105.0, 95.0), _MATCH_PARAMS)
 
 
 def test_match_bar_records_an_mkt_fill() -> None:

@@ -36,7 +36,7 @@ from src.bt.report_metrics import (
 from src.bt.split import TestFold
 from src.bt.sweep import _flat_overrides, build_config, grid_combos
 from src.bt.types import PortfolioResult, StrategyConfig
-from src.bt.window import run_window, window_has_data
+from src.bt.window import WindowRun, run_window, window_has_data
 
 
 @dataclass(frozen=True)
@@ -58,15 +58,42 @@ def _metric_names() -> set[str]:
     return {f.name for f in fields(PortfolioResult)}
 
 
+@dataclass(frozen=True)
+class OptimizeRequest:
+    """Everything one ``run_optimize`` call needs, in one frozen payload."""
+
+    cfg: StrategyConfig
+    folds: tuple[TestFold, ...]
+    merge: dict[str, Any]
+    sort_metric: str = "sharpe_ratio"
+    on_result: Callable[[OptimizeResult], None] | None = None
+    workers: int = 1
+    max_gap: pd.Timedelta | None = None
+
+
+@dataclass(frozen=True)
+class _SweepPlan:
+    """The per-run sweep context shared by every fold of one optimize run.
+
+    Built once from the worker's ``WORKER_STATE`` cache (or the sequential
+    path) and read by both ``_best_combo_on_window`` and ``_run_fold``, so the
+    shared candle feed, benchmark feed and strategy module travel together
+    instead of as 7 positional parameters.
+    """
+
+    cfg: StrategyConfig
+    merge: dict[str, Any]
+    merged_patches: tuple[dict[str, Any], ...]
+    sort_metric: str
+    strat_mod: Any
+    data: pd.DataFrame
+    bm_df: pd.DataFrame | None
+
+
 def _best_combo_on_window(
-    cfg: StrategyConfig,
-    merged_patches: list[dict[str, Any]],
-    strat_mod,
-    data: pd.DataFrame,
-    bm_df: pd.DataFrame | None,
+    plan: _SweepPlan,
     is_start: pd.Timestamp,
     is_end: pd.Timestamp,
-    sort_metric: str,
 ) -> tuple[dict[str, Any], PortfolioResult]:
     """Run every patch combo on the IS window; return (best_patch, is_pf).
 
@@ -74,14 +101,17 @@ def _best_combo_on_window(
     combos share the window-sliced feed and pre-loaded benchmark candles via
     ``run_window`` — no per-combo data or benchmark reload.
     """
-    best_patch: dict[str, Any] = merged_patches[0]
+    assert len(plan.merged_patches) >= 1
+    best_patch: dict[str, Any] = plan.merged_patches[0]
     best_pf: PortfolioResult | None = None
     best_val: float = float("-inf")
 
-    for patch in merged_patches:
-        conf = build_config(cfg, patch)
-        pf = run_window(conf, strat_mod, data, bm_df, is_start, is_end)
-        val = getattr(pf, sort_metric)
+    for patch in plan.merged_patches:
+        conf = build_config(plan.cfg, patch)
+        pf = run_window(
+            WindowRun(conf, plan.strat_mod, plan.data, plan.bm_df, is_start, is_end)
+        )
+        val = getattr(pf, plan.sort_metric)
         if val > best_val:
             best_val = val
             best_patch = patch
@@ -105,45 +135,45 @@ def _optimize_fold_worker(fold: TestFold) -> OptimizeResult:
     """
     from src.bt.parallel import WORKER_STATE
     from src.bt.strategies import init_strat
-    from src.bt.window import run_window
 
     cfg = WORKER_STATE["cfg"]
-    merge = WORKER_STATE["merge"]
-    merged_patches = WORKER_STATE["merged_patches"]
-    sort_metric = WORKER_STATE["sort_metric"]
-    data = WORKER_STATE["data"]
-    bm_df = WORKER_STATE.get("bm_df")
-
     strat_mod = init_strat(cfg.strategy_type)
-    best_patch, is_pf = _best_combo_on_window(
-        cfg,
-        merged_patches,
-        strat_mod,
-        data,
-        bm_df,
-        fold.is_start,
-        fold.is_end,
-        sort_metric,
+    plan = _SweepPlan(
+        cfg=cfg,
+        merge=WORKER_STATE["merge"],
+        merged_patches=WORKER_STATE["merged_patches"],
+        sort_metric=WORKER_STATE["sort_metric"],
+        strat_mod=strat_mod,
+        data=WORKER_STATE["data"],
+        bm_df=WORKER_STATE.get("bm_df"),
     )
-    best_conf = build_config(cfg, best_patch)
-    oos_pf = run_window(best_conf, strat_mod, data, bm_df, fold.oos_start, fold.oos_end)
+    return _run_fold(plan, fold)
 
+
+def _run_fold(plan: _SweepPlan, fold: TestFold) -> OptimizeResult:
+    """Tune on the fold's IS window, then validate the winner on its OOS window."""
+    best_patch, is_pf = _best_combo_on_window(plan, fold.is_start, fold.is_end)
+    best_conf = build_config(plan.cfg, best_patch)
+    oos_pf = run_window(
+        WindowRun(
+            best_conf,
+            plan.strat_mod,
+            plan.data,
+            plan.bm_df,
+            fold.oos_start,
+            fold.oos_end,
+        )
+    )
     return OptimizeResult(
         fold=fold,
-        best_params=_flat_overrides(merge, best_patch),
+        best_params=_flat_overrides(plan.merge, best_patch),
         is_metrics=_is_metrics(is_pf),
         oos=oos_pf,
     )
 
 
 def run_optimize(
-    cfg: StrategyConfig,
-    folds: list[TestFold],
-    merge: dict[str, Any],
-    sort_metric: str = "sharpe_ratio",
-    on_result: Callable[..., None] | None = None,
-    workers: int = 1,
-    max_gap: pd.Timedelta | None = None,
+    request: OptimizeRequest,
 ) -> tuple[list[OptimizeResult], dict[str, float]]:
     """Walk-forward optimize: tune params per fold's IS, validate on its OOS.
 
@@ -162,6 +192,10 @@ def run_optimize(
     ``workers`` parallelizes folds over a process pool (default 1 = sequential).
     The shared candle + benchmark feeds pickle once per worker, not per fold.
     """
+    cfg = request.cfg
+    folds = request.folds
+    sort_metric = request.sort_metric
+    merge = request.merge
     if sort_metric not in _metric_names():
         raise ValueError(
             f"Unknown sort metric {sort_metric!r}; available: "
@@ -169,15 +203,16 @@ def run_optimize(
         )
 
     from src.bt import warmup_load_start
-    from src.bt.data_feed import DEFAULT_MAX_GAP, load_candles
+    from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy, load_candles
     from src.bt.engine.backtest import Backtest
-    from src.bt.parallel import run_in_processes
+    from src.bt.parallel import ProcessPoolOptions, run_in_processes
+    from src.data.types import CandleWindow
 
-    effective_max_gap = DEFAULT_MAX_GAP if max_gap is None else max_gap
+    effective_max_gap = DEFAULT_MAX_GAP if request.max_gap is None else request.max_gap
     if not folds:
         raise ValueError("No folds to run — check the split windows")
 
-    merged_patches = grid_combos(merge)
+    merged_patches = tuple(grid_combos(merge))
 
     # Load once over ``warmup + earliest fold`` so every fold — including the
     # first — has its own warmup span of history in front of its bars. Each
@@ -185,26 +220,18 @@ def run_optimize(
     # ``run_window``; there is no per-run reload.
     probe = Backtest(cfg)
     load_start = warmup_load_start(cfg, min(fold.is_start for fold in folds))
-    data = load_candles(
-        cfg.symbols,
-        load_start,
-        probe.window.test_end,
-        cfg.bars[0],
-        max_gap=effective_max_gap,
+    policy = GapPolicy(max_gap=effective_max_gap)
+    data_window = CandleWindow(
+        from_datetime=load_start, to_datetime=probe.window.test_end, bar=cfg.bars[0]
     )
+    data = load_candles(cfg.symbols, data_window, policy)
 
     # Benchmark candles are stateless — load once, slice per window. Even a
     # single IS sweep runs `combos` window backtests, so this avoids a DB
     # read per combo.
     bm_df: pd.DataFrame | None = None
     if cfg.benchmark_symbols:
-        bm_df = load_candles(
-            cfg.benchmark_symbols,
-            load_start,
-            probe.window.test_end,
-            cfg.bars[0],
-            max_gap=effective_max_gap,
-        )
+        bm_df = load_candles(cfg.benchmark_symbols, data_window, policy)
 
     # Fail fast on windows that fall in a data gap instead of sweeping an
     # empty window (which would silently produce degenerate IS scores).
@@ -220,57 +247,46 @@ def run_optimize(
                 )
 
     def _stream(i: int, r: OptimizeResult) -> None:
-        if on_result is not None:
-            on_result(r.fold, r.best_params, r.is_metrics, r.oos)
+        if request.on_result is not None:
+            request.on_result(r)
 
-    if workers <= 1:
+    if request.workers <= 1:
         # Sequential path: reuse module-level names so monkeypatched
         # `run_window` / `init_strat` in tests keep working. `best_params` is
         # already flattened, matching the pooled `on_result` contract.
         from src.bt.strategies import init_strat
 
-        strat_mod = init_strat(cfg.strategy_type)
+        plan = _SweepPlan(
+            cfg=cfg,
+            merge=merge,
+            merged_patches=merged_patches,
+            sort_metric=sort_metric,
+            strat_mod=init_strat(cfg.strategy_type),
+            data=data,
+            bm_df=bm_df,
+        )
         results: list[OptimizeResult] = []
         for fold in folds:
-            best_patch, is_pf = _best_combo_on_window(
-                cfg,
-                merged_patches,
-                strat_mod,
-                data,
-                bm_df,
-                fold.is_start,
-                fold.is_end,
-                sort_metric,
-            )
-            best_conf = build_config(cfg, best_patch)
-            oos_pf = run_window(
-                best_conf, strat_mod, data, bm_df, fold.oos_start, fold.oos_end
-            )
-            best_is = _is_metrics(is_pf)
-            results.append(
-                OptimizeResult(
-                    fold=fold,
-                    best_params=_flat_overrides(merge, best_patch),
-                    is_metrics=best_is,
-                    oos=oos_pf,
-                )
-            )
-            if on_result is not None:
-                on_result(fold, _flat_overrides(merge, best_patch), best_is, oos_pf)
+            result = _run_fold(plan, fold)
+            results.append(result)
+            if request.on_result is not None:
+                request.on_result(result)
     else:
         results = run_in_processes(
             _optimize_fold_worker,
             list(folds),
-            workers=workers,
-            init_data={
-                "cfg": cfg,
-                "merge": merge,
-                "merged_patches": merged_patches,
-                "sort_metric": sort_metric,
-                "data": data,
-                "bm_df": bm_df,
-            },
-            on_complete=_stream,
+            ProcessPoolOptions(
+                workers=request.workers,
+                init_data={
+                    "cfg": cfg,
+                    "merge": merge,
+                    "merged_patches": merged_patches,
+                    "sort_metric": sort_metric,
+                    "data": data,
+                    "bm_df": bm_df,
+                },
+                on_complete=_stream,
+            ),
         )
 
     agg = {
@@ -373,6 +389,7 @@ def optimize_report_to_json(
 
 
 __all__ = [
+    "OptimizeRequest",
     "OptimizeResult",
     "optimize_report_to_json",
     "render_optimize_report",

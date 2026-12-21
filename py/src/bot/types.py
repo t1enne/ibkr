@@ -22,6 +22,25 @@ BotState = Literal["live", "exited", "stale"]
 
 
 @dataclass(frozen=True)
+class BotOptionOverrides:
+    """The RAW per-invocation CLI layer of the ``[bot]`` options (``None`` = unset).
+
+    ``merge_bot_options`` resolves each field against ``config.toml [bot]`` and
+    the code default; the two flag-only knobs (``allow_oth``/
+    ``accept_intent_change``) are applied over the merge. Field names match the
+    Click parameters exactly so a ``bot start``/``bot _run`` payload maps across
+    with no renaming table.
+    """
+
+    interval: int | None = None
+    max_age: int | None = None
+    no_sync: bool = False
+    retries: int | None = None
+    allow_oth: bool = False
+    accept_intent_change: bool = False
+
+
+@dataclass(frozen=True)
 class BotRecord:
     """One scope's registry row: identity plus the derived liveness state.
 
@@ -89,6 +108,7 @@ class BotSpawner(Protocol):
 
 __all__ = [
     "BotLiveness",
+    "BotOptionOverrides",
     "BotRecord",
     "BotSpawner",
     "BotState",

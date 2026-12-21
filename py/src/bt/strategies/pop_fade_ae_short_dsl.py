@@ -55,11 +55,16 @@ from typing import TypedDict, cast
 
 import numpy as np
 
-from src.bt.size.pure import risk_sized_qty
+from src.bt.size.pure import RiskSizingRequest, risk_sized_qty
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.series import SeriesView
-from src.bt.strategies.types import StrategyParams
-from src.bt.strategies.utils import gross_exposure, gross_gate
+from src.bt.strategies.types import (
+    CloseSpec,
+    OrderSpec,
+    RollingSpan,
+    StrategyParams,
+)
+from src.bt.strategies.utils import ExposureBase, gross_exposure, gross_gate
 from src.indicators.adaptive_entropy import (
     AdaptiveEntropyConfig,
     AdaptiveEntropyResult,
@@ -265,7 +270,11 @@ def _trend_gates_ok(ctx: StrategyContext, params: Params, sym: str) -> bool:
             return False
     if params.vwatr_ratio_min > 0:
         vw = _last(ctx.ta.vwatr(sym, _VWATR_PERIOD))
-        base = _last(ctx.ta.vwatr_baseline(sym, _VWATR_PERIOD, _VWATR_BASE_WINDOW))
+        base = _last(
+            ctx.ta.vwatr_baseline(
+                sym, RollingSpan(period=_VWATR_PERIOD, window=_VWATR_BASE_WINDOW)
+            )
+        )
         if not (np.isfinite(vw) and np.isfinite(base) and base > 0):
             return False
         if vw / base < params.vwatr_ratio_min:
@@ -309,17 +318,18 @@ def _fundamental_gate_ok(ctx: StrategyContext, params: Params, sym: str) -> bool
     return True if declining is None else declining
 
 
-def _size(
-    ctx: StrategyContext, params: Params, price: float, stop_dist: float
-) -> float:
+def _size(ctx: StrategyContext, price: float, stop_dist: float) -> float:
     """0..1 initial-capital fraction to deploy, sized on live equity at risk."""
     if stop_dist <= 0 or price <= 0:
         return 0.0
     equity = ctx.current_equity()
     if equity <= 0:
         return 0.0
+    params: Params = ctx.params
     qty = risk_sized_qty(
-        equity=equity, price=price, stop_dist=stop_dist, risk_pct=params.risk_pct
+        RiskSizingRequest(
+            equity=equity, price=price, stop_dist=stop_dist, risk_pct=params.risk_pct
+        )
     )
     if qty <= 0:
         return 0.0
@@ -353,7 +363,6 @@ def _size_mult(params: Params, stretch: float) -> float:
 
 @strategy(stateful=True)
 def on_candle(ctx: StrategyContext):
-    params: Params = ctx.params
     shared = ctx.shared
     shared.setdefault(_POS_KEY, {})
     # Same-bar cohort accounting: the gross cap must see the entries already
@@ -369,20 +378,22 @@ def on_candle(ctx: StrategyContext):
     # ---- exits first -------------------------------------------------------
     for sym in ctx.symbols:
         if ctx.position(sym) is not None:
-            _manage_open(ctx, shared, params, sym)
+            _manage_open(ctx, sym)
 
     # ---- entries -----------------------------------------------------------
     for sym in ctx.symbols:
         if ctx.position(sym) is not None:
             continue
-        _enter(ctx, shared, params, sym)
+        _enter(ctx, sym)
 
 
 # ── entry: fade an overextended pop, only in a daily downtrend ───────────────
 
 
-def _enter(ctx: StrategyContext, shared: dict, params: Params, sym: str) -> None:
+def _enter(ctx: StrategyContext, sym: str) -> None:
     """Open a short when the pop is overextended and the daily regime agrees."""
+    params: Params = ctx.params
+    shared = ctx.shared
     o = ctx.ohlcv(sym)
     if len(o.close) < max(_STRETCH_EMA, _VOL_PERIOD) + 1:
         return
@@ -422,7 +433,7 @@ def _enter(ctx: StrategyContext, shared: dict, params: Params, sym: str) -> None
         return
 
     stop_dist = params.stop_atr_mult * atr
-    size = _size(ctx, params, close, stop_dist)
+    size = _size(ctx, close, stop_dist)
     mult = _size_mult(params, stretch)
     size *= mult
     if size <= 0:
@@ -434,10 +445,10 @@ def _enter(ctx: StrategyContext, shared: dict, params: Params, sym: str) -> None
     init = ctx.state.portfolio.initial_capital
     candidate = size * init / equity if equity > 0 else 0.0
     pending = float(shared.get(_GROSS_KEY, 0.0))
+    base = ExposureBase(equity=equity, positions=ctx.state.portfolio.positions)
     if (
-        gross_gate(equity, ctx.state.portfolio.positions, MAX_GROSS_EXPOSURE, candidate)
-        or gross_exposure(equity, ctx.state.portfolio.positions) + pending + candidate
-        >= MAX_GROSS_EXPOSURE
+        gross_gate(base, MAX_GROSS_EXPOSURE, candidate)
+        or gross_exposure(base) + pending + candidate >= MAX_GROSS_EXPOSURE
     ):
         return
     shared[_GROSS_KEY] = pending + candidate
@@ -445,12 +456,14 @@ def _enter(ctx: StrategyContext, shared: dict, params: Params, sym: str) -> None
     stop_price = close + stop_dist
     ctx.short(
         sym,
-        size=size,
-        reason=(
-            f"[pop-fade] close {close:.2f} is {stretch:.2f} ATR above "
-            f"EMA{_STRETCH_EMA} {ema:.2f}, daily entropy trend down "
-            f"(norm_entropy {regime.entropy:.2f}, band {_band_depth(regime):.2f} ATR), "
-            f"size x{mult:.2f}"
+        OrderSpec(
+            size=size,
+            reason=(
+                f"[pop-fade] close {close:.2f} is {stretch:.2f} ATR above "
+                f"EMA{_STRETCH_EMA} {ema:.2f}, daily entropy trend down "
+                f"(norm_entropy {regime.entropy:.2f}, band {_band_depth(regime):.2f} ATR), "
+                f"size x{mult:.2f}"
+            ),
         ),
     )
     shared[_POS_KEY][sym] = {"stop": stop_price, "bars": 0}
@@ -459,7 +472,7 @@ def _enter(ctx: StrategyContext, shared: dict, params: Params, sym: str) -> None
 # ── position management: mean revert, hard stop, time stop ───────────────────
 
 
-def _manage_open(ctx: StrategyContext, shared: dict, params: Params, sym: str) -> None:
+def _manage_open(ctx: StrategyContext, sym: str) -> None:
     """Manage an open short: the hard stop, then the time stop.
 
     There is deliberately no mean-reversion take-profit and no trailing exit.
@@ -480,6 +493,8 @@ def _manage_open(ctx: StrategyContext, shared: dict, params: Params, sym: str) -
     next open; the realised risk therefore differs from ``stop_atr_mult`` by the
     overnight gap (materially so for a signal on the session's last bar).
     """
+    params: Params = ctx.params
+    shared = ctx.shared
     rec = shared[_POS_KEY].get(sym)
     o = ctx.ohlcv(sym)
     close = float(o.close[-1])
@@ -498,20 +513,17 @@ def _manage_open(ctx: StrategyContext, shared: dict, params: Params, sym: str) -
     # (2) Hard stop, fired intrabar at the stop level (worse-of next open).
     stop = float(rec["stop"])
     if close >= stop:
-        _exit(ctx, shared, sym, "hard stop hit", guard_price=stop)
+        _exit(ctx, sym, CloseSpec(reason="hard stop hit", guard_price=stop))
         return
 
     # (3) Time stop — a reversion this slow is not the trade that was taken.
     if int(rec["bars"]) >= params.max_hold_bars:
-        _exit(ctx, shared, sym, "time stop")
+        _exit(ctx, sym, CloseSpec(reason="time stop"))
 
 
-def _exit(
-    ctx: StrategyContext,
-    shared: dict,
-    sym: str,
-    reason: str,
-    guard_price: float | None = None,
-) -> None:
-    shared[_POS_KEY].pop(sym, None)
-    ctx.close(sym, reason=f"[pop-fade] {reason}", guard_price=guard_price)
+def _exit(ctx: StrategyContext, sym: str, spec: CloseSpec) -> None:
+    ctx.shared[_POS_KEY].pop(sym, None)
+    ctx.close(
+        sym,
+        CloseSpec(reason=f"[pop-fade] {spec.reason}", guard_price=spec.guard_price),
+    )

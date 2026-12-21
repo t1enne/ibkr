@@ -22,6 +22,8 @@ Usage from strategy:
 import numpy as np
 import pandas as pd
 
+from src.indicators.types import MacdParams, OhlcBars, OhlcvBars
+
 
 def ema(data: pd.Series, span: int) -> pd.Series:
     """Calculate Exponential Moving Average(s)."""
@@ -64,20 +66,17 @@ def rsi(data: pd.Series, window: int = 14) -> pd.Series:
     return rsi
 
 
-def atr(
-    high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14
-) -> pd.Series:
+def atr(bars: OhlcBars, window: int = 14) -> pd.Series:
     """Calculate Average True Range.
 
     Args:
-        high: High prices series
-        low: Low prices series
-        close: Close prices series
+        bars: High, low and close price series
         window: ATR period (default 14)
 
     Returns:
         Series with ATR values
     """
+    high, low, close = bars.high, bars.low, bars.close
     # Calculate True Range
     tr1 = high - low
     tr2 = abs(high - close.shift(1))
@@ -113,20 +112,18 @@ def bollinger_bands(
     return upper, middle, lower
 
 
-def macd(
-    data: pd.Series, fast: int = 12, slow: int = 26, signal: int = 9
-) -> pd.DataFrame:
+def macd(data: pd.Series, params: MacdParams | None = None) -> pd.DataFrame:
     """Calculate MACD (Moving Average Convergence Divergence).
 
     Args:
         data: Price series
-        fast: Fast EMA period (default 12)
-        slow: Slow EMA period (default 26)
-        signal: Signal line period (default 9)
+        params: MACD fast/slow/signal periods (default 12/26/9)
 
     Returns:
         DataFrame with columns: macd_line, signal_line, histogram
     """
+    resolved = params if params is not None else MacdParams()
+    fast, slow, signal = resolved.fast, resolved.slow, resolved.signal
     ema_fast = data.ewm(span=fast, adjust=False).mean()
     ema_slow = data.ewm(span=slow, adjust=False).mean()
 
@@ -144,24 +141,21 @@ def macd(
 
 
 def stochastic(
-    high: pd.Series,
-    low: pd.Series,
-    close: pd.Series,
+    bars: OhlcBars,
     k_window: int = 14,
     d_window: int = 3,
 ) -> pd.DataFrame:
     """Calculate Stochastic Oscillator.
 
     Args:
-        high: High prices series
-        low: Low prices series
-        close: Close prices series
+        bars: High, low and close price series
         k_window: %K period (default 14)
         d_window: %D period (default 3)
 
     Returns:
         DataFrame with columns: k, d
     """
+    high, low, close = bars.high, bars.low, bars.close
     lowest_low = low.rolling(window=k_window).min()
     highest_high = high.rolling(window=k_window).max()
 
@@ -265,25 +259,17 @@ def obv_z(close: pd.Series, volume: pd.Series, window: int = 40) -> pd.Series:
     return z.where(np.isfinite(z))
 
 
-def mfi(
-    high: pd.Series,
-    low: pd.Series,
-    close: pd.Series,
-    volume: pd.Series,
-    window: int = 14,
-) -> pd.Series:
+def mfi(bars: OhlcvBars, window: int = 14) -> pd.Series:
     """Calculate Money Flow Index.
 
     Args:
-        high: High prices series
-        low: Low prices series
-        close: Close prices series
-        volume: Volume series
+        bars: High, low, close price and volume series
         window: MFI period (default 14)
 
     Returns:
         Series with MFI values (0-100)
     """
+    high, low, close, volume = bars.high, bars.low, bars.close, bars.volume
     typical_price = (high + low + close) / 3
     raw_money_flow = typical_price * volume
 
@@ -411,8 +397,9 @@ def lsma(data: pd.Series, window: int = 14, offset: int = 0) -> pd.Series:
 
 
 def _dmi_components(
-    high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14
+    bars: OhlcBars, window: int = 14
 ) -> tuple[pd.Series, pd.Series, pd.Series]:
+    high, low, close = bars.high, bars.low, bars.close
     up_move = high.diff()
     down_move = low.shift(1) - low
 
@@ -439,27 +426,21 @@ def _dmi_components(
     return plus_di.fillna(0), minus_di.fillna(0), tr_safe.fillna(0)
 
 
-def plus_di(
-    high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14
-) -> pd.Series:
+def plus_di(bars: OhlcBars, window: int = 14) -> pd.Series:
     """Calculate +DI (Directional Indicator)."""
-    plus, _minus, _tr = _dmi_components(high, low, close, window)
+    plus, _minus, _tr = _dmi_components(bars, window)
     return plus
 
 
-def minus_di(
-    high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14
-) -> pd.Series:
+def minus_di(bars: OhlcBars, window: int = 14) -> pd.Series:
     """Calculate -DI (Directional Indicator)."""
-    _plus, minus, _tr = _dmi_components(high, low, close, window)
+    _plus, minus, _tr = _dmi_components(bars, window)
     return minus
 
 
-def adx(
-    high: pd.Series, low: pd.Series, close: pd.Series, window: int = 14
-) -> pd.Series:
+def adx(bars: OhlcBars, window: int = 14) -> pd.Series:
     """Calculate ADX (Average Directional Index)."""
-    plus, minus, _tr = _dmi_components(high, low, close, window)
+    plus, minus, _tr = _dmi_components(bars, window)
     denom = (plus + minus).replace(0, np.nan)
     dx = 100 * (plus - minus).abs() / denom
     return dx.ewm(alpha=1 / window, adjust=False).mean().fillna(0)

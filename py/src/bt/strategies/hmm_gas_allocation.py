@@ -63,13 +63,14 @@ from dataclasses import dataclass
 from typing import Literal, cast
 
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import ResizeSpec, StrategyParams
 from src.indicators.hmm.score_driven import (
     GasObservation,
     ScoreDrivenHMM,
     banded_weight,
     forecast_moments,
 )
+from src.indicators.hmm.types import AllocationPolicy
 
 STRATEGY_TYPE = "hmm_gas_allocation"
 
@@ -150,7 +151,7 @@ def _rebalance(ctx: StrategyContext, symbol: str, target_weight: float) -> None:
     therefore paid on the traded delta only, and the book holds ONE lot.
     """
     assert 0.0 <= target_weight <= 1.0
-    ctx.resize(symbol, target_weight, reason="gas_target", tag="gas")
+    ctx.resize(symbol, ResizeSpec(size=target_weight, reason="gas_target", tag="gas"))
 
 
 def _observe(ctx: StrategyContext, params: Params) -> GasObservation | None:
@@ -185,9 +186,13 @@ def _paper_weight(obs: GasObservation, params: Params, held: float) -> float:
     ``rho / (2 gamma sum_k sigma_k^2)`` is not taken. The post-trade weight is
     capped at the cost-in-budget weight ``1/(1+kappa)`` (see DEVIATION A2).
     """
-    means, variances = forecast_moments(obs, params.horizon)
+    forecast = forecast_moments(obs, params.horizon)
     weight = banded_weight(
-        means, variances, params.risk_aversion, params.trading_aversion, held
+        forecast,
+        AllocationPolicy(
+            risk_aversion=params.risk_aversion, rho=params.trading_aversion
+        ),
+        held,
     )
     return min(weight, _max_weight(params.kappa))
 

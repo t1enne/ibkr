@@ -52,10 +52,15 @@ from typing import cast
 import numpy as np
 import pandas as pd
 
-from src.bt.size.pure import risk_sized_qty
-from src.bt.strategies._fund_amp import FundKind, fund_score, pct_rank
+from src.bt.size.pure import RiskSizingRequest, risk_sized_qty
+from src.bt.strategies._fund_amp import FundKind, FundTilt, fund_score, pct_rank
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import (
+    CloseSpec,
+    OrderSpec,
+    RollingSpan,
+    StrategyParams,
+)
 from src.indicators.macro._shared import load_daily
 
 STRATEGY_TYPE = "volonly_vwatr_div_dsl"
@@ -134,6 +139,16 @@ class _State:
     entry_vwatr: float | None = None
     #: Visible daily-bucket count at the last base bar (HTF once-per-bucket guard).
     daily_count: int | None = None
+
+
+@dataclass(frozen=True)
+class _SqueezeInputs:
+    """Inputs of the squeeze-before-expansion check."""
+
+    vwatr: np.ndarray
+    base_now: float
+    squeeze_ratio: float
+    n: int
 
 
 @dataclass(frozen=True)
@@ -240,15 +255,14 @@ def _is_htf(ctx: StrategyContext) -> bool:
     return _state_interval(ctx) is not None
 
 
-def _new_daily_bucket(
-    ctx: StrategyContext, holder: dict[str, _State], sym: str, n_daily: int
-) -> bool:
+def _new_daily_bucket(ctx: StrategyContext, sym: str, n_daily: int) -> bool:
     """True when ``sym`` has one more visible daily bucket than the last base bar.
 
     Always True on the daily venue, where every bar is its own bucket.
     """
     if not _is_htf(ctx):
         return True
+    holder: dict[str, _State] = ctx.shared[_STATE_KEY]
     state = holder.get(sym) or _State()
     last = state.daily_count
     if last is None:  # first base bar this run processed for ``sym``
@@ -269,27 +283,27 @@ def _daily_reads(
     close = o.close.to_array()
     vwatr = ctx.ta.vwatr(sym, _VWATR_PERIOD, interval=iv).to_array()
     base = ctx.ta.vwatr_baseline(
-        sym, _VWATR_PERIOD, _VWATR_BASE_WIN, interval=iv
+        sym, RollingSpan(_VWATR_PERIOD, _VWATR_BASE_WIN), interval=iv
     ).to_array()
     if close.size == 0 or vwatr.size < close.size or base.size < close.size:
         return None
     return close, vwatr, base
 
 
-def _squeezed(vwatr: np.ndarray, base_now: float, squeeze_ratio: float, n: int) -> bool:
+def _squeezed(inputs: _SqueezeInputs) -> bool:
     """True when VWATR was compressed in the bars before the current expansion.
 
     The window ends just before the ``_SLOPE_BARS`` expansion bars, so the
     release cannot satisfy its own compression test.
     """
-    hi = n - _SLOPE_BARS
+    hi = inputs.n - _SLOPE_BARS
     lo = hi - _SQUEEZE_LOOK
     if lo < 0 or hi <= lo:
         return False
-    coil = vwatr[lo:hi]
+    coil = inputs.vwatr[lo:hi]
     if coil.size < _SQUEEZE_LOOK or not np.all(np.isfinite(coil)):
         return False
-    return float(np.min(coil)) <= squeeze_ratio * base_now
+    return float(np.min(coil)) <= inputs.squeeze_ratio * inputs.base_now
 
 
 def _slope_decelerating(vwatr: np.ndarray, n: int) -> bool:
@@ -460,7 +474,7 @@ def _nonprice_panel(
         px = float(o.close[-1])
         vw = ctx.ta.vwatr(sym, _VWATR_PERIOD, interval=iv).to_array()
         bs = ctx.ta.vwatr_baseline(
-            sym, _VWATR_PERIOD, _VWATR_BASE_WIN, interval=iv
+            sym, RollingSpan(_VWATR_PERIOD, _VWATR_BASE_WIN), interval=iv
         ).to_array()
         if vw.size and bs.size:
             v_now, b_now = float(vw[-1]), float(bs[-1])
@@ -720,7 +734,7 @@ def _entry_count(ctx: StrategyContext, p: Params) -> int:
             continue
         if base_now <= 0.0 or not (v_now > p.expand_ratio * v_prev):
             continue
-        if not _squeezed(v, base_now, p.squeeze_ratio, n):
+        if not _squeezed(_SqueezeInputs(v, base_now, p.squeeze_ratio, n)):
             continue
         if _gate_blocked(ctx, p, sym):
             continue
@@ -731,10 +745,10 @@ def _entry_count(ctx: StrategyContext, p: Params) -> int:
     return count
 
 
-def _entry(
-    ctx: StrategyContext, p: Params, sym: str, px: float, holder: dict[str, _State]
-) -> None:
+def _entry(ctx: StrategyContext, sym: str, px: float) -> None:
     """Emit the long when the VWATR squeeze release fires on a bucket bar."""
+    p: Params = ctx.params
+    holder: dict[str, _State] = ctx.shared[_STATE_KEY]
     reads = _daily_reads(ctx, p, sym)
     if reads is None:
         return
@@ -749,7 +763,7 @@ def _entry(
         return
     if base_now <= 0.0 or not (v_now > p.expand_ratio * v_prev):
         return
-    if not _squeezed(v_d, base_now, p.squeeze_ratio, nd):
+    if not _squeezed(_SqueezeInputs(v_d, base_now, p.squeeze_ratio, nd)):
         return
     if p.select_top_n > 0 and sym not in _selection(ctx, p):
         return
@@ -759,7 +773,7 @@ def _entry(
     equity = ctx.current_equity()
     score = _vix_score(ctx, p) * _vol_amp(ctx, sym)
     if p.risk_fund != "off" and p.risk_fund_str != 0.0:
-        score *= fund_score(ctx, p.risk_fund, p.risk_fund_str, sym)
+        score *= fund_score(ctx, sym, FundTilt(p.risk_fund, p.risk_fund_str))
     score *= _vix_ts_size_factor(ctx, p) * _vix_ts_band_factor(ctx)
     cohort = _entry_count(ctx, p)
     book = cohort + sum(1 for s in ctx.symbols if ctx.quantity(s) != 0)
@@ -767,7 +781,9 @@ def _entry(
         score *= _BOOK_SLOTS / book
     risk_eff = p.risk_pct * score
     qty = risk_sized_qty(
-        equity=equity, price=px, stop_dist=stop_price, risk_pct=risk_eff
+        RiskSizingRequest(
+            equity=equity, price=px, stop_dist=stop_price, risk_pct=risk_eff
+        )
     )
     if qty <= 0.0 or equity <= 0.0:
         return
@@ -776,19 +792,23 @@ def _entry(
     holder[sym] = dataclasses.replace(state, entry_vwatr=v_now)
     ctx.long(
         sym,
-        size=size,
-        size_mode="equity",
-        reason=(
-            f"{sym}: vwatr {v_now:.3f} > {p.expand_ratio:.2f}×{v_prev:.3f}, "
-            f"coil ≤ {p.squeeze_ratio:.2f}× base {base_now:.3f}, "
-            f"risk {risk_eff:.1%} ×{score:.2f}, stop {stop_price:.3f}, fill @ {px:.2f}"
+        OrderSpec(
+            size=size,
+            size_mode="equity",
+            reason=(
+                f"{sym}: vwatr {v_now:.3f} > {p.expand_ratio:.2f}×{v_prev:.3f}, "
+                f"coil ≤ {p.squeeze_ratio:.2f}× base {base_now:.3f}, "
+                f"risk {risk_eff:.1%} ×{score:.2f}, stop {stop_price:.3f}, "
+                f"fill @ {px:.2f}"
+            ),
+            sl=px - stop_price,
         ),
-        sl=px - stop_price,
     )
 
 
-def _exit_daily(ctx: StrategyContext, p: Params, sym: str, state: _State) -> _State:
+def _exit_daily(ctx: StrategyContext, sym: str, state: _State) -> _State:
     """VWATR-decay exit on the signal read: decel first, then vol-regime over."""
+    p: Params = ctx.params
     reads = _daily_reads(ctx, p, sym)
     if reads is None:
         return state
@@ -801,12 +821,17 @@ def _exit_daily(ctx: StrategyContext, p: Params, sym: str, state: _State) -> _St
     if not np.isfinite(v_now):
         return state
     if _slope_decelerating(v_d, nd):
-        ctx.close(sym, reason=f"vwatr decel {sym}: slope < {_DECEL_RATIO:.2f}× prior")
+        ctx.close(
+            sym,
+            CloseSpec(reason=f"vwatr decel {sym}: slope < {_DECEL_RATIO:.2f}× prior"),
+        )
         return dataclasses.replace(state, entry_vwatr=None)
     if v_now < entry_v:
         ctx.close(
             sym,
-            reason=f"vol regime over {sym}: vwatr {v_now:.3f} < entry {entry_v:.3f}",
+            CloseSpec(
+                reason=f"vol regime over {sym}: vwatr {v_now:.3f} < entry {entry_v:.3f}"
+            ),
         )
         return dataclasses.replace(state, entry_vwatr=None)
     return state
@@ -820,7 +845,7 @@ def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> None:
     if reads is None:
         return
     nd = reads[0].size
-    new_bucket = _new_daily_bucket(ctx, holder, sym, nd)
+    new_bucket = _new_daily_bucket(ctx, sym, nd)
     state = holder[sym]
     base = ctx.ohlcv(sym)
     if base is None or len(base.close) == 0:
@@ -830,10 +855,10 @@ def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> None:
         return
     if ctx.quantity(sym) != 0:
         if new_bucket:
-            holder[sym] = _exit_daily(ctx, p, sym, state)
+            holder[sym] = _exit_daily(ctx, sym, state)
         return
     if state.entry_vwatr is not None:  # position closed by the engine stop
         holder[sym] = dataclasses.replace(state, entry_vwatr=None)
     if not new_bucket:
         return
-    _entry(ctx, p, sym, px, holder)
+    _entry(ctx, sym, px)

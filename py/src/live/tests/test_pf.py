@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, cast
 
@@ -30,7 +30,7 @@ from src.live.book import (
     ScopeOwnership,
 )
 from src.live.cli import _legacy_scopes, load_strat_config
-from src.live.ledger import ExecutionRecord, SqliteLedger
+from src.live.ledger import ExecutionRecord, SqliteLedger, StrategySeed
 from src.live.pf import (
     BrokerRead,
     PfReport,
@@ -41,7 +41,7 @@ from src.live.pf import (
 )
 from src.live.pure import OrderResult, intent_to_signal
 from src.live.scope import AdapterName
-from src.live.types import LiveConfig, OrderIntent
+from src.live.types import AdapterBuildRequest, LiveConfig, OrderIntent
 
 TS: pd.Timestamp = cast(pd.Timestamp, pd.Timestamp("2024-06-03T15:00:00Z"))
 
@@ -90,25 +90,30 @@ def test_scopes_of_store_raises_on_a_shape_drifted_table(tmp_path: Path) -> None
 # --- (b) money math: position_rows / scope_stats ------------------------------
 
 
-def _fill(
-    symbol: str,
-    side: str,
-    qty: float,
-    price: float,
-    commission: float = 1.0,
-) -> ExecutionRecord:
+@dataclass(frozen=True)
+class _FillSpec:
+    """One stored fill fixture's symbol/side/size/price/commission."""
+
+    symbol: str
+    side: str
+    qty: float
+    price: float
+    commission: float = 1.0
+
+
+def _fill(spec: _FillSpec) -> ExecutionRecord:
     """One stored fill with the cash delta its price and commission imply."""
-    cost = qty * price
-    delta = -(cost + commission) if side == "BUY" else cost - commission
+    cost = spec.qty * spec.price
+    delta = -(cost + spec.commission) if spec.side == "BUY" else cost - spec.commission
     return ExecutionRecord(
         scope="S1",
-        execution_id=f"e{side}{qty}",
+        execution_id=f"e{spec.side}{spec.qty}",
         conid=1,
-        symbol=symbol,
-        side=side,
-        qty=qty,
-        price=price,
-        commission=commission,
+        symbol=spec.symbol,
+        side=spec.side,
+        qty=spec.qty,
+        price=spec.price,
+        commission=spec.commission,
         cash_delta=delta,
         ts=TS,
     )
@@ -143,8 +148,8 @@ def test_position_rows_round_trip_realizes_the_pnl() -> None:
     """Regression: a closed symbol's realized P&L is its sell cash minus its cost."""
     store = _side(
         trades=(
-            _fill("AAPL", "BUY", 10.0, 100.0),
-            _fill("AAPL", "SELL", 10.0, 110.0),
+            _fill(_FillSpec("AAPL", "BUY", 10.0, 100.0)),
+            _fill(_FillSpec("AAPL", "SELL", 10.0, 110.0)),
         )
     )
     (row,) = position_rows(store)
@@ -155,7 +160,9 @@ def test_position_rows_round_trip_realizes_the_pnl() -> None:
 
 def test_unrealized_is_none_without_a_mark_never_a_guess() -> None:
     """A store-only read cannot know a mark: total P&L stays unknown, not partial."""
-    store = _side(lots=(_lot(),), trades=(_fill("AAPL", "BUY", 10.0, 100.0),))
+    store = _side(
+        lots=(_lot(),), trades=(_fill(_FillSpec("AAPL", "BUY", 10.0, 100.0)),)
+    )
     (row,) = position_rows(store)
     assert row.unrealized is None
     stats = scope_stats(store)
@@ -171,8 +178,8 @@ def test_stats_totals_realized_when_nothing_is_open() -> None:
     store = _side(
         lots=(),
         trades=(
-            _fill("AAPL", "BUY", 10.0, 100.0),
-            _fill("AAPL", "SELL", 10.0, 110.0),
+            _fill(_FillSpec("AAPL", "BUY", 10.0, 100.0)),
+            _fill(_FillSpec("AAPL", "SELL", 10.0, 110.0)),
         ),
     )
     stats = scope_stats(store)
@@ -183,25 +190,16 @@ def test_stats_totals_realized_when_nothing_is_open() -> None:
 # --- (c) divergence: the report's whole reason to exist -----------------------
 
 
-def _acct(
-    key: str,
-    symbol: str,
-    *,
-    side: Literal["long", "short"] = "long",
-    qty: float = 10.0,
-    avg_cost: float = 100.0,
-    last_price: float | None = 110.0,
-    market_value: float = 1100.0,
-) -> AccountLot:
-    """One account lot for the report fixtures."""
+def _acct(key: str, symbol: str) -> AccountLot:
+    """One account lot for the report fixtures (variants use ``replace``)."""
     return AccountLot(
         key=key,
         symbol=symbol,
-        side=side,
-        qty=qty,
-        avg_cost=avg_cost,
-        last_price=last_price,
-        market_value=market_value,
+        side="long",
+        qty=10.0,
+        avg_cost=100.0,
+        last_price=110.0,
+        market_value=1100.0,
     )
 
 
@@ -229,9 +227,8 @@ def _broker() -> BrokerRead:
         account=_account(
             (
                 _acct("AAPL_1", "AAPL"),
-                _acct(
-                    "TSLA_9",
-                    "TSLA",
+                replace(
+                    _acct("TSLA_9", "TSLA"),
                     side="short",
                     qty=5.0,
                     avg_cost=200.0,
@@ -316,7 +313,7 @@ def test_a_qty_edited_broker_lot_diverges_by_size() -> None:
         read,
         account=replace(
             read.account,
-            lots=(_acct("AAPL_1", "AAPL", qty=99.0),),
+            lots=(replace(_acct("AAPL_1", "AAPL"), qty=99.0),),
         ),
     )
     diverged = _divergence(PfReport(as_of=TS, stores=(_store(),), reads=(edited,)))
@@ -353,35 +350,44 @@ def _cfg(tmp_path: Path, **live_keys: object) -> LiveConfig:
     return load_strat_config(str(target))
 
 
+@dataclass(frozen=True)
+class _SeedLotSpec:
+    """The stored-open-fill fixture's lot id, symbol, size and price."""
+
+    pid: str = "L1"
+    symbol: str = "AAPL"
+    qty: float = 10.0
+    price: float = 100.0
+
+
+_SEED_LOT = _SeedLotSpec()
+
+
 def _seed_open_lot(
     ledger: SqliteLedger,
     scope: str,
-    pid: str = "L1",
-    symbol: str = "AAPL",
-    *,
-    qty: float = 10.0,
-    price: float = 100.0,
+    spec: _SeedLotSpec = _SEED_LOT,
 ) -> None:
     """One stored open fill, so the scope holds a lot in its fill fold."""
     intent = OrderIntent(
-        symbol=symbol,
+        symbol=spec.symbol,
         action=ActionType.long,
-        qty=qty,
-        ref_price=price,
+        qty=spec.qty,
+        ref_price=spec.price,
         reason="seed",
     )
     result = OrderResult(
         intent=intent,
         fill=FillEvent(
             signal=intent_to_signal(intent, TS),
-            filled_qty=qty,
-            executed_price=price,
+            filled_qty=spec.qty,
+            executed_price=spec.price,
             commission=0.0,
             slippage=0.0,
             timestamp=TS,
         ),
         ok=True,
-        position_id=pid,
+        position_id=spec.pid,
     )
     ledger.record_results(scope, (result,), TS)
 
@@ -460,12 +466,21 @@ _ETORO_INSTRUMENTS = "https://public-api.etoro.com/api/v1/market-data/instrument
 _ETORO_RATES = "https://public-api.etoro.com/api/v1/market-data/instruments/rates"
 
 
+@dataclass(frozen=True)
+class _EtoroSeedSpec:
+    """The eToro PF fixture's mapping and symbol rows."""
+
+    mappings: tuple[tuple[str, str], ...] = (("AAPL", "3000"), ("TSLA", "3006"))
+    symbols: tuple[str, ...] = ()
+
+
+_ETORO_SEED = _EtoroSeedSpec()
+
+
 def _seed_etoro_reverse(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    mappings: tuple[tuple[str, str], ...] = (("AAPL", "3000"), ("TSLA", "3006")),
-    symbols: tuple[str, ...] = (),
+    spec: _EtoroSeedSpec = _ETORO_SEED,
 ) -> Path:
     """Point the data DB at a temp file with the real ``broker_symbol`` DDL.
 
@@ -487,12 +502,12 @@ def _seed_etoro_reverse(
     conn.executemany(
         "INSERT INTO symbol (conid, ticker, name, market, currency)"
         " VALUES (?, ?, NULL, 'SMART', 'USD')",
-        [(i, symbol) for i, symbol in enumerate(symbols, start=1)],
+        [(i, symbol) for i, symbol in enumerate(spec.symbols, start=1)],
     )
     conn.executemany(
         "INSERT INTO broker_symbol (broker, ticker, broker_id, updated_at, source)"
         " VALUES ('etoro', ?, ?, 't', 'capture:2026-01-01')",
-        mappings,
+        spec.mappings,
     )
     conn.commit()
     conn.close()
@@ -503,13 +518,11 @@ def _seed_etoro_reverse(
 def _seed_etoro_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    mappings: tuple[tuple[str, str], ...] = (("AAPL", "3000"), ("TSLA", "3006")),
-    symbols: tuple[str, ...] = (),
+    spec: _EtoroSeedSpec = _ETORO_SEED,
 ) -> Path:
     """Temp live/data DBs, eToro credentials and an empty config.toml; cfg path."""
     monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
-    _seed_etoro_reverse(tmp_path, monkeypatch, mappings=mappings, symbols=symbols)
+    _seed_etoro_reverse(tmp_path, monkeypatch, spec)
     monkeypatch.setenv("ETORO_PUBLIC_KEY", "public")
     monkeypatch.setenv("ETORO_API_KEY", "user")
     settings = tmp_path / "config.toml"
@@ -537,7 +550,7 @@ def test_pf_etoro_reads_the_portfolio_and_never_reads_ibkr(
 
     path = _seed_etoro_env(tmp_path, monkeypatch)
     ledger = live_ledger(tmp_path / "live.db")
-    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000001")
+    _seed_open_lot(ledger, "etoro_cfg", _SeedLotSpec(pid="etoro:910000001"))
     status, body = _etoro_fixture("portfolio_with_positions.json")
     rate_status, rate_body = _etoro_fixture("rates.json")
     runner = CliRunner()
@@ -700,7 +713,7 @@ def test_pf_watch_etoro_rereads_the_portfolio_per_tick(
 
     path = _seed_etoro_env(tmp_path, monkeypatch)
     ledger = live_ledger(tmp_path / "live.db")
-    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000001")
+    _seed_open_lot(ledger, "etoro_cfg", _SeedLotSpec(pid="etoro:910000001"))
     slept: list[float] = []
 
     def end_sleep(seconds: float) -> None:
@@ -737,9 +750,11 @@ def test_pf_etoro_resolves_unmapped_position_in_memory_without_writing_mapping(
 
     from src.live.tests.ledgers import live_ledger
 
-    path = _seed_etoro_env(tmp_path, monkeypatch, mappings=(), symbols=("SPY",))
+    path = _seed_etoro_env(
+        tmp_path, monkeypatch, _EtoroSeedSpec(mappings=(), symbols=("SPY",))
+    )
     ledger = live_ledger(tmp_path / "live.db")
-    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000001")
+    _seed_open_lot(ledger, "etoro_cfg", _SeedLotSpec(pid="etoro:910000001"))
     status, body = _etoro_fixture("portfolio_equity_executed.json")
     inst_status, inst_body = _etoro_fixture("instruments.json")
     rate_status, rate_body = _etoro_fixture("rates.json")
@@ -778,7 +793,9 @@ def test_pf_etoro_unmapped_id_with_instruments_401_is_exit_1_no_write(
     import respx
     from httpx import Response
 
-    path = _seed_etoro_env(tmp_path, monkeypatch, mappings=(), symbols=("SPY",))
+    path = _seed_etoro_env(
+        tmp_path, monkeypatch, _EtoroSeedSpec(mappings=(), symbols=("SPY",))
+    )
     status, body = _etoro_fixture("portfolio_equity_executed.json")
     err_status, err_body = _etoro_fixture("error_auth.json")
     runner = CliRunner()
@@ -814,15 +831,19 @@ async def test_etoro_cycle_unresolved_position_read_fails_with_zero_posts(
     from src.live.result import Err
     from src.live.tests.ledgers import live_ledger
 
-    path = _seed_etoro_env(tmp_path, monkeypatch, mappings=(), symbols=("SPY",))
+    path = _seed_etoro_env(
+        tmp_path, monkeypatch, _EtoroSeedSpec(mappings=(), symbols=("SPY",))
+    )
     status, body = _etoro_fixture("portfolio_equity_executed.json")
     err_status, err_body = _etoro_fixture("error_auth.json")
     adapter = build_etoro_adapter(
-        load_strat_config(str(path)),
-        "etoro_cfg",
-        live_ledger(tmp_path / "live.db"),
-        False,
-        lambda _m: None,
+        AdapterBuildRequest(
+            cfg=load_strat_config(str(path)),
+            scope="etoro_cfg",
+            ledger=live_ledger(tmp_path / "live.db"),
+            dry_run=False,
+            log=lambda _m: None,
+        ),
         client=EtoroClient(public_key="public", user_key="user"),
         data_db_path=tmp_path / "data.sqlite",
     )
@@ -857,9 +878,30 @@ def test_legacy_scopes_lists_only_legacy_shape(tmp_path: Path) -> None:
     from src.live.tests.ledgers import live_ledger
 
     ledger = live_ledger(tmp_path / "live.db")
-    ledger.ensure_strategy("h1", "ibkr_old_deadbeef", "old", 1000.0)
-    ledger.ensure_strategy("h2", "ibkr_strat", "strat", 1000.0)
-    ledger.ensure_strategy("h3", "sim_other_cafebabe", "other", 1000.0)
+    ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id="h1",
+            scope="ibkr_old_deadbeef",
+            name="old",
+            initial_capital=1000.0,
+        )
+    )
+    ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id="h2",
+            scope="ibkr_strat",
+            name="strat",
+            initial_capital=1000.0,
+        )
+    )
+    ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id="h3",
+            scope="sim_other_cafebabe",
+            name="other",
+            initial_capital=1000.0,
+        )
+    )
     assert _legacy_scopes(ledger) == ("ibkr_old_deadbeef", "sim_other_cafebabe")
 
 
@@ -877,7 +919,7 @@ def test_pf_etoro_marks_come_from_the_live_rates_mid(
 
     path = _seed_etoro_env(tmp_path, monkeypatch)
     ledger = live_ledger(tmp_path / "live.db")
-    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000001")
+    _seed_open_lot(ledger, "etoro_cfg", _SeedLotSpec(pid="etoro:910000001"))
     status, body = _etoro_fixture("portfolio_with_positions.json")
     rate_status, rate_body = _etoro_fixture("rates.json")
     runner = CliRunner()
@@ -913,9 +955,7 @@ def test_pf_etoro_missing_rate_degrades_to_open_rate_and_names_the_lot(
     from src.live.tests.ledgers import live_ledger
 
     path = _seed_etoro_env(
-        tmp_path,
-        monkeypatch,
-        mappings=(("BTC@etoro", "100000"),),
+        tmp_path, monkeypatch, _EtoroSeedSpec(mappings=(("BTC@etoro", "100000"),))
     )
     live_ledger(tmp_path / "live.db")
     status, body = _etoro_fixture("portfolio_executed_positions.json")
@@ -1011,9 +1051,13 @@ def test_pf_etoro_armed_stop_loss_and_take_profit_reach_the_display(
 
     from src.live.tests.ledgers import live_ledger
 
-    path = _seed_etoro_env(tmp_path, monkeypatch, mappings=(("BTC@etoro", "100000"),))
+    path = _seed_etoro_env(
+        tmp_path, monkeypatch, _EtoroSeedSpec(mappings=(("BTC@etoro", "100000"),))
+    )
     ledger = live_ledger(tmp_path / "live.db")
-    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000003", symbol="BTC@etoro")
+    _seed_open_lot(
+        ledger, "etoro_cfg", _SeedLotSpec(pid="etoro:910000003", symbol="BTC@etoro")
+    )
     status, body = _etoro_fixture("portfolio_executed_armed.json")
     rate_status, rate_body = _etoro_fixture("rates.json")
     runner = CliRunner()
@@ -1045,7 +1089,9 @@ def test_pf_etoro_sentinel_stop_loss_and_take_profit_stay_none(
 
     from src.live.tests.ledgers import live_ledger
 
-    path = _seed_etoro_env(tmp_path, monkeypatch, mappings=(("BTC@etoro", "100000"),))
+    path = _seed_etoro_env(
+        tmp_path, monkeypatch, _EtoroSeedSpec(mappings=(("BTC@etoro", "100000"),))
+    )
     live_ledger(tmp_path / "live.db")
     status, body = _etoro_fixture("portfolio_executed_positions.json")
     rate_status, rate_body = _etoro_fixture("rates.json")
@@ -1156,7 +1202,9 @@ def test_pf_all_compares_each_sim_scope_to_its_own_book(
     )
     store = SimBookStore(book_path)
     for scope, pid, symbol, qty, price in books:
-        _seed_open_lot(ledger, scope, pid=pid, symbol=symbol, qty=qty, price=price)
+        _seed_open_lot(
+            ledger, scope, _SeedLotSpec(pid=pid, symbol=symbol, qty=qty, price=price)
+        )
         store.write(
             scope,
             SimBook(
@@ -1187,8 +1235,12 @@ def test_two_ibkr_scopes_sharing_a_conid_agree_with_the_account_sum(
 ) -> None:
     """R: a shared conid nets across scopes, so the account holding the sum agrees."""
     ledger = _seed_ibkr_env(tmp_path, monkeypatch)
-    _seed_open_lot(ledger, "ibkr_a", pid="265598", symbol="AAPL", qty=10.0)
-    _seed_open_lot(ledger, "ibkr_b", pid="265598", symbol="AAPL", qty=10.0)
+    _seed_open_lot(
+        ledger, "ibkr_a", _SeedLotSpec(pid="265598", symbol="AAPL", qty=10.0)
+    )
+    _seed_open_lot(
+        ledger, "ibkr_b", _SeedLotSpec(pid="265598", symbol="AAPL", qty=10.0)
+    )
     with respx.mock(assert_all_called=False) as router:
         _mock_ibkr_routes(
             router,
@@ -1216,7 +1268,7 @@ def test_ibkr_foreign_symbol_store_row_pairs_account_lot_by_id(
 ) -> None:
     """R: a non-US store row (ENI.MI) pairs the ENI account lot by conid."""
     ledger = _seed_ibkr_env(tmp_path, monkeypatch)
-    _seed_open_lot(ledger, "ibkr_cfg", pid="200", symbol="ENI.MI")
+    _seed_open_lot(ledger, "ibkr_cfg", _SeedLotSpec(pid="200", symbol="ENI.MI"))
     with respx.mock(assert_all_called=False) as router:
         _mock_ibkr_routes(
             router,
@@ -1251,8 +1303,12 @@ def test_pf_all_etoro_claims_no_ibkr_conid(
 
     _seed_etoro_env(tmp_path, monkeypatch)
     ledger = live_ledger(tmp_path / "live.db")
-    _seed_open_lot(ledger, "ibkr_a", pid="265598", symbol="AAPL", qty=10.0)
-    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000001", symbol="AAPL", qty=1.5)
+    _seed_open_lot(
+        ledger, "ibkr_a", _SeedLotSpec(pid="265598", symbol="AAPL", qty=10.0)
+    )
+    _seed_open_lot(
+        ledger, "etoro_cfg", _SeedLotSpec(pid="etoro:910000001", symbol="AAPL", qty=1.5)
+    )
     status, body = _etoro_fixture("portfolio_with_positions.json")
     rate_status, rate_body = _etoro_fixture("rates.json")
     with respx.mock(assert_all_called=False) as router:
@@ -1289,8 +1345,10 @@ def test_pf_all_covers_only_the_resolved_adapters_own_scopes(
     settings.write_text("")
     monkeypatch.setattr("src.config.CONFIG_PATH", settings)
     ledger = live_ledger(tmp_path / "live.db")
-    _seed_open_lot(ledger, "sim_a", pid="LOTSIM", symbol="AAPL", qty=10.0)
-    _seed_open_lot(ledger, "etoro_b", pid="etoro:910000001", symbol="AAPL", qty=1.5)
+    _seed_open_lot(ledger, "sim_a", _SeedLotSpec(pid="LOTSIM", symbol="AAPL", qty=10.0))
+    _seed_open_lot(
+        ledger, "etoro_b", _SeedLotSpec(pid="etoro:910000001", symbol="AAPL", qty=1.5)
+    )
     SimBookStore(tmp_path / "sim.json").write(
         "sim_a",
         SimBook(
@@ -1335,7 +1393,9 @@ def test_pf_all_sim_with_no_sim_scope_still_reads_the_book(
     settings.write_text("")
     monkeypatch.setattr("src.config.CONFIG_PATH", settings)
     ledger = live_ledger(tmp_path / "live.db")
-    _seed_open_lot(ledger, "etoro_cfg", pid="etoro:910000001", symbol="AAPL", qty=1.5)
+    _seed_open_lot(
+        ledger, "etoro_cfg", _SeedLotSpec(pid="etoro:910000001", symbol="AAPL", qty=1.5)
+    )
     result = CliRunner().invoke(
         live_cli.live_pf, ["--all", "--adapter", "sim", "-F", "json"]
     )

@@ -39,16 +39,30 @@ from src.live.book import scope_lots
 from src.live.identity import OrderOutcome
 from src.live.ledger import SqliteLedger
 from src.live.pure import OrderResult, intent_to_signal, sim_place_cohort
-from src.live.reconcile import reconcile
+from src.live.reconcile import ReconcileInputs, reconcile
 from src.live.result import Err, Ok, Result
 from src.live.tests.ledgers import live_ledger
-from src.live.types import FeedError, LiveConfig, LiveSignal, OrderIntent
+from src.live.types import (
+    AdapterBuildRequest,
+    FeedError,
+    LiveConfig,
+    LiveSignal,
+    OrderIntent,
+    SimCohort,
+)
 
 TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03"))
 
 PlaceResult = Result[OrderResult, FeedError]
 
 _NO_LOG: Callable[[str], None] = lambda _m: None
+
+
+def _cohort(ts: pd.Timestamp = TS) -> SimCohort:
+    """The sim-exchange collaborators one cohort settles through."""
+    return SimCohort(
+        params=ExecutionParams(), exchange=SimExchange(), log=_NO_LOG, ts=ts
+    )
 
 
 @pytest.fixture(name="ledger")
@@ -74,18 +88,17 @@ def _book(cash: float = 100_000.0) -> PortfolioState:
     )
 
 
-def _adapter(
-    ledger: SqliteLedger,
-    exchange: SimExchange | None = None,
-    cfg: LiveConfig | None = None,
-    dry_run: bool = False,
-) -> SimAdapter:
+def _adapter(ledger: SqliteLedger, *, dry_run: bool = False) -> SimAdapter:
     """A sim adapter over *ledger*; ``sim_t_x`` names its book."""
     store = SimBookStore(Path(tempfile.mkdtemp()) / "sim.json")
-    adapter = build_sim_adapter(
-        cfg or _config(), "sim_t_x", ledger, dry_run, _NO_LOG, store=store
+    request = AdapterBuildRequest(
+        cfg=_config(),
+        scope="sim_t_x",
+        ledger=ledger,
+        dry_run=dry_run,
+        log=_NO_LOG,
     )
-    return adapter if exchange is None else replace(adapter, exchange=exchange)
+    return build_sim_adapter(request, store=store)
 
 
 def _open_intent(
@@ -178,10 +191,7 @@ async def test_open_position_id_round_trips_to_close(ledger: SqliteLedger) -> No
     settled, (opened,) = sim_place_cohort(
         book,
         (_open_intent(qty=10.0),),
-        ExecutionParams(),
-        SimExchange(),
-        _NO_LOG,
-        ts=TS,
+        _cohort(),
     )
     assert opened.ok
     pid = opened.position_id
@@ -200,14 +210,17 @@ async def test_open_position_id_round_trips_to_close(ledger: SqliteLedger) -> No
     # Ownership scoping (the ledger ``ownership_of`` view) sees the lot, so a
     # close intent targeting it is emitted.
     (close_intent,) = reconcile(
-        (close_sig,), settled, _config(), owned=frozenset({pid})
+        ReconcileInputs(
+            signals=(close_sig,),
+            portfolio=settled,
+            config=_config(),
+            owned=frozenset({pid}),
+        )
     )
     assert close_intent.action is ActionType.close
     assert close_intent.position_id == pid
     # And the cohort settles that close: the lot is gone, not left orphaned.
-    after, (closed,) = sim_place_cohort(
-        settled, (close_intent,), ExecutionParams(), SimExchange(), _NO_LOG, ts=TS
-    )
+    after, (closed,) = sim_place_cohort(settled, (close_intent,), _cohort())
     assert closed.ok
     assert closed.position_id == pid
     assert "AAPL" not in after.positions
@@ -254,11 +267,11 @@ async def test_flip_open_sized_by_reconcile_survives_settlement() -> None:
         price=100.0,
         qty=0.0,
     )
-    close, open_ = reconcile((flip,), book, cfg)
-
-    settled, orders = sim_place_cohort(
-        book, (close, open_), ExecutionParams(), SimExchange(), _NO_LOG, ts=TS
+    close, open_ = reconcile(
+        ReconcileInputs(signals=(flip,), portfolio=book, config=cfg)
     )
+
+    settled, orders = sim_place_cohort(book, (close, open_), _cohort())
     assert all(order.ok for order in orders)
     (new_lot,) = settled.positions["AAPL"]
     assert new_lot.type is ActionType.long
@@ -277,9 +290,7 @@ async def test_multi_open_cohort_scales_like_backtest() -> None:
         _open_intent(symbol="MSFT", qty=1.0),
     )
 
-    settled, orders = sim_place_cohort(
-        book, intents, ExecutionParams(), SimExchange(), _NO_LOG, ts=TS
-    )
+    settled, orders = sim_place_cohort(book, intents, _cohort())
     assert [order.ok for order in orders] == [True, True]
 
     expected_fills = tuple(

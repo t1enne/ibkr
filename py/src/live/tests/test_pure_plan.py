@@ -47,23 +47,20 @@ def _intent(
 
 
 def _fill(
-    *,
-    qty: float = 10.0,
     price: float = 100.0,
-    commission: float = 1.0,
-    ts: pd.Timestamp = TS,
     position_side: ActionType | None = None,
 ) -> FillEvent:
-    signal = intent_to_signal(_intent(), ts)
+    """One 10-share fill at *price*, 1.0 commission, the default signal's lot."""
+    signal = intent_to_signal(_intent(), TS)
     if position_side is not None:
         signal = replace(signal, position_side=position_side)
     return FillEvent(
         signal=signal,
-        filled_qty=qty,
+        filled_qty=10.0,
         executed_price=price,
-        commission=commission,
+        commission=1.0,
         slippage=0.0,
-        timestamp=ts,
+        timestamp=TS,
     )
 
 
@@ -71,12 +68,11 @@ def _open(
     pid: str | None = "L1",
     *,
     ok: bool = True,
-    fill: FillEvent | None = None,
     intent: OrderIntent | None = None,
 ) -> OrderResult:
     return OrderResult(
         intent=intent if intent is not None else _intent(),
-        fill=_fill() if fill is None else fill,
+        fill=_fill(),
         ok=ok,
         position_id=pid,
     )
@@ -87,10 +83,9 @@ def _close(
     *,
     ok: bool = True,
     fill: FillEvent | None = None,
-    intent: OrderIntent | None = None,
 ) -> OrderResult:
     return OrderResult(
-        intent=intent if intent is not None else _intent(ActionType.close, pid=pid),
+        intent=_intent(ActionType.close, pid=pid),
         fill=fill,
         ok=ok,
         position_id=None,
@@ -183,8 +178,7 @@ def test_commission_of_inverts_the_cash_rule_for_both_sides() -> None:
         for fee in (0.0, 1.25):
             delta = _cash_delta(
                 OrderSide.BUY if side == "BUY" else OrderSide.SELL,
-                10.0,
-                100.0,
+                10.0 * 100.0,
                 fee,
             )
-            assert commission_of(side, 10.0, 100.0, delta) == fee
+            assert commission_of(side, 10.0 * 100.0, delta) == fee

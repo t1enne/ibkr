@@ -14,6 +14,7 @@ import pytest
 
 from src.bt.engine.backtest import (
     Backtest,
+    BacktestInputs,
     _assert_evaluation_clock_covers_window,
     run,
 )
@@ -134,7 +135,7 @@ def test_run_end_to_end_raises_on_late_tail():
     frame = _frame({"AAPL": "2025-01-01", "MSFT": "2025-01-01", "PATH": "2025-01-05"})
     bt = Backtest(_cfg(["AAPL", "MSFT", "PATH"], trading_start="2025-01-03"))
     with pytest.raises(AssertionError, match="evaluation clock"):
-        run(bt, frame, _FixtureMod(_noop_on_candle))
+        run(bt, frame, BacktestInputs(strategy_mod=_FixtureMod(_noop_on_candle)))
 
 
 def test_run_end_to_end_full_history_tail_runs():
@@ -142,5 +143,5 @@ def test_run_end_to_end_full_history_tail_runs():
     rejection."""
     frame = _frame({"AAPL": "2025-01-01", "MSFT": "2025-01-01", "PATH": "2025-01-01"})
     bt = Backtest(_cfg(["AAPL", "MSFT", "PATH"], trading_start="2025-01-03"))
-    results = run(bt, frame, _FixtureMod(_noop_on_candle))
+    results = run(bt, frame, BacktestInputs(strategy_mod=_FixtureMod(_noop_on_candle)))
     assert results is not None

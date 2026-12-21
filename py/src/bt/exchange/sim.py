@@ -24,20 +24,20 @@ adapter's friction, reusing the same adverse rule as the signal path.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import pandas as pd
 
 from src.bt.portfolio.pure import (
     FillRejection,
     ScaleRecord,
+    SettlementOptions,
     apply_fill,
     apply_fills,
 )
 from src.bt.state.types import (
     ActionType,
     Candle,
-    CommissionModel,
     ExecutionParams,
     FillEvent,
     PortfolioState,
@@ -48,6 +48,7 @@ from src.exec.friction import apply_friction, commission_for_fill
 from src.exec.matching import match_bar as _match_bar
 from src.exec.types import (
     Fill,
+    FrictionRequest,
     OrderAck,
     OrderRequest,
     OrderSide,
@@ -101,39 +102,45 @@ def _signal_is_buy(signal: TradeSignal) -> bool:
     return is_buy_fill(signal.action, signal.position_side)
 
 
-def _fill_event(
-    signal: TradeSignal,
-    *,
-    tick: Candle,
-    base_price: float,
-    qty: float,
-    is_buy: bool,
-    params: ExecutionParams,
-    adverse_multiplier: float,
-) -> FillEvent:
+@dataclass(frozen=True)
+class _FillRequest:
+    """One priced fill's inputs; ``qty`` is read from ``signal.qty``."""
+
+    signal: TradeSignal
+    tick: Candle
+    base_price: float
+    is_buy: bool
+    params: ExecutionParams
+    adverse_multiplier: float
+
+
+def _fill_event(request: _FillRequest) -> FillEvent:
     """Apply friction + commission to a base price and build the ``FillEvent``.
 
     The ONE place a bt fill is priced, so the signal, risk and matcher paths
     cannot charge costs differently.
     """
+    signal = request.signal
     friction = apply_friction(
-        base_price,
-        is_buy=is_buy,
-        spread_bps=params.spread_bps,
-        slippage_bps=params.slippage_bps,
-        qty=qty,
-        adverse_multiplier=adverse_multiplier,
+        FrictionRequest(
+            base_price=request.base_price,
+            qty=signal.qty,
+            is_buy=request.is_buy,
+            spread_bps=request.params.spread_bps,
+            slippage_bps=request.params.slippage_bps,
+            adverse_multiplier=request.adverse_multiplier,
+        )
     )
     return FillEvent(
         signal=signal,
-        filled_qty=qty,
+        filled_qty=signal.qty,
         executed_price=friction.executed_price,
         commission=commission_for_fill(
-            params.commission_model, qty, friction.executed_price
+            request.params.commission_model, signal.qty, friction.executed_price
         ),
         slippage=friction.slippage_cost,
         spread=friction.spread_cost,
-        timestamp=tick.timestamp,
+        timestamp=request.tick.timestamp,
     )
 
 
@@ -171,13 +178,14 @@ def execute_signal(
     """
     adverse = calculate_adverse_selection(signal, tick)
     return _fill_event(
-        signal,
-        tick=tick,
-        base_price=_signal_base_price(signal, tick),
-        qty=signal.qty,
-        is_buy=_signal_is_buy(signal),
-        params=params,
-        adverse_multiplier=_ADVERSE_MULTIPLIER if adverse else 1.0,
+        _FillRequest(
+            signal=signal,
+            tick=tick,
+            base_price=_signal_base_price(signal, tick),
+            is_buy=_signal_is_buy(signal),
+            params=params,
+            adverse_multiplier=_ADVERSE_MULTIPLIER if adverse else 1.0,
+        )
     )
 
 
@@ -229,13 +237,14 @@ def execute_risk_event(
         qty=event.position_qty,
     )
     return _fill_event(
-        signal,
-        tick=tick,
-        base_price=_risk_base_price(event, tick),
-        qty=event.position_qty,
-        is_buy=not is_long,
-        params=params,
-        adverse_multiplier=_ADVERSE_MULTIPLIER,
+        _FillRequest(
+            signal=signal,
+            tick=tick,
+            base_price=_risk_base_price(event, tick),
+            is_buy=not is_long,
+            params=params,
+            adverse_multiplier=_ADVERSE_MULTIPLIER,
+        )
     )
 
 
@@ -304,10 +313,7 @@ class SimExchange:
         self,
         order: OrderRequest,
         bars: pd.DataFrame,
-        *,
-        spread_bps: float,
-        slippage_bps: float,
-        commission_model: CommissionModel,
+        params: ExecutionParams,
     ) -> Fill | None:
         """Resolve a *pending* order against a bar; record the executed fill.
 
@@ -326,18 +332,20 @@ class SimExchange:
         row = bars.iloc[0]
         adverse = _adverse_move(_side_action(order.side), row["open"], row["close"])
         friction = apply_friction(
-            matched.price,
-            is_buy=order.side is OrderSide.BUY,
-            spread_bps=spread_bps,
-            slippage_bps=slippage_bps,
-            qty=order.qty,
-            adverse_multiplier=_ADVERSE_MULTIPLIER if adverse else 1.0,
+            FrictionRequest(
+                base_price=matched.price,
+                qty=order.qty,
+                is_buy=order.side is OrderSide.BUY,
+                spread_bps=params.spread_bps,
+                slippage_bps=params.slippage_bps,
+                adverse_multiplier=_ADVERSE_MULTIPLIER if adverse else 1.0,
+            )
         )
         fill = replace(
             matched,
             price=friction.executed_price,
             commission=commission_for_fill(
-                commission_model, order.qty, friction.executed_price
+                params.commission_model, order.qty, friction.executed_price
             ),
             spread=friction.spread_cost,
             slippage=friction.slippage_cost,
@@ -367,21 +375,14 @@ class SimExchange:
         self,
         portfolio: PortfolioState,
         fills: tuple[FillEvent, ...],
-        *,
-        scale_cohorts: bool = True,
-        commission_model: CommissionModel,
+        options: SettlementOptions | None = None,
     ) -> tuple[PortfolioState, tuple[FillRejection, ...], tuple[ScaleRecord, ...]]:
         """Settle a whole bar's fills atomically via the shared cohort scaler.
 
-        ``commission_model`` is required: the cohort scaler commissions each fill
-        and a silent default would quietly charge the wrong costs.
+        ``options.commission_model`` prices every fill in the cohort so no
+        silent default can quietly charge the wrong costs.
         """
-        return apply_fills(
-            portfolio,
-            fills,
-            scale_cohorts=scale_cohorts,
-            commission_model=commission_model,
-        )
+        return apply_fills(portfolio, fills, options)
 
 
 def default_exchange() -> SimExchange:

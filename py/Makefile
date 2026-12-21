@@ -2,6 +2,8 @@ MAKEFLAGS += --no-print-directory --silent
 
 SRC_DIRS := src/bt src/bot src/data src/exec src/gw src/indicators src/live src/research src/db src/shared
 SRC      := $(SRC_DIRS) 
+# Root tests dir is optional; drop it from argv when absent so pytest doesn't exit 4.
+TEST_DIRS := $(wildcard tests)
 .PHONY: help lint format check test test-fast test-db run exec
 
 help:
@@ -38,15 +40,15 @@ typecheck:
 	uv run ty check $(SRC)
 
 test:
-	uv run pytest $(SRC_DIRS) tests -v -m 'not db'
+	uv run pytest $(SRC_DIRS) $(TEST_DIRS) -v -m 'not db'
 
 # db tests share a process-global peewee binding, so they must never interleave
 # with other tests. Keep them in their own target, selected by marker alone.
 test-db:
-	uv run pytest $(SRC_DIRS) tests --no-header -q -m db
+	uv run pytest $(SRC_DIRS) $(TEST_DIRS) --no-header -q -m db
 
 test-fast:
-	uv run pytest $(SRC_DIRS) tests --no-header -q -m 'not slow and not db'
+	uv run pytest $(SRC_DIRS) $(TEST_DIRS) --no-header -q -m 'not slow and not db'
 
 check: lint format typecheck test-fast
 

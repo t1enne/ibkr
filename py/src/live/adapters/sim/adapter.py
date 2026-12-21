@@ -32,16 +32,25 @@ from src.bt.state import ActionType, PortfolioState
 from src.exec.refs import scope_tag
 from src.exec.types import OrderSide
 from src.live.adapters.sim.protect import (
+    BracketPlacement,
+    BracketScope,
+    ResyncRun,
     _order_id_of,
     apply_bracket,
     attest_protection,
     fire_stops,
 )
-from src.live.adapters.sim.store import SimBook, SimBookStore, synthetic_conid
+from src.live.adapters.sim.store import (
+    SimBook,
+    SimBookStore,
+    resolve_sim_book_path,
+    synthetic_conid,
+)
 from src.live.book import (
     AccountBook,
     AccountLot,
     BookOwnership,
+    BookSeed,
     book_to_state,
     capital_seed,
 )
@@ -52,10 +61,12 @@ from src.live.pure import OrderResult, sim_place_cohort
 from src.live.pure_plan import _cash_delta
 from src.live.result import Err, Ok, Result
 from src.live.types import (
+    AdapterBuildRequest,
     FeedError,
     LiveConfig,
     OrderIntent,
     PortfolioSnapshot,
+    SimCohort,
     exec_params_of,
 )
 
@@ -85,6 +96,17 @@ class SimAdapter:
         """Sim's JSON book is the scope's own book, whole (never filtered)."""
         return capabilities_of("sim").book_ownership
 
+    @property
+    def _build_request(self) -> AdapterBuildRequest:
+        """This adapter's fields as the shared factory/read request frame."""
+        return AdapterBuildRequest(
+            cfg=self.config,
+            scope=self.scope,
+            ledger=self.ledger,
+            dry_run=self.dry_run,
+            log=self.log,
+        )
+
     async def read_book(self) -> Result[PortfolioSnapshot, FeedError]:
         """The scope's account book from JSON: its lots + its derived cash.
 
@@ -95,9 +117,7 @@ class SimAdapter:
         reads as a flat funded book.
         """
         try:
-            portfolio = build_account_book(
-                self.store, self.ledger, self.scope, self.config
-            )
+            portfolio = build_account_book(self.store, self._build_request)
         except LedgerReadError as exc:
             return Err(FeedError(kind="bad_fixture", message=str(exc)))
         return Ok(
@@ -116,11 +136,12 @@ class SimAdapter:
         book = self.store.read(self.scope)
         results, updated = fire_stops(
             book,
-            scope_tag=scope_tag(self.scope),
-            params=exec_params_of(self.config),
-            exchange=self.exchange,
-            seed_cash=self.ledger.cash_of(self.scope, self.config.initial_capital),
-            log=self.log,
+            ResyncRun(
+                scope=BracketScope(scope_tag=scope_tag(self.scope), log=self.log),
+                params=exec_params_of(self.config),
+                exchange=self.exchange,
+                seed_cash=self.ledger.cash_of(self.scope, self.config.initial_capital),
+            ),
         )
         if results:
             self.store.write(self.scope, updated)
@@ -159,8 +180,7 @@ class SimAdapter:
         results = await attest_protection(
             self.store.read(self.scope),
             targets,
-            scope_tag=scope_tag(self.scope),
-            log=self.log,
+            BracketScope(scope_tag=scope_tag(self.scope), log=self.log),
         )
         return Ok(results)
 
@@ -197,13 +217,13 @@ class SimAdapter:
         _settled, results = sim_place_cohort(
             book,
             entries,
-            exec_params_of(self.config),
-            self.exchange,
-            self.log,
+            SimCohort(
+                params=exec_params_of(self.config),
+                exchange=self.exchange,
+                log=self.log,
+            ),
         )
-        skipped = _write_back(
-            self.store,
-            self.scope,
+        skipped = self._write_back(
             results,
             self.ledger.cash_of(self.scope, self.config.initial_capital),
         )
@@ -308,13 +328,83 @@ class SimAdapter:
         results, updated = apply_bracket(
             book,
             children,
-            scope_tag=scope_tag(self.scope),
-            conid=synthetic_conid(symbol),
-            anchor=anchor,
-            log=self.log,
+            BracketPlacement(
+                scope=BracketScope(scope_tag=scope_tag(self.scope), log=self.log),
+                conid=synthetic_conid(symbol),
+                anchor=anchor,
+            ),
         )
         self.store.write(self.scope, updated)
         return results
+
+    def _write_back(
+        self,
+        results: tuple[OrderResult, ...],
+        seed_cash: float,
+    ) -> tuple[str, ...]:
+        """Fold the cycle's fills into the JSON account book and write it back.
+
+        Re-reads the file (so a concurrent operator edit is not clobbered
+        wholesale), then for each ``ok`` result with a fill appends a trade and
+        upserts (open) or reduces (close) the matching position row, moving
+        ``totalcashvalue`` by the signed cash delta of the RESOLVED leg side —
+        ``pure_plan._cash_delta``'s ONE rule: a SELL credits, a BUY debits. A
+        close that reduced no account row is SKIPPED (no cash, no trade; its id
+        is returned for the caller to report), so a phantom close can never move
+        cash while the lot stays on the book. A scope whose summary carries no
+        cash row is FUNDED first (``seed_cash``), so the broker's cash starts at
+        the config's initial capital rather than at zero.
+        """
+        book = self.store.read(self.scope)
+        positions = [dict(row) for row in book.positions]
+        trades = [dict(row) for row in book.trades]
+        cash_delta = 0.0
+        skipped: list[str] = []
+        for result in results:
+            fill = result.fill
+            if not result.ok or fill is None:
+                continue
+            pid = result.position_id or result.intent.position_id
+            if not pid:
+                continue
+            sym = result.intent.symbol
+            opens = result.intent.action is not ActionType.close
+            # A close's direction is the lot's MIRROR (long->Sell, short->Buy),
+            # which the intent action alone cannot tell; the account row carries
+            # the side.
+            side = (
+                _side_of(result.intent.action) if opens else _close_leg(positions, pid)
+            )
+            row = _FillRow(
+                pid=pid,
+                symbol=sym,
+                qty=fill.filled_qty,
+                price=fill.executed_price,
+                commission=fill.commission or 0.0,
+                side=side,
+                opens=opens,
+                stamp=fill.timestamp,
+                stop=result.intent.stop_loss,
+                take=result.intent.take_profit,
+            )
+            if not _apply_fill(positions, row):
+                skipped.append(pid)
+                continue
+            trades.append(_trade_row(row))
+            cash_delta += _cash_delta(
+                _order_side(row.side), row.qty * row.price, row.commission
+            )
+        self.store.write(
+            self.scope,
+            replace(
+                book,
+                account=book.account or "SIM",
+                summary=_advanced_summary(book.summary, cash_delta, seed_cash),
+                positions=tuple(positions),
+                trades=tuple(trades),
+            ),
+        )
+        return tuple(skipped)
 
 
 def read_sim_account(store: SimBookStore, scope: str) -> AccountBook:
@@ -366,28 +456,31 @@ def read_sim_account_flat(store: SimBookStore) -> AccountBook:
 
 
 def build_account_book(
-    store: SimBookStore, ledger: SqliteLedger, scope: str, config: LiveConfig
+    store: SimBookStore, request: AdapterBuildRequest
 ) -> PortfolioState:
-    """The sim account book for *scope*: ``read_sim_account`` -> ``PortfolioState``.
+    """The sim account book for *request.scope*: ``read_sim_account`` -> state.
 
     Cash is the JSON summary's ``totalcashvalue`` when present, else the scope's
     own derived number (the store side is the authority on per-scope cash; the
     summary row is what the operator edits). ``initial_capital`` falls back to the
     config's, so a never-written scope reads as a funded flat book.
     """
-    account = read_sim_account(store, scope)
+    account = read_sim_account(store, request.scope)
     cash = (
         account.cash
         if account.cash is not None
-        else ledger.cash_of(scope, config.initial_capital)
+        else request.ledger.cash_of(request.scope, request.cfg.initial_capital)
     )
     return book_to_state(
         account.lots,
-        cash=cash,
-        initial_capital=capital_seed(
-            ledger.initial_capital_of(scope), config.initial_capital
+        BookSeed(
+            cash=cash,
+            initial_capital=capital_seed(
+                request.ledger.initial_capital_of(request.scope),
+                request.cfg.initial_capital,
+            ),
+            as_of=account.as_of,
         ),
-        as_of=account.as_of,
     )
 
 
@@ -476,136 +569,64 @@ def _freq_opt(value: object) -> float | None:
     return None
 
 
-def _write_back(
-    store: SimBookStore,
-    scope: str,
-    results: tuple[OrderResult, ...],
-    seed_cash: float,
-) -> tuple[str, ...]:
-    """Fold the cycle's fills into the JSON account book and write it back.
+@dataclass(frozen=True)
+class _FillRow:
+    """One booked fill's row facts, shared by the fold's row/trade builders."""
 
-    Re-reads the file (so a concurrent operator edit is not clobbered wholesale),
-    then for each ``ok`` result with a fill appends a trade and upserts (open) or
-    reduces (close) the matching position row, moving ``totalcashvalue`` by the
-    signed cash delta of the RESOLVED leg side — ``pure_plan._cash_delta``'s ONE
-    rule: a SELL credits, a BUY debits. A close that reduced no account row is
-    SKIPPED (no cash, no trade; its id is returned for the caller to report), so
-    a phantom close can never move cash while the lot stays on the book. A scope
-    whose summary carries no cash row is FUNDED first (``seed_cash``), so the
-    broker's cash starts at the config's initial capital rather than at zero.
+    pid: str
+    symbol: str
+    qty: float
+    price: float
+    commission: float
+    side: str
+    opens: bool
+    stamp: pd.Timestamp
+    stop: float | None = None
+    take: float | None = None
+
+
+def _advanced_summary(
+    summary_obj: Mapping[str, object], cash_delta: float, seed_cash: float
+) -> dict[str, object]:
+    """The summary to write back: cash advanced by *cash_delta*.
+
+    A scope whose summary carries no cash row is FUNDED first (``seed_cash``), so
+    the broker's cash starts at the config's initial capital, never at zero.
     """
-    book = store.read(scope)
-    positions = [dict(row) for row in book.positions]
-    trades = [dict(row) for row in book.trades]
-    cash_delta = 0.0
-    skipped: list[str] = []
-    for result in results:
-        fill = result.fill
-        if not result.ok or fill is None:
-            continue
-        pid = result.position_id or result.intent.position_id
-        if not pid:
-            continue
-        sym = result.intent.symbol
-        qty = fill.filled_qty
-        price = fill.executed_price
-        comm = fill.commission or 0.0
-        opens = result.intent.action is not ActionType.close
-        # A close's direction is the lot's MIRROR (long->Sell, short->Buy), which
-        # the intent action alone cannot tell; the account row carries the side.
-        side = _side_of(result.intent.action) if opens else _close_leg(positions, pid)
-        if not _apply_fill(
-            positions,
-            pid,
-            sym,
-            qty,
-            price,
-            side,
-            opens,
-            result.intent.stop_loss,
-            result.intent.take_profit,
-        ):
-            skipped.append(pid)
-            continue
-        trades.append(
-            _trade_row(pid, sym, qty, price, comm, side, opens, fill.timestamp)
-        )
-        cash_delta += _cash_delta(_order_side(side), qty, price, comm)
-    store.write(scope, _stamped_book(book, positions, trades, cash_delta, seed_cash))
-    return tuple(skipped)
-
-
-def _stamped_book(
-    book: SimBook,
-    positions: list[dict[str, object]],
-    trades: list[dict[str, object]],
-    cash_delta: float,
-    seed_cash: float,
-) -> SimBook:
-    """The book to write back: summary cash advanced by *cash_delta*.
-
-    A scope whose summary carries no cash row is FUNDED first (``seed_cash``),
-    so the broker's cash starts at the config's initial capital, never at zero.
-    """
-    summary = dict(book.summary)
+    summary = dict(summary_obj)
     prior = _summary_cash(summary)
     prior_cash = seed_cash if prior is None else prior
     summary["totalcashvalue"] = {"amount": prior_cash + cash_delta, "currency": "USD"}
-    return replace(
-        book,
-        account=book.account or "SIM",
-        summary=summary,
-        positions=tuple(positions),
-        trades=tuple(trades),
-    )
+    return summary
 
 
-def _apply_fill(
-    positions: list[dict[str, object]],
-    pid: str,
-    sym: str,
-    qty: float,
-    price: float,
-    side: str,
-    opens: bool,
-    stop: float | None = None,
-    take: float | None = None,
-) -> bool:
+def _apply_fill(positions: list[dict[str, object]], row: _FillRow) -> bool:
     """Apply one fill's position-row change; ``False`` when a close reduced nothing.
 
     An open upserts the lot (stamping the entry's ADVISORY levels, the sim
     broker's lot-row record); a close reduces it and reports whether a row was
     actually hit (a close on an already-missing account row must not book cash).
     """
-    if opens:
-        _upsert_position(positions, pid, sym, qty, price, side, stop, take)
+    if row.opens:
+        _upsert_position(positions, row)
         return True
-    return _reduce_position(positions, pid, qty, side)
+    return _reduce_position(positions, row)
 
 
-def _trade_row(
-    pid: str,
-    sym: str,
-    qty: float,
-    price: float,
-    comm: float,
-    side: str,
-    opens: bool,
-    ts: pd.Timestamp,
-) -> dict[str, object]:
+def _trade_row(row: _FillRow) -> dict[str, object]:
     """The trade row a booked fill appends (``B``/``S`` mirror of the leg side)."""
     return {
-        "execution_id": f"{pid}:{'open' if opens else 'close'}",
+        "execution_id": f"{row.pid}:{'open' if row.opens else 'close'}",
         #: ``OrderIntent`` carries no ``order_ref`` (that is minted at the
         #: identity layer per attempt), so the trade row leaves it blank.
         "order_ref": "",
-        "symbol": sym,
-        "conid": synthetic_conid(sym),
-        "side": "B" if side == "BUY" else "S",
-        "size": qty,
-        "price": price,
-        "commission": comm,
-        "trade_time_r": int(ts.timestamp() * 1000),
+        "symbol": row.symbol,
+        "conid": synthetic_conid(row.symbol),
+        "side": "B" if row.side == "BUY" else "S",
+        "size": row.qty,
+        "price": row.price,
+        "commission": row.commission,
+        "trade_time_r": int(row.stamp.timestamp() * 1000),
         "account": "SIM",
     }
 
@@ -638,83 +659,69 @@ def _close_leg(positions: list[dict[str, object]], pid: str) -> str:
     return "SELL"
 
 
-def _upsert_position(
-    positions: list[dict[str, object]],
-    pid: str,
-    sym: str,
-    qty: float,
-    price: float,
-    leg_side: str,
-    stop: float | None = None,
-    take: float | None = None,
-) -> None:
+def _upsert_position(positions: list[dict[str, object]], row: _FillRow) -> None:
     """Upsert the open position row by ``position_id`` (side, marks, cash price).
 
-    ``qty`` is the fill's ABSOLUTE size and ``leg_side`` its BUY/SELL direction,
-    so a short open is stored as a NEGATIVE ``position`` with ``side='short'``
-    (IBKR's sign convention) — a positive one would read back as a long and make
-    an unedited short book report a false divergence. ``stop``/``take`` are the
-    entry's ADVISORY levels, stamped on the lot row so a later backstop can tell
-    a lot meant to be protected from one opened unprotected by design.
+    ``row.qty`` is the fill's ABSOLUTE size and ``row.side`` its BUY/SELL
+    direction, so a short open is stored as a NEGATIVE ``position`` with
+    ``side='short'`` (IBKR's sign convention) — a positive one would read back as
+    a long and make an unedited short book report a false divergence.
+    ``row.stop``/``row.take`` are the entry's ADVISORY levels, stamped on the lot
+    row so a later backstop can tell a lot meant to be protected from one opened
+    unprotected by design.
     """
-    signed = qty if leg_side == "BUY" else -qty
+    signed = row.qty if row.side == "BUY" else -row.qty
     fields: dict[str, object] = {
-        "conid": synthetic_conid(sym),
-        "contractDesc": sym,
+        "conid": synthetic_conid(row.symbol),
+        "contractDesc": row.symbol,
         "position": signed,
         "side": "long" if signed > 0 else "short",
-        "avgCost": price,
-        "mktPrice": price,
+        "avgCost": row.price,
+        "mktPrice": row.price,
         "currency": "USD",
     }
-    if stop is not None:
-        fields["stop_loss"] = stop
-    if take is not None:
-        fields["take_profit"] = take
-    for row in positions:
-        if row.get("position_id") == pid:
-            row.update(fields)
+    if row.stop is not None:
+        fields["stop_loss"] = row.stop
+    if row.take is not None:
+        fields["take_profit"] = row.take
+    for stored in positions:
+        if stored.get("position_id") == row.pid:
+            stored.update(fields)
             return
-    positions.append({"position_id": pid, **fields})
+    positions.append({"position_id": row.pid, **fields})
 
 
-def _reduce_position(
-    positions: list[dict[str, object]], pid: str, qty: float, leg_side: str
-) -> bool:
+def _reduce_position(positions: list[dict[str, object]], row: _FillRow) -> bool:
     """Apply a close's fill to its row: SELL reduces, BUY raises the signed size.
 
     A PARTIAL close therefore leaves the remainder on the book, exactly as our
     fill fold keeps the lot partially open, so the two books still agree.
-    Returns ``False`` when no row carries ``pid`` (the close reduced nothing).
+    Returns ``False`` when no row carries ``row.pid`` (the close reduced nothing).
     """
-    for row in positions:
-        if row.get("position_id") != pid:
+    for stored in positions:
+        if stored.get("position_id") != row.pid:
             continue
-        remaining = _num(row.get("position")) - (qty if leg_side == "SELL" else -qty)
-        row["position"] = remaining
+        remaining = _num(stored.get("position")) - (
+            row.qty if row.side == "SELL" else -row.qty
+        )
+        stored["position"] = remaining
         if remaining != 0.0:
-            row["side"] = "long" if remaining > 0 else "short"
+            stored["side"] = "long" if remaining > 0 else "short"
         return True
     return False
 
 
 def build_sim_adapter(
-    cfg: LiveConfig,
-    scope: str,
-    ledger: SqliteLedger,
-    dry_run: bool,
-    log: Callable[[str], None],
+    request: AdapterBuildRequest,
     store: SimBookStore | None = None,
 ) -> SimAdapter:
     """The sim adapter factory (see ``src.live.adapter.resolve_adapter``)."""
-    from src.live.adapters.sim.store import resolve_sim_book_path
-
     return SimAdapter(
-        scope=scope,
-        config=cfg,
-        ledger=ledger,
-        dry_run=dry_run,
-        log=log,
+        scope=request.scope,
+        config=request.cfg,
+        ledger=request.ledger,
+        dry_run=request.dry_run,
+        log=request.log,
         exchange=default_exchange(),
         store=store if store is not None else SimBookStore(resolve_sim_book_path()),
     )

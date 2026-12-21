@@ -12,8 +12,9 @@ from dataclasses import dataclass
 import pandas as pd
 import pytest
 
-from src.bt.engine.backtest import Backtest, run
+from src.bt.engine.backtest import Backtest, BacktestInputs, run
 from src.bt.strategies.dsl import StrategyContext, strategy
+from src.bt.strategies.types import CloseSpec, OrderSpec
 from src.bt.types import StrategyConfig
 
 
@@ -112,7 +113,10 @@ def _all_in_on_first_bar(ctx: StrategyContext):
     if n != 0:
         return
     for sym in ctx.symbols:
-        ctx.long(sym, size=0.5, reason="cohort entry", size_mode="capital")
+        ctx.long(
+            sym,
+            OrderSpec(size=0.5, reason="cohort entry", size_mode="capital"),
+        )
 
 
 def _mod():
@@ -121,7 +125,11 @@ def _mod():
 
 def _run(symbols: list[str], capital: float = 10_000.0):
     cfg = _cfg(symbols, capital)
-    return run(Backtest(cfg), _feed(symbols), _mod())
+    return run(
+        Backtest(cfg),
+        _feed(symbols),
+        BacktestInputs(strategy_mod=_mod()),
+    )
 
 
 def test_symbol_order_is_invariant():
@@ -172,16 +180,26 @@ def _close_one_open_rest(ctx: StrategyContext):
     if n == 0:
         for sym in ctx.symbols:
             if sym != "DDD":
-                ctx.long(sym, size=0.2, reason="open", size_mode="capital")
+                ctx.long(
+                    sym,
+                    OrderSpec(size=0.2, reason="open", size_mode="capital"),
+                )
     elif n == 2:
-        ctx.close("AAA", reason="rotate")
-        ctx.long("DDD", size=0.2, reason="open", size_mode="capital")
+        ctx.close("AAA", CloseSpec(reason="rotate"))
+        ctx.long(
+            "DDD",
+            OrderSpec(size=0.2, reason="open", size_mode="capital"),
+        )
 
 
 def test_close_in_same_cohort_is_not_scaled_and_frees_cash():
     symbols = ["AAA", "BBB", "CCC", "DDD"]
     cfg = _cfg(symbols)
-    result = run(Backtest(cfg), _feed(symbols), _FixtureMod(_close_one_open_rest))
+    result = run(
+        Backtest(cfg),
+        _feed(symbols),
+        BacktestInputs(strategy_mod=_FixtureMod(_close_one_open_rest)),
+    )
     closed = [t for t in result.final_state.portfolio.trades if t.symbol == "AAA"]
     assert len(closed) == 1
     assert closed[0].exit_time is not None  # the close actually happened
@@ -200,13 +218,20 @@ def _oversize_entry(ctx: StrategyContext):
     n = ctx.shared.setdefault("_n", 0)
     ctx.shared["_n"] = n + 1
     if n == 0:
-        ctx.long("AAA", size=50.0, reason="oversize", size_mode="capital")
+        ctx.long(
+            "AAA",
+            OrderSpec(size=50.0, reason="oversize", size_mode="capital"),
+        )
 
 
 def test_insufficient_cash_rejection_reported_in_metrics(capsys):
     """A dropped fill surfaces as ``PortfolioResult.rejected_trades``, silently."""
     cfg = _cfg(["AAA", "BBB"])
-    result = run(Backtest(cfg), _feed(["AAA", "BBB"]), _FixtureMod(_oversize_entry))
+    result = run(
+        Backtest(cfg),
+        _feed(["AAA", "BBB"]),
+        BacktestInputs(strategy_mod=_FixtureMod(_oversize_entry)),
+    )
     assert result.pf.rejected_trades >= 1
     captured = capsys.readouterr()
     assert captured.err == ""  # no mid-run stderr warning
@@ -215,7 +240,11 @@ def test_insufficient_cash_rejection_reported_in_metrics(capsys):
 
 def test_no_rejection_when_everything_fits(capsys):
     cfg = _cfg(["AAA", "BBB"])
-    result = run(Backtest(cfg), _feed(["AAA", "BBB"]), _mod())
+    result = run(
+        Backtest(cfg),
+        _feed(["AAA", "BBB"]),
+        BacktestInputs(strategy_mod=_mod()),
+    )
     assert result.pf.rejected_trades == 0
     assert capsys.readouterr().err == ""
 
@@ -247,14 +276,21 @@ def _rotating_cohort(ctx: StrategyContext):
         phase = sum(ord(c) for c in sym) % 2
         if ctx.quantity(sym) == 0:
             if (n + phase) % 2 == 0:
-                ctx.long(sym, size=2.0, reason="rotating entry", size_mode="capital")
+                ctx.long(
+                    sym,
+                    OrderSpec(size=2.0, reason="rotating entry", size_mode="capital"),
+                )
         elif (n + phase) % 3 == 0:
-            ctx.close(sym, reason="rotating exit")
+            ctx.close(sym, CloseSpec(reason="rotating exit"))
 
 
 def _run_rotating(symbols: list[str], capital: float = 10_000.0):
     cfg = _cfg(symbols, capital)
-    return run(Backtest(cfg), _feed(symbols, n=24), _FixtureMod(_rotating_cohort))
+    return run(
+        Backtest(cfg),
+        _feed(symbols, n=24),
+        BacktestInputs(strategy_mod=_FixtureMod(_rotating_cohort)),
+    )
 
 
 def test_rotating_cohort_is_order_invariant_under_tight_cash():
@@ -307,24 +343,34 @@ def _cohort_over_held_book(ctx: StrategyContext):
     if n == 0:
         for sym in ctx.symbols:
             if ctx.quantity(sym) == 0:
-                ctx.long(sym, size=0.35, reason="burst1", size_mode="capital")
+                ctx.long(
+                    sym,
+                    OrderSpec(size=0.35, reason="burst1", size_mode="capital"),
+                )
     elif n == 3:
         for sym in ctx.symbols:
             if sym not in _HELD and ctx.quantity(sym) != 0:
-                ctx.close(sym, reason="free half")
+                ctx.close(sym, CloseSpec(reason="free half"))
     elif n == 5:
         for sym in ctx.symbols:
             if sym not in _HELD and ctx.quantity(sym) == 0:
-                ctx.long(sym, size=0.35, reason="burst2", size_mode="capital")
+                ctx.long(
+                    sym,
+                    OrderSpec(size=0.35, reason="burst2", size_mode="capital"),
+                )
     elif n == 9:
         for sym in ctx.symbols:
             if ctx.quantity(sym) != 0:
-                ctx.close(sym, reason="final flush")
+                ctx.close(sym, CloseSpec(reason="final flush"))
 
 
 def _ledger_for(mod, symbols: list[str], capital: float = 10_000.0):
     cfg = _cfg(symbols, capital)
-    portfolio = run(Backtest(cfg), _distinct_feed(symbols), mod).final_state.portfolio
+    portfolio = run(
+        Backtest(cfg),
+        _distinct_feed(symbols),
+        BacktestInputs(strategy_mod=mod),
+    ).final_state.portfolio
     ledger = sorted(
         (t.symbol, round(t.qty, 8), str(t.entry_time)) for t in portfolio.trades
     )
@@ -377,7 +423,7 @@ def test_cohort_over_held_book_scales_uniformly():
     portfolio = run(
         Backtest(_cfg(symbols)),
         _distinct_feed(symbols),
-        _FixtureMod(_cohort_over_held_book),
+        BacktestInputs(strategy_mod=_FixtureMod(_cohort_over_held_book)),
     ).final_state.portfolio
 
     second = [t for t in portfolio.trades if t.symbol not in _HELD and _is_second(t)]

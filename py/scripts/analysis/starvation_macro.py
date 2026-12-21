@@ -52,7 +52,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -72,9 +72,10 @@ from scripts.analysis.utilization_edge import (
     to_jsonable,
 )
 from src.bt import load_strategy, run_backtest_results
-from src.bt.data_feed import load_candles
+from src.bt.data_feed import GapPolicy, load_candles
 from src.bt.state import Trade
 from src.bt.types import StrategyConfig
+from src.data.types import CandleWindow
 from src.indicators.macro._shared import load_daily
 
 #: A bar counts as flat at or below this utilization floor (same as
@@ -132,7 +133,11 @@ RULES: tuple[tuple[str, str, str], ...] = (
 
 def spy_closes(start: pd.Timestamp, end: pd.Timestamp) -> pd.Series:
     """SPY daily closes from the candle DB over ``start..end``."""
-    frame = load_candles(["SPY"], start, end, "1d", max_gap=pd.Timedelta.max)
+    frame = load_candles(
+        ["SPY"],
+        CandleWindow(from_datetime=start, to_datetime=end, bar="1d"),
+        GapPolicy(max_gap=pd.Timedelta.max),
+    )
     if frame.empty:
         raise SystemExit("no SPY daily candles in the DB for the requested window")
     block = (
@@ -362,6 +367,21 @@ def bucketize(
     return ids, labels, edges
 
 
+@dataclass(frozen=True)
+class _Bucket:
+    """One feature's quantile bucket ids and labels, ready for row builders."""
+
+    feature: str
+    ids: np.ndarray
+    labels: tuple[str, ...]
+
+
+def _feature_buckets(panel: pd.DataFrame, feature: str) -> _Bucket:
+    """Quantile buckets of *feature* over *panel*, labelled by feature name."""
+    ids, labels, _ = bucketize(panel[feature])
+    return _Bucket(feature=feature, ids=ids, labels=tuple(labels))
+
+
 def bucket_stats(
     states: pd.DataFrame, panel: pd.DataFrame, feature: str
 ) -> dict[str, Any]:
@@ -402,10 +422,12 @@ def forward_events(mask: np.ndarray, h: int) -> np.ndarray:
 
 
 def lift_rows(
-    feature: str, ids: np.ndarray, labels: list[str], targets: dict[str, np.ndarray]
+    bucket: _Bucket,
+    targets: dict[str, np.ndarray],
 ) -> list[dict[str, Any]]:
     """P(event) unconditional vs conditioned on the top/bottom quintile at ``t``."""
-    top = ids == len(labels) - 1
+    ids = bucket.ids
+    top = ids == len(bucket.labels) - 1
     bottom = ids == 0
     rows: list[dict[str, Any]] = []
     for name, target in targets.items():
@@ -413,7 +435,7 @@ def lift_rows(
         uncond = float(target[ok].mean())
         rows.append(
             {
-                "feature": feature,
+                "feature": bucket.feature,
                 "target": name,
                 "n_top": int((ok & top).sum()),
                 "n_bottom": int((ok & bottom).sum()),
@@ -439,8 +461,7 @@ def lead_lag_rows(states: pd.DataFrame, panel: pd.DataFrame) -> list[dict[str, A
     )
     rows: list[dict[str, Any]] = []
     for feature in FEATURES:
-        ids, labels, _ = bucketize(panel[feature])
-        rows.extend(lift_rows(feature, ids, labels, targets))
+        rows.extend(lift_rows(_feature_buckets(panel, feature), targets))
     return rows
 
 
@@ -478,11 +499,13 @@ def start_conditions(states: pd.DataFrame, panel: pd.DataFrame) -> list[dict[str
         ("spy_dist_sma200 < 0", lambda p: (p["spy_dist_sma200"] < 0.0).to_numpy()),
     ]
     for feature in FEATURES:
-        ids, labels, _ = bucketize(panel[feature])
-        top = len(labels) - 1
-        conditions.append((f"{feature} in bottom quintile", lambda p, i=ids: i == 0))
+        bucket = _feature_buckets(panel, feature)
+        top = len(bucket.labels) - 1
         conditions.append(
-            (f"{feature} in top quintile", lambda p, i=ids, n=top: i == n)
+            (f"{feature} in bottom quintile", lambda p, i=bucket.ids: i == 0)
+        )
+        conditions.append(
+            (f"{feature} in top quintile", lambda p, i=bucket.ids, n=top: i == n)
         )
     rows = []
     for label, mask_fn in conditions:
@@ -583,16 +606,28 @@ def split_stats(pnl: np.ndarray) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True)
+class _SplitSpec:
+    """One two-bin rule split: its labels, threshold and inside mask."""
+
+    label: str
+    feature: str
+    threshold: float
+    inside: np.ndarray
+
+
 def split_report(
-    label: str, feature: str, threshold: float, inside: np.ndarray, trades: pd.DataFrame
+    spec: _SplitSpec,
+    trades: pd.DataFrame,
 ) -> dict[str, Any]:
     """Inside vs outside a mask, overall and split at :data:`IS_END`."""
+    inside = spec.inside
     pnl = trades["pnl"].to_numpy()
     in_sample = np.asarray(pd.DatetimeIndex(trades["signal"]) <= IS_END)
     out: dict[str, Any] = {
-        "rule": label,
-        "feature": feature,
-        "threshold": threshold,
+        "rule": spec.label,
+        "feature": spec.feature,
+        "threshold": spec.threshold,
         "trades": int(pnl.size),
         "inside": int(inside.sum()),
         "overall": {
@@ -627,7 +662,7 @@ def two_bin_rule(
     threshold = rule_threshold(rule, panel)
     values = feature_at(panel, feature, trades["signal"])
     inside = values < threshold if kind.startswith("lt") else values >= threshold
-    return split_report(label, feature, threshold, inside, trades)
+    return split_report(_SplitSpec(label, feature, threshold, inside), trades)
 
 
 def best_bucket_rule(
@@ -645,10 +680,12 @@ def best_bucket_rule(
     values = feature_at(panel, best["feature"], trades["signal"])
     codes = np.asarray(pd.cut(values, bins=edges, labels=False, include_lowest=True))
     return split_report(
-        f"{best['feature']} in {best['bucket']}",
-        best["feature"],
-        edges[best["bucket_idx"]],
-        codes == best["bucket_idx"],
+        _SplitSpec(
+            f"{best['feature']} in {best['bucket']}",
+            best["feature"],
+            float(edges[best["bucket_idx"]]),
+            codes == best["bucket_idx"],
+        ),
         trades,
     )
 
@@ -710,13 +747,22 @@ def _rule_flips(rule: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _StatesPanel:
+    """The per-bar strategy states paired with the macro feature panel."""
+
+    states: pd.DataFrame
+    panel: pd.DataFrame
+
+
 def vix_gate_overlap(
-    states: pd.DataFrame,
-    panel: pd.DataFrame,
+    view: _StatesPanel,
     trades: pd.DataFrame,
     marginal: pd.DataFrame,
 ) -> dict[str, Any]:
     """Share of flat bars, all bars and trade sets inside the shipped low-vol zone."""
+    states = view.states
+    panel = view.panel
     zone = (panel["vix_pct250"] < RS_BAND_LO).to_numpy()
     flat = states["flat"].to_numpy()
 
@@ -778,12 +824,13 @@ def flat_spans(states: pd.DataFrame) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
 
 
 def plot(
-    states: pd.DataFrame,
-    panel: pd.DataFrame,
+    view: _StatesPanel,
     episodes: list[dict[str, Any]],
     out: Path,
 ) -> None:
     """Four stacked panels sharing x, flat episodes shaded, starts marked."""
+    states = view.states
+    panel = view.panel
     fig, axes = plt.subplots(
         4, 1, figsize=(16, 13), sharex=True, gridspec_kw={"height_ratios": [2, 2, 1, 1]}
     )
@@ -1021,29 +1068,18 @@ def _taskc_md(payload: dict[str, Any]) -> str:
 def _runs_table_md(runs: dict[str, Any]) -> str:
     """Baseline vs relaxed run: trades, net PnL, and whether bars actually filled."""
 
-    def row(label: str, source: dict[str, Any], pnl: Any, tail: list[str]) -> list[str]:
+    def row(label: str, source: dict[str, Any]) -> list[str]:
         return [
             label,
             _fmt(source["trades"]),
-            _fmt(pnl),
+            _fmt(source["net_pnl"]),
             f"{_fmt(source['flat_bars'])} ({_fmt(source['pct_flat'])}%)",
             _fmt(source["mean_util"], 3),
-            *tail,
         ]
 
     rows = [
-        row(
-            "Baseline (`select_top_n=35`)",
-            runs["baseline"],
-            runs["baseline"]["net_pnl"],
-            [],
-        ),
-        row(
-            "Relaxed (`select_top_n=0`)",
-            runs["relaxed"],
-            runs["relaxed"]["net_pnl"],
-            [],
-        ),
+        row("Baseline (`select_top_n=35`)", runs["baseline"]),
+        row("Relaxed (`select_top_n=0`)", runs["relaxed"]),
         ["— baseline-matched", _fmt(runs["relaxed"]["matched"]), "—", "—", "—"],
         [
             "— MARGINAL",
@@ -1336,48 +1372,85 @@ def panel_records(panel: pd.DataFrame) -> list[dict[str, Any]]:
     return out
 
 
+@dataclass(frozen=True)
+class _RunData:
+    """Baseline and relaxed trade/bar frames for one report run."""
+
+    base: pd.DataFrame
+    states: pd.DataFrame
+    relaxed: pd.DataFrame
+    relax_states: pd.DataFrame
+
+
+@dataclass(frozen=True)
+class _ReportConfig:
+    """Config path and output destinations of one report run."""
+
+    config: Path
+    md: Path
+    json: Path
+    png: Path
+
+
+def _runs_section(run: _RunData, marginal: pd.DataFrame) -> dict[str, Any]:
+    """The baseline/relaxed headline run summaries."""
+    return {
+        "baseline": run_summary(run.base, run.states),
+        "relaxed": {
+            **run_summary(run.relaxed, run.relax_states),
+            "matched": int((run.relaxed["kind"] == "baseline-matched").sum()),
+            "marginal": len(marginal),
+            "marginal_net_pnl": float(marginal["pnl"].sum()),
+        },
+    }
+
+
+def _task_c_sections(
+    view: _StatesPanel, base: pd.DataFrame, marginal: pd.DataFrame
+) -> dict[str, Any]:
+    """Marginal-bucket, rule and VIX-gate sections of the payload."""
+    panel = view.panel
+    buckets = {f: marginal_buckets(marginal, panel, f) for f in FEATURES}
+    best = best_marginal_bucket(buckets)
+    return {
+        "marginal_buckets": [buckets[f] for f in FEATURES],
+        "rules": [two_bin_rule(marginal, panel, rule) for rule in RULES],
+        "vix_gate_overlap": vix_gate_overlap(view, base, marginal),
+        "best_marginal_bucket": best,
+        "best_bucket_split": best_bucket_rule(marginal, panel, best),
+    }
+
+
 def build_payload(
-    config: Path,
     panel: pd.DataFrame,
-    states: pd.DataFrame,
-    relax_states: pd.DataFrame,
-    base: pd.DataFrame,
-    relaxed: pd.DataFrame,
-    paths: dict[str, Path],
+    run: _RunData,
+    report: _ReportConfig,
 ) -> dict[str, Any]:
     """Assemble every aggregate the markdown and JSON deliverables report."""
-    marginal = relaxed[relaxed["kind"] == "marginal"]
-    buckets = {f: marginal_buckets(marginal, panel, f) for f in FEATURES}
+    states = run.states
+    marginal = run.relaxed[run.relaxed["kind"] == "marginal"]
+    view = _StatesPanel(states=states, panel=panel)
+    task_c = _task_c_sections(view, run.base, marginal)
     lead_rows = lead_lag_rows(states, panel)
     payload: dict[str, Any] = {
-        "config": str(config),
-        "md_path": str(paths["md"]),
-        "json_path": str(paths["json"]),
-        "png_path": str(paths["png"]),
-        "runs": {
-            "baseline": run_summary(base, states),
-            "relaxed": {
-                **run_summary(relaxed, relax_states),
-                "matched": int((relaxed["kind"] == "baseline-matched").sum()),
-                "marginal": len(marginal),
-                "marginal_net_pnl": float(marginal["pnl"].sum()),
-            },
-        },
+        "config": str(report.config),
+        "md_path": str(report.md),
+        "json_path": str(report.json),
+        "png_path": str(report.png),
+        "runs": _runs_section(run, marginal),
         "panel_summary": feature_summary(panel),
         "quintiles": [bucket_stats(states, panel, f) for f in FEATURES],
         "lead_lag": lead_rows,
         "lead_summary": lead_summary(lead_rows),
         "episode_conditions": start_conditions(states, panel),
         "episodes": episode_rows(states, panel),
-        "marginal_buckets": [buckets[f] for f in FEATURES],
-        "rules": [two_bin_rule(marginal, panel, rule) for rule in RULES],
-        "vix_gate_overlap": vix_gate_overlap(states, panel, base, marginal),
-        "best_marginal_bucket": best_marginal_bucket(buckets),
+        "marginal_buckets": task_c["marginal_buckets"],
+        "rules": task_c["rules"],
+        "vix_gate_overlap": task_c["vix_gate_overlap"],
+        "best_marginal_bucket": task_c["best_marginal_bucket"],
         "panel": panel_records(panel),
     }
-    payload["best_bucket_split"] = best_bucket_rule(
-        marginal, panel, payload["best_marginal_bucket"]
-    )
+    payload["best_bucket_split"] = task_c["best_bucket_split"]
     payload["vix_gate_verdict"] = vix_gate_verdict(payload)
     payload["verdict"] = verdict_text(payload)
     return payload
@@ -1486,15 +1559,14 @@ def main() -> None:
         cast("pd.DatetimeIndex", frame.index), market_grid(spy, vix), vix
     )
 
-    paths = {"md": args.md, "json": args.json, "png": args.png}
-    payload = build_payload(
-        args.config, panel, states, relax_states, base, relaxed, paths
-    )
-    for path in paths.values():
+    report = _ReportConfig(config=args.config, md=args.md, json=args.json, png=args.png)
+    run = _RunData(base=base, states=states, relaxed=relaxed, relax_states=relax_states)
+    payload = build_payload(panel, run, report)
+    for path in (report.md, report.json, report.png):
         path.parent.mkdir(parents=True, exist_ok=True)
-    args.md.write_text(render_markdown(payload))
-    args.json.write_text(json.dumps(to_jsonable(payload), indent=2))
-    plot(states, panel, payload["episodes"], args.png)
+    report.md.write_text(render_markdown(payload))
+    report.json.write_text(json.dumps(to_jsonable(payload), indent=2))
+    plot(_StatesPanel(states=states, panel=panel), payload["episodes"], report.png)
     print(
         f"bars={len(frame)} flat={int(states['flat'].sum())} "
         f"episodes={int(states['start'].sum())} "

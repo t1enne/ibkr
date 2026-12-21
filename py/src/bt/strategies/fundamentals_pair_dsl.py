@@ -47,7 +47,7 @@ from typing import Literal
 
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.fundamentals_context import Fundamentals, SeriesPIT
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 
 STRATEGY_TYPE = "fundamentals_pair_dsl"
 
@@ -147,9 +147,7 @@ def _score(series: SeriesPIT, years: int, equity: float) -> float | None:
     return level + drift
 
 
-def _leg_score(
-    fundamentals: Fundamentals, symbol: str, metric: str, years: int
-) -> float | None:
+def _leg_score(ctx: StrategyContext, symbol: str) -> float | None:
     """Score one leg of a pair, or None when it is not scoreable yet.
 
     Reads through the *bound* ``Fundamentals`` store, so every series is
@@ -157,6 +155,10 @@ def _leg_score(
     is a *config* error rather than a runtime condition that resolves later, so
     it raises here from a cold start instead of KeyError-ing on some later bar.
     """
+    params: Params = ctx.params
+    fundamentals: Fundamentals = ctx.fundamentals
+    metric = params.metric
+    years = params.lookahead_years
     if metric not in _METRIC_FIELD:
         raise ValueError(
             f"unknown metric {metric!r}; pick one of {', '.join(sorted(_METRIC_FIELD))}"
@@ -213,12 +215,8 @@ def on_candle(ctx: StrategyContext) -> None:
     desired_long: set[str] = set()
     desired_short: set[str] = set()
     for left, right in legs:
-        left_score = _leg_score(
-            ctx.fundamentals, left, params.metric, params.lookahead_years
-        )
-        right_score = _leg_score(
-            ctx.fundamentals, right, params.metric, params.lookahead_years
-        )
+        left_score = _leg_score(ctx, left)
+        right_score = _leg_score(ctx, right)
         if left_score is None or right_score is None or left_score == right_score:
             continue
         winner, loser = (left, right) if left_score > right_score else (right, left)
@@ -239,30 +237,34 @@ def on_candle(ctx: StrategyContext) -> None:
         if symbol in long_book or symbol in short_book:
             continue
         if ctx.quantity(symbol) != 0:
-            ctx.close(symbol, reason=f"{params.metric} rank flip")
+            ctx.close(symbol, CloseSpec(reason=f"{params.metric} rank flip"))
 
     for symbol in sorted(long_book):
         net = ctx.quantity(symbol)
         if net < 0:
-            ctx.close(symbol, reason="flip to long")
+            ctx.close(symbol, CloseSpec(reason="flip to long"))
             net = 0.0
         if net == 0:
             ctx.long(
                 symbol,
-                size=params.size,
-                size_mode="equity",
-                reason=f"{params.metric} top of pair",
+                OrderSpec(
+                    size=params.size,
+                    size_mode="equity",
+                    reason=f"{params.metric} top of pair",
+                ),
             )
 
     for symbol in sorted(short_book):
         net = ctx.quantity(symbol)
         if net > 0:
-            ctx.close(symbol, reason="flip to short")
+            ctx.close(symbol, CloseSpec(reason="flip to short"))
             net = 0.0
         if net == 0:
             ctx.short(
                 symbol,
-                size=params.size,
-                size_mode="equity",
-                reason=f"{params.metric} bottom of pair",
+                OrderSpec(
+                    size=params.size,
+                    size_mode="equity",
+                    reason=f"{params.metric} bottom of pair",
+                ),
             )

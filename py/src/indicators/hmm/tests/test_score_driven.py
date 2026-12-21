@@ -34,11 +34,13 @@ from src.indicators.hmm.score_driven import (
     _LOG_SIGMA_MAX,
     _LOG_SIGMA_MIN,
     ScoreDrivenHMM,
+    _FilterState,
     _forward_step,
     _unpack,
     banded_weight,
     optimal_weight,
 )
+from src.indicators.hmm.types import AllocationPolicy, ForecastMoments
 
 #: Generating model: state 0 = low vol (the paper's state 1), state 1 = high vol.
 TRUE_MU = np.array([0.0007, -0.0012])
@@ -139,11 +141,10 @@ def test_exact_score_matches_numeric_gradient() -> None:
     series[10] = 0.04  # a large bar exercises the far-tail branch
     theta = np.array([0.0005, -0.001, np.log(0.008), np.log(0.02), 2.0, -2.5])
 
-    alpha = np.array([0.5, 0.5])
-    dalpha = np.zeros((2, 6))
+    state = _FilterState(a0=0.5, a1=0.5, da0=(0.0,) * 6, da1=(0.0,) * 6)
     analytic = np.zeros(6)
     for value in series:
-        alpha, dalpha, score, _ll, _xi = _forward_step(alpha, dalpha, value, theta)
+        state, score, _ll, _xi = _forward_step(state, float(value), theta)
         analytic += score
 
     numeric = np.zeros(6)
@@ -294,38 +295,44 @@ def test_banded_weight_is_a_no_trade_band() -> None:
     means = np.full(100, 3e-4)
     variances = np.full(100, 1e-4)
     gamma, rho = 2.0, 0.02
+    forecast = ForecastMoments(means=means, variances=variances)
+    policy = AllocationPolicy(risk_aversion=gamma, rho=rho)
 
     # Buying from flat lands on the PENALISED optimum (w_hat - band = 0.25),
     # not on w_hat: the trade must pay for itself.
-    assert abs(banded_weight(means, variances, gamma, rho, 0.0) - 0.25) <= 1e-9
+    assert abs(banded_weight(forecast, policy, 0.0) - 0.25) <= 1e-9
     # From fully invested, the sell candidate (w_hat + band = 1.25) is above the
     # holding, so the position is HELD -- the band is not symmetric in outcome.
-    assert banded_weight(means, variances, gamma, rho, 1.0) == 1.0
+    assert banded_weight(forecast, policy, 1.0) == 1.0
     # Anywhere inside the band the position is held, from either direction.
-    assert banded_weight(means, variances, gamma, rho, 0.5) == 0.5
-    assert banded_weight(means, variances, gamma, rho, 0.75) == 0.75
+    assert banded_weight(forecast, policy, 0.5) == 0.5
+    assert banded_weight(forecast, policy, 0.75) == 0.75
 
     # rho = 0 removes the band: both sides converge on the unpenalised optimum.
-    assert abs(banded_weight(means, variances, gamma, 0.0, 0.0) - 0.75) <= 1e-9
-    assert abs(banded_weight(means, variances, gamma, 0.0, 1.0) - 0.75) <= 1e-9
+    no_penalty = AllocationPolicy(risk_aversion=gamma, rho=0.0)
+    assert abs(banded_weight(forecast, no_penalty, 0.0) - 0.75) <= 1e-9
+    assert abs(banded_weight(forecast, no_penalty, 1.0) - 0.75) <= 1e-9
 
     # A negative forecast leaves the long-only box: sell everything.
-    assert banded_weight(-means, variances, gamma, rho, 0.4) == 0.0
+    falling = ForecastMoments(means=-means, variances=variances)
+    assert banded_weight(falling, policy, 0.4) == 0.0
     # Degenerate variance cannot be optimised; stay in cash.
-    assert banded_weight(means, np.zeros(100), gamma, rho, 0.3) == 0.0
+    flat_var = ForecastMoments(means=means, variances=np.zeros(100))
+    assert banded_weight(flat_var, policy, 0.3) == 0.0
 
 
 def test_optimal_weight_is_the_constrained_mean_variance_solution() -> None:
     """1-D solve reproduces the closed form, clipped to the long-only box."""
+    policy = AllocationPolicy(risk_aversion=2.0)
     # Interior optimum: w* = mu / (2 * gamma * variance).
-    weight = optimal_weight(mean=1e-4, variance=1e-4, risk_aversion=2.0)
+    weight = optimal_weight(mean=1e-4, variance=1e-4, policy=policy)
     assert abs(weight - 0.25) <= 1e-3, weight
     # Above the box: the optimum clips to 1 (fully invested, long-only).
-    assert abs(optimal_weight(mean=0.01, variance=1e-6, risk_aversion=2.0) - 1.0) < 1e-6
+    assert abs(optimal_weight(mean=0.01, variance=1e-6, policy=policy) - 1.0) < 1e-6
     # Negative expected return: never short, so w = 0.
-    assert optimal_weight(mean=-1e-4, variance=1e-4, risk_aversion=2.0) == 0.0
+    assert optimal_weight(mean=-1e-4, variance=1e-4, policy=policy) == 0.0
     # Degenerate variance cannot be optimised; stay in cash.
-    assert optimal_weight(mean=1e-4, variance=0.0, risk_aversion=2.0) == 0.0
+    assert optimal_weight(mean=1e-4, variance=0.0, policy=policy) == 0.0
 
 
 # ---------------------------------------------------------------------------

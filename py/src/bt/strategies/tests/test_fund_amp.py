@@ -15,6 +15,7 @@ import pytest
 
 from src.bt.state import BacktestState, Candle, create_initial_portfolio
 from src.bt.strategies._fund_amp import (
+    FundTilt,
     _ends_a_lag_before,
     _same_period,
     _ttm_ratio,
@@ -26,6 +27,7 @@ from src.bt.strategies._fund_amp import (
 from src.bt.strategies.dsl import StrategyContext
 from src.bt.strategies.fundamentals_context import Fundamentals, SeriesPIT
 from src.bt.strategies.ta_context import TaContext
+from src.bt.strategies.types import DslEnv, TaInit
 from src.data.fundamentals.schema import FundamentalRow
 from src.utils import parse_timestamp
 
@@ -64,7 +66,7 @@ def _empty_ctx() -> StrategyContext:
         index=pd.DatetimeIndex([_ts("2024-01-02")]),
     )
     data.columns = pd.MultiIndex.from_product([["AAA"], data.columns])
-    ta = TaContext.from_data(data, ("AAA",), "1d")
+    ta = TaContext.from_data(data, TaInit(symbols=("AAA",), base_interval="1d"))
     portfolio = create_initial_portfolio(
         initial_capital=10_000.0, start_timestamp=_ts("2024-01-01")
     )
@@ -80,13 +82,15 @@ def _empty_ctx() -> StrategyContext:
         interval="1d",
     )
     ctx = StrategyContext(
-        state=state,
-        candle=candle,
-        params=None,
-        ta=ta,
-        symbols=("AAA", "BBB"),
-        interval="1d",
-        fundamentals=Fundamentals.build({}),
+        state,
+        candle,
+        DslEnv(
+            params=None,
+            ta=ta,
+            symbols=("AAA", "BBB"),
+            interval="1d",
+            fundamentals=Fundamentals.build({}),
+        ),
     )
     ctx.shared = {}
     return ctx
@@ -102,7 +106,7 @@ def test_fund_mult_is_conserved_over_cross_section() -> None:
 
 def test_missing_fundamental_read_is_neutral_one() -> None:
     """No filing on file -> multiplier exactly 1.0, never 0."""
-    assert fund_score(_empty_ctx(), "fcfmarg_roc", 1.0, "AAA") == 1.0
+    assert fund_score(_empty_ctx(), "AAA", FundTilt("fcfmarg_roc", 1.0)) == 1.0
 
 
 def test_ttm_ratio_rejects_mismatched_period_ends() -> None:

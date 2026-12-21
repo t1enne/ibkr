@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Literal, cast
 
 import httpx
@@ -87,6 +88,17 @@ class IbkrError(Exception):
         self.endpoint = endpoint
 
 
+@dataclass(frozen=True)
+class IbkrClientConfig:
+    """Connection knobs for :class:`IbkrClient` (env fallbacks apply to ``None``)."""
+
+    base_url: str | None = None
+    account: str | None = None
+    timeout: float = DEFAULT_TIMEOUT_S
+    history_timeout: float = DEFAULT_HISTORY_TIMEOUT_S
+    verify: bool = False
+
+
 def _default_base_url() -> str:
     """The configured gateway url (``IBKR_GATEWAY_URL``), else the local default."""
     return os.environ.get("IBKR_GATEWAY_URL", DEFAULT_BASE_URL)
@@ -108,29 +120,24 @@ class IbkrClient:
     policy, so a change here moves them all.
     """
 
-    def __init__(
-        self,
-        base_url: str | None = None,
-        account: str | None = None,
-        timeout: float = DEFAULT_TIMEOUT_S,
-        history_timeout: float = DEFAULT_HISTORY_TIMEOUT_S,
-        verify: bool = False,
-    ) -> None:
-        self.base_url = base_url or _default_base_url()
+    def __init__(self, config: IbkrClientConfig = IbkrClientConfig()) -> None:
+        self.base_url = config.base_url or _default_base_url()
         # ``verify=False`` exists ONLY because the local gateway ships a self-signed
         # cert. Make that a code fact, not a silent default: a non-localhost url
         # must not be talked to with TLS verification off.
-        if not verify:
+        if not config.verify:
             host = httpx.URL(self.base_url).host
             assert host in _LOCAL_HOSTS, (
                 f"verify=False is localhost-only; refusing {host!r} "
                 f"(set verify=True for a remote gateway)"
             )
-        self.account = account if account is not None else _default_account()
-        self._verify = verify
-        self._timeout = timeout
+        self.account = (
+            config.account if config.account is not None else _default_account()
+        )
+        self._verify = config.verify
+        self._timeout = config.timeout
         self._http = httpx.AsyncClient(
-            base_url=self.base_url, timeout=timeout, verify=verify
+            base_url=self.base_url, timeout=config.timeout, verify=config.verify
         )
         # The generated client carries its OWN httpx pool, so it needs its own
         # timeout: without one, a saturated gateway (many concurrent history
@@ -139,17 +146,17 @@ class IbkrClient:
         # typed `transport` error.
         self._rest = _RestClient(
             base_url=self.base_url,
-            verify_ssl=verify,
-            timeout=httpx.Timeout(timeout),
+            verify_ssl=config.verify,
+            timeout=httpx.Timeout(config.timeout),
         )
         # Candle history gets its OWN pool with a long read timeout: one history
         # chunk walks years of bars. A separate client keeps the fast fail-closed
         # timeout on secdef lookup while letting a slow backfill finish.
-        self._history_timeout = history_timeout
+        self._history_timeout = config.history_timeout
         self._history_rest = _RestClient(
             base_url=self.base_url,
-            verify_ssl=verify,
-            timeout=httpx.Timeout(history_timeout),
+            verify_ssl=config.verify,
+            timeout=httpx.Timeout(config.history_timeout),
         )
 
     @property

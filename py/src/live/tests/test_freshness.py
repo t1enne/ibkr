@@ -18,6 +18,7 @@ import pytest
 from src.data.db import get_connection
 from src.live.freshness import StaleDataError, assert_data_fresh
 from src.live.tests.test_engine import make_candle_db
+from src.live.types import FreshnessCheck
 
 NOW = cast("pd.Timestamp", pd.Timestamp("2024-06-03T15:00:00Z"))
 FRESH = cast("pd.Timestamp", pd.Timestamp("2024-06-03T14:00:00Z"))
@@ -29,7 +30,9 @@ def test_a_suffixed_series_key_passes_the_gate(tmp_path: Path) -> None:
     db = tmp_path / "c.sqlite"
     make_candle_db(db, "ENI.MI", FRESH)
 
-    assert_data_fresh(("ENI.MI",), 5, NOW, db)
+    assert_data_fresh(
+        FreshnessCheck(symbols=("ENI.MI",), max_age_days=5, now=NOW, db_path=db)
+    )
 
 
 @pytest.mark.db
@@ -37,7 +40,9 @@ def test_the_key_is_case_folded_before_matching(tmp_path: Path) -> None:
     db = tmp_path / "c.sqlite"
     make_candle_db(db, "ENI.MI", FRESH)
 
-    assert_data_fresh(("eni.mi",), 5, NOW, db)
+    assert_data_fresh(
+        FreshnessCheck(symbols=("eni.mi",), max_age_days=5, now=NOW, db_path=db)
+    )
 
 
 @pytest.mark.db
@@ -48,7 +53,9 @@ def test_a_bare_ticker_does_not_match_a_suffixed_series(tmp_path: Path) -> None:
     make_candle_db(db, "ENI.MI", FRESH)
 
     with pytest.raises(StaleDataError):
-        assert_data_fresh(("ENI",), 5, NOW, db)
+        assert_data_fresh(
+            FreshnessCheck(symbols=("ENI",), max_age_days=5, now=NOW, db_path=db)
+        )
 
 
 @pytest.mark.db
@@ -64,4 +71,6 @@ def test_an_old_suffixed_series_is_stale(tmp_path: Path) -> None:
     con.close()
 
     with pytest.raises(StaleDataError, match="30 days"):
-        assert_data_fresh(("ENI.MI",), 5, NOW, db)
+        assert_data_fresh(
+            FreshnessCheck(symbols=("ENI.MI",), max_age_days=5, now=NOW, db_path=db)
+        )

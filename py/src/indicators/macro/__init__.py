@@ -38,9 +38,11 @@ from src.indicators.macro._shared import (
     init_macro_indicator,
     load_macro_series,
 )
+from src.indicators.macro.types import MacroSourceConfig
 
 __all__ = [
     "DEFAULT_ASSETS_DIR",
+    "MacroSourceConfig",
     "deflated_log_prices",
     "init_macro_indicator",
     "load_macro_series",

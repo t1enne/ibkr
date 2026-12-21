@@ -35,6 +35,26 @@ class SweepResult:
     pf: PortfolioResult
 
 
+@dataclass(frozen=True)
+class SweepProgress:
+    """Where a streamed combo sits in the sweep: 0-based index and total count."""
+
+    index: int
+    total: int
+
+
+@dataclass(frozen=True)
+class SweepRequest:
+    """Everything one ``run_sweep`` call needs, in one frozen payload."""
+
+    cfg: StrategyConfig
+    merge: dict
+    sort_metric: str = "annual_return"
+    on_result: Callable[[SweepProgress, SweepResult], None] | None = None
+    workers: int = 1
+    max_gap: pd.Timedelta | None = None
+
+
 # ---------------------------------------------------------------------------
 # deep merge + grid expansion
 # ---------------------------------------------------------------------------
@@ -128,7 +148,7 @@ def _sweep_worker(task: tuple[tuple[str, ...], str, dict[str, Any]]) -> SweepRes
     come from the per-worker ``WORKER_STATE`` cache (populated by the pool
     initializer) so the shared feed is pickled once per worker, not per combo.
     """
-    from src.bt.engine.backtest import Backtest, run
+    from src.bt.engine.backtest import Backtest, BacktestInputs, run
     from src.bt.parallel import WORKER_STATE
     from src.bt.strategies import init_strat
     from src.bt.window import window_df
@@ -146,7 +166,7 @@ def _sweep_worker(task: tuple[tuple[str, ...], str, dict[str, Any]]) -> SweepRes
     conf = build_config(cfg, patch)
     bt = Backtest(conf)
     data = window_df(feeds[(symbols, bar)], bt.window.test_end)
-    res = run(bt, data, strat_mod=strat_mod)
+    res = run(bt, data, BacktestInputs(strategy_mod=strat_mod))
 
     overrides = _flat_overrides(merge, patch)
     return SweepResult(
@@ -156,15 +176,7 @@ def _sweep_worker(task: tuple[tuple[str, ...], str, dict[str, Any]]) -> SweepRes
     )
 
 
-def run_sweep(
-    cfg: StrategyConfig,
-    merge: dict,
-    sort_metric: str = "annual_return",
-    on_result: Callable[[int, int, dict[str, Any], PortfolioResult], None]
-    | None = None,
-    workers: int = 1,
-    max_gap: pd.Timedelta | None = None,
-) -> list[SweepResult]:
+def run_sweep(request: SweepRequest) -> list[SweepResult]:
     """Sweep ``merge`` (partial config JSON) over ``cfg``, ranked by sort_metric.
 
     List-valued leaves in ``merge`` are swept (cartesian). Scalar leaves
@@ -186,6 +198,9 @@ def run_sweep(
     results and ``on_result`` order are unaffected. The shared candle feed is
     pickled once per worker, not once per combo.
     """
+    cfg = request.cfg
+    merge = request.merge
+    sort_metric = request.sort_metric
     metric_names = {f.name for f in fields(PortfolioResult)}
     if sort_metric not in metric_names:
         raise ValueError(
@@ -193,8 +208,9 @@ def run_sweep(
             f"{', '.join(sorted(metric_names))}"
         )
 
-    from src.bt.data_feed import DEFAULT_MAX_GAP, load_candles
-    from src.bt.parallel import run_in_processes
+    from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy, load_candles
+    from src.bt.parallel import ProcessPoolOptions, run_in_processes
+    from src.data.types import CandleWindow
 
     combos = grid_combos(merge)
     total = len(combos)
@@ -206,6 +222,9 @@ def run_sweep(
         by_key.setdefault((tuple(conf.symbols), conf.bars[0]), []).append(conf)
 
     # Load once per key over the union of that set's spans (warmup_start..test_end).
+    policy = GapPolicy(
+        max_gap=DEFAULT_MAX_GAP if request.max_gap is None else request.max_gap
+    )
     feed_cache: dict[tuple[tuple[str, ...], str], pd.DataFrame] = {}
     for (symbols, bar), conf_list in by_key.items():
         spans = [_combo_data_span(c) for c in conf_list]
@@ -213,10 +232,8 @@ def run_sweep(
         load_end = max(e for _, e in spans)
         feed_cache[(symbols, bar)] = load_candles(
             list(symbols),
-            load_start,
-            load_end,
-            bar,
-            max_gap=DEFAULT_MAX_GAP if max_gap is None else max_gap,
+            CandleWindow(from_datetime=load_start, to_datetime=load_end, bar=bar),
+            policy,
         )
 
     # One task per combo: (symbols, bar, patch). The shared feed, base config
@@ -227,15 +244,17 @@ def run_sweep(
         tasks.append((*feed_key, patch))
 
     def _stream(i: int, sr: SweepResult) -> None:
-        if on_result is not None:
-            on_result(i, total, sr.overrides, sr.pf)
+        if request.on_result is not None:
+            request.on_result(SweepProgress(index=i, total=total), sr)
 
     results = run_in_processes(
         _sweep_worker,
         tasks,
-        workers=workers,
-        init_data={"cfg": cfg, "merge": merge, "feeds": feed_cache},
-        on_complete=_stream,
+        ProcessPoolOptions(
+            workers=request.workers,
+            init_data={"cfg": cfg, "merge": merge, "feeds": feed_cache},
+            on_complete=_stream,
+        ),
     )
 
     # Higher is better for every PortfolioResult metric we order by
@@ -307,6 +326,8 @@ def sweep_report_to_json(results: list[SweepResult]) -> dict:
 
 
 __all__ = [
+    "SweepProgress",
+    "SweepRequest",
     "SweepResult",
     "build_config",
     "grid_combos",

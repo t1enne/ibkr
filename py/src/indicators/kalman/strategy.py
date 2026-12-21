@@ -35,7 +35,7 @@ import pandas as pd
 
 from src.bt.state import BacktestState
 from src.indicators.kalman.online import PairsKalmanOnline
-from src.indicators.kalman.types import PairsKalmanConfig
+from src.indicators.kalman.types import OnlineLevelConfig, PairsKalmanConfig
 
 
 @dataclass(frozen=True)
@@ -97,25 +97,15 @@ class OnlinePairs:
 
     def __init__(
         self,
-        process_noise: float = 1e-4,
-        measurement_noise: float = 1e-3,
-        ols_warmup: int = 50,
-        adaptive: bool = True,
-        vol_window: int = 20,
+        config: PairsKalmanConfig | None = None,
         z_window: int = 20,
         warmup_bars: int = 150,
     ) -> None:
-        self._ols_warmup = ols_warmup
+        kf_cfg = config if config is not None else PairsKalmanConfig(adaptive=True)
+        self._ols_warmup = kf_cfg.mean_halflife
         self._z_window = z_window
         self._warmup_bars = warmup_bars
 
-        kf_cfg = PairsKalmanConfig(
-            process_noise=process_noise,
-            measurement_noise=measurement_noise,
-            mean_halflife=ols_warmup,
-            adaptive=adaptive,
-            vol_window=vol_window,
-        )
         self._kf = PairsKalmanOnline(config=kf_cfg)
         self._spread_history: deque[float] = deque(maxlen=max(z_window, warmup_bars))
 
@@ -139,8 +129,7 @@ class OnlinePairs:
     def observe(
         self,
         state: BacktestState,
-        s1: str,
-        s2: str,
+        symbols: tuple[str, str],
         interval: str,
     ) -> OnlinePairsResult:
         """Feed the pair's latest closes to the Kalman filter.
@@ -150,6 +139,7 @@ class OnlinePairs:
         warmup, even if the rolling z-score is still 0.
         """
         result = OnlinePairsResult(None, None, None, self._kf.n_steps, False)
+        s1, s2 = symbols
 
         df1 = state.candles.get((s1, interval))
         df2 = state.candles.get((s2, interval))
@@ -254,19 +244,17 @@ class OnlineLevel:
 
     def __init__(
         self,
-        process_noise: float = 1e-4,
-        measurement_noise: float = 1e-3,
-        warmup_bars: int = 150,
-        drift: bool = True,
-        sigma_alpha: float = _Z_VAR_ALPHA,
+        config: OnlineLevelConfig | None = None,
     ) -> None:
+        cfg = config if config is not None else OnlineLevelConfig()
+        sigma_alpha = cfg.sigma_alpha
         assert 0.0 < sigma_alpha <= 1.0, (
             f"sigma_alpha must be in (0, 1], got {sigma_alpha!r}"
         )
-        self._q = process_noise
-        self._r = measurement_noise
-        self._warmup_bars = warmup_bars
-        self._drift = drift
+        self._q = cfg.process_noise
+        self._r = cfg.measurement_noise
+        self._warmup_bars = cfg.warmup_bars
+        self._drift = cfg.drift
         self._sigma_alpha = sigma_alpha
 
         # State [log price, drift per bar]; F/H/Q/R per run_filter (dt=1).

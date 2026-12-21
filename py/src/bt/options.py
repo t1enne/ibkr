@@ -33,22 +33,34 @@ class BtOptions:
     fill_next_bar: bool = True
 
 
+@dataclass(frozen=True)
+class BtOptionOverrides:
+    """Raw option layers above ``config.toml``: CLI flag and strategy field.
+
+    ``None`` means "absent at this layer", matching the raw ``[bt]`` config
+    fields so every layer is merged the same way.
+    """
+
+    fill_next_bar: bool | None = None
+    strategy_field: bool | None = None
+
+
 def merge_bt_options(
-    flag: bool | None,
+    overrides: BtOptionOverrides,
     cfg: BtConfig,
     default: BtOptions,
-    *,
-    strategy_field: bool | None = None,
 ) -> BtOptions:
     """CLI flag > strategy field > ``config.toml [bt]`` > code default.
 
-    Every argument is a RAW value where ``None`` means "absent at this layer",
-    which is why the flag and the strategy field take ``None`` rather than a
-    bare ``bool``. *default* carries the code defaults.
+    Every layer carries a RAW value where ``None`` means "absent at this
+    layer"; *default* carries the code defaults.
     """
     return BtOptions(
         fill_next_bar=_first_set(
-            flag, strategy_field, cfg.fill_next_bar, fallback=default.fill_next_bar
+            overrides.fill_next_bar,
+            overrides.strategy_field,
+            cfg.fill_next_bar,
+            fallback=default.fill_next_bar,
         )
     )
 
@@ -62,6 +74,7 @@ def _first_set(*values: bool | None, fallback: bool) -> bool:
 
 
 __all__ = [
+    "BtOptionOverrides",
     "BtOptions",
     "merge_bt_options",
 ]

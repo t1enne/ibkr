@@ -27,7 +27,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 
 STRATEGY_TYPE = "pullback_freshlow_dsl"
 _STATE_KEY = "pullback_freshlow_state"
@@ -37,6 +37,14 @@ _STATE_KEY = "pullback_freshlow_state"
 class _State:
     # running best (highest) close since a long entry; None while flat
     best_long: float | None = None
+
+
+@dataclass(frozen=True)
+class _BarReads:
+    """This bar's close and ATR as the trail and entry read them."""
+
+    close: float
+    atr: float
 
 
 @dataclass(frozen=True)
@@ -94,9 +102,6 @@ def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> None:
         state = _State()
         holder[sym] = state
 
-    def put(**kw: object) -> None:
-        holder[sym] = dataclasses.replace(state, **kw)
-
     o = ctx.ohlcv(sym)
     if o is None or len(o.close) <= p.warmup_bars:
         return
@@ -105,16 +110,11 @@ def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> None:
     n = len(closes)
     if n == 0:
         return
-    close = float(closes[-1])
-
-    atr = ctx.ta.atr(sym, period=p.atr_period).last()
-    if not np.isfinite(atr):
-        atr = 0.0
 
     # ---- manage an open position: chandelier ATR trail ----
     qty = ctx.quantity(sym)
     if qty > 0:
-        _trail_long(ctx, p, state, put, sym, close, atr)
+        _trail_long(ctx, state, sym)
         return
 
     # ---- flat: decide admission from the symbol's own trend ----
@@ -123,32 +123,42 @@ def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> None:
         return
 
     if _fresh_pullback(o, p, n):
-        _enter(ctx, p, sym, close, atr)
+        _enter(ctx, sym)
 
 
-def _trail_long(
-    ctx: StrategyContext,
-    p: Params,
-    state: _State,
-    put,
-    sym: str,
-    close: float,
-    atr: float,
-) -> None:
+def _bar_reads(ctx: StrategyContext, sym: str) -> _BarReads:
+    """The current bar's last close and ATR (NaN ATR becomes 0.0)."""
+    p: Params = ctx.params
+    o = ctx.ohlcv(sym)
+    assert o is not None, "a readable bar was required before sizing or trailing"
+    close = float(o.close.to_array()[-1])
+    atr = ctx.ta.atr(sym, period=p.atr_period).last()
+    if not np.isfinite(atr):
+        atr = 0.0
+    return _BarReads(close=close, atr=atr)
+
+
+def _trail_long(ctx: StrategyContext, state: _State, sym: str) -> None:
+    p: Params = ctx.params
+    holder: dict[str, _State] = ctx.shared[_STATE_KEY]
+    reads = _bar_reads(ctx, sym)
+    close, atr = reads.close, reads.atr
     best = state.best_long
     if best is None or not (best > 0):
-        put(best_long=close)
+        holder[sym] = dataclasses.replace(state, best_long=close)
         return
     if close > best + 1e-9:
-        put(best_long=close)
+        holder[sym] = dataclasses.replace(state, best_long=close)
         return
     if atr > 0 and close <= best - p.trail_atr_mult * atr:
-        put(best_long=None)
+        holder[sym] = dataclasses.replace(state, best_long=None)
         ctx.close(
             sym,
-            reason=(
-                f"[pullback] trail tp long {sym}: close {close:.2f} "
-                f"{p.trail_atr_mult:.1f}ATR under best {best:.2f}"
+            CloseSpec(
+                reason=(
+                    f"[pullback] trail tp long {sym}: close {close:.2f} "
+                    f"{p.trail_atr_mult:.1f}ATR under best {best:.2f}"
+                )
             ),
         )
 
@@ -187,17 +197,22 @@ def _vol_dry(o, p: Params, n: int) -> bool:
     return cur_vol <= p.vol_dry * mean_leg
 
 
-def _enter(ctx: StrategyContext, p: Params, sym: str, close: float, atr: float) -> None:
+def _enter(ctx: StrategyContext, sym: str) -> None:
+    p: Params = ctx.params
+    reads = _bar_reads(ctx, sym)
+    close, atr = reads.close, reads.atr
     if not (atr > 0 and close > 0 and ctx.state.portfolio.cash > 0):
         return
     stop_dist = p.entry_stop_atr * atr
     ctx.long(
         sym,
-        size=p.risk_pct,
-        size_mode="equity",
-        sl=close - stop_dist,
-        reason=(
-            f"[pullback] long {sym}: fresh marginal low {close:.2f} "
-            f"on dried vol in uptrend (ROC>={p.sym_roc_min:.2f})"
+        OrderSpec(
+            size=p.risk_pct,
+            size_mode="equity",
+            sl=close - stop_dist,
+            reason=(
+                f"[pullback] long {sym}: fresh marginal low {close:.2f} "
+                f"on dried vol in uptrend (ROC>={p.sym_roc_min:.2f})"
+            ),
         ),
     )

@@ -33,7 +33,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import (
+    OrderSpec,
+    PartialCloseSpec,
+    StrategyParams,
+)
 
 STRATEGY_TYPE = "pf_equal_weight"
 
@@ -66,7 +70,7 @@ def on_candle(ctx: StrategyContext):
         # First dispatch: establish the equal-weight book across every symbol.
         for sym in ctx.symbols:
             if ctx.quantity(sym) == 0:
-                ctx.long(sym, size=size, reason="equal-weight allocation")
+                ctx.long(sym, OrderSpec(size=size, reason="equal-weight allocation"))
         ctx.shared["bar"] = 0
         if ctx.params.rebalance_days <= 0:
             return
@@ -95,12 +99,17 @@ def on_candle(ctx: StrategyContext):
             if new_shares > 0:
                 ctx.long(
                     sym,
-                    size=new_shares * price / ctx.state.portfolio.initial_capital,
-                    reason="size up",
+                    OrderSpec(
+                        size=new_shares * price / ctx.state.portfolio.initial_capital,
+                        reason="size up",
+                    ),
                 )
         elif delta_value < -1e-6:
             # Overweight: shed shares back toward equal weight (netting reduce).
             shed = -delta_value / price
             cur = ctx.quantity(sym)
             if cur > 0:
-                ctx.partial_close(sym, qty=min(1.0, shed / cur), reason="size down")
+                ctx.partial_close(
+                    sym,
+                    PartialCloseSpec(qty=min(1.0, shed / cur), reason="size down"),
+                )

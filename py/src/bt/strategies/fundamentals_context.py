@@ -34,6 +34,7 @@ from typing import TYPE_CHECKING, TypeVar, cast
 
 import pandas as pd
 
+from src.data.fundamentals import SnapshotQuery
 from src.data.fundamentals.query import (
     build_series,
     load_stated,
@@ -232,6 +233,29 @@ class SeriesPIT:
         return f"SeriesPIT(visible={len(self)}, total={len(self.window)})"
 
 
+@dataclass(frozen=True)
+class StatementKey:
+    """Which statement of which symbol a :class:`StatementSeries` serves."""
+
+    statement: Statement
+    symbol: str
+
+
+@dataclass(frozen=True)
+class FundSource:
+    """Where a :class:`Fundamentals` store's rows come from.
+
+    Eager mode: ``rows_by_symbol`` holds already-loaded rows per symbol. Lazy
+    mode: ``names`` is the configured universe and ``loader`` fetches one
+    symbol's rows on its first read, so a run that never reads fundamentals
+    never touches the DB.
+    """
+
+    rows_by_symbol: Mapping[str, Sequence[FundamentalRow]] | None = None
+    names: Sequence[str] = ()
+    loader: Callable[[str], Sequence[FundamentalRow]] | None = None
+
+
 class StatementSeries[Snap]:
     """Attribute-typed series holder for one statement + symbol.
 
@@ -241,25 +265,24 @@ class StatementSeries[Snap]:
     unknown name raises ``AttributeError`` (typos fail loudly, unlike a dict).
     """
 
-    __slots__ = ("_rows", "_series", "_statement", "_symbol")
+    __slots__ = ("_key", "_rows", "_series")
 
     def __init__(
         self,
-        statement: Statement,
-        symbol: str,
+        key: StatementKey,
         rows: Sequence[FundamentalRow],
         series: Mapping[str, SeriesPIT],
     ) -> None:
-        self._statement = statement
-        self._symbol = symbol
+        self._key = key
         self._rows = rows
         self._series = series
 
     def __getattr__(self, name: str) -> SeriesPIT:
-        if name not in _STATEMENT_FIELDS.get(self._statement, ()):
+        statement = self._key.statement
+        if name not in _STATEMENT_FIELDS.get(statement, ()):
             raise AttributeError(
-                f"{self._statement} statement has no field {name!r}; "
-                f"available: {', '.join(sorted(_STATEMENT_FIELDS[self._statement]))}"
+                f"{statement} statement has no field {name!r}; "
+                f"available: {', '.join(sorted(_STATEMENT_FIELDS[statement]))}"
             )
         return self._series[name]
 
@@ -293,11 +316,16 @@ class StatementSeries[Snap]:
                 return None
             period = newest
         return rows_to_snapshot(
-            self._rows, self._symbol, period, statement=self._statement
+            self._rows,
+            SnapshotQuery(
+                ticker=self._key.symbol,
+                period=period,
+                statement=self._key.statement,
+            ),
         )
 
     def __repr__(self) -> str:
-        return f"StatementSeries({self._statement!r}, {self._symbol!r})"
+        return f"StatementSeries({self._key.statement!r}, {self._key.symbol!r})"
 
 
 class Fundamentals:
@@ -321,13 +349,13 @@ class Fundamentals:
 
     def __init__(
         self,
-        rows_by_symbol: Mapping[str, Sequence[FundamentalRow]] | None = None,
+        source: FundSource | None = None,
         cursor: Callable[[], Cursor] | None = None,
-        names: Sequence[str] | None = None,
-        loader: Callable[[str], Sequence[FundamentalRow]] | None = None,
     ) -> None:
+        resolved = source if source is not None else FundSource()
         self._rows: dict[str, tuple[FundamentalRow, ...]] = {
-            normalise(sym): tuple(rows) for sym, rows in (rows_by_symbol or {}).items()
+            normalise(sym): tuple(rows)
+            for sym, rows in (resolved.rows_by_symbol or {}).items()
         }
         self._cursor = cursor
         self._cache: dict[tuple[Statement, str, str], SeriesPIT] = {}
@@ -335,8 +363,8 @@ class Fundamentals:
         # symbol's rows on first read. Rows are memoised in `_rows`, so a symbol
         # is queried at most once per run -- a run that never reads fundamentals
         # never touches the DB.
-        self._names: tuple[str, ...] = tuple(normalise(s) for s in (names or ()))
-        self._loader = loader
+        self._names: tuple[str, ...] = tuple(normalise(s) for s in resolved.names)
+        self._loader = resolved.loader
         self._bar_view: MetricReader | None = None
 
     @classmethod
@@ -354,11 +382,13 @@ class Fundamentals:
         ``latest`` structurally unable to ever show a restatement.
         """
         return cls(
-            {
-                sym: sorted(rows, key=lambda r: (r.period_end, r.filed))
-                for sym, rows in rows_by_symbol.items()
-            },
-            cursor=cursor,
+            FundSource(
+                rows_by_symbol={
+                    sym: sorted(rows, key=lambda r: (r.period_end, r.filed))
+                    for sym, rows in rows_by_symbol.items()
+                }
+            ),
+            cursor,
         )
 
     @property
@@ -490,7 +520,13 @@ class Fundamentals:
             return None
         newest = max(periods)
         return rows_to_snapshot(
-            visible, sym, newest, statement=statement, as_first=False
+            visible,
+            SnapshotQuery(
+                ticker=sym,
+                period=newest,
+                statement=statement,
+                as_first=False,
+            ),
         )
 
     def _filed_by(self, row: FundamentalRow) -> bool:
@@ -503,12 +539,13 @@ class Fundamentals:
         return row.filed <= pd.Timestamp(cursor)
 
     def _statement_series(self, statement: Statement, symbol: str) -> StatementSeries:
-        sym = normalise(symbol)
-        rows = self._rows_for(sym)
+        key = StatementKey(statement=statement, symbol=normalise(symbol))
+        rows = self._rows_for(key.symbol)
         series = {
-            name: self._series(statement, sym, name) for name in _field_names(statement)
+            name: self._series(statement, key.symbol, name)
+            for name in _field_names(statement)
         }
-        return StatementSeries(statement, sym, rows, series)
+        return StatementSeries(key, rows, series)
 
     def _series(self, statement: Statement, symbol: str, field: str) -> SeriesPIT:
         key = (statement, symbol, field)
@@ -543,12 +580,14 @@ def load_fundamentals(symbols: Sequence[str]) -> Fundamentals:
     fundamentals simply have empty series (a strategy reading them sees
     ``len(...) == 0``), so a partially covered universe still runs.
     """
-    return Fundamentals(names=symbols, loader=load_stated)
+    return Fundamentals(FundSource(names=symbols, loader=load_stated))
 
 
 __all__ = [
+    "FundSource",
     "Fundamentals",
     "SeriesPIT",
+    "StatementKey",
     "StatementSeries",
     "init_fundamentals",
     "load_fundamentals",

@@ -73,7 +73,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 from src.indicators.kalman.chan_pairs import (
     ChanPairsConfig,
     ChanPairsFilter,
@@ -156,20 +156,31 @@ def _close_now(ctx: StrategyContext, sym: str) -> float:
     return view[-1] if len(view) > 0 else math.nan
 
 
-def _exit_due(step: ChanPairsStep, side: float, k: float, mode: ExitMode) -> bool:
+def _exit_due(step: ChanPairsStep, side: float, params: Params) -> bool:
     """Item 10, both published variants. Strict comparisons, as published."""
-    if mode == "band":
+    if params.exit_mode == "band":
         # Long the spread closes when e > -k*S; short when e < +k*S.
         return (
-            step.innovation > -k * step.s if side > 0 else step.innovation < k * step.s
+            step.innovation > -params.k * step.s
+            if side > 0
+            else step.innovation < params.k * step.s
         )
     # Zero exit: long closes when e > 0; short when e < 0.
     return step.innovation > 0.0 if side > 0 else step.innovation < 0.0
 
 
-def _leg_sizes(
-    capital: float, px: float, py: float, beta: float, size: float
-) -> tuple[float, float]:
+@dataclass(frozen=True)
+class _SpreadLegs:
+    """The pair's two legs and decision-bar prices plus the filtered beta."""
+
+    x: str
+    y: str
+    px: float
+    py: float
+    beta: float
+
+
+def _leg_sizes(spread: _SpreadLegs, capital: float, size: float) -> tuple[float, float]:
     """Item 11 as ``(y_fraction, x_fraction)`` of capital, hedged in SHARES.
 
     The reference trades ``N`` SHARES of ``y`` and hedges ``floor(beta*N)``
@@ -186,29 +197,25 @@ def _leg_sizes(
     the reference's spread whenever the legs trade at different prices.
     """
     assert capital > 0.0, "capital must be positive to size a spread"
-    assert px > 0.0, "the x leg's price must be positive"
-    assert py > 0.0, "the y leg's price must be positive"
+    assert spread.px > 0.0, "the x leg's price must be positive"
+    assert spread.py > 0.0, "the y leg's price must be positive"
     assert size > 0.0, "size must be positive (0..1 fraction of capital)"
-    assert beta != 0.0, "a zero hedge ratio cannot be traded as a spread"
+    assert spread.beta != 0.0, "a zero hedge ratio cannot be traded as a spread"
     # ``_QTY_DP`` is the DSL's own share-count rounding (``dsl._emit``), applied
     # here first so the hedge is floored off the y shares that actually fill.
-    y_shares = round(size * capital / py, _QTY_DP)
+    y_shares = round(size * capital / spread.py, _QTY_DP)
     assert y_shares > 0.0, "size and capital must buy at least one y share"
-    x_shares = math.floor(abs(beta) * y_shares)
+    x_shares = math.floor(abs(spread.beta) * y_shares)
     # A zero-share hedge would open the y leg naked, which is a directional bet
     # and not the reference's spread: refuse instead of silently un-hedging.
     assert x_shares >= 1.0, "beta*y_shares floors to zero shares -- no hedge"
-    return (y_shares * py / capital, x_shares * px / capital)
+    return (y_shares * spread.py / capital, x_shares * spread.px / capital)
 
 
 def _open_spread(
     ctx: StrategyContext,
-    x: str,
-    y: str,
+    spread: _SpreadLegs,
     side: float,
-    beta: float,
-    px: float,
-    py: float,
 ) -> None:
     """Item 9 + 11: buy/sell ``y``, hedge ``floor(|beta|*N)`` shares of ``x``.
 
@@ -218,23 +225,32 @@ def _open_spread(
     module docstring).
     """
     y_size, x_size = _leg_sizes(
-        ctx.state.portfolio.initial_capital, px, py, beta, ctx.params.size
+        spread, ctx.state.portfolio.initial_capital, ctx.params.size
     )
     if side > 0.0:
-        ctx.long(y, size=y_size, reason="chan e < -kS long spread")
-        ctx.short(x, size=x_size, reason="chan e < -kS hedge")
+        ctx.long(
+            spread.y,
+            OrderSpec(size=y_size, reason="chan e < -kS long spread"),
+        )
+        ctx.short(
+            spread.x,
+            OrderSpec(size=x_size, reason="chan e < -kS hedge"),
+        )
     else:
-        ctx.short(y, size=y_size, reason="chan e > +kS short spread")
-        ctx.long(x, size=x_size, reason="chan e > +kS hedge")
+        ctx.short(
+            spread.y,
+            OrderSpec(size=y_size, reason="chan e > +kS short spread"),
+        )
+        ctx.long(
+            spread.x,
+            OrderSpec(size=x_size, reason="chan e > +kS hedge"),
+        )
     ctx.shared[_SIDE_KEY] = side
 
 
-def _close_spread(
-    ctx: StrategyContext, x: str, y: str, step: ChanPairsStep, mode: ExitMode
-) -> None:
-    reason = f"chan {mode} exit z={step.z:.3f}"
-    ctx.close(y, reason=reason)
-    ctx.close(x, reason=reason)
+def _close_spread(ctx: StrategyContext, spread: _SpreadLegs, reason: str) -> None:
+    ctx.close(spread.y, CloseSpec(reason=reason))
+    ctx.close(spread.x, CloseSpec(reason=reason))
     ctx.shared.pop(_SIDE_KEY, None)
 
 
@@ -267,10 +283,11 @@ def on_candle(ctx: StrategyContext):
     side = ctx.shared.get(_SIDE_KEY)
     has_pos = ctx.position(x) is not None or ctx.position(y) is not None
 
+    spread = _SpreadLegs(x, y, px, py, step.beta)
     if has_pos:
         assert side is not None, "open spread without a recorded side"
-        if _exit_due(step, side, params.k, params.exit_mode):
-            _close_spread(ctx, x, y, step, params.exit_mode)
+        if _exit_due(step, side, params):
+            _close_spread(ctx, spread, f"chan {params.exit_mode} exit z={step.z:.3f}")
             # No same-bar re-entry: the position is flat from the next bar on,
             # so a flip can never happen inside one bar.
         return
@@ -278,4 +295,4 @@ def on_candle(ctx: StrategyContext):
     # Item 9: entry band, flat book only.
     if abs(step.innovation) <= params.k * step.s:
         return
-    _open_spread(ctx, x, y, 1.0 if step.innovation < 0.0 else -1.0, step.beta, px, py)
+    _open_spread(ctx, spread, 1.0 if step.innovation < 0.0 else -1.0)

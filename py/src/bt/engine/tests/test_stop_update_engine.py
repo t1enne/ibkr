@@ -21,10 +21,11 @@ from dataclasses import dataclass
 import pandas as pd
 import pytest
 
-from src.bt.engine.backtest import Backtest, run
+from src.bt.engine.backtest import Backtest, BacktestInputs, run
 from src.bt.exchange.sim import SimExchange
 from src.bt.state import ActionType, Candle, ExecutionParams, FillEvent, TradeSignal
 from src.bt.strategies.dsl import StrategyContext, strategy
+from src.bt.strategies.types import OrderSpec, StopSpec
 from src.bt.types import StrategyConfig
 
 
@@ -51,12 +52,15 @@ def _arm_only_once(ctx: StrategyContext) -> None:
         return
     sym = ctx.candle.symbol
     if ctx.quantity(sym) == 0:
-        ctx.long(sym, size=0.9, sl=ctx.price(sym) * 0.95, reason="entry")
+        ctx.long(
+            sym,
+            OrderSpec(size=0.9, sl=ctx.price(sym) * 0.95, reason="entry"),
+        )
         return
     if ctx.shared.get("armed"):
         return
     ctx.shared["armed"] = True
-    ctx.set_stops(sym, sl=ctx.price(sym) - 5.0, reason="arm next bar")
+    ctx.set_stops(sym, StopSpec(sl=ctx.price(sym) - 5.0, reason="arm next bar"))
 
 
 def _cfg() -> StrategyConfig:
@@ -108,7 +112,11 @@ def test_stop_update_armed_on_bar_t_fires_intrabar_on_bar_t_plus_1() -> None:
     round-trip trade (a close updates the open Trade record in place) whose
     exit carries bar3's stamp.
     """
-    results = run(Backtest(_cfg()), _data(), _FixtureMod(_arm_only_once))
+    results = run(
+        Backtest(_cfg()),
+        _data(),
+        BacktestInputs(strategy_mod=_FixtureMod(_arm_only_once)),
+    )
     trades = results.pf.trades
     assert len(trades) == 1
     trade = trades[0]
@@ -146,7 +154,11 @@ def test_stop_update_never_reaches_execute_signal(
 
     spy = _SpyExchange()
     monkeypatch.setattr("src.bt.exchange.default_exchange", lambda: spy)
-    run(Backtest(_cfg()), _data(), _FixtureMod(_arm_only_once))
+    run(
+        Backtest(_cfg()),
+        _data(),
+        BacktestInputs(strategy_mod=_FixtureMod(_arm_only_once)),
+    )
 
     assert ActionType.stop_update not in spy.seen_actions
     assert ActionType.long in spy.seen_actions  # spy really exercised the path

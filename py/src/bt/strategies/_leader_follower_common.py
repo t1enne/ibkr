@@ -161,33 +161,41 @@ def panel(ctx: StrategyContext, min_bars: int) -> dict[str, np.ndarray]:
     return out
 
 
-def leader_rank(panel: dict[str, np.ndarray], k: int) -> tuple[str, float] | None:
-    """``(symbol, impulse_t)`` of the bar's largest signed ``k``-bar impulse."""
-    best: tuple[str, float] | None = None
+@dataclass(frozen=True)
+class LeaderPick:
+    """The bar's elected leader: its symbol and its vol-normalized impulse ``t``."""
+
+    sym: str
+    t: float
+
+
+def leader_rank(panel: dict[str, np.ndarray], k: int) -> LeaderPick | None:
+    """The bar's largest signed ``k``-bar impulse as a :class:`LeaderPick`."""
+    best: LeaderPick | None = None
     for sym, closes in panel.items():
         t = impulse_t(closes, k)
         if not np.isfinite(t):
             continue
-        if best is None or t > best[1]:
-            best = (sym, t)
+        if best is None or t > best.t:
+            best = LeaderPick(sym=sym, t=t)
     return best
 
 
 def catch_up_gaps(
-    panel: dict[str, np.ndarray], leader: str, leader_t: float, k: int
+    panel: dict[str, np.ndarray], leader: LeaderPick, k: int
 ) -> dict[str, float]:
     """``beta*leader_ret - own_ret`` per follower (positive = lagging)."""
-    leader_r = log_returns(panel[leader])
+    leader_r = log_returns(panel[leader.sym])
     if leader_r.size < VOL_WINDOW + k:
         return {}
     sigma = float(np.std(leader_r[-VOL_WINDOW:]))
     if not np.isfinite(sigma) or sigma <= 0:
         return {}
-    leader_ret = leader_t * sigma * np.sqrt(k)
+    leader_ret = leader.t * sigma * np.sqrt(k)
 
     gaps: dict[str, float] = {}
     for sym, closes in panel.items():
-        if sym == leader:
+        if sym == leader.sym:
             continue
         own_r = log_returns(closes)
         if own_r.size < k + 1:

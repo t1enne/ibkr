@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol
 
 import pandas as pd
 
@@ -8,6 +10,7 @@ from src.bt.state import (  # noqa: F401
     BacktestResults,
     BacktestState,
     Candle,
+    EquityPoint,
     ExecutionParams,
     FillEvent,
     PortfolioResult,
@@ -15,10 +18,15 @@ from src.bt.state import (  # noqa: F401
     RiskConfig,
     StopLossEvent,
     TakeProfitEvent,
+    Trade,
     TradeExitReason,
     TradeSignal,
     TradeStatus,
 )
+
+if TYPE_CHECKING:
+    from src.bt.metrics import PerformanceMetrics
+    from src.data.types import CandleWindow
 
 
 class ZScoreState:
@@ -140,13 +148,34 @@ class RiskCheckFn(Protocol):
     ) -> tuple[tuple[RiskEvent, ...], PortfolioState]: ...
 
 
+@dataclass(frozen=True)
+class PortfolioResultInputs:
+    """Everything ``calculate_portfolio_result`` needs from a finished run."""
+
+    equity_curve: pd.Series
+    trades: tuple[Trade, ...]
+    initial_capital: float
+    benchmark_curve: pd.Series | None = None
+    equity_points: tuple[EquityPoint, ...] | None = None
+    scaled_trades: int = 0
+    rejected_trades: int = 0
+
+
+@dataclass(frozen=True)
+class AnalysisOptions:
+    """Render knobs for ``get_backtest_results_analysis``."""
+
+    metrics: PerformanceMetrics | None = None
+    title: str = "Backtest Results"
+    benchmark_curves: dict[str, pd.Series] | None = None
+    include_trades: bool = True
+
+
 class DataLoaderFn(Protocol):
     """Protocol for data loading function."""
 
     def __call__(
         self,
         symbols: list[str],
-        start: pd.Timestamp,
-        end: pd.Timestamp,
-        bar: str,
+        window: CandleWindow,
     ) -> pd.DataFrame: ...

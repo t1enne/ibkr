@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import ParamSpec, TypeVar
 
+from src.shared.runtime_log import Progress
 from src.shared.runtime_log import retry as _log_retry
 from src.shared.runtime_log import success as _log_success
 
@@ -27,19 +28,13 @@ class RateLimitConfig:
     max_retries: int = 3
     base_delay_ms: int = 500
     max_delay_ms: int = 10000
+    retryable_exceptions: tuple[type[BaseException], ...] = (Exception,)
 
 
 def with_retry(
-    max_retries: int | None = None,
-    base_delay_ms: int | None = None,
-    max_delay_ms: int | None = None,
-    retryable_exceptions: tuple[type[BaseException], ...] = (Exception,),
+    config: RateLimitConfig = RateLimitConfig(),
 ):
-    config = RateLimitConfig(
-        max_retries=max_retries or 3,
-        base_delay_ms=base_delay_ms or 500,
-        max_delay_ms=max_delay_ms or 10000,
-    )
+    retryable_exceptions = config.retryable_exceptions
 
     def decorator(func: Callable[P, Awaitable[T]]) -> Callable[P, Awaitable[T]]:
         @wraps(func)
@@ -55,10 +50,8 @@ def with_retry(
                 except retryable_exceptions as e:
                     last_exception = e
                     _log_retry(
-                        name,
-                        attempt + 1,
-                        config.max_retries + 1,
-                        str(e).split(":")[0].strip(),
+                        f"{name} {str(e).split(':')[0].strip()}",
+                        Progress(done=attempt + 1, total=config.max_retries + 1),
                     )
                     if attempt < config.max_retries:
                         delay = (

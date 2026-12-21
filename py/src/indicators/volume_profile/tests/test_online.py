@@ -11,8 +11,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src.indicators.types import OhlcvBars
 from src.indicators.volume_profile.online import OnlineVolumeProfile
 from src.indicators.volume_profile.pure import volume_profile
+from src.indicators.volume_profile.types import VolumeProfile, VolumeProfileConfig
 
 
 def _synthetic(n: int, run: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -24,29 +26,30 @@ def _synthetic(n: int, run: int = 0) -> tuple[np.ndarray, np.ndarray, np.ndarray
     return high, low, vol
 
 
-def _batch_over(high, low, vol, num_bins=50, va=0.70):
-    """Batch volume_profile over the full arrays."""
-    return volume_profile(
-        pd.Series(high),
-        pd.Series(low),
-        pd.Series(vol),
-        num_bins=num_bins,
-        value_area_pct=va,
+def _bars(high: np.ndarray, low: np.ndarray, vol: np.ndarray) -> OhlcvBars:
+    return OhlcvBars(
+        high=pd.Series(high, dtype=float),
+        low=pd.Series(low, dtype=float),
+        close=pd.Series((high + low) / 2.0, dtype=float),
+        volume=pd.Series(vol, dtype=float),
     )
+
+
+def _batch_over(bars: OhlcvBars, config: VolumeProfileConfig) -> VolumeProfile:
+    """Batch volume_profile over a candle bundle."""
+    return volume_profile(bars, config)
 
 
 @pytest.mark.parametrize("window", [None, 200])
 def test_incremental_matches_batch_full_history(window):
     high, low, vol = _synthetic(120)
-    num_bins, va = 40, 0.70
-    acc = OnlineVolumeProfile(
-        num_bins=num_bins, value_area_pct=va, window=window, warmup_bars=5
-    )
+    cfg = VolumeProfileConfig(num_bins=40, value_area_pct=0.70)
+    acc = OnlineVolumeProfile(config=cfg, window=window, warmup_bars=5)
     for h, lo, v in zip(high, low, vol):
         acc.observe(float(lo), float(h), float(v))
 
     assert acc.ready
-    batch = _batch_over(high, low, vol, num_bins, va)
+    batch = _batch_over(_bars(high, low, vol), cfg)
     snap = acc.snapshot()
     np.testing.assert_allclose(snap.volume, batch.volume, atol=1e-6)
     assert snap.poc == pytest.approx(batch.poc, rel=1e-6)
@@ -58,14 +61,13 @@ def test_incremental_matches_batch_full_history(window):
 def test_incremental_matches_batch_rolling_window():
     """With a rolling window, only the last `window` candles are profiled."""
     high, low, vol = _synthetic(300)
-    window, num_bins, va = 150, 40, 0.70
-    acc = OnlineVolumeProfile(
-        num_bins=num_bins, value_area_pct=va, window=window, warmup_bars=5
-    )
+    window = 150
+    cfg = VolumeProfileConfig(num_bins=40, value_area_pct=0.70)
+    acc = OnlineVolumeProfile(config=cfg, window=window, warmup_bars=5)
     for h, lo, v in zip(high, low, vol):
         acc.observe(float(lo), float(h), float(v))
 
-    batch = _batch_over(high[-window:], low[-window:], vol[-window:], num_bins, va)
+    batch = _batch_over(_bars(high[-window:], low[-window:], vol[-window:]), cfg)
     snap = acc.snapshot()
     np.testing.assert_allclose(snap.volume, batch.volume, atol=1e-6)
     assert snap.poc == pytest.approx(batch.poc, rel=1e-6)
@@ -77,10 +79,9 @@ def test_incremental_matches_batch_rolling_window():
 def test_rolling_window_evicts_oldest_exactly():
     """After the window fills, each candle aligns with the batch over the tail."""
     high, low, vol = _synthetic(80)
-    window, num_bins, va = 30, 30, 0.75
-    acc = OnlineVolumeProfile(
-        num_bins=num_bins, value_area_pct=va, window=window, warmup_bars=3
-    )
+    window = 30
+    cfg = VolumeProfileConfig(num_bins=30, value_area_pct=0.75)
+    acc = OnlineVolumeProfile(config=cfg, window=window, warmup_bars=3)
     for i, (h, lo, v) in enumerate(zip(high, low, vol)):
         acc.observe(float(lo), float(h), float(v))
         k = acc.n_candles
@@ -88,7 +89,8 @@ def test_rolling_window_evicts_oldest_exactly():
         # full window is the last `window` candles observed so far.
         start = i + 1 - k
         batch = _batch_over(
-            high[start : i + 1], low[start : i + 1], vol[start : i + 1], num_bins, va
+            _bars(high[start : i + 1], low[start : i + 1], vol[start : i + 1]),
+            cfg,
         )
         snap = acc.snapshot()
         np.testing.assert_allclose(snap.volume, batch.volume, atol=1e-5)
@@ -153,11 +155,11 @@ def test_snapshot_does_not_mutate():
 
 def test_invalid_parameters_raise():
     with pytest.raises(ValueError):
-        OnlineVolumeProfile(num_bins=0)
+        OnlineVolumeProfile(config=VolumeProfileConfig(num_bins=0))
     with pytest.raises(ValueError):
-        OnlineVolumeProfile(value_area_pct=0.0)
+        OnlineVolumeProfile(config=VolumeProfileConfig(value_area_pct=0.0))
     with pytest.raises(ValueError):
-        OnlineVolumeProfile(value_area_pct=1.5)
+        OnlineVolumeProfile(config=VolumeProfileConfig(value_area_pct=1.5))
     with pytest.raises(ValueError):
         OnlineVolumeProfile(window=0)
 

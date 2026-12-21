@@ -13,6 +13,7 @@ import pytest
 
 from src.data.fundamentals import dl as dl_mod
 from src.data.fundamentals.dl import is_sec_listed
+from src.data.fundamentals.types import FundamentalsDownloadRequest
 
 
 def test_a_bare_us_key_is_sec_listed():
@@ -68,9 +69,7 @@ async def test_download_submits_only_the_us_listings(monkeypatch):
     monkeypatch.setattr(dl_mod, "_stored_market", lambda _symbol: None)
     submitted: list[str] = []
 
-    async def _fetch(
-        symbols: list[str], cache: object = None, refresh: bool = False
-    ) -> dict[str, object]:
+    async def _fetch(symbols: list[str], config: object) -> dict[str, object]:
         submitted.extend(symbols)
         return {}
 
@@ -79,7 +78,7 @@ async def test_download_submits_only_the_us_listings(monkeypatch):
     lines: list[str] = []
     monkeypatch.setattr(dl_mod.click, "echo", lambda msg, err=False: lines.append(msg))
 
-    recaps = await dl_mod.download(["AAPL", "ENI.MI"])
+    recaps = await dl_mod.download(FundamentalsDownloadRequest(("AAPL", "ENI.MI")))
 
     assert submitted == ["AAPL"]
     assert [r.symbol for r in recaps] == ["AAPL"]

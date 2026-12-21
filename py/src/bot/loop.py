@@ -33,6 +33,7 @@ from src.bot.journal import Journal, build_journal
 from src.bot.registry import BotRegistry
 from src.bot.sync import SyncFn, sync_cfg
 from src.live.cycle import CycleOutcome
+from src.live.ports import LifeStamp
 from src.live.types import LiveConfig
 
 #: Exit code for a transient failure (stale data, gateway, config) — retried.
@@ -102,14 +103,12 @@ class Cadence:
 class _Life:
     """One bot's identity plus the injected seams — everything ``_tick`` needs.
 
-    ``pid`` and ``started_at`` are the identity proof ``record_exit_code``
-    demands, so a per-cycle stamp can never clobber a newer life's row.
+    ``stamp`` is the identity proof ``record_exit_code`` demands, so a
+    per-cycle stamp can never clobber a newer life's row.
     """
 
     config_path: str
-    scope: str
-    pid: int
-    started_at: pd.Timestamp
+    stamp: LifeStamp
     cfg: LiveConfig
     options: BotOptions
     cadence: Cadence
@@ -171,71 +170,85 @@ def _utc_now() -> pd.Timestamp:
     return pd.Timestamp.now(tz="UTC")
 
 
-def run_loop(
-    config_path: str,
-    *,
-    cfg: LiveConfig,
-    scope: str,
-    registry: BotRegistry,
-    options: BotOptions,
-    run_cycle: RunCycleFn,
-    sync: SyncFn = sync_cfg,
-    sleep: SleepFn = _default_sleep,
-    today: Callable[[], date] = date.today,
-    on_ready: Callable[[], None] | None = None,
-    journal: Journal | None = None,
-    load_cfg: Callable[[str], LiveConfig] | None = None,
-    now: Callable[[], pd.Timestamp] = _utc_now,
-) -> int:
+@dataclass(frozen=True)
+class LoopRequest:
+    """Everything one resident loop run needs — the ONE input of ``run_loop``.
+
+    Bundles the identity (config path, scope, cfg, options), the registry and
+    every injectable seam, so the loop's signature stays a single payload and a
+    test fakes only what it exercises.
+    """
+
+    config_path: str
+    cfg: LiveConfig
+    scope: str
+    registry: BotRegistry
+    options: BotOptions
+    run_cycle: RunCycleFn
+    sync: SyncFn = sync_cfg
+    sleep: SleepFn = _default_sleep
+    today: Callable[[], date] = date.today
+    on_ready: Callable[[], None] | None = None
+    journal: Journal | None = None
+    load_cfg: Callable[[str], LiveConfig] | None = None
+    now: Callable[[], pd.Timestamp] = _utc_now
+
+
+def run_loop(request: LoopRequest) -> int:
     """The resident loop for one bot; returns the process exit code (§5).
 
     Derive the cadence, claim the scope lock for life, then loop
-    ``sync -> cycle -> record -> sleep``. *on_ready* fires once the lock and pid
-    row exist — the spawn handshake's ready signal (§4.1). *journal* is the
-    bot's own log, built for the scope's file when absent.
+    ``sync -> cycle -> record -> sleep``. ``request.on_ready`` fires once the
+    lock and pid row exist — the spawn handshake's ready signal (§4.1).
+    ``request.journal`` is the bot's own log, built for the scope's file when
+    absent.
     """
     cadence = derive_cadence(
-        cfg.bars[0], interval=options.interval, max_age=options.max_age
+        request.cfg.bars[0],
+        interval=request.options.interval,
+        max_age=request.options.max_age,
     )
-    with registry.hold_lifetime(scope):
-        pid, started_at = os.getpid(), pd.Timestamp.now()
-        log = journal if journal is not None else _journal_for(scope, pid, registry)
-        registry.write_pid_record(
-            scope, pid=pid, started_at=started_at, config_path=config_path
+    with request.registry.hold_lifetime(request.scope):
+        stamp = LifeStamp(
+            scope=request.scope, pid=os.getpid(), started_at=pd.Timestamp.now()
         )
-        if on_ready is not None:
-            on_ready()
+        log = (
+            request.journal
+            if request.journal is not None
+            else _journal_for(stamp, request.registry)
+        )
+        request.registry.write_pid_record(stamp, request.config_path)
+        if request.on_ready is not None:
+            request.on_ready()
         life = _Life(
-            config_path,
-            scope,
-            pid,
-            started_at,
-            cfg,
-            options,
-            cadence,
-            run_cycle,
-            sync,
-            sleep,
-            today,
-            log,
-            now,
-            load_cfg,
+            config_path=request.config_path,
+            stamp=stamp,
+            cfg=request.cfg,
+            options=request.options,
+            cadence=cadence,
+            run_cycle=request.run_cycle,
+            sync=request.sync,
+            sleep=request.sleep,
+            today=request.today,
+            journal=log,
+            now=request.now,
+            load_cfg=request.load_cfg,
         )
-        log.emit("INFO", "start.ready", {"config": config_path})
-        code = _loop_body(registry, life)
+        log.emit("INFO", "start.ready", {"config": request.config_path})
+        code = _loop_body(request.registry, life)
         log.emit("INFO", "bot.exit", {"code": str(code)})
-        registry.record_exit_code(scope, code, pid=pid, started_at=started_at)
+        request.registry.record_exit_code(stamp, code)
         return code
 
 
-def _journal_for(scope: str, pid: int, registry: BotRegistry) -> Journal:
+def _journal_for(stamp: LifeStamp, registry: BotRegistry) -> Journal:
     """The scope's file journal, with the environment's bounds and level.
 
     Delegates to ``build_journal`` rather than constructing a ``FileJournal``:
     the dataclass defaults are NOT the operator's settings, and building it
     directly silently ignored ``IBKR_BOT_LOG_MAX_BYTES``/``_KEEP``/``_LEVEL``.
     """
-    return build_journal(scope, pid, registry)
+    return build_journal(stamp, registry)
 
 
 def _loop_body(registry: BotRegistry, life: _Life) -> int:
@@ -263,9 +276,7 @@ def _loop_body(registry: BotRegistry, life: _Life) -> int:
             )
         # Journal FIRST, pid row second: both carry the same code, so ``ls``
         # (the row) and ``logs`` (the line) cannot report different outcomes.
-        registry.record_exit_code(
-            life.scope, code, pid=life.pid, started_at=life.started_at
-        )
+        registry.record_exit_code(life.stamp, code)
         if failure_of in {"exhausted", "terminal"}:
             return code
         failures = failures + 1 if code == EXIT_TRANSIENT else 0
@@ -300,9 +311,9 @@ def _tick(life: _Life) -> tuple[int, _Life, pd.Timestamp | None]:
             life.journal.emit("WARN", "sync.fail", {"err": str(exc)})
             return EXIT_TRANSIENT, life, None
     outcome = life.run_cycle(life.config_path, life.cadence.max_age_days)
-    if outcome.scope and outcome.scope != life.scope:
+    if outcome.scope and outcome.scope != life.stamp.scope:
         raise ScopeMismatchError(
-            f"cycle traded scope {outcome.scope!r}, bot holds {life.scope!r}"
+            f"cycle traded scope {outcome.scope!r}, bot holds {life.stamp.scope!r}"
         )
     return outcome.exit_code, life, outcome.wake_at
 
@@ -335,7 +346,7 @@ def _sleep_until_stop(
     while remaining > 0.0:
         chunk = min(remaining, _STOP_POLL_SECONDS)
         life.sleep(chunk)
-        if registry.stop_flag_path(life.scope).exists():
+        if registry.stop_flag_path(life.stamp.scope).exists():
             return True
         remaining -= chunk
     return False
@@ -373,6 +384,7 @@ __all__ = [
     "BotOptions",
     "Cadence",
     "Journal",
+    "LoopRequest",
     "RunCycleFn",
     "SleepFn",
     "bar_seconds",

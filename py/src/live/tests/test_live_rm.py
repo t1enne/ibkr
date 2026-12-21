@@ -26,8 +26,9 @@ from click.testing import CliRunner, Result
 from src.bot.liveness import bot_lock_path
 from src.bot.registry import BotRegistry, write_pid_row
 from src.live import cli as live_cli
-from src.live.ledger import SqliteLedger
+from src.live.ledger import BookSave, SqliteLedger, StrategySeed
 from src.live.pf import scope_holds_positions
+from src.live.ports import LifeStamp
 from src.live.tests.ledgers import live_ledger
 from src.live.types import Execution, OrderSide, StrategyBook
 
@@ -65,20 +66,38 @@ def _fill(execution_id: str, *, opening: bool, lot: int = 265598) -> Execution:
 
 def _seed(ledger: SqliteLedger) -> None:
     """Two scopes: one holding an OPEN lot, one whose fills net to zero."""
-    ledger.ensure_strategy("audit1", _OPEN_SCOPE, "open_strat", 50000.0)
+    ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id="audit1",
+            scope=_OPEN_SCOPE,
+            name="open_strat",
+            initial_capital=50000.0,
+        )
+    )
     opening = _fill("e1", opening=True)
     ledger.save_book(
-        _OPEN_SCOPE,
-        StrategyBook(applied=frozenset({"e1"})),
-        (opening,),
-        50000.0,
+        BookSave(
+            scope=_OPEN_SCOPE,
+            book=StrategyBook(applied=frozenset({"e1"})),
+            executions=(opening,),
+            initial_capital=50000.0,
+        )
     )
-    ledger.ensure_strategy("audit2", _FLAT_SCOPE, "flat_strat", 50000.0)
+    ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id="audit2",
+            scope=_FLAT_SCOPE,
+            name="flat_strat",
+            initial_capital=50000.0,
+        )
+    )
     ledger.save_book(
-        _FLAT_SCOPE,
-        StrategyBook(applied=frozenset({"e2", "e3"})),
-        (_fill("e2", opening=True), _fill("e3", opening=False)),
-        50000.0,
+        BookSave(
+            scope=_FLAT_SCOPE,
+            book=StrategyBook(applied=frozenset({"e2", "e3"})),
+            executions=(_fill("e2", opening=True), _fill("e3", opening=False)),
+            initial_capital=50000.0,
+        )
     )
 
 
@@ -150,7 +169,7 @@ def test_rm_refuses_a_live_bot(
     # ``probe_live`` opens the lock file WITHOUT ``O_CREAT``, so the file must
     # exist for the seam to be consulted at all.
     Path(bot_lock_path(db, _FLAT_SCOPE)).touch()
-    write_pid_row(db, _FLAT_SCOPE, pid=1, started_at=_TS, config_path="x.json")
+    write_pid_row(db, LifeStamp(_FLAT_SCOPE, 1, _TS), "x.json")
     registry = BotRegistry(db, flock=_LiveFlock())
     monkeypatch.setattr(live_cli, "BotRegistry", lambda _p: registry)
     result = _rm("--yes", _FLAT_SCOPE)

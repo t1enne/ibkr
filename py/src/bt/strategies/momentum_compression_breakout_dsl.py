@@ -54,12 +54,11 @@ from typing import cast
 import numpy as np
 import pandas as pd
 
-from src.bt.size.pure import risk_sized_qty
-from src.bt.strategies._fund_amp import FundKind, fund_score, pct_rank
+from src.bt.size.pure import RiskSizingRequest, risk_sized_qty
+from src.bt.strategies._fund_amp import FundKind, FundTilt, fund_score, pct_rank
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.series import SeriesView
-from src.bt.strategies.ta_context import OhlcvView
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, RollingSpan, StrategyParams
 
 STRATEGY_TYPE = "momentum_compression_breakout_dsl"
 
@@ -137,6 +136,15 @@ class _TrailSeed:
     arm_price: float
 
 
+@dataclass(frozen=True)
+class _TrailStores:
+    """The three per-symbol trail maps, always shared as one bundle."""
+
+    trail: dict[str, float]
+    levels: dict[str, float]
+    seeds: dict[str, _TrailSeed]
+
+
 # ---------------------------------------------------------------------------
 # VIX — the leading risk input
 # ---------------------------------------------------------------------------
@@ -171,12 +179,7 @@ def _vix_read(ctx: StrategyContext) -> tuple[float, float] | None:
 # ---------------------------------------------------------------------------
 
 
-def _clear_trail(
-    trail: dict[str, float],
-    levels: dict[str, float],
-    seeds: dict[str, _TrailSeed],
-    sym: str,
-) -> None:
+def _clear_trail(stores: _TrailStores, sym: str) -> None:
     """Drop every piece of per-symbol trail state (the lot is gone).
 
     The stores describe ONE position and must die together: a surviving extreme
@@ -184,20 +187,12 @@ def _clear_trail(
     position against a level it never reached, and a surviving seed would arm
     the next lot against a peak it never made.
     """
-    trail.pop(sym, None)
-    levels.pop(sym, None)
-    seeds.pop(sym, None)
+    stores.trail.pop(sym, None)
+    stores.levels.pop(sym, None)
+    stores.seeds.pop(sym, None)
 
 
-def _trail_chandelier(
-    ctx: StrategyContext,
-    p: Params,
-    sym: str,
-    bars: OhlcvView,
-    trail: dict[str, float],
-    levels: dict[str, float],
-    seeds: dict[str, _TrailSeed],
-) -> bool:
+def _trail_chandelier(ctx: StrategyContext, sym: str, stores: _TrailStores) -> bool:
     """Extend the ratcheting channel and exit on a close through it.
 
     Bar t widens the channel with bar t's OWN high and tests bar t's OWN close,
@@ -206,32 +201,36 @@ def _trail_chandelier(
     monotone (``max`` with the prior one), so an expanding VWATR can never
     loosen a channel the position has already paid for. Returns True if closed.
     """
+    params: Params = ctx.params
+    bars = ctx.ohlcv(sym)
     if ctx.quantity(sym) == 0.0:
-        _clear_trail(trail, levels, seeds, sym)
+        _clear_trail(stores, sym)
         return False
     vol = float(ctx.ta.vwatr(sym, _VWATR_PERIOD)[-1])
-    prev = trail.get(sym)
+    prev = stores.trail.get(sym)
     high = float(bars.high[-1])
     extreme = high if prev is None else max(prev, high)
-    trail[sym] = extreme
+    stores.trail[sym] = extreme
     if not (math.isfinite(extreme) and math.isfinite(vol) and vol > 0.0):
         return False
-    level = extreme - p.vwatr_mult * vol
-    seed = seeds.get(sym)
+    level = extreme - params.vwatr_mult * vol
+    seed = stores.seeds.get(sym)
     if seed is not None and extreme < seed.arm_price:
         # The peak has not cleared the arming price: hold the entry-time stop,
         # never a channel anchored to a peak the trade never capitalised.
         level = seed.initial_level
-    prior = levels.get(sym)
+    prior = stores.levels.get(sym)
     if prior is not None:
         level = max(prior, level)
-    levels[sym] = level
+    stores.levels[sym] = level
     close = float(bars.close[-1])
     if math.isfinite(close) and close <= level:
-        _clear_trail(trail, levels, seeds, sym)
+        _clear_trail(stores, sym)
         ctx.close(
             sym,
-            reason=f"[{_TRAIL_TAG}] close {close:.2f} through trail {level:.2f}",
+            CloseSpec(
+                reason=f"[{_TRAIL_TAG}] close {close:.2f} through trail {level:.2f}"
+            ),
         )
         return True
     return False
@@ -375,7 +374,7 @@ def _amp_score(ctx: StrategyContext, p: Params, sym: str) -> float:
         if leg_up and sym in pcts:
             score *= 1.0 + p.risk_amp * (2.0 * pcts[sym] - 1.0)
     if p.risk_fund_str != 0.0:
-        score *= fund_score(ctx, _FUND_KIND, p.risk_fund_str, sym)
+        score *= fund_score(ctx, sym, FundTilt(_FUND_KIND, p.risk_fund_str))
     return score
 
 
@@ -386,9 +385,7 @@ def _amp_score(ctx: StrategyContext, p: Params, sym: str) -> float:
 
 def _entry_size(
     ctx: StrategyContext,
-    p: Params,
     sym: str,
-    close: float,
     stop_dist: float,
 ) -> tuple[float, float]:
     """``(order size, score)``: ``risk_pct`` of live equity times the amp legs.
@@ -397,12 +394,19 @@ def _entry_size(
     "equity")`` re-multiplies back to a share count. A non-positive score or a
     zero equity returns no order.
     """
-    score = _amp_score(ctx, p, sym)
+    params: Params = ctx.params
+    score = _amp_score(ctx, params, sym)
     equity = ctx.current_equity()
+    close = float(ctx.ohlcv(sym).close.last())
     if score <= 0.0 or equity <= 0.0:
         return 0.0, score
     qty = risk_sized_qty(
-        equity=equity, price=close, stop_dist=stop_dist, risk_pct=p.risk_pct * score
+        RiskSizingRequest(
+            equity=equity,
+            price=close,
+            stop_dist=stop_dist,
+            risk_pct=params.risk_pct * score,
+        )
     )
     if qty <= 0:
         return 0.0, score
@@ -428,7 +432,6 @@ def _squeezed(vwatr: SeriesView, base_now: float) -> bool:
 def _admitted(
     ctx: StrategyContext,
     sym: str,
-    o: OhlcvView,
     vix: tuple[float, float] | None,
 ) -> tuple[float, float] | None:
     """``(prior high, VIX rank)`` when the entry fires, else ``None``.
@@ -445,6 +448,7 @@ def _admitted(
     _, leg_up = _trend_cross_section(ctx)
     if not leg_up:
         return None
+    o = ctx.ohlcv(sym)
     close = o.close
     if len(close) < _BREAKOUT_LOOK + 1:
         return None
@@ -462,7 +466,9 @@ def _admitted(
     v_prev = float(vwatr[-1 - _SLOPE_BARS])
     if not (math.isfinite(v_now) and math.isfinite(v_prev)) or not (v_now > v_prev):
         return None
-    base_now = float(ctx.ta.vwatr_baseline(sym, _VWATR_PERIOD, _VWATR_BASE_WIN).last())
+    base_now = float(
+        ctx.ta.vwatr_baseline(sym, RollingSpan(_VWATR_PERIOD, _VWATR_BASE_WIN)).last()
+    )
     if not (math.isfinite(base_now) and base_now > 0.0):
         return None
     if not _squeezed(vwatr, base_now):
@@ -472,15 +478,13 @@ def _admitted(
 
 def _entry(
     ctx: StrategyContext,
-    p: Params,
     sym: str,
-    o: OhlcvView,
     vix: tuple[float, float] | None,
-    trail: dict[str, float],
-    seeds: dict[str, _TrailSeed],
 ) -> None:
     """Emit this bar's entry with the score->size map and seed the trail."""
-    admitted = _admitted(ctx, sym, o, vix)
+    params: Params = ctx.params
+    o = ctx.ohlcv(sym)
+    admitted = _admitted(ctx, sym, vix)
     if admitted is None:
         return
     prior_high, pct = admitted
@@ -489,25 +493,32 @@ def _entry(
     if not (math.isfinite(vol) and vol > 0.0):
         return
     high = float(o.high.last())
-    stop_dist = p.vwatr_mult * vol
+    stop_dist = params.vwatr_mult * vol
     entry_level = high - stop_dist  # the chandelier's own entry-time level
     if not (math.isfinite(entry_level) and entry_level < close):
         return
-    size, score = _entry_size(ctx, p, sym, close, stop_dist)
+    size, score = _entry_size(ctx, sym, stop_dist)
     if size <= 0.0:
         return
+    stores = _TrailStores(
+        ctx.shared[_TRAIL_KEY],
+        ctx.shared[_TRAIL_LEVEL_KEY],
+        ctx.shared[_SEED_KEY],
+    )
     ctx.long(
         sym,
-        size=size,
-        size_mode="equity",
-        sl=entry_level,
-        reason=(
-            f"[vwatr] close {close:.2f} > {prior_high:.2f}, "
-            f"vix rank {pct:.2f}, score {score:.2f}"
+        OrderSpec(
+            size=size,
+            size_mode="equity",
+            sl=entry_level,
+            reason=(
+                f"[vwatr] close {close:.2f} > {prior_high:.2f}, "
+                f"vix rank {pct:.2f}, score {score:.2f}"
+            ),
         ),
     )
-    trail[sym] = high  # seed the channel from the signal bar's own high
-    seeds[sym] = _TrailSeed(
+    stores.trail[sym] = high  # seed the channel from the signal bar's own high
+    stores.seeds[sym] = _TrailSeed(
         initial_level=entry_level, arm_price=close + _PROFIT_ARM_VWATR * vol
     )
 
@@ -525,9 +536,11 @@ def on_candle(ctx: StrategyContext) -> None:
     p: Params = ctx.params
     shared = ctx.shared
     cooldowns: dict[str, int] = shared.setdefault(_COOLDOWN_KEY, {})
-    trail: dict[str, float] = shared.setdefault(_TRAIL_KEY, {})
-    levels: dict[str, float] = shared.setdefault(_TRAIL_LEVEL_KEY, {})
-    seeds: dict[str, _TrailSeed] = shared.setdefault(_SEED_KEY, {})
+    stores = _TrailStores(
+        shared.setdefault(_TRAIL_KEY, {}),
+        shared.setdefault(_TRAIL_LEVEL_KEY, {}),
+        shared.setdefault(_SEED_KEY, {}),
+    )
     held: dict[str, bool] = shared.setdefault(_HELD_KEY, {})
     # One VIX read per bar: the gate is market-wide state.
     vix = _vix_read(ctx)
@@ -535,21 +548,20 @@ def on_candle(ctx: StrategyContext) -> None:
     for sym in ctx.symbols:
         if sym.startswith(_GATE_PREFIX):
             continue
-        o = ctx.ohlcv(sym)
         if ctx.position_ids(sym):
             held[sym] = True
-            if _trail_chandelier(ctx, p, sym, o, trail, levels, seeds):
+            if _trail_chandelier(ctx, sym, stores):
                 cooldowns[sym] = _COOLDOWN_BARS
             continue
         if held.pop(sym, False):
             # The lot died without our close (the resting stop, or the run's
             # final bar): age the cooldown and drop its trail state.
             cooldowns[sym] = _COOLDOWN_BARS
-            _clear_trail(trail, levels, seeds, sym)
+            _clear_trail(stores, sym)
         cd = cooldowns.get(sym, 0)
         if cd > 0:
             cooldowns[sym] = cd - 1
             continue
         if p.select_top_n > 0 and sym not in picks:
             continue
-        _entry(ctx, p, sym, o, vix, trail, seeds)
+        _entry(ctx, sym, vix)

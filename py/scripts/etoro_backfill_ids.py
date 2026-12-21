@@ -15,6 +15,7 @@ Rows are written with source ``search:<UTC date>`` (the auto-resolve source);
 Usage:
     uv run python scripts/etoro_backfill_ids.py [--db PATH] [--out seed.json]
 """
+
 from __future__ import annotations
 
 import argparse
@@ -28,7 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.live.adapters.etoro.adapter import (  # noqa: E402
+from src.live.adapters.etoro.adapter import (
     _INSTRUMENTS,
     EtoroClient,
     EtoroError,
@@ -40,7 +41,7 @@ CONCURRENCY = 3
 RETRIES = 5
 
 
-def _match(body: object, ticker: str) -> str | None:
+def _match(body: Mapping[str, object], ticker: str) -> str | None:
     """The id for *ticker*: exact internalSymbolFull, else ``<ticker>.US``.
 
     The eToro search API returns ``internalSymbolFull`` exactly: US listings
@@ -48,7 +49,7 @@ def _match(body: object, ticker: str) -> str | None:
     Routed exchange listings use their own suffix (A2A.MI). Other listing
     variants (``.RTH``/``.EUR``/``.24-7``) are never accepted.
     """
-    exact = parse_search_exact(body, ticker)  # type: ignore[arg-type]
+    exact = parse_search_exact(body, ticker)
     if exact is not None:
         return exact
     if "." in ticker:
@@ -81,7 +82,9 @@ async def _search(
     return ticker, None, "retries exhausted"
 
 
-async def _verify(client: EtoroClient, found: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+async def _verify(
+    client: EtoroClient, found: dict[str, str]
+) -> tuple[dict[str, str], dict[str, str]]:
     """Keep only ids whose instruments row has symbolFull == ticker."""
     ok: dict[str, str] = {}
     bad: dict[str, str] = {}
@@ -93,7 +96,8 @@ async def _verify(client: EtoroClient, found: dict[str, str]) -> tuple[dict[str,
             body: Mapping[str, object] = {}
             try:
                 body = await client.get_json(
-                    _INSTRUMENTS, {"instrumentIds": ids, "fields": "instrumentId,symbolFull"}
+                    _INSTRUMENTS,
+                    {"instrumentIds": ids, "fields": "instrumentId,symbolFull"},
                 )
                 break
             except EtoroError as exc:
@@ -117,7 +121,9 @@ async def _verify(client: EtoroClient, found: dict[str, str]) -> tuple[dict[str,
 async def run(db_path: Path, out_path: Path) -> int:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
-        all_tickers = [r[0] for r in conn.execute("SELECT ticker FROM symbol ORDER BY ticker")]
+        all_tickers = [
+            r[0] for r in conn.execute("SELECT ticker FROM symbol ORDER BY ticker")
+        ]
         have = {
             r[0]
             for r in conn.execute(
@@ -127,7 +133,9 @@ async def run(db_path: Path, out_path: Path) -> int:
     finally:
         conn.close()
     todo = [t for t in all_tickers if t not in have]
-    print(f"symbols={len(all_tickers)} already_mapped={len(all_tickers) - len(todo)} to_resolve={len(todo)}")
+    print(
+        f"symbols={len(all_tickers)} already_mapped={len(all_tickers) - len(todo)} to_resolve={len(todo)}"
+    )
 
     client = EtoroClient.from_env()
     sem = asyncio.Semaphore(CONCURRENCY)
@@ -170,7 +178,11 @@ async def run(db_path: Path, out_path: Path) -> int:
         f"resolved={len(ok)} unresolved={len(unresolved)} "
         f"verify_failed={len(bad)} errors={len(errors)}"
     )
-    for label, rows in (("unresolved", unresolved), ("verify_failed", bad), ("errors", errors)):
+    for label, rows in (
+        ("unresolved", unresolved),
+        ("verify_failed", bad),
+        ("errors", errors),
+    ):
         if rows:
             print(f"-- {label} --")
             if isinstance(rows, dict):
@@ -184,7 +196,11 @@ async def run(db_path: Path, out_path: Path) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--db", type=Path, default=Path(__file__).resolve().parents[2] / "data" / "ibkr.db")
+    ap.add_argument(
+        "--db",
+        type=Path,
+        default=Path(__file__).resolve().parents[2] / "data" / "ibkr.db",
+    )
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
     return asyncio.run(run(args.db, args.out))

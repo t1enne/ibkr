@@ -28,7 +28,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import OrderSpec, PartialCloseSpec, StrategyParams
 
 STRATEGY_TYPE = "shannons_demon_dsl"
 
@@ -142,7 +142,6 @@ def _rebalance_leg(
     ctx: StrategyContext,
     sym: str,
     target_qty: float,
-    tag: str,
 ) -> None:
     """Drive an aggregate leg position (``ctx.quantity``) toward ``target_qty``.
 
@@ -153,6 +152,7 @@ def _rebalance_leg(
     close/reopen churn (and its doubled trade count).
     """
     params = ctx.params
+    tag = ctx.shared.setdefault("tags", {}).setdefault(sym, f"sh-{sym}")
     current = ctx.quantity(sym)
     delta = target_qty - current
     if -params.min_trade_shares <= delta <= params.min_trade_shares:
@@ -166,7 +166,10 @@ def _rebalance_leg(
         # size*initial_capital/price shares == delta.
         size = delta * price / initial if initial > 0 else 0.0
         if size > 0:
-            ctx.long(sym, size=size, tag=tag, reason=f"rebalance add {sym}")
+            ctx.long(
+                sym,
+                OrderSpec(size=size, tag=tag, reason=f"rebalance add {sym}"),
+            )
         return
 
     # Trim: shed -delta shares across stacked lots, oldest position first so
@@ -182,7 +185,10 @@ def _rebalance_leg(
         frac = min(need / lot, 1.0)
         if frac <= 0:
             continue
-        ctx.partial_close(sym, qty=frac, lot=pid, reason=f"rebalance trim {sym}")
+        ctx.partial_close(
+            sym,
+            PartialCloseSpec(qty=frac, lot=pid, reason=f"rebalance trim {sym}"),
+        )
         need -= lot * frac
 
 
@@ -232,9 +238,11 @@ def on_candle(ctx: StrategyContext):
             shared["tags"][sym] = f"sh-{sym}"
             ctx.long(
                 sym,
-                size=w * total / ctx.state.portfolio.initial_capital,
-                tag=shared["tags"][sym],
-                reason=f"deploy {sym}",
+                OrderSpec(
+                    size=w * total / ctx.state.portfolio.initial_capital,
+                    tag=shared["tags"][sym],
+                    reason=f"deploy {sym}",
+                ),
             )
         return
 
@@ -250,6 +258,5 @@ def on_candle(ctx: StrategyContext):
         w = target.get(sym, 0.0)
         if w <= 0 or ctx.price(sym) <= 0:
             continue
-        tag = shared["tags"].setdefault(sym, f"sh-{sym}")
         target_qty = (w * total) / ctx.price(sym)
-        _rebalance_leg(ctx, sym, target_qty, tag)
+        _rebalance_leg(ctx, sym, target_qty)

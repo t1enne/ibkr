@@ -10,7 +10,6 @@ so PLAIN writes no escape byte and alignment cannot drift.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Final
 
 import pandas as pd
@@ -31,14 +30,8 @@ MONTH_SEP: Final[str] = YEAR_SEP
 _PERF_BY_LABEL: Final[dict[str, PerfSpec]] = {spec.label: spec for spec in PERF_SPECS}
 
 
-def _section(
-    title: str,
-    columns: Sequence[Col],
-    rows: Sequence[tuple[str, ...]],
-    style: Styler,
-) -> list[str]:
+def _section(title: str, table: Table, style: Styler) -> list[str]:
     """Blank line, *title*, then the table rendered with *style* (post-pad)."""
-    table = Table(columns=tuple(columns), rows=tuple(rows))
     return ["", title, *render(table, styler=style)]
 
 
@@ -105,7 +98,9 @@ def render_performance(table: pd.DataFrame, style: Styler) -> list[str]:
             zip(names, (suffix for _, suffix in parts)), table.to_numpy()
         )
     ]
-    return _section("Performance", columns, rows, style)
+    return _section(
+        "Performance", Table(columns=tuple(columns), rows=tuple(rows)), style
+    )
 
 
 def render_corr(table: pd.DataFrame, style: Styler) -> list[str]:
@@ -132,7 +127,11 @@ def render_corr(table: pd.DataFrame, style: Styler) -> list[str]:
         )
         for i, (name, values) in enumerate(zip(names, table.to_numpy()))
     ]
-    return _section("Daily-Return Correlation", columns, rows, style)
+    return _section(
+        "Daily-Return Correlation",
+        Table(columns=tuple(columns), rows=tuple(rows)),
+        style,
+    )
 
 
 def render_per_year(table: pd.DataFrame, style: Styler) -> list[str]:
@@ -167,7 +166,9 @@ def render_per_year(table: pd.DataFrame, style: Styler) -> list[str]:
         )
         for year, row in table.iterrows()
     ]
-    return _section("Per-Year SR and Return", columns, rows, style)
+    return _section(
+        "Per-Year SR and Return", Table(columns=tuple(columns), rows=tuple(rows)), style
+    )
 
 
 def render_monthly(table: pd.DataFrame, style: Styler) -> list[str]:
@@ -204,4 +205,8 @@ def render_monthly(table: pd.DataFrame, style: Styler) -> list[str]:
         )
         for period, row in table.iterrows()
     ]
-    return _section("Monthly Return and Drawdown", columns, rows, style)
+    return _section(
+        "Monthly Return and Drawdown",
+        Table(columns=tuple(columns), rows=tuple(rows)),
+        style,
+    )

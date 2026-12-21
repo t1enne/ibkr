@@ -13,6 +13,7 @@ from src.live.adapters.etoro.adapter import EtoroAdapter, EtoroClient
 from src.live.adapters.etoro.tests.conftest import CFG
 from src.live.scope import AdapterName, parse_scope
 from src.live.tests.ledgers import live_ledger
+from src.live.types import AdapterBuildRequest
 
 
 def test_dispatch_scope_and_unknown_adapter_fail_closed(
@@ -26,23 +27,27 @@ def test_dispatch_scope_and_unknown_adapter_fail_closed(
     assert parse_scope("bogus_momo") is None
     ledger = live_ledger(tmp_path / "ledger.sqlite")
     built = resolve_adapter(
-        CFG,
         "etoro",
-        "etoro_momo_breadth_div_us",
-        ledger,
-        True,
-        lambda _m: None,
-        etoro_client=EtoroClient(public_key="P", user_key="U"),
+        AdapterBuildRequest(
+            cfg=CFG,
+            scope="etoro_momo_breadth_div_us",
+            ledger=ledger,
+            dry_run=True,
+            log=lambda _m: None,
+        ),
+        EtoroClient(public_key="P", user_key="U"),
     )
     assert isinstance(built, EtoroAdapter)
     with pytest.raises(ValueError, match="refusing to fall through"):
         resolve_adapter(
-            CFG,
             cast("AdapterName", "bogus"),
-            "x",
-            ledger,
-            True,
-            lambda _m: None,
+            AdapterBuildRequest(
+                cfg=CFG,
+                scope="x",
+                ledger=ledger,
+                dry_run=True,
+                log=lambda _m: None,
+            ),
         )
 
 

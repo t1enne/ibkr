@@ -18,6 +18,7 @@ import pandas as pd
 
 from src.indicators.adaptive_entropy.types import AdaptiveEntropyConfig
 from src.indicators.adaptive_entropy.validate import require_finite_series
+from src.indicators.types import OhlcBars
 
 
 def _rolling_entropy(
@@ -91,21 +92,15 @@ def _rolling_entropy(
 
 
 def adaptive_entropy(
-    close: pd.Series,
-    high: pd.Series,
-    low: pd.Series,
+    bars: OhlcBars,
     config: AdaptiveEntropyConfig | None = None,
 ) -> pd.DataFrame:
     """Compute the adaptive entropy trend over a price history (batch mode).
 
     Parameters
     ----------
-    close:
-        Close prices series.
-    high:
-        High prices series (for ATR).
-    low:
-        Low prices series (for ATR).
+    bars:
+        High, low and close price series.
     config:
         Indicator hyper-parameters.  Defaults to ``AdaptiveEntropyConfig()``.
 
@@ -132,9 +127,9 @@ def adaptive_entropy(
     cfg = config or AdaptiveEntropyConfig()
     w = cfg.lookback
 
-    close_arr = np.asarray(close, dtype=np.float64)
-    high_arr = np.asarray(high, dtype=np.float64)
-    low_arr = np.asarray(low, dtype=np.float64)
+    close_arr = np.asarray(bars.close, dtype=np.float64)
+    high_arr = np.asarray(bars.high, dtype=np.float64)
+    low_arr = np.asarray(bars.low, dtype=np.float64)
     n = close_arr.shape[0]
     require_finite_series(close_arr, high_arr, low_arr)
 
@@ -155,7 +150,7 @@ def adaptive_entropy(
                 "outer_lower",
                 "trend",
             ],
-            index=close.index,
+            index=bars.close.index,
         )
 
     # ---- log returns / Shannon entropy -----------------------------------
@@ -241,5 +236,5 @@ def adaptive_entropy(
             "outer_lower": adaptive_ema - slow_band_width,
             "trend": trend,
         },
-        index=close.index,
+        index=bars.close.index,
     )

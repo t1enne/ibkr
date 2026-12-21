@@ -15,15 +15,26 @@ import src.bt.data_feed as feed
 from src.bt.data_feed import (
     DataIntegrityError,
     GapBreak,
+    GapPolicy,
     detect_gaps,
     load_candles,
 )
+from src.data.types import CandleWindow
+from src.utils import LocalCandleRequest
 
 
 def _ts(v: str) -> pd.Timestamp:
     ts = pd.Timestamp(v)
     assert isinstance(ts, pd.Timestamp)
     return ts
+
+
+def _window(
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    bar: str = "1h",
+) -> CandleWindow:
+    return CandleWindow(from_datetime=start, to_datetime=end, bar=bar)
 
 
 def _frame(symbols: list[str], template):
@@ -98,7 +109,11 @@ def test_a_us_listing_reports_a_hole_an_italian_listing_does_not():
         return _hourly("2026-04-02 15:00", "2026-04-07 07:00")
 
     df = _frame(["US", "IT"], template)
-    report = detect_gaps(df, ["US", "IT"], markets={"US": "SMART", "IT": "BVME"})
+    report = detect_gaps(
+        df,
+        ["US", "IT"],
+        GapPolicy(markets={"US": "SMART", "IT": "BVME"}),
+    )
 
     assert "US" in report, "a skipped New York session is missing data"
     assert "IT" not in report, "both Milan closures are holidays, not a hole"
@@ -112,7 +127,8 @@ def _load_df(*, hourly_spans: dict):
 
     # get_local_candles yields a plain OHLCV frame (single-symbol columns).
     # xs(symbol, axis=1) drops the (symbol, field) MultiIndex level 0.
-    def fake_get_local_candles(symbol, start=None, end=None, bar="1h"):
+    def fake_get_local_candles(request: LocalCandleRequest):
+        symbol = request.symbol
         return _frame([symbol], factory).xs(symbol, axis=1)
 
     return fake_get_local_candles
@@ -130,7 +146,7 @@ def test_load_candles_raises_on_gap(monkeypatch):
         ),
     )
     with pytest.raises(DataIntegrityError) as exc:
-        load_candles(["A", "B"], _ts("2024-01-01"), _ts("2024-01-07"), "1h")
+        load_candles(["A", "B"], _window(_ts("2024-01-01"), _ts("2024-01-07")))
     assert "B" in str(exc.value)
     assert "gap" in str(exc.value)
 
@@ -146,7 +162,7 @@ def test_load_candles_passes_when_clean(monkeypatch):
             }
         ),
     )
-    df = load_candles(["A", "B"], _ts("2024-01-01"), _ts("2024-01-02"), "1h")
+    df = load_candles(["A", "B"], _window(_ts("2024-01-01"), _ts("2024-01-02")))
     assert set(df.columns.get_level_values(0)) == {"A", "B"}
 
 
@@ -163,10 +179,8 @@ def test_load_candles_max_gap_disables_guard(monkeypatch):
     # Large sentinel skips the check entirely.
     df = load_candles(
         ["A"],
-        _ts("2024-01-01"),
-        _ts("2024-01-08"),
-        "1h",
-        max_gap=pd.Timedelta.max,
+        _window(_ts("2024-01-01"), _ts("2024-01-08")),
+        GapPolicy(max_gap=pd.Timedelta.max),
     )
     assert len(df["A"].index) == 2
 
@@ -182,7 +196,8 @@ def test_load_candles_uses_the_stored_venue_of_each_symbol(monkeypatch):
     def template(_s: str) -> list[str]:
         return _hourly("2026-04-02 15:00", "2026-04-07 07:00")
 
-    def fake_get_local_candles(symbol, start=None, end=None, bar="1h"):
+    def fake_get_local_candles(request: LocalCandleRequest):
+        symbol = request.symbol
         return _frame([symbol], template).xs(symbol, axis=1)
 
     monkeypatch.setattr(feed, "get_local_candles", fake_get_local_candles)
@@ -190,7 +205,7 @@ def test_load_candles_uses_the_stored_venue_of_each_symbol(monkeypatch):
         feed, "market_for_ticker", lambda symbol: {"IT": "BVME"}.get(symbol)
     )
 
-    df = load_candles(["IT"], _ts("2026-04-02"), _ts("2026-04-07"), "1h")
+    df = load_candles(["IT"], _window(_ts("2026-04-02"), _ts("2026-04-07")))
 
     assert len(df["IT"].index) == 2
 
@@ -228,10 +243,8 @@ def test_a_qualified_ticker_loads_its_bars_through_the_feed(tmp_path, monkeypatc
     for asked in ("BTC@ibkr", "btc@ibkr"):
         df = load_candles(
             [asked],
-            _ts("2024-01-01"),
-            _ts("2024-01-10"),
-            "1h",
-            max_gap=pd.Timedelta.max,
+            _window(_ts("2024-01-01"), _ts("2024-01-10")),
+            GapPolicy(max_gap=pd.Timedelta.max),
         )
 
         assert len(df) == 2, f"{asked} matched no candle row"

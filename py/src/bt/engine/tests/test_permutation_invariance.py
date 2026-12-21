@@ -20,8 +20,9 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from src.bt.engine.backtest import Backtest, run
+from src.bt.engine.backtest import Backtest, BacktestInputs, run
 from src.bt.strategies.dsl import StrategyContext, strategy
+from src.bt.strategies.types import CloseSpec, OrderSpec
 from src.bt.types import StrategyConfig
 
 SYMBOLS = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"]
@@ -101,11 +102,14 @@ def _burst(ctx: StrategyContext):
     if n in (0, 5):
         for sym in ctx.symbols:
             if ctx.quantity(sym) == 0:
-                ctx.long(sym, size=0.6, reason="burst", size_mode="capital")
+                ctx.long(
+                    sym,
+                    OrderSpec(size=0.6, reason="burst", size_mode="capital"),
+                )
     elif n in (3, 9):
         for sym in ctx.symbols:
             if ctx.quantity(sym) != 0:
-                ctx.close(sym, reason="flush")
+                ctx.close(sym, CloseSpec(reason="flush"))
 
 
 def _cfg(symbols: list[str]) -> StrategyConfig:
@@ -124,7 +128,11 @@ def _cfg(symbols: list[str]) -> StrategyConfig:
 
 
 def _run(symbols: list[str]):
-    return run(Backtest(_cfg(symbols)), _feed(symbols), _Mod(_burst))
+    return run(
+        Backtest(_cfg(symbols)),
+        _feed(symbols),
+        BacktestInputs(strategy_mod=_Mod(_burst)),
+    )
 
 
 def _ledger(symbols: list[str]):

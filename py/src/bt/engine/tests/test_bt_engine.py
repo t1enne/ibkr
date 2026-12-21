@@ -5,7 +5,13 @@ from typing import cast
 
 import pandas as pd
 
-from src.bt.engine.backtest import Backtest, candle_generator, run, run_backtest
+from src.bt.engine.backtest import (
+    Backtest,
+    BacktestInputs,
+    candle_generator,
+    run,
+    run_backtest,
+)
 from src.bt.exchange import default_exchange
 from src.bt.risk.handlers import default_risk_handler
 from src.bt.state import (
@@ -15,6 +21,7 @@ from src.bt.state import (
     create_initial_backtest_state,
 )
 from src.bt.strategies.dsl import StrategyContext, strategy
+from src.bt.strategies.types import CloseSpec, OrderSpec
 from src.bt.types import StrategyConfig
 
 
@@ -57,7 +64,7 @@ def _fixture_dsl_on_candle(ctx: StrategyContext):
     n = ctx.shared.setdefault("_n", 0)
     ctx.shared["_n"] = n + 1
     if n == 2:  # 3rd dispatch (0-indexed counter)
-        ctx.long(ctx.candle.symbol, size=0.05, reason="test long")
+        ctx.long(ctx.candle.symbol, OrderSpec(size=0.05, reason="test long"))
 
 
 def _fixture_dsl():
@@ -120,10 +127,12 @@ def test_run_backtest_rejects_plain_strategy_mod():
     with raises(TypeError):
         run_backtest(
             bt,
-            gen,
-            default_exchange(),
-            default_risk_handler(),
-            strategy_mod=cl,
+            BacktestInputs(
+                candle_gen=gen,
+                exchange=default_exchange(),
+                risk_handler=default_risk_handler(),
+                strategy_mod=cl,
+            ),
         )
 
 
@@ -135,7 +144,7 @@ def _exit_when_holding(ctx: StrategyContext):
     """A held-lot exit: ``ctx.close`` is a NO-OP on a flat book, so this emits
     only while a lot is open — the rule a screen's short window cannot reach
     unless the book is seeded."""
-    ctx.close(ctx.candle.symbol, reason="exit")
+    ctx.close(ctx.candle.symbol, CloseSpec(reason="exit"))
 
 
 def _seeded_state(qty: float = 10.0) -> BacktestState:
@@ -168,9 +177,11 @@ def test_run_seeded_state_lets_a_held_lot_exit():
     run(
         Backtest(cfg),
         _daily_df(["AAPL"]),
-        _FixtureMod(_exit_when_holding),
-        signal_observer=observed.append,
-        initial_state=_seeded_state(),
+        BacktestInputs(
+            strategy_mod=_FixtureMod(_exit_when_holding),
+            signal_observer=observed.append,
+            initial_state=_seeded_state(),
+        ),
     )
     assert [s.action for s in observed] == [ActionType.close]
     assert observed[0].position_id == "AAPL_old"
@@ -184,8 +195,10 @@ def test_run_without_a_seed_never_sees_the_held_lot():
     run(
         Backtest(cfg),
         _daily_df(["AAPL"]),
-        _FixtureMod(_exit_when_holding),
-        signal_observer=observed.append,
+        BacktestInputs(
+            strategy_mod=_FixtureMod(_exit_when_holding),
+            signal_observer=observed.append,
+        ),
     )
     assert observed == []
 
@@ -301,8 +314,10 @@ def test_htf_offgrid_bucket_label_does_not_crash_run():
     results = run(
         bt,
         df,
-        strat_mod=type("M", (), {"on_candle": _noop}),
-        evaluation_clock_check=False,
+        BacktestInputs(
+            strategy_mod=type("M", (), {"on_candle": _noop}),
+            evaluation_clock_check=False,
+        ),
     )
     assert results is not None
 
@@ -347,7 +362,7 @@ def _macro_visibility_probe(ctx: StrategyContext):
     difference is entirely the interval ``run`` binds at attach time.
     """
     if len(ctx.macro.vix) == 0:
-        ctx.long(ctx.candle.symbol, size=0.05, reason="macro hidden")
+        ctx.long(ctx.candle.symbol, OrderSpec(size=0.05, reason="macro hidden"))
 
 
 def _macro_fixture(tmp_path):
@@ -379,7 +394,11 @@ def _daily_df_from(start: str, symbols: list[str], n: int = 3) -> pd.DataFrame:
 
 def _run_macro_probe(cfg, df, macro):
     mod = _FixtureMod(on_candle=_macro_visibility_probe)
-    return run(Backtest(cfg), df, strat_mod=mod, macro=macro)
+    return run(
+        Backtest(cfg),
+        df,
+        BacktestInputs(strategy_mod=mod, macro=macro),
+    )
 
 
 def test_run_binds_the_base_interval_into_the_macro_rule(tmp_path):

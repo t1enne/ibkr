@@ -6,7 +6,8 @@ is the tagged union the old boolean could not express. Both are pure: no I/O, no
 
 from __future__ import annotations
 
-from typing import Literal, cast
+from dataclasses import replace
+from typing import cast
 
 import pandas as pd
 
@@ -32,29 +33,33 @@ from src.live.types import ExecutionRecord
 
 TS = cast("pd.Timestamp", pd.Timestamp("2025-01-02T15:00:00Z"))
 
+#: One canonical fill: sim scope, AAPL, 10 @ 100 BUY (cash_delta = -1000).
+#: Tests derive variants with ``replace``; a leg that changes qty/side restates
+#: its own ``cash_delta`` so the signed-cash invariant stays true.
+_FILL = ExecutionRecord(
+    scope="sim_x",
+    execution_id="",
+    conid=None,
+    position_id="L1",
+    symbol="AAPL",
+    side="BUY",
+    qty=10.0,
+    price=100.0,
+    commission=0.0,
+    cash_delta=-1000.0,
+    ts=TS,
+)
 
-def _fill(
-    execution_id: str,
-    *,
-    position_id: str = "L1",
-    side: str = "BUY",
-    qty: float = 10.0,
-    price: float = 100.0,
-    ts: pd.Timestamp = TS,
-) -> ExecutionRecord:
-    return ExecutionRecord(
-        scope="sim_x",
-        execution_id=execution_id,
-        conid=None,
-        position_id=position_id,
-        symbol="AAPL",
-        side=side,
-        qty=qty,
-        price=price,
-        commission=0.0,
-        cash_delta=-(qty * price) if side == "BUY" else qty * price,
-        ts=ts,
-    )
+#: One canonical account lot: long 10 AAPL at 100, marked at 101.
+_LOT = AccountLot(
+    key="L1",
+    symbol="AAPL",
+    side="long",
+    qty=10.0,
+    avg_cost=100.0,
+    last_price=101.0,
+    market_value=1010.0,
+)
 
 
 def test_ownership_of_spells_out_open_lot_ids_not_closed_round_trips() -> None:
@@ -64,10 +69,17 @@ def test_ownership_of_spells_out_open_lot_ids_not_closed_round_trips() -> None:
     kept closed lots would include L2 and fail, and L3 pins a second open lot.
     """
     executions = (
-        _fill("e1", position_id="L1"),
-        _fill("e2", position_id="L2", qty=5.0),
-        _fill("e3", position_id="L2", side="SELL", qty=5.0),
-        _fill("e4", position_id="L3", qty=2.0),
+        replace(_FILL, execution_id="e1"),
+        replace(_FILL, execution_id="e2", position_id="L2", qty=5.0, cash_delta=-500.0),
+        replace(
+            _FILL,
+            execution_id="e3",
+            position_id="L2",
+            side="SELL",
+            qty=5.0,
+            cash_delta=500.0,
+        ),
+        replace(_FILL, execution_id="e4", position_id="L3", qty=2.0, cash_delta=-200.0),
     )
     owned = ownership_of("sim_x", executions)
 
@@ -77,8 +89,8 @@ def test_ownership_of_spells_out_open_lot_ids_not_closed_round_trips() -> None:
 def test_ownership_of_is_empty_after_a_round_trip() -> None:
     """An opened-and-closed scope owns nothing, so no close can target it."""
     executions = (
-        _fill("e1", position_id="L1", qty=10.0),
-        _fill("e2", position_id="L1", side="SELL", qty=10.0),
+        replace(_FILL, execution_id="e1"),
+        replace(_FILL, execution_id="e2", side="SELL", cash_delta=1000.0),
     )
 
     assert ownership_of("sim_x", executions).lot_ids == frozenset()
@@ -111,28 +123,6 @@ def test_book_ownership_predicates_and_capability_rows() -> None:
     assert not records_results(ownership_table("ibkr"))
 
 
-def _lot(
-    key: str,
-    symbol: str,
-    side: Literal["long", "short"],
-    qty: float,
-    *,
-    avg_cost: float = 100.0,
-    last_price: float = 101.0,
-    market_value: float = 1010.0,
-) -> AccountLot:
-    """One account lot fixture (only the fields these pure tests read are varied)."""
-    return AccountLot(
-        key=key,
-        symbol=symbol,
-        side=side,
-        qty=qty,
-        avg_cost=avg_cost,
-        last_price=last_price,
-        market_value=market_value,
-    )
-
-
 def _book(*lots: AccountLot, adapter: AdapterName = "etoro") -> AccountBook:
     """One account read holding *lots* (summary fields are irrelevant here)."""
     return AccountBook(
@@ -148,8 +138,8 @@ def _book(*lots: AccountLot, adapter: AdapterName = "etoro") -> AccountBook:
 
 def test_scope_lots_filters_the_shared_account_to_owned_keys() -> None:
     """The eToro scope book keeps only the owned pid, even on a shared symbol."""
-    mine = _lot("P1", "AAPL", "long", 10.0)
-    sibling = _lot("P2", "AAPL", "long", 4.0)
+    mine = replace(_LOT, key="P1")
+    sibling = replace(_LOT, key="P2", qty=4.0)
     account = _book(mine, sibling)
     owned = ScopeOwnership(scope="etoro_a", lot_ids=frozenset({"P1"}))
 
@@ -159,10 +149,10 @@ def test_scope_lots_filters_the_shared_account_to_owned_keys() -> None:
 def test_residuals_names_each_account_vs_booked_disagreement() -> None:
     """Residuals: account-only is unbooked, fold-only missing, size mismatch."""
     account = _book(
-        _lot("A", "AAPL", "long", 10.0),
-        _lot("B", "MSFT", "long", 5.0),
-        _lot("C", "TSLA", "long", 4.0),
-        _lot("E", "NVDA", "short", 5.0),
+        replace(_LOT, key="A"),
+        replace(_LOT, key="B", symbol="MSFT", qty=5.0),
+        replace(_LOT, key="C", symbol="TSLA", qty=4.0),
+        replace(_LOT, key="E", symbol="NVDA", side="short", qty=5.0),
     )
     booked = {"A": 10.0, "B": 3.0, "D": -2.0, "E": -3.0}
 
@@ -201,9 +191,9 @@ def test_residuals_names_each_account_vs_booked_disagreement() -> None:
 def test_unexplained_subtracts_booked_and_in_cycle_delta() -> None:
     """The open-guard oracle reports account net minus booked minus this cycle."""
     account = _book(
-        _lot("1", "AAPL", "long", 10.0),
-        _lot("2", "MSFT", "short", 4.0),
-        _lot("3", "TSLA", "long", 2.0),
+        replace(_LOT, key="1"),
+        replace(_LOT, key="2", symbol="MSFT", side="short", qty=4.0),
+        replace(_LOT, key="3", symbol="TSLA", qty=2.0),
     )
     booked = {"AAPL": 8.0, "MSFT": -4.0}
 

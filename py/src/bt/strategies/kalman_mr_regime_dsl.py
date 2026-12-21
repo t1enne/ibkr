@@ -58,12 +58,13 @@ from typing import Literal, cast
 
 import numpy as np
 
-from src.bt.size.pure import risk_sized_qty
+from src.bt.size.pure import RiskSizingRequest, risk_sized_qty
 from src.bt.state import ActionType
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.series import SeriesView
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 from src.indicators.kalman.strategy import OnlineLevel
+from src.indicators.kalman.types import OnlineLevelConfig
 
 STRATEGY_TYPE = "kalman_mr_regime_dsl"
 
@@ -284,16 +285,17 @@ def _filters(ctx: StrategyContext, params: Params) -> None:
             continue
         if not isinstance(store.get(sym), OnlineLevel):
             store[sym] = OnlineLevel(
-                process_noise=params.process_noise,
-                measurement_noise=params.measurement_noise,
-                warmup_bars=params.warmup_bars,
+                OnlineLevelConfig(
+                    process_noise=params.process_noise,
+                    measurement_noise=params.measurement_noise,
+                    warmup_bars=params.warmup_bars,
+                )
             )
 
 
-def _atr_stop_hit(
-    ctx: StrategyContext, sym: str, is_long: bool, params: Params
-) -> bool:
+def _atr_stop_hit(ctx: StrategyContext, sym: str, is_long: bool) -> bool:
     """Manual ATR stop — engine SL/TP fields are informational, not enforced."""
+    params: Params = ctx.params
     pos = ctx.position(sym)
     if pos is None:
         return False
@@ -337,13 +339,13 @@ def on_candle(ctx: StrategyContext):
 
         if not regime_ok:
             reasons.append("[regime] benchmark left RANGE -> flatten")
-        reason = _exit(ctx, sym, is_long, params)
+        reason = _exit(ctx, sym, is_long)
         if reason:
             reasons.append(reason)
         if not reasons:
             continue
 
-        ctx.close(sym, reason=" | ".join(reasons))
+        ctx.close(sym, CloseSpec(reason=" | ".join(reasons)))
         shared[_COOLDOWN_KEY][sym] = params.cooldown_bars
 
     if not regime_ok:
@@ -360,10 +362,11 @@ def on_candle(ctx: StrategyContext):
         _enter(ctx, sym, params)
 
 
-def _exit(ctx: StrategyContext, sym: str, is_long: bool, params: Params) -> str | None:
+def _exit(ctx: StrategyContext, sym: str, is_long: bool) -> str | None:
     """Converged or ATR-stopped? Returns a close reason, else None."""
+    params: Params = ctx.params
     # ATR stop (strategy-owned; engine SL fields are not enforced)
-    if _atr_stop_hit(ctx, sym, is_long, params):
+    if _atr_stop_hit(ctx, sym, is_long):
         return "[stop] ATR stop hit"
 
     # Convergence: the fade mean-reverted past z_exit
@@ -409,27 +412,29 @@ def _enter(ctx: StrategyContext, sym: str, params: Params) -> None:
         return
 
     # ---- sizing (mechanical, last step) ---------------------------------
-    size = _size_fraction(ctx, sym, params, price, atr_val)
+    size = _size_fraction(ctx, sym, atr_val)
     if size <= 0:
         return
 
     if side == "long":
         ctx.long(
             sym,
-            size=size,
-            reason=f"[fade] long undervalued t={t:.2f} vol({params.volume_mode})",
+            OrderSpec(
+                size=size,
+                reason=f"[fade] long undervalued t={t:.2f} vol({params.volume_mode})",
+            ),
         )
     else:
         ctx.short(
             sym,
-            size=size,
-            reason=f"[fade] short overvalued t={t:.2f} vol({params.volume_mode})",
+            OrderSpec(
+                size=size,
+                reason=f"[fade] short overvalued t={t:.2f} vol({params.volume_mode})",
+            ),
         )
 
 
-def _size_fraction(
-    ctx: StrategyContext, sym: str, params: Params, price: float, atr_val: float
-) -> float:
+def _size_fraction(ctx: StrategyContext, sym: str, atr_val: float) -> float:
     """Return the 0..1 capital fraction to deploy, per ``sizing_mode``.
 
     ``allocation`` (default): a fixed ``symbol_alloc`` fraction of *initial*
@@ -437,6 +442,8 @@ def _size_fraction(
     no leverage. ``risk``: back-solve the fraction from per-trade ``risk_pct``
     and the ``atr_mult``-ATR stop, matching the original risk-scaled sizing.
     """
+    params: Params = ctx.params
+    price = _last(ctx.ohlcv(sym).close)
     if params.sizing_mode == "allocation":
         # Fixed ``symbol_alloc`` of *initial* capital per symbol, but never
         # more than available cash (no leverage).
@@ -453,7 +460,9 @@ def _size_fraction(
     if cash <= 0:
         return 0.0
     qty = risk_sized_qty(
-        equity=cash, price=price, stop_dist=stop_dist, risk_pct=params.risk_pct
+        RiskSizingRequest(
+            equity=cash, price=price, stop_dist=stop_dist, risk_pct=params.risk_pct
+        )
     )
     if qty <= 0:
         return 0.0

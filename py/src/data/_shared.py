@@ -16,7 +16,7 @@ import pandas as pd
 from src.data.db import query_candles
 from src.data.symbols import load_universe_config, market_for_ticker
 from src.data.ticker import normalise
-from src.data.types import PreviewResult, SymbolRequest, UniverseConf
+from src.data.types import CandleWindow, PreviewResult, SymbolRequest, UniverseConf
 from src.data.xcal import is_non_trading_day
 from src.timestamps import to_optional_ts
 
@@ -97,9 +97,7 @@ def recap(df: pd.DataFrame, label: str, market: str | None = None) -> str:
 
 def print_recap(
     symbols: tuple[str, ...],
-    from_date: str,
-    to_date: str | None,
-    bar: str = "1h",
+    window: CandleWindow,
 ) -> None:
     """Query each symbol from DB and print its recap to stderr.
 
@@ -111,9 +109,7 @@ def print_recap(
     """
     for sym in symbols:
         key = normalise(sym)
-        start_ts = to_optional_ts(from_date)
-        end_ts = to_optional_ts(to_date)
-        df = query_candles(key, start_ts, end_ts, bar)
+        df = query_candles(key, window)
         click.echo(recap(df, key, market_for_ticker(key)), err=True)
 
 
@@ -244,7 +240,7 @@ def display_preview(
         end_ts = to_optional_ts(to_date)
         # ``ticker`` is already a series key (the plans come from resolution), so it
         # is passed through unfolded: ``query_candles`` normalises it itself.
-        df = query_candles(ticker, start_ts, end_ts)
+        df = query_candles(ticker, CandleWindow(start_ts, end_ts))
         if not df.empty:
             gaps = find_gaps_48h(df, market_for_ticker(ticker))
             if gaps:

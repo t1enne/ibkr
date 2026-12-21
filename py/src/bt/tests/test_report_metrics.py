@@ -5,6 +5,7 @@ import pandas as pd
 from src.bt.metrics import calculate_portfolio_result
 from src.bt.output import _metric_pairs, render_result_json
 from src.bt.state import PortfolioResult
+from src.bt.types import PortfolioResultInputs
 
 
 def _pf(scaled_trades: int = 0, rejected_trades: int = 0) -> PortfolioResult:
@@ -30,7 +31,13 @@ def test_fill_counts_flow_into_portfolio_result_and_json() -> None:
     """Engine passes both counts -> PortfolioResult -> canonical run JSON."""
     equity = pd.Series([1000.0, 1010.0], index=[0, 1])
     pf = calculate_portfolio_result(
-        equity, (), 1000.0, scaled_trades=16, rejected_trades=2
+        PortfolioResultInputs(
+            equity_curve=equity,
+            trades=(),
+            initial_capital=1000.0,
+            scaled_trades=16,
+            rejected_trades=2,
+        )
     )
     assert pf.scaled_trades == 16
     assert pf.rejected_trades == 2

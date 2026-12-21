@@ -94,7 +94,7 @@ def _fill_write(scope: str, result: OrderResult, now: pd.Timestamp) -> FillWrite
             price=fill.executed_price,
             commission=commission,
             cash_delta=_cash_delta(
-                side, fill.filled_qty, fill.executed_price, commission
+                side, fill.filled_qty * fill.executed_price, commission
             ),
             ts=fill.timestamp,
         )
@@ -104,29 +104,31 @@ def _fill_write(scope: str, result: OrderResult, now: pd.Timestamp) -> FillWrite
 def execution_cash_delta(execution: Execution) -> float:
     """Signed cash flow of one execution: a SELL credits, a BUY debits (net of fee)."""
     return _cash_delta(
-        execution.side, execution.qty, execution.price, execution.commission
+        execution.side, execution.qty * execution.price, execution.commission
     )
 
 
-def commission_of(side: str, qty: float, price: float, cash_delta: float) -> float:
-    """The fee implied by a stored fill's signed *cash_delta* — inverse of ``_cash_delta``.
+def commission_of(side: str, gross: float, cash_delta: float) -> float:
+    """The fee implied by a fill's *gross* (qty × price) and signed *cash_delta*.
 
-    ``_cash_delta`` is ``gross - fee`` for a SELL and ``-(gross + fee)`` for a BUY,
-    so the fee is recovered by subtracting the gross on the credit side and adding
-    it back on the debit side. A fill with no commission stored round-trips to
-    ``0.0``. *side* is the stored leg side (``BUY``/``SELL``, case-insensitive);
-    any other value is treated as the debit side, matching ``_cash_delta``'s
-    non-SELL default.
+    The exact inverse of :func:`_cash_delta`: ``gross - fee`` on the credit side,
+    ``-(gross + fee)`` on the debit side, so the fee is recovered by subtracting
+    the gross for a SELL and adding it back for a BUY. A fill with no commission
+    stored round-trips to ``0.0``. *side* is the stored leg side
+    (``BUY``/``SELL``, case-insensitive); any other value is treated as the debit
+    side, matching ``_cash_delta``'s non-SELL default.
     """
-    gross = qty * price
     if side.upper() == OrderSide.SELL.value:
         return gross - cash_delta
     return -(cash_delta + gross)
 
 
-def _cash_delta(side: OrderSide, qty: float, price: float, commission: float) -> float:
-    """The ONE signed-cash rule: a SELL credits, a BUY debits, both net of fee."""
-    gross = qty * price
+def _cash_delta(side: OrderSide, gross: float, commission: float) -> float:
+    """The ONE signed-cash rule: a SELL credits, a BUY debits, both net of fee.
+
+    *gross* is qty × price: every caller multiplies before it calls, so the rule
+    is stated over the notional both sides of the inverse share.
+    """
     return (gross - commission) if side is OrderSide.SELL else -(gross + commission)
 
 

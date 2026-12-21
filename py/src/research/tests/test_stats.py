@@ -18,9 +18,14 @@ from src.research.stats import (
     residual_returns,
     vol_clustering,
 )
+from src.research.types import MomentumSpec
 
 DAYS = 400
 INDEX = pd.date_range("2020-01-01", periods=DAYS, freq="D")
+
+_MOM_5 = MomentumSpec(lookbacks=(5,), horizons=(5,))
+_MOM_21 = MomentumSpec(lookbacks=(21,), horizons=(21,))
+_MOM_5_21 = MomentumSpec(lookbacks=(5, 21), horizons=(5, 21))
 
 
 def _frame(data: dict[str, list[float]]) -> pd.DataFrame:
@@ -72,7 +77,7 @@ def test_momentum_positive_trend_detected() -> None:
     for k, tilt in enumerate([0.0, 0.02, 0.04, 0.06]):
         cols[f"t{k}"] = (tilt + 0.01 * rng.standard_normal(DAYS)).tolist()
     resid = _frame(cols)
-    cells = momentum_sweep(resid, resid, lookbacks=(5,), horizons=(5,))
+    cells = momentum_sweep(resid, resid, _MOM_5)
     assert len(cells) == 1
     cell = cells[0]
     assert cell.n_rows >= 30
@@ -147,7 +152,7 @@ def test_overlap_inflates_pooled_but_not_effective_t() -> None:
     """White noise (no real effect): overlapping-window pooling must not be
     presented as more significant than the de-overlapped effective t."""
     resid = _noise_frame(202, n=8, days=1500)
-    cells = momentum_sweep(resid, resid, lookbacks=(21,), horizons=(21,))
+    cells = momentum_sweep(resid, resid, _MOM_21)
     cell = cells[0]
     assert cell.n_effective >= 30
     assert cell.t_stat is not None and cell.t_effective is not None
@@ -164,7 +169,7 @@ def test_momentum_effective_fields_populated() -> None:
     """momentum_sweep fills the effective-sample fields on a real panel, and the
     effective sample is strictly smaller than the pooled redundant one."""
     resid = _noise_frame(7, n=6, days=1200)
-    cells = momentum_sweep(resid, resid, lookbacks=(5, 21), horizons=(5, 21))
+    cells = momentum_sweep(resid, resid, _MOM_5_21)
     c21 = next(c for c in cells if c.lookback == 21 and c.horizon == 21)
     assert c21.n_effective < c21.n_rows
     assert (c21.n_effective >= 30) or (c21.t_effective is None)
@@ -178,7 +183,7 @@ def test_effective_too_small_is_flagged() -> None:
     n_effective_too_small and leave t_effective None (never silently reuse the
     pooled significance)."""
     resid = _noise_frame(1, n=3, days=60)
-    cells = momentum_sweep(resid, resid, lookbacks=(21,), horizons=(21,))
+    cells = momentum_sweep(resid, resid, _MOM_21)
     c = cells[0]
     assert c.t_effective is None or c.n_effective_too_small
     if c.t_effective is None:
@@ -200,7 +205,7 @@ def test_effective_t_survives_when_real_persistence_exists() -> None:
             vals.append(x)
         cols[f"m{k}"] = vals
     resid = pd.DataFrame(cols, index=idx)
-    cells = momentum_sweep(resid, resid, lookbacks=(21,), horizons=(21,))
+    cells = momentum_sweep(resid, resid, _MOM_21)
     c = cells[0]
     assert c.n_effective >= 30
     assert c.t_effective is not None

@@ -19,22 +19,20 @@ One consequence of the shim, accepted for now:
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 
 from src.bt.state import PortfolioState
 from src.data.ibkr.client import IbkrClient
-from src.live.adapters.ibkr.broker import IbkrBroker
+from src.live.adapters.ibkr.broker import IbkrBroker, IbkrBrokerConfig
 from src.live.adapters.ibkr.mapping import series_symbols
 from src.live.adapters.ibkr.portfolio_source import IbkrPortfolioSource
 from src.live.book import BookOwnership
 from src.live.capabilities import capabilities_of
-from src.live.ledger import SqliteLedger
 from src.live.pure import OrderResult
 from src.live.result import Result
 from src.live.types import (
+    AdapterBuildRequest,
     FeedError,
-    LiveConfig,
     OrderIntent,
     PortfolioSnapshot,
     exec_params_of,
@@ -83,22 +81,16 @@ class IbkrAdapter:
 
 
 def build_ibkr_adapter(
-    cfg: LiveConfig,
-    scope: str,
-    ledger: SqliteLedger,
+    request: AdapterBuildRequest,
     client: IbkrClient | None,
-    dry_run: bool,
-    log: Callable[[str], None],
-    allow_oth: bool = False,
 ) -> IbkrAdapter:
     """Wire the ibkr read + routing edges for one cycle (see ``resolve_adapter``).
 
     ``client`` is required for ibkr: the factory cannot reach the gateway without
     it, and a missing client is a wiring bug rather than a runtime condition.
-    ``dry_run`` reaches BOTH wrapped edges, so neither can place even if the
-    caller's guard were dropped.
-    ``allow_oth`` when true, the broker may auto-confirm orders placed outside
-    trading hours.
+    ``request.dry_run`` reaches BOTH wrapped edges, so neither can place even if
+    the caller's guard were dropped. ``request.allow_oth`` when true, the broker
+    may auto-confirm orders placed outside trading hours.
 
     The config's ``exchange`` and symbols reach BOTH edges as the same pair: the
     broker translates a series key to the bare broker symbol on the way out, the
@@ -108,27 +100,30 @@ def build_ibkr_adapter(
     """
     if client is None:
         raise ValueError("the ibkr adapter requires a gateway client")
+    cfg = request.cfg
     symbols = series_symbols(cfg.symbols)
     return IbkrAdapter(
-        scope=scope,
+        scope=request.scope,
         source=IbkrPortfolioSource(
             client,
-            scope=scope,
-            ledger=ledger,
+            scope=request.scope,
+            ledger=request.ledger,
             initial_capital=cfg.initial_capital,
-            dry_run=dry_run,
+            dry_run=request.dry_run,
             symbols=symbols,
         ),
         broker=IbkrBroker(
-            client,
-            scope=scope,
-            params=exec_params_of(cfg),
-            exposure=ledger,
-            dry_run=dry_run,
-            log=log,
-            allow_oth=allow_oth,
-            exchange=cfg.exchange,
-            symbols=symbols,
+            IbkrBrokerConfig(
+                client=client,
+                scope=request.scope,
+                params=exec_params_of(cfg),
+                exposure=request.ledger,
+                dry_run=request.dry_run,
+                log=request.log,
+                allow_oth=request.allow_oth,
+                exchange=cfg.exchange,
+                symbols=symbols,
+            )
         ),
     )
 

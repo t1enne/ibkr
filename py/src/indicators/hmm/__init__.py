@@ -14,9 +14,19 @@ Strategy-level owner:
 from src.indicators.hmm.hmm import MarketRegimeHMM, create_regime_features
 from src.indicators.hmm.online import MarketRegimeHMMOnline
 from src.indicators.hmm.strategy import OnlineRegime, OnlineRegimeResult
-from src.indicators.hmm.types import RegimeStats
+from src.indicators.hmm.types import (
+    AllocationPolicy,
+    ForecastMoments,
+    HmmConfig,
+    HmmOnlineConfig,
+    RegimeStats,
+)
 
 __all__ = [
+    "AllocationPolicy",
+    "ForecastMoments",
+    "HmmConfig",
+    "HmmOnlineConfig",
     "MarketRegimeHMM",
     "MarketRegimeHMMOnline",
     "OnlineRegime",

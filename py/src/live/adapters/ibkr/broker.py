@@ -57,15 +57,17 @@ from src.data.venue import UnmappedVenueError, bare_ticker, series_key, venue_fo
 from src.db.models.broker_symbol import IBKR, broker_id_for, canonical_broker_id
 from src.exec.refs import scope_tag
 from src.exec.types import Fill, OrderSide, OrderState
-from src.live.adapters.ibkr.account import positions_book
+from src.live.adapters.ibkr.account import AccountSource, positions_book
 from src.live.adapters.ibkr.mapping import (
     SeriesSymbols,
     parse_executions,
 )
 from src.live.adapters.ibkr.orders import (
+    FillOrigin,
     OrderMappingError,
     ReplyOutcome,
     Ticket,
+    TicketSpec,
     build_ticket,
     classify_reply,
     is_fully_filled,
@@ -82,7 +84,7 @@ from src.live.adapters.ibkr.orders import (
     validate_order,
     whole_quantity,
 )
-from src.live.adapters.ibkr.protect import BracketProtectionMixin
+from src.live.adapters.ibkr.protect import BracketAnchor, BracketProtectionMixin
 from src.live.adapters.ibkr.trades import Execution
 from src.live.book import AccountBook, unexplained
 from src.live.identity import (
@@ -104,6 +106,7 @@ from src.live.types import (
     FeedError,
     OrderIntent,
     PortfolioView,
+    SignalSpec,
     feed_error,
 )
 
@@ -138,6 +141,61 @@ Sleeper = Callable[[float], Awaitable[None]]
 #: every cycle forever, so it must read as unsafe (D3). A genuine cash-exhaustion
 #: refusal never reaches here — it arrives from placement as ``rejected``.
 _STRUCTURAL_KIND = "unfunded"
+
+
+@dataclass(frozen=True)
+class IbkrBrokerConfig:
+    """All of one cycle's ``IbkrBroker`` wiring: its client plus every knob.
+
+    ``scope`` keys the cOIDs and reads, ``params`` prices the execution, and
+    ``exchange``/``symbols`` make a non-US scope routable (``None``/empty = the
+    historical US path: bare tickers, US contract search, no ``exchange`` on the
+    order body). ``conid_lookup``, ``sleep``, ``monotonic``, ``now`` and ``log``
+    are the seams a caller/test overrides; ``dry_run``/``allow_oth`` are the
+    placement and out-of-hours permissions.
+    """
+
+    client: IbkrClient
+    scope: str
+    params: ExecutionParams
+    account: str | None = None
+    exposure: BookExposure | None = None
+    dry_run: bool = False
+    allow_oth: bool = False
+    conid_lookup: ConidLookup | None = None
+    exchange: str | None = None
+    symbols: SeriesSymbols | None = None
+    poll_interval_s: float = DEFAULT_POLL_INTERVAL_S
+    timeout_s: float = DEFAULT_TIMEOUT_S
+    sleep: Sleeper | None = None
+    monotonic: Callable[[], float] = time.monotonic
+    now: Callable[[], pd.Timestamp] | None = None
+    log: Callable[[str], None] | None = None
+
+
+@dataclass(frozen=True)
+class _ResolvedLeg:
+    """A validated intent's resolved wiring: its wire side and target conid."""
+
+    side: OrderSide
+    conid: int
+
+
+@dataclass(frozen=True)
+class _Route:
+    """One placement's replayed book + in-cycle close delta for the guards."""
+
+    in_cycle_delta: float
+    book: PortfolioView | None = None
+
+
+@dataclass(frozen=True)
+class _OrderTrace:
+    """A submitted order's identity carried through the fill-wait branches."""
+
+    order_id: str
+    intent: OrderIntent
+    ticket: Ticket
 
 
 @dataclass(frozen=True)
@@ -270,44 +328,33 @@ class IbkrBroker(BracketProtectionMixin):
     contract search, no ``exchange`` on the order body.
     """
 
-    def __init__(
-        self,
-        client: IbkrClient,
-        *,
-        scope: str,
-        params: ExecutionParams,
-        account: str | None = None,
-        exposure: BookExposure | None = None,
-        dry_run: bool = False,
-        allow_oth: bool = False,
-        conid_lookup: ConidLookup | None = None,
-        exchange: str | None = None,
-        symbols: SeriesSymbols | None = None,
-        poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
-        timeout_s: float = DEFAULT_TIMEOUT_S,
-        sleep: Sleeper | None = None,
-        monotonic: Callable[[], float] = time.monotonic,
-        now: Callable[[], pd.Timestamp] | None = None,
-        log: Callable[[str], None] | None = None,
-    ) -> None:
-        self._client = client
-        self._scope = scope
-        self._params = params
-        self._account = account
-        self._exposure = exposure
-        self._dry_run = dry_run
-        self._allow_oth = allow_oth
+    def __init__(self, config: IbkrBrokerConfig) -> None:
+        self._client = config.client
+        self._scope = config.scope
+        self._params = config.params
+        self._account = config.account
+        self._exposure = config.exposure
+        self._dry_run = config.dry_run
+        self._allow_oth = config.allow_oth
         self._conid_lookup = (
-            conid_lookup if conid_lookup is not None else _default_conid_lookup
+            config.conid_lookup
+            if config.conid_lookup is not None
+            else _default_conid_lookup
         )
-        self._exchange = exchange
-        self._symbols = symbols if symbols is not None else SeriesSymbols()
-        self._poll_interval_s = poll_interval_s
-        self._timeout_s = timeout_s
-        self._sleep = sleep if sleep is not None else asyncio.sleep
-        self._monotonic = monotonic
-        self._now = now if now is not None else lambda: pd.Timestamp.now(tz="UTC")
-        self._log = log if log is not None else (lambda _message: None)
+        self._exchange = config.exchange
+        self._symbols = (
+            config.symbols if config.symbols is not None else SeriesSymbols()
+        )
+        self._poll_interval_s = config.poll_interval_s
+        self._timeout_s = config.timeout_s
+        self._sleep = config.sleep if config.sleep is not None else asyncio.sleep
+        self._monotonic = config.monotonic
+        self._now = (
+            config.now
+            if config.now is not None
+            else (lambda: pd.Timestamp.now(tz="UTC"))
+        )
+        self._log = config.log if config.log is not None else (lambda _message: None)
         # The ONE sanctioned mutable-at-edge: a per-broker conid cache. The
         # broker is constructed per cycle by the adapter factory, so the cache
         # lifetime IS the cycle — no cross-cycle state leaks through it.
@@ -390,20 +437,19 @@ class IbkrBroker(BracketProtectionMixin):
         exposure guard is given a zero in-cycle delta; a cohort leg threads the
         delta its own already-confirmed closes produced (:meth:`place_cohort`).
         """
-        return await self._place(intent, in_cycle_delta=0.0, book=book)
+        return await self._place(intent, _Route(in_cycle_delta=0.0, book=book))
 
     async def _place(
         self,
         intent: OrderIntent,
-        *,
-        in_cycle_delta: float,
-        book: PortfolioView | None = None,
+        route: _Route,
     ) -> Result[OrderResult, FeedError]:
-        """One placement, excusing ``in_cycle_delta`` of our own confirmed closes.
+        """One placement, excusing the route's in-cycle delta of confirmed closes.
 
-        ``in_cycle_delta`` is the signed net change this cycle's already-confirmed
-        reducing fills made to the ACCOUNT on the guard's conid; it is passed in
-        explicitly (never stored) so nothing leaks across cycles.
+        ``route.in_cycle_delta`` is the signed net change this cycle's
+        already-confirmed reducing fills made to the ACCOUNT on the guard's
+        conid; it is passed in explicitly (never stored) so nothing leaks across
+        cycles.
         """
         if self._dry_run:
             return Err(
@@ -417,12 +463,12 @@ class IbkrBroker(BracketProtectionMixin):
                 )
             )
         account = await self._account_id()
-        prepared = await self._prepare_leg(intent, book)
+        prepared = await self._prepare_leg(intent, route.book)
         if isinstance(prepared, Err):
             return Err(cast("FeedError", prepared.error))
-        side, conid = prepared.value
+        leg = prepared.value
         key = intent_key(self._scope, intent)
-        refused = await self._pre_guard(intent, side, conid, in_cycle_delta)
+        refused = await self._pre_guard(intent, leg, route)
         if refused is not None:
             return Err(refused)
         # INV-1: a SUCCESSFUL working-orders read is a precondition for ANY POST.
@@ -438,14 +484,14 @@ class IbkrBroker(BracketProtectionMixin):
             self._log(
                 f"adopting already-working order {found.order_id} for {found.order_ref}"
             )
-            return await self._adopt(intent, key, side, conid, found)
+            return await self._adopt(intent, leg, found)
         # No working order: the executions sweep proves no predecessor filled.
         # A found fill is a duplicate-open danger — report ``unresolved``, never
         # re-mint. A failed read fails closed (no POST).
         guarded = await self._guard_lost_predecessor(intent, key)
         if guarded is not None:
             return guarded
-        return await self._submit_new(account, intent, key, side, conid)
+        return await self._submit_new(account, intent, leg)
 
     async def place_cohort(
         self,
@@ -504,13 +550,19 @@ class IbkrBroker(BracketProtectionMixin):
                     close_failed = True
                     continue
             placed = await self._place(
-                scaled.get(ident, intent), in_cycle_delta=in_cycle_delta, book=book
+                scaled.get(ident, intent),
+                _Route(in_cycle_delta=in_cycle_delta, book=book),
             )
             if isinstance(placed, Err):
                 error = cast("FeedError", placed.error)
                 message = f"{error.kind}: {error.message}"
                 self._log(f"order failed {intent.symbol}: {message}")
-                results.append(_failed(intent, message, error.kind, error.filled_qty))
+                results.append(
+                    replace(
+                        _failed(intent, message, error.kind),
+                        filled_qty=error.filled_qty,
+                    )
+                )
             else:
                 results.append(placed.value)
                 # The close's fill has moved the ACCOUNT net but not our durable
@@ -530,7 +582,9 @@ class IbkrBroker(BracketProtectionMixin):
                 ):
                     results.extend(
                         await self._protect_after_fill(
-                            intent, placed.value, in_cycle_delta, book
+                            intent,
+                            placed.value,
+                            _Route(in_cycle_delta=in_cycle_delta, book=book),
                         )
                     )
             if intent.action is ActionType.close and (
@@ -582,8 +636,7 @@ class IbkrBroker(BracketProtectionMixin):
         self,
         intent: OrderIntent,
         result: OrderResult,
-        in_cycle_delta: float,
-        book: PortfolioView | None = None,
+        route: _Route,
     ) -> tuple[OrderResult, ...]:
         """Place the OCA pair for a confirmed entry fill; a failure is NAKED.
 
@@ -601,11 +654,8 @@ class IbkrBroker(BracketProtectionMixin):
         conid = await self._conid(intent.symbol)
         placed = await self._place_bracket(
             intent,
-            filled_qty=result.filled_qty
-            if result.filled_qty is not None
-            else fill.filled_qty,
-            conid=conid,
-            fill_ts=fill.timestamp,
+            result.filled_qty if result.filled_qty is not None else fill.filled_qty,
+            BracketAnchor(conid=conid, anchor=fill.timestamp),
         )
         if isinstance(placed, Err):
             error = cast("FeedError", placed.error)
@@ -619,13 +669,7 @@ class IbkrBroker(BracketProtectionMixin):
         refused = await self._cancel_pair_before_close(intent)
         if refused is not None:
             return (unprotected, *refused)
-        closed = await self._synthetic_close(
-            intent,
-            result=result,
-            conid=conid,
-            in_cycle_delta=in_cycle_delta,
-            book=book,
-        )
+        closed = await self._synthetic_close(intent, result, route)
         if isinstance(closed, Err):
             close_error = cast("FeedError", closed.error)
             self._log(
@@ -638,11 +682,8 @@ class IbkrBroker(BracketProtectionMixin):
     async def _synthetic_close(
         self,
         intent: OrderIntent,
-        *,
         result: OrderResult,
-        conid: int,
-        in_cycle_delta: float,
-        book: PortfolioView | None = None,
+        route: _Route,
     ) -> Result[OrderResult, FeedError]:
         """Close a NAKED lot at market (spec §4.2): the protective response to a
         bracket that cannot be proven resting."""
@@ -655,6 +696,7 @@ class IbkrBroker(BracketProtectionMixin):
                     intent.symbol,
                 )
             )
+        conid = await self._conid(intent.symbol)
         close = OrderIntent(
             symbol=intent.symbol,
             action=ActionType.close,
@@ -664,7 +706,7 @@ class IbkrBroker(BracketProtectionMixin):
             position_id=str(conid),
             decision_ts=fill.timestamp,
         )
-        return await self._place(close, in_cycle_delta=in_cycle_delta, book=book)
+        return await self._place(close, route)
 
     async def _cancel_pair_before_close(
         self, intent: OrderIntent
@@ -773,6 +815,7 @@ class IbkrBroker(BracketProtectionMixin):
         """
         deadline = self._monotonic() + self._timeout_s
         status: dict[str, object] = {}
+        trace = _OrderTrace(order_id=order_id, intent=intent, ticket=ticket)
         while True:
             fetched = await self._status(order_id)
             if isinstance(fetched, Err):
@@ -781,16 +824,16 @@ class IbkrBroker(BracketProtectionMixin):
             if is_terminal(status) or is_fully_filled(
                 status, self._filled_qty(ticket, intent, status)
             ):
-                return self._terminal_result(order_id, intent, ticket, status)
+                return self._terminal_result(trace, status)
             if self._monotonic() >= deadline:
-                return self._unresolved_result(order_id, intent, ticket, status)
+                return self._unresolved_result(trace, status)
             await self._sleep(self._poll_interval_s)
 
     # -- internals: pre-flight --------------------------------------------
 
     async def _prepare_leg(
         self, intent: OrderIntent, book: PortfolioView | None = None
-    ) -> Result[tuple[OrderSide, int], FeedError]:
+    ) -> Result[_ResolvedLeg, FeedError]:
         """Validate the intent and resolve its side + conid, before any POST.
 
         A close whose lot is not in the passed book, an unsupported order type or
@@ -812,7 +855,7 @@ class IbkrBroker(BracketProtectionMixin):
             return Err(
                 feed_error(kind, f"{intent.symbol}: {exc}", symbol=intent.symbol)
             )
-        return Ok((side, conid))
+        return Ok(_ResolvedLeg(side=side, conid=conid))
 
     def _venue_of(self, symbol: str) -> str | None:
         """The venue *symbol* (a SERIES KEY) lists on.
@@ -879,9 +922,8 @@ class IbkrBroker(BracketProtectionMixin):
     async def _pre_guard(
         self,
         intent: OrderIntent,
-        side: OrderSide,
-        conid: int,
-        in_cycle_delta: float,
+        leg: _ResolvedLeg,
+        route: _Route,
     ) -> FeedError | None:
         """The pre-submit safety guards, run before any working-orders read.
 
@@ -897,7 +939,7 @@ class IbkrBroker(BracketProtectionMixin):
         already made to the account.
         """
         if intent.action is ActionType.close:
-            return await self._close_guard(intent, side, conid)
+            return await self._close_guard(intent, leg.side, leg.conid)
         try:
             whole = whole_quantity(intent)
         except OrderMappingError as exc:
@@ -907,7 +949,7 @@ class IbkrBroker(BracketProtectionMixin):
         refused = self._open_cash_guard(intent, whole)
         if refused is not None:
             return refused
-        return await self._open_exposure_guard(intent, conid, in_cycle_delta)
+        return await self._open_exposure_guard(intent, leg.conid, route.in_cycle_delta)
 
     async def _guard_reads(
         self, intent: OrderIntent, conid: int, leg: str
@@ -1158,9 +1200,7 @@ class IbkrBroker(BracketProtectionMixin):
     async def _adopt(
         self,
         intent: OrderIntent,
-        key: IntentKey,
-        side: OrderSide,
-        conid: int,
+        leg: _ResolvedLeg,
         found: WorkingOrder,
     ) -> Result[OrderResult, FeedError]:
         """Wait on a working order the pre-flight read already adopted (no submit).
@@ -1171,10 +1211,12 @@ class IbkrBroker(BracketProtectionMixin):
         """
         ticket = build_ticket(
             intent,
-            conid=conid,
-            side=side,
-            order_ref=found.order_ref,
-            exchange=self._venue_of(intent.symbol),
+            TicketSpec(
+                conid=leg.conid,
+                side=leg.side,
+                order_ref=found.order_ref,
+                exchange=self._venue_of(intent.symbol),
+            ),
         )
         result = await self.wait_filled(found.order_id, intent, ticket)
         return self._settle_wait(result, found.order_id, adopted=True)
@@ -1183,9 +1225,7 @@ class IbkrBroker(BracketProtectionMixin):
         self,
         account: str,
         intent: OrderIntent,
-        key: IntentKey,
-        side: OrderSide,
-        conid: int,
+        leg: _ResolvedLeg,
     ) -> Result[OrderResult, FeedError]:
         """Build the ticket with the PURE ref, submit, and settle the wait.
 
@@ -1194,13 +1234,16 @@ class IbkrBroker(BracketProtectionMixin):
         reads (working orders + executions sweep) already proved no predecessor
         exists before this POST.
         """
+        key = intent_key(self._scope, intent)
         try:
             ticket = build_ticket(
                 intent,
-                conid=conid,
-                side=side,
-                order_ref=order_ref(key),
-                exchange=self._venue_of(intent.symbol),
+                TicketSpec(
+                    conid=leg.conid,
+                    side=leg.side,
+                    order_ref=order_ref(key),
+                    exchange=self._venue_of(intent.symbol),
+                ),
             )
         except OrderMappingError as exc:
             return Err(feed_error("rejected", f"{intent.symbol}: {exc}", intent.symbol))
@@ -1420,10 +1463,12 @@ class IbkrBroker(BracketProtectionMixin):
             return None
         return positions_book(
             raw,
-            account=account,
-            source=self._client.base_url,
-            as_of=self._now(),
-            symbols=self._symbols,
+            AccountSource(
+                account=account,
+                source=self._client.base_url,
+                symbols=self._symbols,
+            ),
+            self._now(),
         )
 
     async def _status(self, order_id: str) -> Result[dict[str, object], FeedError]:
@@ -1446,7 +1491,10 @@ class IbkrBroker(BracketProtectionMixin):
     ) -> Fill | None:
         """The shared ``Fill`` for a status body, or ``None`` when nothing filled."""
         return status_to_fill(
-            status, order_ref=ticket.order_ref, symbol=intent.symbol, side=ticket.side
+            status,
+            FillOrigin(
+                order_ref=ticket.order_ref, symbol=intent.symbol, side=ticket.side
+            ),
         )
 
     def _filled_qty(
@@ -1458,41 +1506,41 @@ class IbkrBroker(BracketProtectionMixin):
 
     def _terminal_result(
         self,
-        order_id: str,
-        intent: OrderIntent,
-        ticket: Ticket,
+        trace: _OrderTrace,
         status: dict[str, object],
     ) -> _WaitOutcome:
         """A terminal (or completed) status -> a fill, or a typed terminal failure."""
         raw = order_status_of(status)
-        fill = self._filled(ticket, intent, status)
+        fill = self._filled(trace.ticket, trace.intent, status)
         if fill is None:
-            return self._no_readable_fill(order_id, intent, ticket, raw, status)
+            return self._no_readable_fill(trace, raw, status)
         if not is_fully_filled(status, fill.qty):
             return _WaitOutcome(
                 Err(
                     FeedError(
                         kind="unfilled",
                         message=(
-                            f"order {ticket.order_ref} ({order_id}) status {raw} with "
-                            f"only {fill.qty:g} of {intent.qty:g} filled"
+                            f"order {trace.ticket.order_ref} ({trace.order_id}) "
+                            f"status {raw} with only {fill.qty:g} of "
+                            f"{trace.intent.qty:g} filled"
                         ),
-                        symbol=intent.symbol,
+                        symbol=trace.intent.symbol,
                         filled_qty=fill.qty,
                     )
                 ),
             )
-        position_id = intent.position_id or str(ticket.conid)
+        position_id = trace.intent.position_id or str(trace.ticket.conid)
         message = (
-            f"{intent.action.value} {intent.symbol} qty={fill.qty:g} "
-            f"@ {fill.price:.4f} cOID={ticket.order_ref} order_id={order_id}"
+            f"{trace.intent.action.value} {trace.intent.symbol} qty={fill.qty:g} "
+            f"@ {fill.price:.4f} cOID={trace.ticket.order_ref} "
+            f"order_id={trace.order_id}"
         )
         self._log(message)
         return _WaitOutcome(
             Ok(
                 OrderResult(
-                    intent=intent,
-                    fill=self._fill_event(intent, ticket, fill),
+                    intent=trace.intent,
+                    fill=self._fill_event(trace.intent, trace.ticket, fill),
                     ok=True,
                     message=message,
                     position_id=position_id,
@@ -1503,9 +1551,7 @@ class IbkrBroker(BracketProtectionMixin):
 
     def _no_readable_fill(
         self,
-        order_id: str,
-        intent: OrderIntent,
-        ticket: Ticket,
+        trace: _OrderTrace,
         raw: str,
         status: dict[str, object],
     ) -> _WaitOutcome:
@@ -1516,11 +1562,11 @@ class IbkrBroker(BracketProtectionMixin):
                     FeedError(
                         kind="unresolved",
                         message=(
-                            f"order {ticket.order_ref} ({order_id}) status {raw}: "
-                            f"terminal Filled but cum_fill unreadable — the order "
-                            f"filled; its quantity is unknown"
+                            f"order {trace.ticket.order_ref} ({trace.order_id}) "
+                            f"status {raw}: terminal Filled but cum_fill "
+                            f"unreadable — the order filled; its quantity is unknown"
                         ),
-                        symbol=intent.symbol,
+                        symbol=trace.intent.symbol,
                     )
                 ),
             )
@@ -1529,19 +1575,17 @@ class IbkrBroker(BracketProtectionMixin):
                 FeedError(
                     kind="rejected",
                     message=(
-                        f"order {ticket.order_ref} ({order_id}) status {raw}: "
-                        f"nothing filled"
+                        f"order {trace.ticket.order_ref} ({trace.order_id}) "
+                        f"status {raw}: nothing filled"
                     ),
-                    symbol=intent.symbol,
+                    symbol=trace.intent.symbol,
                 )
             ),
         )
 
     def _unresolved_result(
         self,
-        order_id: str,
-        intent: OrderIntent,
-        ticket: Ticket,
+        trace: _OrderTrace,
         status: dict[str, object],
     ) -> _WaitOutcome:
         """No terminal status at the deadline -> a timeout, reported as unsure.
@@ -1553,17 +1597,17 @@ class IbkrBroker(BracketProtectionMixin):
         PENDING outcome: safe, exit 0, no fill claimed.
         """
         raw = order_status_of(status)
-        fill = self._filled(ticket, intent, status)
+        fill = self._filled(trace.ticket, trace.intent, status)
         filled_qty = fill.qty if fill is not None else 0.0
         if self._allow_oth and filled_qty == 0 and is_resting_status(raw):
             message = (
-                f"order {ticket.order_ref} ({order_id}) still {raw} after "
-                f"{self._timeout_s:g}s: accepted resting (no fill yet)"
+                f"order {trace.ticket.order_ref} ({trace.order_id}) still {raw} "
+                f"after {self._timeout_s:g}s: accepted resting (no fill yet)"
             )
             return _WaitOutcome(
                 Ok(
                     OrderResult(
-                        intent=intent,
+                        intent=trace.intent,
                         fill=None,
                         ok=True,
                         message=message,
@@ -1576,21 +1620,21 @@ class IbkrBroker(BracketProtectionMixin):
             )
         if filled_qty > 0:
             message = (
-                f"order {ticket.order_ref} ({order_id}) still {raw} after "
-                f"{self._timeout_s:g}s with {filled_qty:g} of "
-                f"{intent.qty:g} filled"
+                f"order {trace.ticket.order_ref} ({trace.order_id}) still {raw} "
+                f"after {self._timeout_s:g}s with {filled_qty:g} of "
+                f"{trace.intent.qty:g} filled"
             )
         else:
             message = (
-                f"order {ticket.order_ref} ({order_id}) still {raw} after "
-                f"{self._timeout_s:g}s: no terminal status"
+                f"order {trace.ticket.order_ref} ({trace.order_id}) still {raw} "
+                f"after {self._timeout_s:g}s: no terminal status"
             )
         return _WaitOutcome(
             Err(
                 FeedError(
                     kind="timeout",
                     message=message,
-                    symbol=intent.symbol,
+                    symbol=trace.intent.symbol,
                     filled_qty=filled_qty,
                 )
             ),
@@ -1604,16 +1648,18 @@ class IbkrBroker(BracketProtectionMixin):
         guess made at submission time.
         """
         signal = trade_signal(
-            symbol=intent.symbol,
-            action=intent.action,
-            price=fill.price,
-            qty=fill.qty,
-            ts=self._now(),
-            reason=intent.reason,
-            position_id=intent.position_id,
-            stop_loss=intent.stop_loss,
-            take_profit=intent.take_profit,
-            tag=intent.tag,
+            SignalSpec(
+                symbol=intent.symbol,
+                action=intent.action,
+                price=fill.price,
+                qty=fill.qty,
+                ts=self._now(),
+                reason=intent.reason,
+                position_id=intent.position_id,
+                stop_loss=intent.stop_loss,
+                take_profit=intent.take_profit,
+                tag=intent.tag,
+            )
         )
         return FillEvent(
             signal=signal,
@@ -1698,7 +1744,6 @@ def _failed(
     intent: OrderIntent,
     message: str,
     kind: str = "rejected",
-    filled_qty: float | None = None,
 ) -> OrderResult:
     """A dropped/refused order as a failed ``OrderResult`` carrying its outcome."""
     return OrderResult(
@@ -1708,8 +1753,14 @@ def _failed(
         message=message,
         outcome=_outcome_for_kind(kind),
         error_kind=kind,
-        filled_qty=filled_qty,
+        filled_qty=None,
     )
 
 
-__all__ = ["DEFAULT_POLL_INTERVAL_S", "DEFAULT_TIMEOUT_S", "MAX_REPLIES", "IbkrBroker"]
+__all__ = [
+    "DEFAULT_POLL_INTERVAL_S",
+    "DEFAULT_TIMEOUT_S",
+    "MAX_REPLIES",
+    "IbkrBroker",
+    "IbkrBrokerConfig",
+]

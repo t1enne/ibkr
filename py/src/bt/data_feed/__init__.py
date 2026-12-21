@@ -23,10 +23,11 @@ import pandas as pd
 from pandas import Timestamp
 
 from src.bt.state import Candle
-from src.data import sync_data
+from src.data import DownloadRequest, download
 from src.data.symbols import market_for_ticker
+from src.data.types import CandleWindow
 from src.data.xcal import is_non_trading_day
-from src.utils import get_local_candles
+from src.utils import LocalCandleRequest, get_local_candles
 
 # Maximum tolerated discontinuity between consecutive bars of a symbol.
 # Any gap strictly greater than this is treated as missing/corrupt data and
@@ -42,6 +43,17 @@ class GapBreak:
     prev_ts: pd.Timestamp
     next_ts: pd.Timestamp
     duration: pd.Timedelta
+
+
+@dataclass(frozen=True)
+class GapPolicy:
+    """Gap-guard configuration: threshold and per-symbol venue calendars."""
+
+    max_gap: pd.Timedelta = DEFAULT_MAX_GAP
+    markets: Mapping[str, str] | None = None
+
+
+_DEFAULT_GAP_POLICY = GapPolicy()
 
 
 def _trading_days_between(
@@ -69,8 +81,7 @@ def _trading_days_between(
 def detect_gaps(
     df: pd.DataFrame,
     symbols: list[str],
-    max_gap: pd.Timedelta = DEFAULT_MAX_GAP,
-    markets: Mapping[str, str] | None = None,
+    policy: GapPolicy = _DEFAULT_GAP_POLICY,
 ) -> dict[str, tuple[GapBreak, ...]]:
     """Return, per symbol, the gaps (delta between consecutive bars) > max_gap.
 
@@ -80,16 +91,16 @@ def detect_gaps(
     Args:
         df: MultiIndex-column frame (symbol, field) as produced by load_candles.
         symbols: Symbols whose columns to inspect.
-        max_gap: Threshold; only gaps strictly greater than this are reported.
-        markets: Per-symbol venue whose holiday calendar applies. A symbol
-            absent from the map (or ``None`` for the whole map) falls back to
-            the New York calendar — the historical US-only behaviour.
+        policy: Threshold and per-symbol venue calendars. A symbol absent from
+            the venue map (or ``None`` for the whole map) falls back to the New
+            York calendar — the historical US-only behaviour.
 
     Returns:
         Mapping ``symbol -> tuple[GapBreak, ...]``. Symbols with no gaps do not
         appear as keys (use ``.get(symbol, ())`` for a safe default).
     """
-    venues = markets or {}
+    venues = policy.markets or {}
+    max_gap = policy.max_gap
     report: dict[str, tuple[GapBreak, ...]] = {}
     for symbol in symbols:
         venue = venues.get(symbol)
@@ -155,10 +166,8 @@ def _markets_for(symbols: list[str]) -> dict[str, str]:
 
 def load_candles(
     symbols: list[str],
-    start: pd.Timestamp,
-    end: pd.Timestamp,
-    bar: str,
-    max_gap: pd.Timedelta = DEFAULT_MAX_GAP,
+    window: CandleWindow,
+    policy: GapPolicy = _DEFAULT_GAP_POLICY,
 ) -> pd.DataFrame:
     """Pure function - loads candles for given symbols and date range.
 
@@ -174,18 +183,23 @@ def load_candles(
 
     Args:
         symbols: List of ticker symbols
-        start: Start timestamp
-        end: End timestamp
-        bar: Bar size (e.g., "1h", "1d")
-        max_gap: Maximum tolerated discontinuity between consecutive bars.
+        window: Read window (start/end bounds and bar size)
+        policy: Gap-guard threshold and optional venue overrides
 
     Returns:
         DataFrame with MultiIndex (symbol, timestamp) containing OHLCV data
 
     Raises:
-        DataIntegrityError: If any symbol has a gap > ``max_gap``.
+        DataIntegrityError: If any symbol has a gap > ``policy.max_gap``.
     """
-    time_series = [get_local_candles(s, start, end, bar) for s in symbols]
+    assert window.from_datetime is not None, "load_candles requires a start bound"
+    assert window.to_datetime is not None, "load_candles requires an end bound"
+    start = cast(pd.Timestamp, pd.Timestamp(window.from_datetime))
+    end = cast(pd.Timestamp, pd.Timestamp(window.to_datetime))
+    time_series = [
+        get_local_candles(LocalCandleRequest(s, start, end, window.bar))
+        for s in symbols
+    ]
     df = pd.concat(time_series, axis=1, keys=symbols, sort=False)
     # The engine iterates candles by index order (per-symbol arrays aligned by
     # row). Guarantee chronological order regardless of source row order so
@@ -196,11 +210,20 @@ def load_candles(
     # ``pd.Timedelta.max`` is the documented "skip the check" sentinel — don't
     # scan for gaps when the caller explicitly opted out. (NB: pandas returns a
     # fresh ``Timedelta.max`` object per access, so compare by value, not id.)
-    if max_gap == pd.Timedelta.max:
+    if policy.max_gap == pd.Timedelta.max:
         return df
 
     report = detect_gaps(
-        df, list(symbols), max_gap=max_gap, markets=_markets_for(list(symbols))
+        df,
+        list(symbols),
+        GapPolicy(
+            max_gap=policy.max_gap,
+            markets=(
+                policy.markets
+                if policy.markets is not None
+                else _markets_for(list(symbols))
+            ),
+        ),
     )
     if report:
         lines = [
@@ -208,7 +231,7 @@ def load_candles(
             for sym, breaks in report.items()
         ]
         raise DataIntegrityError(
-            f"Candle data contains gaps > {max_gap}: {'; '.join(lines)}"
+            f"Candle data contains gaps > {policy.max_gap}: {'; '.join(lines)}"
         )
     return df
 
@@ -257,9 +280,7 @@ def candles_from_dataframe(
 
 def sync_and_load(
     symbols: list[str],
-    start: pd.Timestamp,
-    end: pd.Timestamp,
-    bar: str,
+    window: CandleWindow,
 ) -> pd.DataFrame:
     """Sync data from IBKR and load into DataFrame.
 
@@ -267,8 +288,11 @@ def sync_and_load(
     """
     import asyncio
 
+    assert window.from_datetime is not None, "sync_and_load requires a start bound"
+    start = cast(pd.Timestamp, pd.Timestamp(window.from_datetime))
+
     async def _sync():
-        await sync_data(symbols, from_date=start.date())
+        await download(DownloadRequest(tuple(symbols), from_date=start.date()))
 
     asyncio.run(_sync())
-    return load_candles(symbols, start, end, bar)
+    return load_candles(symbols, window)

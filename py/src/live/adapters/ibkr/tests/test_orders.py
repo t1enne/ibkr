@@ -20,7 +20,9 @@ from src.exec.types import (
     OrderType,
 )
 from src.live.adapters.ibkr.orders import (
+    FillOrigin,
     OrderMappingError,
+    TicketSpec,
     UnknownCloseLot,
     UnsupportedOrderType,
     build_ticket,
@@ -77,23 +79,15 @@ _FLAT_PARAMS = ExecutionParams(
 def _intent(
     symbol: str = "AAPL",
     action: ActionType = ActionType.long,
-    *,
     position_id: str | None = None,
-    order_type: OrderType = OrderType.MKT,
-    qty: float = 10.0,
-    stop_loss: float | None = None,
-    take_profit: float | None = None,
 ) -> OrderIntent:
     return OrderIntent(
         symbol=symbol,
         action=action,
-        qty=qty,
+        qty=10.0,
         ref_price=100.0,
         reason="test",
         position_id=position_id,
-        order_type=order_type,
-        stop_loss=stop_loss,
-        take_profit=take_profit,
     )
 
 
@@ -129,10 +123,11 @@ def test_ref_is_pure_and_keyed_on_the_intent() -> None:
 def test_build_ticket_close_floors_the_quantity() -> None:
     # A reducing order must never round UP: a 1.6-share close sends 1 share, not
     # 2 (2 would flip the 1.6 long into a 0.4 short — finding 2).
-    intent = _intent(action=ActionType.close, position_id="55", qty=1.6)
+    intent = replace_intent(_intent(action=ActionType.close, position_id="55"), qty=1.6)
     ref = order_ref(intent_key(SCOPE, intent))
     ticket = build_ticket(
-        intent, conid=1, side=order_side(intent, ActionType.long), order_ref=ref
+        intent,
+        TicketSpec(conid=1, side=order_side(intent, ActionType.long), order_ref=ref),
     )
     assert ticket.body["quantity"] == 1.0
     assert ticket.rounded
@@ -140,23 +135,27 @@ def test_build_ticket_close_floors_the_quantity() -> None:
 
 def test_build_ticket_close_that_floors_to_zero_is_refused() -> None:
     # A sub-share close floors to 0: refuse it, never send 1 (which would flip).
-    intent = _intent(action=ActionType.close, position_id="55", qty=0.6)
+    intent = replace_intent(_intent(action=ActionType.close, position_id="55"), qty=0.6)
     with pytest.raises(OrderMappingError, match="non-positive whole-share"):
         build_ticket(
             intent,
-            conid=1,
-            side=order_side(intent, ActionType.long),
-            order_ref=order_ref(intent_key(SCOPE, intent)),
+            TicketSpec(
+                conid=1,
+                side=order_side(intent, ActionType.long),
+                order_ref=order_ref(intent_key(SCOPE, intent)),
+            ),
         )
 
 
 def test_build_ticket_rejects_lmt() -> None:
     with pytest.raises(UnsupportedOrderType, match="phase 4"):
         build_ticket(
-            _intent(order_type=OrderType.LMT),
-            conid=1,
-            side=OrderSide.BUY,
-            order_ref=order_ref(intent_key(SCOPE, _intent())),
+            replace_intent(_intent(), order_type=OrderType.LMT),
+            TicketSpec(
+                conid=1,
+                side=OrderSide.BUY,
+                order_ref=order_ref(intent_key(SCOPE, _intent())),
+            ),
         )
 
 
@@ -171,10 +170,12 @@ def test_entry_ticket_carrying_a_level_is_admitted_but_never_carries_it(
     # protective CHILDREN after the entry is confirmed filled, never on the
     # entry ticket. The ticket stays MKT/DAY and body carries no ``price``.
     ticket = build_ticket(
-        _intent(stop_loss=stop_loss, take_profit=take_profit),
-        conid=1,
-        side=OrderSide.BUY,
-        order_ref=order_ref(intent_key(SCOPE, _intent())),
+        replace_intent(_intent(), stop_loss=stop_loss, take_profit=take_profit),
+        TicketSpec(
+            conid=1,
+            side=OrderSide.BUY,
+            order_ref=order_ref(intent_key(SCOPE, _intent())),
+        ),
     )
     assert ticket.body["orderType"] == "MKT"
     assert ticket.body["tif"] == "DAY"
@@ -184,18 +185,19 @@ def test_entry_ticket_carrying_a_level_is_admitted_but_never_carries_it(
 def test_protective_stp_ticket_is_gtc_and_carries_the_trigger_on_price() -> None:
     # The wire contract (spec §0): an STP trigger is ``price`` (never ``auxPrice``)
     # and the protective child rests GTC.
-    child = _intent(
-        action=ActionType.close,
-        position_id="1",
+    child = replace_intent(
+        _intent(action=ActionType.close, position_id="1"),
         order_type=OrderType.STP,
         stop_loss=92.0,
     )
     child = replace_intent(child, protective=True, position_side=ActionType.long)
     ticket = build_ticket(
         child,
-        conid=1,
-        side=OrderSide.SELL,
-        order_ref=order_ref(intent_key(SCOPE, child)),
+        TicketSpec(
+            conid=1,
+            side=OrderSide.SELL,
+            order_ref=order_ref(intent_key(SCOPE, child)),
+        ),
     )
     assert ticket.body["orderType"] == "STP"
     assert ticket.body["tif"] == "GTC"
@@ -203,18 +205,19 @@ def test_protective_stp_ticket_is_gtc_and_carries_the_trigger_on_price() -> None
 
 
 def test_protective_lmt_ticket_is_gtc_and_carries_the_limit_on_price() -> None:
-    child = _intent(
-        action=ActionType.close,
-        position_id="1",
+    child = replace_intent(
+        _intent(action=ActionType.close, position_id="1"),
         order_type=OrderType.LMT,
         take_profit=108.0,
     )
     child = replace_intent(child, protective=True, position_side=ActionType.long)
     ticket = build_ticket(
         child,
-        conid=1,
-        side=OrderSide.SELL,
-        order_ref=order_ref(intent_key(SCOPE, child)),
+        TicketSpec(
+            conid=1,
+            side=OrderSide.SELL,
+            order_ref=order_ref(intent_key(SCOPE, child)),
+        ),
     )
     assert ticket.body["orderType"] == "LMT"
     assert ticket.body["tif"] == "GTC"
@@ -222,16 +225,17 @@ def test_protective_lmt_ticket_is_gtc_and_carries_the_limit_on_price() -> None:
 
 
 def test_protective_stp_requires_a_finite_positive_stop_level() -> None:
-    child = _intent(action=ActionType.close, position_id="1", order_type=OrderType.STP)
+    child = replace_intent(
+        _intent(action=ActionType.close, position_id="1"), order_type=OrderType.STP
+    )
     child = replace_intent(child, protective=True, position_side=ActionType.long)
     with pytest.raises(OrderMappingError, match="stop_loss"):
         validate_order(child)
 
 
 def test_protective_order_requires_a_proven_lot_side() -> None:
-    child = _intent(
-        action=ActionType.close,
-        position_id="1",
+    child = replace_intent(
+        _intent(action=ActionType.close, position_id="1"),
         order_type=OrderType.STP,
         stop_loss=92.0,
     )
@@ -319,9 +323,7 @@ def test_order_state_table(status: str, expected: OrderState) -> None:
 def test_status_to_fill_reads_cum_fill_and_average_price() -> None:
     fill = status_to_fill(
         {"order_status": "Filled", "cum_fill": "3", "average_price": "99.5"},
-        order_ref="ref-1",
-        symbol="AAPL",
-        side=OrderSide.BUY,
+        FillOrigin(order_ref="ref-1", symbol="AAPL", side=OrderSide.BUY),
     )
     assert fill is not None
     assert (fill.qty, fill.price, fill.order_ref, fill.symbol) == (
@@ -336,9 +338,7 @@ def test_status_to_fill_none_when_nothing_filled() -> None:
     assert (
         status_to_fill(
             {"order_status": "Submitted", "cum_fill": "0"},
-            order_ref="ref-1",
-            symbol="AAPL",
-            side=OrderSide.BUY,
+            FillOrigin(order_ref="ref-1", symbol="AAPL", side=OrderSide.BUY),
         )
         is None
     )
@@ -378,26 +378,26 @@ def test_is_fully_filled_false_when_a_terminal_filled_has_no_readable_fill() -> 
 # --- cohort cash scaling (backtest parity) ----------------------------------
 
 
-def _open(symbol: str, qty: float, price: float, bound: float) -> OrderIntent:
+def _open(symbol: str, qty: float, bound: float) -> OrderIntent:
     return OrderIntent(
         symbol=symbol,
         action=ActionType.long,
         qty=qty,
-        ref_price=price,
+        ref_price=100.0,
         reason="open",
         cash_bound=bound,
     )
 
 
 def test_lone_open_is_never_scaled() -> None:
-    plan = scale_open_cohort((_open("AAPL", 100.0, 100.0, 5000.0),), _FLAT_PARAMS)
+    plan = scale_open_cohort((_open("AAPL", 100.0, 5000.0),), _FLAT_PARAMS)
     assert plan.scale is None and not plan.dropped
     assert plan.intents[0].qty == 100.0
 
 
 def test_multi_open_cohort_scales_to_the_shared_bound() -> None:
     plan = scale_open_cohort(
-        (_open("AAPL", 100.0, 100.0, 15000.0), _open("MSFT", 100.0, 100.0, 15000.0)),
+        (_open("AAPL", 100.0, 15000.0), _open("MSFT", 100.0, 15000.0)),
         _FLAT_PARAMS,
     )
     assert plan.scale is not None
@@ -408,7 +408,7 @@ def test_multi_open_cohort_scales_to_the_shared_bound() -> None:
 
 def test_cohort_that_already_fits_is_not_scaled() -> None:
     plan = scale_open_cohort(
-        (_open("AAPL", 10.0, 100.0, 15000.0), _open("MSFT", 10.0, 100.0, 15000.0)),
+        (_open("AAPL", 10.0, 15000.0), _open("MSFT", 10.0, 15000.0)),
         _FLAT_PARAMS,
     )
     assert plan.scale is None and not plan.dropped
@@ -416,20 +416,18 @@ def test_cohort_that_already_fits_is_not_scaled() -> None:
 
 def test_scaled_open_that_floors_to_zero_is_dropped() -> None:
     plan = scale_open_cohort(
-        (_open("AAPL", 100.0, 100.0, 5000.0), _open("MSFT", 1.0, 100.0, 5000.0)),
+        (_open("AAPL", 100.0, 5000.0), _open("MSFT", 1.0, 5000.0)),
         _FLAT_PARAMS,
     )
     assert [d.intent.symbol for d in plan.dropped] == ["MSFT"]
     assert sorted(i.qty for i in plan.intents) == [49.0]
 
 
-def _probe_fills(
-    symbols: tuple[str, ...], qty: float, cash: float, params: ExecutionParams
-):
+def _probe_fills(symbols: tuple[str, ...], cash: float, params: ExecutionParams):
     """The backtest's fills, priced exactly as the live probe derives them."""
     return tuple(
         execute_signal(
-            intent_to_signal(_open(sym, qty, 100.0, cash), CYCLE_TS, None),
+            intent_to_signal(_open(sym, 100.0, cash), CYCLE_TS, None),
             ref_candle(100.0, sym, CYCLE_TS),
             params,
         )
@@ -458,12 +456,12 @@ def test_live_scale_matches_the_backtest_rule() -> None:
     """
     symbols = ("AAPL", "MSFT")
     bound = 15000.0
-    fills = _probe_fills(symbols, 100.0, bound, _FLAT_PARAMS)
+    fills = _probe_fills(symbols, bound, _FLAT_PARAMS)
     _, record = _scale_opens(
         _bound_portfolio(bound), fills, _FLAT_PARAMS.commission_model
     )
     plan = scale_open_cohort(
-        tuple(_open(s, 100.0, 100.0, bound) for s in symbols), _FLAT_PARAMS
+        tuple(_open(s, 100.0, bound) for s in symbols), _FLAT_PARAMS
     )
     assert record is not None and plan.scale is not None
     assert plan.scale.scale == pytest.approx(record.scale)
@@ -482,8 +480,8 @@ def test_under_funded_cohort_is_unscaled_on_both_paths() -> None:
     params = ExecutionParams(
         spread_bps=0.0, slippage_bps=0.0, commission_model=FixedCommission(1.0)
     )
-    intents = (_open("AAPL", 100.0, 100.0, 1.0), _open("MSFT", 100.0, 100.0, 1.0))
-    fills = _probe_fills(("AAPL", "MSFT"), 100.0, 1.0, params)
+    intents = (_open("AAPL", 100.0, 1.0), _open("MSFT", 100.0, 1.0))
+    fills = _probe_fills(("AAPL", "MSFT"), 1.0, params)
     scaled, record = _scale_opens(_bound_portfolio(1.0), fills, params.commission_model)
     plan = scale_open_cohort(intents, params)
     assert record is None and scaled == fills

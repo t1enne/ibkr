@@ -28,10 +28,11 @@ from click.testing import CliRunner
 
 from src.bot.cli import bot_group, load_scope
 from src.bot.logschema import Level
-from src.bot.loop import BotOptions, Cadence, derive_cadence, run_loop
+from src.bot.loop import BotOptions, Cadence, LoopRequest, derive_cadence, run_loop
 from src.bot.registry import BotRegistry
-from src.bot.stop import StopOutcome, stop_one
+from src.bot.stop import StopOutcome, StopRequest, stop_one
 from src.live.cycle import CycleOutcome
+from src.live.ports import LifeStamp
 from src.live.types import LiveConfig
 
 BASE_CONFIG = {
@@ -78,11 +79,10 @@ class CycleCounter:
         codes: Sequence[int],
         *,
         scope: str = "",
-        calls: int = 0,
         wake_at: pd.Timestamp | None = None,
     ) -> None:
         self.codes = list(codes)
-        self.calls = calls
+        self.calls = 0
         self.scope = scope
         self.wake_at = wake_at
 
@@ -165,15 +165,17 @@ def _run_scope_sync(
     sleeper = StopOnSleep(registry.stop_flag_path(scope))
 
     code = run_loop(
-        config_path,
-        cfg=_mini_cfg(),
-        scope=scope,
-        registry=registry,
-        options=BotOptions(retries=0),
-        run_cycle=cycle,
-        sync=sync,
-        sleep=sleeper,
-        journal=journal,
+        LoopRequest(
+            config_path,
+            cfg=_mini_cfg(),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(retries=0),
+            run_cycle=cycle,
+            sync=sync,
+            sleep=sleeper,
+            journal=journal,
+        )
     )
     return code, sync, cycle, journal
 
@@ -205,14 +207,16 @@ def test_no_sync_skips_the_pre_cycle_sync(tmp_path: Path) -> None:
     sleeper = StopOnSleep(registry.stop_flag_path(scope))
 
     code = run_loop(
-        "/cfg.json",
-        cfg=_mini_cfg(),
-        scope=scope,
-        registry=registry,
-        options=BotOptions(no_sync=True, retries=0),
-        run_cycle=cycle,
-        sync=sync,
-        sleep=sleeper,
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(no_sync=True, retries=0),
+            run_cycle=cycle,
+            sync=sync,
+            sleep=sleeper,
+        )
     )
 
     assert code == 0
@@ -260,14 +264,16 @@ def test_sync_raise_never_invokes_cycle(tmp_path: Path) -> None:
     cycle = CycleCounter([0])
 
     code = run_loop(
-        "/cfg.json",
-        cfg=_mini_cfg(),
-        scope=scope,
-        registry=registry,
-        options=BotOptions(retries=0),
-        run_cycle=cycle,
-        sync=RaisingSync(),
-        sleep=noop_sleep,
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(retries=0),
+            run_cycle=cycle,
+            sync=RaisingSync(),
+            sleep=noop_sleep,
+        )
     )
 
     assert cycle.calls == 0  # the cycle is NEVER invoked on a sync raise (ORDER)
@@ -290,14 +296,16 @@ def test_sync_timeout_never_invokes_cycle_and_exits_1(tmp_path: Path) -> None:
             raise TimeoutError("download exceeded its deadline")
 
     code = run_loop(
-        "/cfg.json",
-        cfg=_mini_cfg(),
-        scope="sim_bot_loop_deadbeef",
-        registry=registry,
-        options=BotOptions(retries=0),
-        run_cycle=cycle,
-        sync=TimingOutSync(),
-        sleep=noop_sleep,
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(),
+            scope="sim_bot_loop_deadbeef",
+            registry=registry,
+            options=BotOptions(retries=0),
+            run_cycle=cycle,
+            sync=TimingOutSync(),
+            sleep=noop_sleep,
+        )
     )
 
     assert cycle.calls == 0  # a timed-out sync never reaches the cycle
@@ -316,14 +324,16 @@ def test_exit_1_retries_up_to_bound_then_exits_1(tmp_path: Path) -> None:
     # A no-op sleeper: the flag is never written, so the loop runs to its retry
     # bound instead of exiting clean at the first sleep (§5.7 checks it only there).
     code = run_loop(
-        "/cfg.json",
-        cfg=_mini_cfg(),
-        scope=scope,
-        registry=registry,
-        options=BotOptions(retries=2),
-        run_cycle=cycle,
-        sync=CountingSync(),
-        sleep=noop_sleep,
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(retries=2),
+            run_cycle=cycle,
+            sync=CountingSync(),
+            sleep=noop_sleep,
+        )
     )
 
     assert code == 1
@@ -338,14 +348,16 @@ def test_terminal_exit_returns_immediately(tmp_path: Path, terminal: int) -> Non
     flag = registry.stop_flag_path(scope)
 
     code = run_loop(
-        "/cfg.json",
-        cfg=_mini_cfg(),
-        scope=scope,
-        registry=registry,
-        options=BotOptions(retries=5),
-        run_cycle=cycle,
-        sync=CountingSync(),
-        sleep=StopOnSleep(flag),
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(retries=5),
+            run_cycle=cycle,
+            sync=CountingSync(),
+            sleep=StopOnSleep(flag),
+        )
     )
 
     assert code == terminal
@@ -363,14 +375,16 @@ def test_cycle_scope_mismatch_is_terminal_exit_1(tmp_path: Path) -> None:
     scope = "sim_bot_loop_deadbeef"
     cycle = CycleCounter([0], scope="sim_other_12345678")
     code = run_loop(
-        "/cfg.json",
-        cfg=_mini_cfg(),
-        scope=scope,
-        registry=registry,
-        options=BotOptions(retries=5),
-        run_cycle=cycle,
-        sync=CountingSync(),
-        sleep=StopOnSleep(registry.stop_flag_path(scope)),
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(retries=5),
+            run_cycle=cycle,
+            sync=CountingSync(),
+            sleep=StopOnSleep(registry.stop_flag_path(scope)),
+        )
     )
     assert code == 1
     assert cycle.calls == 1
@@ -392,14 +406,16 @@ def test_each_cycle_stamps_the_pid_row_while_live(tmp_path: Path) -> None:
     sleeper = ProbeOnSleep(registry, scope, registry.stop_flag_path(scope))
 
     code = run_loop(
-        "/cfg.json",
-        cfg=_mini_cfg(),
-        scope=scope,
-        registry=registry,
-        options=BotOptions(retries=3),
-        run_cycle=CycleCounter([1]),  # transient: retry, do not exit
-        sync=CountingSync(),
-        sleep=sleeper,
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(retries=3),
+            run_cycle=CycleCounter([1]),  # transient: retry, do not exit
+            sync=CountingSync(),
+            sleep=sleeper,
+        )
     )
 
     assert code == 0  # the stop flag ended it cleanly
@@ -417,20 +433,20 @@ def test_sibling_exit_leaves_other_record_untouched(tmp_path: Path) -> None:
     sibling, victim = "sim_bot_a_11111111", "sim_bot_b_22222222"
     started = pd.Timestamp.now()
     for scope in (sibling, victim):
-        registry.write_pid_record(
-            scope, pid=4242, started_at=started, config_path=f"/{scope}.json"
-        )
+        registry.write_pid_record(LifeStamp(scope, 4242, started), f"/{scope}.json")
 
     # A terminal (unsafe) cycle for the sibling: the bot dies on its own.
     code = run_loop(
-        f"/{sibling}.json",
-        cfg=_mini_cfg(),
-        scope=sibling,
-        registry=registry,
-        options=BotOptions(),
-        run_cycle=CycleCounter([3]),
-        sync=CountingSync(),
-        sleep=noop_sleep,
+        LoopRequest(
+            f"/{sibling}.json",
+            cfg=_mini_cfg(),
+            scope=sibling,
+            registry=registry,
+            options=BotOptions(),
+            run_cycle=CycleCounter([3]),
+            sync=CountingSync(),
+            sleep=noop_sleep,
+        )
     )
     assert code == 3
 
@@ -456,12 +472,7 @@ def test_stop_writes_flag_and_never_signals(
 ) -> None:
     registry = _registry(tmp_path)
     scope = "sim_bot_loop_deadbeef"
-    registry.write_pid_record(
-        scope,
-        pid=4242,
-        started_at=pd.Timestamp.now(),
-        config_path="/cfg.json",
-    )
+    registry.write_pid_record(LifeStamp(scope, 4242, pd.Timestamp.now()), "/cfg.json")
 
     # Trip ANY attempt to signal a live process: escalation is manual (§4).
     def _forbidden(*_args: object, **_kwargs: object) -> None:
@@ -473,7 +484,7 @@ def test_stop_writes_flag_and_never_signals(
 
     # Nothing holds the lock (the row was written alone), so the await clears
     # at once — but the flag MUST have been written first.
-    outcome = stop_one(registry, scope, wait=True, timeout_s=5.0)
+    outcome = stop_one(registry, StopRequest(scope, wait=True, timeout_s=5.0))
 
     assert isinstance(outcome, StopOutcome)
     assert registry.stop_flag_path(scope).exists()
@@ -487,12 +498,9 @@ def test_stop_reports_still_live_on_timeout(tmp_path: Path) -> None:
     fd = registry.acquire_lifetime(scope)  # simulate a live bot holding the lock
     try:
         registry.write_pid_record(
-            scope,
-            pid=4242,
-            started_at=pd.Timestamp.now(),
-            config_path="/cfg.json",
+            LifeStamp(scope, 4242, pd.Timestamp.now()), "/cfg.json"
         )
-        outcome = stop_one(registry, scope, wait=True, timeout_s=0.3)
+        outcome = stop_one(registry, StopRequest(scope, wait=True, timeout_s=0.3))
     finally:
         import os
 
@@ -518,9 +526,7 @@ def test_stop_cli_writes_flag_while_the_lock_is_held(
     scope = load_scope(config)[1]
 
     registry = BotRegistry(tmp_path / "live.db", tmp_path / "runtime")
-    registry.write_pid_record(
-        scope, pid=4242, started_at=pd.Timestamp.now(), config_path=config
-    )
+    registry.write_pid_record(LifeStamp(scope, 4242, pd.Timestamp.now()), config)
     fd = registry.acquire_lifetime(scope)  # the bot holds the lock for life
     try:
         result = CliRunner().invoke(bot_group, ["stop", config, "--no-wait"])
@@ -601,15 +607,17 @@ def test_bot_sleeps_until_next_session_open_shorter_than_cadence(
     )
 
     code = run_loop(
-        "/cfg.json",
-        cfg=_mini_cfg(),
-        scope=scope,
-        registry=registry,
-        options=BotOptions(retries=0),
-        run_cycle=cycle,
-        sync=CountingSync(),
-        sleep=sleeper,
-        now=lambda: now,
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(retries=0),
+            run_cycle=cycle,
+            sync=CountingSync(),
+            sleep=sleeper,
+            now=lambda: now,
+        )
     )
 
     assert code == 0
@@ -632,15 +640,17 @@ def test_bot_deferred_wake_is_clamped_to_cadence(
     )
 
     code = run_loop(
-        "/cfg.json",
-        cfg=_mini_cfg(),
-        scope=scope,
-        registry=registry,
-        options=BotOptions(interval=12, retries=0),
-        run_cycle=cycle,
-        sync=CountingSync(),
-        sleep=sleeper,
-        now=lambda: now,
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(interval=12, retries=0),
+            run_cycle=cycle,
+            sync=CountingSync(),
+            sleep=sleeper,
+            now=lambda: now,
+        )
     )
 
     assert code == 0

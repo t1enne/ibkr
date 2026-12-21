@@ -1,8 +1,26 @@
 """Volume Profile — point-of-control / value-area types."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 import numpy as np
+
+
+@dataclass(frozen=True)
+class VolumeProfileConfig:
+    """Volume Profile bin/Value Area parameters."""
+
+    num_bins: int = 50
+    value_area_pct: float = 0.70
+
+    def __post_init__(self) -> None:
+        if self.num_bins < 1:
+            raise ValueError(f"num_bins must be >= 1, got {self.num_bins}")
+        if not 0.0 < self.value_area_pct <= 1.0:
+            raise ValueError(
+                f"value_area_pct must be in (0, 1], got {self.value_area_pct}"
+            )
 
 
 @dataclass(frozen=True)

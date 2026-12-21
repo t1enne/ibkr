@@ -33,9 +33,9 @@ from typing import cast
 
 import numpy as np
 
-from src.bt.size.pure import risk_sized_qty
+from src.bt.size.pure import RiskSizingRequest, risk_sized_qty
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 from src.indicators.macro._shared import load_daily
 
 STRATEGY_TYPE = "pullback_sx_dsl"
@@ -312,8 +312,10 @@ def _forced_exit(ctx: StrategyContext, sym: str) -> None:
         return
     ctx.close(
         sym,
-        reason=(
-            f"[sxg] broken {sym}: close {close:.2f} under {_EXIT_LOOK}b low {floor:.2f}"
+        CloseSpec(
+            reason=(
+                f"[sxg] broken {sym}: close {close:.2f} under {_EXIT_LOOK}b low {floor:.2f}"
+            )
         ),
     )
 
@@ -339,7 +341,9 @@ def _enter(ctx: StrategyContext, p: Params, sym: str) -> None:
     damp = min(p.book_slots, book) / book
     risk_eff = (p.risk_pct / p.book_slots) * damp * _vix_factor(ctx, p)
     qty = risk_sized_qty(
-        equity=equity, price=close, stop_dist=stop_dist, risk_pct=risk_eff
+        RiskSizingRequest(
+            equity=equity, price=close, stop_dist=stop_dist, risk_pct=risk_eff
+        )
     )
     if qty <= 0:
         return
@@ -354,15 +358,17 @@ def _enter(ctx: StrategyContext, p: Params, sym: str) -> None:
 
     ctx.long(
         sym,
-        size=size,
-        size_mode="equity",
-        sl=close - stop_dist,
-        reason=(
-            f"[sxg] long {sym}: fresh {_FRESH_LOOK}b low {close:.2f} on dried vol, "
-            f"ROC{_ROC_LOOK} {_roc(o, _ROC_LOOK):+.2%}, "
-            f"risk {risk_eff:.2%} x{damp:.2f}, "
-            f"cash {cash_pct:.0%}, "
-            f"stop {stop_dist:.2f}"
+        OrderSpec(
+            size=size,
+            size_mode="equity",
+            sl=close - stop_dist,
+            reason=(
+                f"[sxg] long {sym}: fresh {_FRESH_LOOK}b low {close:.2f} on dried vol, "
+                f"ROC{_ROC_LOOK} {_roc(o, _ROC_LOOK):+.2%}, "
+                f"risk {risk_eff:.2%} x{damp:.2f}, "
+                f"cash {cash_pct:.0%}, "
+                f"stop {stop_dist:.2f}"
+            ),
         ),
     )
 

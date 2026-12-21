@@ -26,6 +26,7 @@ from urllib.parse import quote
 
 import httpx
 
+from src.data.fundamentals.types import SecFetchConfig
 from src.data.ticker import parse
 
 _TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
@@ -43,6 +44,8 @@ _DEFAULT_CACHE_DIR = (
 )
 
 _TIMEOUT_S = 30.0
+
+_DEFAULT_FETCH = SecFetchConfig()
 
 
 def _headers() -> dict[str, str]:
@@ -96,9 +99,7 @@ def _qualified_refusal(ticker: str) -> ValueError:
 
 def cik_for_ticker(
     ticker: str,
-    *,
-    client: httpx.Client | None = None,
-    cache: str | Path | None = None,
+    config: SecFetchConfig = _DEFAULT_FETCH,
 ) -> str:
     """SEC CIK (10-digit, zero-padded) for ``ticker``.
 
@@ -115,11 +116,11 @@ def cik_for_ticker(
     parsed = parse(ticker)
     if parsed.broker is not None:
         raise _qualified_refusal(ticker)
-    directory = cache_dir(cache)
+    directory = cache_dir(config.cache)
     path = directory / "company_tickers.json"
     payload = _read_cache(path)
     if payload is None:
-        with _client(client) as http:
+        with _client(config.client) as http:
             response = http.get(_TICKERS_URL, headers=_headers(), timeout=_TIMEOUT_S)
             response.raise_for_status()
         payload = response.json()
@@ -139,10 +140,7 @@ def _client(client: httpx.Client | None) -> httpx.Client:
 
 def fetch_companyfacts(
     ticker: str,
-    *,
-    client: httpx.Client | None = None,
-    cache: str | Path | None = None,
-    refresh: bool = False,
+    config: SecFetchConfig = _DEFAULT_FETCH,
 ) -> dict[str, Any]:
     """Raw ``companyfacts`` payload for ``ticker`` (cached per symbol).
 
@@ -151,14 +149,14 @@ def fetch_companyfacts(
     issuer-level (bare ticker) only.
     """
     parsed = parse(ticker)
-    directory = cache_dir(cache)
+    directory = cache_dir(config.cache)
     path = _cache_path(directory, parsed.text)
-    payload = None if refresh else _read_cache(path)
+    payload = None if config.refresh else _read_cache(path)
     if payload is None:
         if parsed.broker is not None:
             raise _qualified_refusal(ticker)
-        cik = cik_for_ticker(parsed.base, client=client, cache=directory)
-        with _client(client) as http:
+        cik = cik_for_ticker(parsed.base, config)
+        with _client(config.client) as http:
             response = http.get(
                 _FACTS_URL.format(cik=int(cik)),
                 headers=_headers(),
@@ -172,11 +170,7 @@ def fetch_companyfacts(
 
 async def download_fundamentals(
     symbols: Sequence[str],
-    batch_delay_s: float = 0.2,
-    *,
-    client: httpx.Client | None = None,
-    cache: str | Path | None = None,
-    refresh: bool = False,
+    config: SecFetchConfig = _DEFAULT_FETCH,
 ) -> dict[str, Any]:
     """Fetch ``companyfacts`` payloads for ``symbols``, keyed by symbol.
 
@@ -197,11 +191,9 @@ async def download_fundamentals(
         if parsed.broker is not None:
             continue
         if i:
-            await asyncio.sleep(batch_delay_s)
+            await asyncio.sleep(config.batch_delay_s)
         try:
-            out[parsed.text] = fetch_companyfacts(
-                parsed.text, client=client, cache=cache, refresh=refresh
-            )
+            out[parsed.text] = fetch_companyfacts(parsed.text, config)
         except httpx.HTTPError, KeyError:
             continue
     return out

@@ -16,13 +16,20 @@ existing callers, delegating to ``download``.
 
 from src.data.cli import data_group
 from src.data.db import get_connection, query_candles
-from src.data.dl import download
+from src.data.dl import DownloadRequest, download
 from src.data.preview import preview
-from src.data.resample import resample_multiindex, resample_ohlcv
+from src.data.resample import (
+    ResampleOptions,
+    resample_multiindex,
+    resample_ohlcv,
+)
 from src.data.symbols import load_universe_config, resolve_symbols
 from src.data.types import (
     CandleDict,
+    CandleRequest,
     CandleSchema,
+    CandleSinks,
+    CandleWindow,
     FetchPlan,
     ISymbol,
     PreviewResult,
@@ -37,10 +44,15 @@ sync_data = download
 
 __all__ = [
     "CandleDict",
+    "CandleRequest",
     "CandleSchema",
+    "CandleSinks",
+    "CandleWindow",
+    "DownloadRequest",
     "FetchPlan",
     "ISymbol",
     "PreviewResult",
+    "ResampleOptions",
     "SymbolSchema",
     "SyncResult",
     "UniverseConf",

@@ -25,12 +25,17 @@ from __future__ import annotations
 from src.indicators.volume_profile.online import OnlineVolumeProfile
 from src.indicators.volume_profile.pure import volume_profile
 from src.indicators.volume_profile.strategy import OnlineVP
-from src.indicators.volume_profile.types import VolumeProfile, VolumeProfileSnapshot
+from src.indicators.volume_profile.types import (
+    VolumeProfile,
+    VolumeProfileConfig,
+    VolumeProfileSnapshot,
+)
 
 __all__ = [
     "OnlineVP",
     "OnlineVolumeProfile",
     "VolumeProfile",
+    "VolumeProfileConfig",
     "VolumeProfileSnapshot",
     "volume_profile",
 ]

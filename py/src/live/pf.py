@@ -193,6 +193,35 @@ _EMPTY_FLOWS = _Flows(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
 
 @dataclass(frozen=True)
+class _PositionRowSpec:
+    """The row inputs for one symbol: identity, lot view, flows and mark."""
+
+    scope: str
+    symbol: str
+    view: _LotView | None
+    flow: _Flows
+    mark: float | None
+
+
+@dataclass(frozen=True)
+class _OpenPosition:
+    """The closed-size basis ``realized`` adds back (signed by the side)."""
+
+    side: str
+    qty: float
+    entry: float | None
+
+
+@dataclass(frozen=True)
+class _TableBlock:
+    """A titled table's contents, rendered with one style at the edge."""
+
+    title: str
+    columns: tuple[Col, ...]
+    rows: tuple[tuple[str, ...], ...]
+
+
+@dataclass(frozen=True)
 class PositionRow:
     """One symbol's whole lifecycle in a scope: its lot and its P&L.
 
@@ -266,11 +295,13 @@ def position_rows(
     marks = marks_by_symbol(store.lots, account)
     return tuple(
         _position_row(
-            store.scope,
-            symbol,
-            views.get(symbol),
-            flows.get(symbol, _EMPTY_FLOWS),
-            marks.get(symbol),
+            _PositionRowSpec(
+                scope=store.scope,
+                symbol=symbol,
+                view=views.get(symbol),
+                flow=flows.get(symbol, _EMPTY_FLOWS),
+                mark=marks.get(symbol),
+            )
         )
         for symbol in symbols
     )
@@ -417,33 +448,28 @@ def _flows(trades: tuple[ExecutionRecord, ...]) -> dict[str, _Flows]:
     return flows
 
 
-def _position_row(
-    scope: str,
-    symbol: str,
-    view: _LotView | None,
-    flow: _Flows,
-    mark: float | None,
-) -> PositionRow:
+def _position_row(spec: _PositionRowSpec) -> PositionRow:
     """One merged row: the lot view when open, else the fill trail."""
+    view, flow = spec.view, spec.flow
     qty = view.qty if view is not None else abs(flow.net)
     side = _side(view, flow)
     entry = view.entry if view is not None else _avg_entry(flow)
     return PositionRow(
-        scope=scope,
-        symbol=symbol,
+        scope=spec.scope,
+        symbol=spec.symbol,
         side=side,
         status="open" if view is not None else _status(flow),
         qty=qty,
         entry=entry,
-        last=mark if mark is not None else (None if qty else _avg_exit(flow)),
-        unrealized=_unrealized(view, mark),
-        realized=_realized(flow, side, qty, entry),
+        last=spec.mark if spec.mark is not None else (None if qty else _avg_exit(flow)),
+        unrealized=_unrealized(view, spec.mark),
+        realized=_realized(flow, _OpenPosition(side=side, qty=qty, entry=entry)),
         stop_loss=view.stop_loss if view is not None else None,
         take_profit=view.take_profit if view is not None else None,
     )
 
 
-def _realized(flow: _Flows, side: str, qty: float, entry: float | None) -> float:
+def _realized(flow: _Flows, position: _OpenPosition) -> float:
     """The P&L the fills already round-tripped, closed size only.
 
     ``flow.cash`` holds every cash delta (commissions included), so the cost basis
@@ -452,14 +478,14 @@ def _realized(flow: _Flows, side: str, qty: float, entry: float | None) -> float
     side — a long's basis is cash already spent, a short's is cash already taken —
     so an open short does not read as profit.
     """
-    if qty == 0.0 or entry is None:
+    if position.qty == 0.0 or position.entry is None:
         return flow.cash
-    long_side = side == _LONG
+    long_side = position.side == _LONG
     entry_qty = flow.buy_qty if long_side else flow.sell_qty
     entry_comm = flow.buy_comm if long_side else flow.sell_comm
-    share = qty / entry_qty if entry_qty else 0.0
+    share = position.qty / entry_qty if entry_qty else 0.0
     direction = 1.0 if long_side else -1.0
-    return flow.cash + direction * qty * entry + entry_comm * share
+    return flow.cash + direction * position.qty * position.entry + entry_comm * share
 
 
 def _side(view: _LotView | None, flow: _Flows) -> str:
@@ -749,20 +775,29 @@ def _render_text(report: PfReport, style: Styler = PLAIN) -> str:
     accounts = _accounts_by_scope(report.reads)
     blocks: list[list[str]] = [[style.role(f"as_of: {report.as_of}", "note")]]
     if report.stores:
-        blocks.append(_table("scopes", _SCOPE_COLS, _scope_rows(report.stores), style))
         blocks.append(
             _table(
-                "stats",
-                _STATS_COLS,
-                _stats_rows(report.stores, accounts),
+                _TableBlock("scopes", _SCOPE_COLS, _scope_rows(report.stores)),
+                style,
+            )
+        )
+        blocks.append(
+            _table(
+                _TableBlock(
+                    "stats",
+                    _STATS_COLS,
+                    _stats_rows(report.stores, accounts),
+                ),
                 style,
             )
         )
     blocks.append(
         _table(
-            "positions",
-            _POSITION_COLS,
-            _position_text_rows(report.stores, report.reads, report.show_closed),
+            _TableBlock(
+                "positions",
+                _POSITION_COLS,
+                _position_text_rows(report.stores, report.reads, report.show_closed),
+            ),
             style,
         )
     )
@@ -796,18 +831,13 @@ def _divergence_block(
     return lines or [style.role("divergence: none", "note")]
 
 
-def _table(
-    title: str,
-    columns: tuple[Col, ...],
-    rows: tuple[tuple[str, ...], ...],
-    style: Styler,
-) -> list[str]:
+def _table(block: _TableBlock, style: Styler) -> list[str]:
     """A titled table block, or ``"<title>: none"`` when there is nothing to show."""
-    if not rows:
-        return [style.role(f"{title}:", "title") + style.role(" none", "note")]
+    if not block.rows:
+        return [style.role(f"{block.title}:", "title") + style.role(" none", "note")]
     return [
-        style.role(f"{title}:", "title"),
-        *render(Table(columns=columns, rows=rows), styler=style),
+        style.role(f"{block.title}:", "title"),
+        *render(Table(columns=block.columns, rows=block.rows), styler=style),
     ]
 
 
@@ -830,19 +860,21 @@ def _broker_lines(read: BrokerRead, style: Styler = PLAIN) -> list[str]:
     ours = _owned_working_orders(read)
     lines.extend(
         _table(
-            "working orders",
-            _ORDER_COLS,
-            tuple(
-                (
-                    order.symbol,
-                    order.side,
-                    order.order_id,
-                    f"{order.filled_qty:g}",
-                    order.status,
-                    order.order_ref,
-                    "ours" if order in ours else "foreign",
-                )
-                for order in account.working_orders
+            _TableBlock(
+                "working orders",
+                _ORDER_COLS,
+                tuple(
+                    (
+                        order.symbol,
+                        order.side,
+                        order.order_id,
+                        f"{order.filled_qty:g}",
+                        order.status,
+                        order.order_ref,
+                        "ours" if order in ours else "foreign",
+                    )
+                    for order in account.working_orders
+                ),
             ),
             style,
         )

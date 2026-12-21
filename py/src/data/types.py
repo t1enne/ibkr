@@ -8,6 +8,9 @@ Types defined here:
   UniverseConf   — frozen config loaded from universe .json
   SyncResult     — frozen result of a sync operation
   FetchPlan      — frozen per-symbol gap plan for dry-run
+  CandleWindow   — frozen fetch/read window (from, to, bar, venue)
+  CandleRequest  — frozen single-contract fetch request
+  CandleSinks    — frozen chunk/row callbacks shared by candle fetches
   PreviewResult  — frozen result of a dry-run preview
   ISymbol        — dataclass mirroring SymbolSchema peewee model
   ICandle        — dataclass mirroring CandleSchema peewee model
@@ -18,6 +21,7 @@ to the ``src.data`` package's own initializer). Both are RE-EXPORTED here so tha
 existing ``from src.data.types import SymbolSchema, db`` keeps working unchanged.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import TypedDict
@@ -27,7 +31,10 @@ from src.db.models.candles import CandleSchema, SymbolSchema
 
 __all__ = [
     "CandleDict",
+    "CandleRequest",
     "CandleSchema",
+    "CandleSinks",
+    "CandleWindow",
     "FetchPlan",
     "ICandle",
     "ISymbol",
@@ -116,6 +123,43 @@ class CandleDict(TypedDict, total=True):
     low: float
     close: float
     volume: float
+
+
+@dataclass(frozen=True)
+class CandleWindow:
+    """A candle fetch/read window: bounds, bar size and (optionally) venue.
+
+    ``None`` bounds mean an open-ended local read; a fetch resolves both before
+    walking the range. ``market`` is the IBKR venue whose holiday calendar
+    filters gap edges (``None`` falls back to the stored symbol venue).
+    """
+
+    from_datetime: datetime | None = None
+    to_datetime: datetime | None = None
+    bar: str = "1h"
+    market: str | None = None
+
+
+@dataclass(frozen=True)
+class CandleRequest:
+    """One contract's candle fetch request.
+
+    ``ticker`` is optional because the standalone ``candles`` entry can resolve
+    it from the conid; batch callers already know the series key and pass it.
+    """
+
+    conid: int
+    ticker: str | None
+    window: CandleWindow
+    force_fetch: bool = False
+
+
+@dataclass(frozen=True)
+class CandleSinks:
+    """The two optional callbacks a candle fetch reports progress through."""
+
+    on_chunk: Callable[[list[CandleDict]], None] | None = None
+    on_rows: Callable[[int], None] | None = None
 
 
 # ── Configuration ────────────────────────────────────────────────

@@ -3,19 +3,44 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Literal, cast
+from typing import cast
 
 import pandas as pd
 import pytest
 
 from src.bt.state import ActionType, PortfolioState, Position
 from src.live.reconcile import (
+    ReconcileInputs,
     UnknownSignalSymbol,
     reconcile,
 )
 from src.live.types import LiveConfig, LiveSignal, PortfolioView, SignalAction
 
 TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03"))
+
+#: The baseline resolved config: AAPL+MSFT, no target weight, 0.5 commission.
+CFG = LiveConfig(
+    strategy_type="momentum",
+    symbols=("AAPL", "MSFT"),
+    initial_capital=100_000.0,
+    strategy_params={},
+    bars=("1d",),
+    warmup="1y",
+    commission=0.5,
+)
+
+#: One canonical lot: long 10 AAPL at 100, lot id empty (unowned).
+_LOT = Position(
+    symbol="AAPL",
+    qty=10.0,
+    entry_price=100.0,
+    entry_time=TS,
+    stop_loss=None,
+    take_profit=None,
+    last_price=100.0,
+    type=ActionType.long,
+    position_id="",
+)
 
 
 def pf(cash: float, *lots: Position) -> PortfolioView:
@@ -38,56 +63,7 @@ def pf(cash: float, *lots: Position) -> PortfolioView:
     return state
 
 
-def lot(
-    symbol: str,
-    qty: float,
-    entry: float,
-    side: ActionType,
-    pid: str = "",
-) -> Position:
-    """One lot: qty positive, side on ``type``, ``last_price`` = entry."""
-    return Position(
-        symbol=symbol,
-        qty=qty,
-        entry_price=entry,
-        entry_time=TS,
-        stop_loss=None,
-        take_profit=None,
-        last_price=entry,
-        type=side,
-        position_id=pid,
-    )
-
-
-def _cfg(
-    symbols: tuple[str, ...] = ("AAPL", "MSFT"),
-    size: float = 0.0,
-    size_mode: Literal["equity", "cash", "fixed"] = "equity",
-    commission: float | None = 0.5,
-) -> LiveConfig:
-    return LiveConfig(
-        strategy_type="momentum",
-        symbols=symbols,
-        initial_capital=100_000.0,
-        strategy_params={},
-        bars=("1d",),
-        warmup="1y",
-        commission=commission,
-        size_mode=size_mode,
-        size=size,
-    )
-
-
-CFG = _cfg()
-
-
-def sig(
-    action: SignalAction,
-    qty: float = 0.0,
-    symbol: str = "AAPL",
-    pid: str | None = None,
-    bar_ts: pd.Timestamp | None = TS,
-) -> LiveSignal:
+def sig(action: SignalAction, qty: float = 0.0, symbol: str = "AAPL") -> LiveSignal:
     return LiveSignal(
         symbol=symbol,
         action=action,
@@ -96,14 +72,18 @@ def sig(
         signal_ts=TS,
         price=100.0,
         qty=qty,
-        position_id=pid,
-        bar_ts=bar_ts,
+        position_id=None,
+        bar_ts=TS,
     )
 
 
 def test_flip_closes_before_open() -> None:
-    book = pf(100_000.0, lot("AAPL", 5.0, 100.0, ActionType.short, pid="S1"))
-    first, second = reconcile((sig("long", qty=3.0),), book, CFG)
+    book = pf(
+        100_000.0, replace(_LOT, qty=5.0, type=ActionType.short, position_id="S1")
+    )
+    first, second = reconcile(
+        ReconcileInputs(signals=(sig("long", qty=3.0),), portfolio=book, config=CFG)
+    )
     assert first.action is ActionType.close
     assert first.position_id == "S1"
     assert second.action is ActionType.long
@@ -111,9 +91,11 @@ def test_flip_closes_before_open() -> None:
 
 
 def test_flip_sizes_open_against_freed_cash() -> None:
-    cfg = _cfg(symbols=("AAPL",), size=0.5)
-    book = pf(0.0, lot("AAPL", 10.0, 100.0, ActionType.short, pid="S1"))
-    close, open_ = reconcile((sig("long", qty=0.0),), book, cfg)
+    cfg = replace(CFG, symbols=("AAPL",), size=0.5)
+    book = pf(0.0, replace(_LOT, type=ActionType.short, position_id="S1"))
+    close, open_ = reconcile(
+        ReconcileInputs(signals=(sig("long", qty=0.0),), portfolio=book, config=cfg)
+    )
     assert close.action is ActionType.close
     assert close.position_id == "S1"
     assert open_.action is ActionType.long
@@ -133,13 +115,25 @@ def test_nan_price_open_is_refused() -> None:
     # by garbage.
     bad = replace(sig("long", qty=0.0), price=float("nan"))
     with pytest.raises(ValueError, match="unsized open AAPL"):
-        reconcile((bad,), pf(100_000.0), _cfg(symbols=("AAPL",), size=0.5))
+        reconcile(
+            ReconcileInputs(
+                signals=(bad,),
+                portfolio=pf(100_000.0),
+                config=replace(CFG, symbols=("AAPL",), size=0.5),
+            )
+        )
 
 
 def test_unknown_symbol_refused() -> None:
     # A stray symbol is rejected by a typed error, NOT an assert (which -O strips).
     with pytest.raises(UnknownSignalSymbol, match="TSLA"):
-        reconcile((sig("long", qty=1.0, symbol="TSLA"),), pf(100_000.0), CFG)
+        reconcile(
+            ReconcileInputs(
+                signals=(sig("long", qty=1.0, symbol="TSLA"),),
+                portfolio=pf(100_000.0),
+                config=CFG,
+            )
+        )
 
 
 def test_a_partial_entry_is_not_topped_up() -> None:
@@ -152,11 +146,36 @@ def test_a_partial_entry_is_not_topped_up() -> None:
     Under-filling errs toward LESS exposure than intended, which is the safe
     direction for a risk-sized strategy.
     """
-    book = pf(100_000.0, lot("AAPL", 1.0, 90.0, ActionType.long, pid="L1"))
-    assert reconcile((sig("long", qty=500.0),), book, CFG) == ()
+    book = pf(
+        100_000.0,
+        replace(_LOT, qty=1.0, entry_price=90.0, last_price=90.0, position_id="L1"),
+    )
+    assert (
+        reconcile(
+            ReconcileInputs(
+                signals=(sig("long", qty=500.0),),
+                portfolio=book,
+                config=CFG,
+            )
+        )
+        == ()
+    )
 
 
 def test_empty_owned_closes_nothing() -> None:
-    book = pf(100_000.0, lot("AAPL", 10.0, 90.0, ActionType.long, pid="L1"))
+    book = pf(
+        100_000.0,
+        replace(_LOT, entry_price=90.0, last_price=90.0, position_id="L1"),
+    )
     # Ownership scoped to the empty set: no lot is ours, so nothing closes.
-    assert reconcile((sig("close"),), book, CFG, owned=frozenset()) == ()
+    assert (
+        reconcile(
+            ReconcileInputs(
+                signals=(sig("close"),),
+                portfolio=book,
+                config=CFG,
+                owned=frozenset(),
+            )
+        )
+        == ()
+    )

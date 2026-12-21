@@ -140,7 +140,7 @@ def up(db: peewee.SqliteDatabase) -> None:
     _rekey_symbol(db)
     _rekey_broker_symbol(db)
     for move in moves:
-        _move_tape(db, move.broker, move.source, move.target, evidence=move.evidence)
+        _move_tape(db, move)
 
 
 def down(db: peewee.SqliteDatabase) -> None:
@@ -401,16 +401,12 @@ def _rename_backward(db: peewee.SqliteDatabase) -> None:
     for broker, key in (("ibkr", _IBKR_KEY), ("etoro", _ETORO_KEY)):
         if _mapping_id(db, broker, key) is None and not _symbol_has(db, key):
             continue
-        _move_tape(db, broker, key, _PLAIN)
+        _move_tape(db, _TapeMove(broker, key, _PLAIN))
 
 
 def _move_tape(
     db: peewee.SqliteDatabase,
-    broker: str,
-    source: str,
-    target: str,
-    *,
-    evidence: str | None = None,
+    move: _TapeMove,
 ) -> None:
     """Rename one tape's key in ``symbol``, ``candle`` and *broker*'s mapping row.
 
@@ -421,6 +417,12 @@ def _move_tape(
     Raises:
         MigrationRefused: *target* is already present beside *source*.
     """
+    broker, source, target, evidence = (
+        move.broker,
+        move.source,
+        move.target,
+        move.evidence,
+    )
     if _symbol_has(db, source):
         if _symbol_has(db, target):
             raise MigrationRefused(

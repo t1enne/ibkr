@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -21,9 +22,9 @@ import pytest
 import respx
 
 from src.bt.state import ActionType, ExecutionParams, PortfolioState, Position
-from src.data.ibkr.client import IbkrClient
+from src.data.ibkr.client import IbkrClient, IbkrClientConfig
 from src.exec.types import FixedCommission
-from src.live.adapters.ibkr.broker import ConidLookup, IbkrBroker
+from src.live.adapters.ibkr.broker import ConidLookup, IbkrBroker, IbkrBrokerConfig
 from src.live.adapters.ibkr.mapping import SeriesSymbols
 from src.live.ports import BookExposure
 from src.live.pure import OrderResult
@@ -137,20 +138,32 @@ async def _no_sleep(_seconds: float) -> None:
     """Never really sleep: the deadline is simulated through ``monotonic``."""
 
 
-def broker(
-    *,
-    dry_run: bool = False,
-    allow_oth: bool = False,
-    timeout_s: float = 0.0,
-    monotonic: Callable[[], float] | None = None,
-    now: Callable[[], pd.Timestamp] | None = None,
-    log: Callable[[str], None] | None = None,
-    exposure: BookExposure | None = None,
-    params: ExecutionParams | None = None,
-    conid_lookup: ConidLookup | None = None,
-    exchange: str | None = None,
-    symbols: SeriesSymbols | None = None,
-) -> IbkrBroker:
+@dataclass(frozen=True)
+class BrokerCase:
+    """The per-test overrides one ``IbkrBroker`` fixture is built from.
+
+    Every field defaults to the captured-fixture wiring (US path, flat account,
+    no friction, simulated deadline, fixed clock, no-op log); a test replaces
+    only the knob it is exercising.
+    """
+
+    dry_run: bool = False
+    allow_oth: bool = False
+    timeout_s: float = 0.0
+    monotonic: Callable[[], float] | None = None
+    now: Callable[[], pd.Timestamp] | None = None
+    log: Callable[[str], None] | None = None
+    exposure: BookExposure | None = None
+    params: ExecutionParams | None = None
+    conid_lookup: ConidLookup | None = None
+    exchange: str | None = None
+    symbols: SeriesSymbols | None = None
+
+
+DEFAULT_BROKER = BrokerCase()
+
+
+def broker(case: BrokerCase = DEFAULT_BROKER) -> IbkrBroker:
     """An ``IbkrBroker`` wired to the captured-fixture respx routes.
 
     There is no durable open-order store to inject: the broker itself decides an
@@ -159,22 +172,24 @@ def broker(
     default broker is the US path (fixed conid, no venue, no translation).
     """
     return IbkrBroker(
-        IbkrClient(base_url=BASE, account=ACCOUNT),
-        scope=SCOPE,
-        params=params if params is not None else FLAT_PARAMS,
-        account=ACCOUNT,
-        exposure=exposure if exposure is not None else FakeExposure(),
-        dry_run=dry_run,
-        allow_oth=allow_oth,
-        conid_lookup=conid_lookup if conid_lookup is not None else _conid,
-        exchange=exchange,
-        symbols=symbols,
-        poll_interval_s=0.0,
-        timeout_s=timeout_s,
-        sleep=_no_sleep,
-        monotonic=monotonic if monotonic is not None else lambda: 100.0,
-        now=now if now is not None else (lambda: CYCLE_TS),
-        log=log,
+        IbkrBrokerConfig(
+            client=IbkrClient(IbkrClientConfig(base_url=BASE, account=ACCOUNT)),
+            scope=SCOPE,
+            params=case.params if case.params is not None else FLAT_PARAMS,
+            account=ACCOUNT,
+            exposure=case.exposure if case.exposure is not None else FakeExposure(),
+            dry_run=case.dry_run,
+            allow_oth=case.allow_oth,
+            conid_lookup=case.conid_lookup if case.conid_lookup is not None else _conid,
+            exchange=case.exchange,
+            symbols=case.symbols,
+            poll_interval_s=0.0,
+            timeout_s=case.timeout_s,
+            sleep=_no_sleep,
+            monotonic=(case.monotonic if case.monotonic is not None else lambda: 100.0),
+            now=case.now if case.now is not None else (lambda: CYCLE_TS),
+            log=case.log,
+        )
     )
 
 
@@ -190,13 +205,13 @@ def open_intent(decision_ts: pd.Timestamp | None = None) -> OrderIntent:
     )
 
 
-def sized_open(symbol: str, qty: float, price: float, bound: float) -> OrderIntent:
+def sized_open(symbol: str, qty: float, bound: float) -> OrderIntent:
     """An OPEN intent sized against ``bound`` (the shared ``view.cash``)."""
     return OrderIntent(
         symbol=symbol,
         action=ActionType.long,
         qty=qty,
-        ref_price=price,
+        ref_price=100.0,
         reason="open long (flat->long)",
         cash_bound=bound,
     )

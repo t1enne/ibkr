@@ -16,24 +16,23 @@ ref-price bar are defined once for every caller.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
 import pandas as pd
 
-from src.bt.exchange import SimExchange
-from src.bt.portfolio.pure import FillRejection, next_position_id
+from src.bt.exchange import SimExchange  # noqa: F401  # re-exported: the cohort frame names it
+from src.bt.portfolio.pure import FillRejection, SettlementOptions, next_position_id
 from src.bt.state import (
     ActionType,
     Candle,
-    ExecutionParams,
     FillEvent,
     PortfolioState,
     Position,
     TradeSignal,
 )
 from src.live.identity import OrderOutcome
-from src.live.types import LiveSignal, OrderIntent, PortfolioView
+from src.live.types import LiveSignal, OrderIntent, PortfolioView, SignalSpec, SimCohort
 
 
 @dataclass(frozen=True)
@@ -58,40 +57,25 @@ class OrderResult:
     filled_qty: float | None = None
 
 
-def trade_signal(
-    *,
-    symbol: str,
-    action: ActionType,
-    price: float,
-    qty: float,
-    ts: pd.Timestamp,
-    reason: str = "",
-    position_id: str | None = None,
-    stop_loss: float | None = None,
-    take_profit: float | None = None,
-    tag: str = "",
-    position_side: ActionType | None = None,
-) -> TradeSignal:
+def trade_signal(spec: SignalSpec) -> TradeSignal:
     """The ONE probe-``TradeSignal`` factory for the live execution path.
 
-    ``fill_at_next_open=False`` so ``execute_signal`` prices at ``price`` rather
-    than a next-open tick. Shared by ``intent_to_signal`` (a real order) and
-    reconcile's synthetic sizing probes, so the signal shape is defined once.
-    ``position_side`` is the side the fill acts on, feeding ``is_buy_fill`` for a
-    close; opens are decided by ``action`` alone.
+    ``fill_at_next_open=False`` so ``execute_signal`` prices at ``spec.price``
+    rather than a next-open tick. Shared by ``intent_to_signal`` (a real order)
+    and reconcile's synthetic sizing probes, so the signal shape is defined once.
     """
     return TradeSignal(
-        action=action,
-        symbol=symbol,
-        timestamp=ts,
-        price=price,
-        qty=qty,
-        reason=reason,
-        position_id=position_id,
-        stop_loss=stop_loss,
-        take_profit=take_profit,
-        tag=tag,
-        position_side=position_side,
+        action=spec.action,
+        symbol=spec.symbol,
+        timestamp=spec.ts,
+        price=spec.price,
+        qty=spec.qty,
+        reason=spec.reason,
+        position_id=spec.position_id,
+        stop_loss=spec.stop_loss,
+        take_profit=spec.take_profit,
+        tag=spec.tag,
+        position_side=spec.position_side,
         fill_at_next_open=False,
     )
 
@@ -133,17 +117,19 @@ def intent_to_signal(
     sell. Opens ignore the book.
     """
     return trade_signal(
-        symbol=intent.symbol,
-        action=intent.action,
-        price=intent.ref_price,
-        qty=intent.qty,
-        ts=ts,
-        reason=intent.reason,
-        position_id=intent.position_id,
-        stop_loss=intent.stop_loss,
-        take_profit=intent.take_profit,
-        tag=intent.tag,
-        position_side=position_side_of(portfolio, intent),
+        SignalSpec(
+            symbol=intent.symbol,
+            action=intent.action,
+            price=intent.ref_price,
+            qty=intent.qty,
+            ts=ts,
+            reason=intent.reason,
+            position_id=intent.position_id,
+            stop_loss=intent.stop_loss,
+            take_profit=intent.take_profit,
+            tag=intent.tag,
+            position_side=position_side_of(portfolio, intent),
+        )
     )
 
 
@@ -225,13 +211,29 @@ def _named_lot(
     )
 
 
+@dataclass(frozen=True)
+class _CohortSettlement:
+    """The settled cohort's state, gathered so per-order results need one frame.
+
+    Built once in :func:`sim_place_cohort` after ``settle_cohort`` and read by
+    :func:`_result` for every order; a frozen frame keeps that hand-off at three
+    parameters instead of ten positional scalars.
+    """
+
+    book: PortfolioState
+    ts: pd.Timestamp
+    fills: Mapping[int, FillEvent]
+    rejected: Mapping[int, str]
+    exhausted: Mapping[str, FillRejection]
+    open_base: int
+    open_rank: Mapping[int, int]
+    log: Callable[[str], None]
+
+
 def sim_place_cohort(
     portfolio: PortfolioState,
     intents: tuple[OrderIntent, ...],
-    params: ExecutionParams,
-    exchange: SimExchange,
-    log: Callable[[str], None],
-    ts: pd.Timestamp | None = None,
+    cohort: SimCohort,
 ) -> tuple[PortfolioState, tuple[OrderResult, ...]]:
     """Pure-ish: price each intent, settle the cohort, return the book AND results.
 
@@ -245,7 +247,7 @@ def sim_place_cohort(
     """
     if not intents:
         return portfolio, ()
-    at = ts if ts is not None else pd.Timestamp.now()
+    at = cohort.ts if cohort.ts is not None else pd.Timestamp.now()
     rejected: dict[int, str] = {}
     fills: dict[int, FillEvent] = {}
     for i, intent in enumerate(intents):
@@ -254,10 +256,10 @@ def sim_place_cohort(
             if error is not None:
                 rejected[i] = error
                 continue
-        fills[i] = exchange.execute_signal(
+        fills[i] = cohort.exchange.execute_signal(
             intent_to_signal(intent, at, portfolio),
             ref_candle(intent.ref_price, intent.symbol, at),
-            params,
+            cohort.params,
         )
     # The pre-cohort trade count is the ``base`` the next open's position_id
     # seq builds from (``next_position_id``); opens settle sorted by symbol.
@@ -270,57 +272,43 @@ def sim_place_cohort(
             if intent.action in (ActionType.long, ActionType.short)
         ),
     )
-    settled, rejections, _scales = exchange.settle_cohort(
+    settled, rejections, _scales = cohort.exchange.settle_cohort(
         portfolio,
         tuple(fills[i] for i in sorted(fills)),
-        commission_model=params.commission_model,
+        SettlementOptions(commission_model=cohort.params.commission_model),
     )
-    exhausted = {r.symbol: r for r in rejections}
-    results = tuple(
-        _result(
-            settled,
-            intent,
-            i,
-            at,
-            fills,
-            rejected,
-            exhausted,
-            open_base,
-            open_rank,
-            log,
-        )
-        for i, intent in enumerate(intents)
+    settlement = _CohortSettlement(
+        book=settled,
+        ts=at,
+        fills=fills,
+        rejected=rejected,
+        exhausted={r.symbol: r for r in rejections},
+        open_base=open_base,
+        open_rank=open_rank,
+        log=cohort.log,
     )
+    results = tuple(_result(settlement, intent, i) for i, intent in enumerate(intents))
     return settled, results
 
 
 def _result(
-    settled: PortfolioState,
-    intent: OrderIntent,
-    index: int,
-    ts: pd.Timestamp,
-    fills: dict[int, FillEvent],
-    rejected: dict[int, str],
-    exhausted: dict[str, FillRejection],
-    open_base: int,
-    open_rank: dict[int, int],
-    log: Callable[[str], None],
+    settlement: _CohortSettlement, intent: OrderIntent, index: int
 ) -> OrderResult:
     """Per-order outcome after the cohort settled (scaled qty for applied opens)."""
-    if index in rejected:
+    if index in settlement.rejected:
         return OrderResult(
             intent=intent,
             fill=None,
             ok=False,
-            message=rejected[index],
+            message=settlement.rejected[index],
             outcome=OrderOutcome.REJECTED,
             filled_qty=0.0,
         )
-    routed = fills[index]
+    routed = settlement.fills[index]
     if intent.action is ActionType.close:
         fill, position_id = routed, intent.position_id
     else:
-        failure = exhausted.get(intent.symbol)
+        failure = settlement.exhausted.get(intent.symbol)
         if failure is not None:
             return OrderResult(
                 intent=intent,
@@ -330,8 +318,12 @@ def _result(
                 outcome=OrderOutcome.REJECTED,
                 filled_qty=0.0,
             )
-        position_id = next_position_id(intent.symbol, ts, open_base + open_rank[index])
-        lot = _named_lot(settled, intent.symbol, position_id)
+        position_id = next_position_id(
+            intent.symbol,
+            settlement.ts,
+            settlement.open_base + settlement.open_rank[index],
+        )
+        lot = _named_lot(settlement.book, intent.symbol, position_id)
         # The cohort's shared scale only moves qty (SL/TP/price untouched), so
         # report the SETTLED qty, not the pre-scale request.
         qty = lot.qty if lot is not None else routed.signal.qty
@@ -340,7 +332,7 @@ def _result(
         f"{intent.action.value} {intent.symbol} qty={fill.signal.qty} "
         f"@ {fill.executed_price:.4f}"
     )
-    log(message)
+    settlement.log(message)
     return OrderResult(
         intent=intent,
         fill=fill,

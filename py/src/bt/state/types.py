@@ -253,6 +253,21 @@ class ExecutionParams:
 
 
 @dataclass(frozen=True)
+class ExecutionParamsConfig:
+    """Raw execution-friction knobs before commission resolution.
+
+    ``commission_model`` wins when given; otherwise an optional legacy flat
+    ``fixed_commission`` override is honoured, and ``None`` resolves to the
+    engine default (IBKR Fixed).
+    """
+
+    spread_bps: float = 5.0
+    slippage_bps: float = 2.0
+    fixed_commission: float | None = None
+    commission_model: CommissionModel | None = None
+
+
+@dataclass(frozen=True)
 class RiskConfig:
     """Parameters for risk management."""
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from dataclasses import dataclass
 
 import click
 
@@ -14,9 +15,24 @@ from src.bt.cmds._shared import (
     parse_max_gap,
     resolved_bt_config,
 )
+from src.shared.cli import TypedCommand
 
 
-@click.command(name="run")
+@dataclass(frozen=True)
+class RunCli:
+    """Frozen Click payload: field names match the ``run`` Click params."""
+
+    strategy_file: str
+    fmt: str
+    output: str | None
+    plot: bool
+    trades: bool
+    max_gap: str | None
+    no_plot_spec: bool
+    fill_next_bar: bool | None
+
+
+@click.command(name="run", cls=TypedCommand)
 @click.argument("strategy_file", type=click.Path(exists=True))
 @format_option(
     ("jsonl", "json", "text", "plot"),
@@ -68,16 +84,7 @@ from src.bt.cmds._shared import (
     default=None,
     help=FILL_NEXT_BAR_HELP,
 )
-def run(
-    strategy_file: str,
-    fmt: str,
-    output: str | None,
-    plot: bool,
-    trades: bool,
-    max_gap: str | None,
-    no_plot_spec: bool,
-    fill_next_bar: bool | None,
-):
+def run(args: RunCli) -> None:
     """Run a backtest from a strategy JSON config file.
 
     STRATEGY_FILE: JSON config with symbols, dates, strategy params.
@@ -115,33 +122,36 @@ def run(
         render_result_json,
         render_result_jsonl,
     )
+    from src.bt.types import AnalysisOptions
 
-    config = load_strategy(strategy_file)
-    config = resolved_bt_config(config, fill_next_bar)
-    results = run_backtest_results(config, max_gap=parse_max_gap(max_gap))
-    spec = _plot_spec_enabled(no_plot_spec)
-    if plot:
+    config = load_strategy(args.strategy_file)
+    config = resolved_bt_config(config, args.fill_next_bar)
+    results = run_backtest_results(config, max_gap=parse_max_gap(args.max_gap))
+    spec = _plot_spec_enabled(args.no_plot_spec)
+    if args.plot:
         launch_dashboard(render_plot_json(results, plot=spec))
         return
-    if fmt == "plot":
-        payload = render_plot_json(results, plot=spec, include_trades=trades)
-    elif fmt == "json":
-        payload = render_result_json(results, include_trades=trades)
-    elif fmt == "jsonl":
-        lines = render_result_jsonl(results, include_trades=trades)
+    if args.fmt == "plot":
+        payload = render_plot_json(results, plot=spec, include_trades=args.trades)
+    elif args.fmt == "json":
+        payload = render_result_json(results, include_trades=args.trades)
+    elif args.fmt == "jsonl":
+        lines = render_result_jsonl(results, include_trades=args.trades)
         text = "\n".join(json.dumps(line, default=_json_default) for line in lines)
-        _emit(text + "\n", output)
+        _emit(text + "\n", args.output)
         return
     else:
         click.echo(
             get_backtest_results_analysis(
                 results.pf,
-                benchmark_curves=results.benchmark_curves,
-                include_trades=trades,
+                AnalysisOptions(
+                    benchmark_curves=results.benchmark_curves,
+                    include_trades=args.trades,
+                ),
             )
         )
         return
-    _emit(json.dumps(payload, indent=2, default=_json_default), output)
+    _emit(json.dumps(payload, indent=2, default=_json_default), args.output)
 
 
 def _emit(text: str, output: str | None) -> None:

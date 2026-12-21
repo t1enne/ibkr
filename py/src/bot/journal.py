@@ -39,6 +39,7 @@ from src.bot.logschema import (
 )
 from src.bot.registry import BotRegistry, runtime_dir
 from src.bot.types import BotLiveness
+from src.live.ports import LifeStamp
 
 
 class Journal(Protocol):
@@ -149,8 +150,7 @@ def _null_db() -> str:
 
 
 def build_journal(
-    scope: str,
-    pid: int,
+    life: LifeStamp,
     registry: BotLiveness,
     level: Level | None = None,
 ) -> Journal:
@@ -162,9 +162,9 @@ def build_journal(
     ``bot logs`` cannot disagree about which file is the bot's.
     """
     return FileJournal(
-        path=registry.log_path(scope),
-        scope=scope,
-        pid=pid,
+        path=registry.log_path(life.scope),
+        scope=life.scope,
+        pid=life.pid,
         min_level=level if level is not None else _env_level(),
         max_bytes=resolve_log_max_bytes(env_of(LOG_MAX_BYTES_ENV)),
         keep=resolve_log_keep(env_of(LOG_KEEP_ENV)),

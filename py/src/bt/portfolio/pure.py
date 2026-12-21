@@ -64,6 +64,19 @@ class ScaleRecord:
     members: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class SettlementOptions:
+    """Knobs for atomic cohort settlement.
+
+    ``scale_cohorts`` enables the shared open-cohort cash scaling (``False`` is
+    the order-sensitive research counterfactual); ``commission_model`` prices
+    each fill in the cohort.
+    """
+
+    scale_cohorts: bool = True
+    commission_model: CommissionModel = DEFAULT_COMMISSION
+
+
 def describe_open_rejection(
     portfolio: PortfolioState,
     fill: FillEvent,
@@ -209,8 +222,7 @@ def _ratchet_leg(
 def apply_fills(
     portfolio: PortfolioState,
     fills: tuple[FillEvent, ...],
-    scale_cohorts: bool = True,
-    commission_model: CommissionModel = DEFAULT_COMMISSION,
+    options: SettlementOptions | None = None,
 ) -> tuple[PortfolioState, tuple[FillRejection, ...], tuple[ScaleRecord, ...]]:
     """Apply a whole timestamp cohort of fills atomically. Pure.
 
@@ -291,8 +303,10 @@ def apply_fills(
     # cash scale and let the sorted opens settle one by one, rejecting any that
     # no longer fit. Order-sensitive by construction — advisory only.
     scales: list[ScaleRecord] = []
-    if scale_cohorts:
-        opens, record = _scale_opens(portfolio, opens, commission_model)
+    if options is None:
+        options = SettlementOptions()
+    if options.scale_cohorts:
+        opens, record = _scale_opens(portfolio, opens, options.commission_model)
         if record is not None:
             scales.append(record)
     for fill in sorted(opens, key=lambda f: f.signal.symbol):

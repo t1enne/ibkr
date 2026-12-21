@@ -114,28 +114,35 @@ class AdoptPlan:
     cash_after: float
 
 
-def plan_adoption(
-    *,
-    scope: str,
-    universe: frozenset[str],
-    positions: Sequence[BookPosition],
-    owned_by_key: Mapping[str, float],
-    owned_lots: Mapping[str, tuple[LotOwner, ...]],
-    cash: float,
-) -> AdoptPlan:
-    """The adoption rows *scope* needs to match the broker's *positions* (pure).
+@dataclass(frozen=True)
+class AdoptionRequest:
+    """The broker-vs-book evidence one adoption plan is computed from.
 
-    *universe* is the config's tradeable symbols; *owned_by_key* is the signed open
-    size per DURABLE LOT KEY across scopes on the same adapter and *owned_lots* the
-    per-lot-key owner tuples from the same scan — both in the SAME symbol space as
-    *positions* (the caller translates broker symbols to series keys once).
+    ``scope`` is the scope being adopted into; ``universe`` the config's
+    tradeable symbols (normalised); ``positions`` the broker's positions in the
+    planner's symbol space; ``owned_by_key``/``owned_lots`` the signed open size
+    and owner tuples per DURABLE LOT KEY across scopes on the same adapter (one
+    scan, the SAME symbol space as ``positions``); ``cash`` the scope's cash
+    before adoption.
+    """
+
+    scope: str
+    universe: frozenset[str]
+    positions: Sequence[BookPosition]
+    owned_by_key: Mapping[str, float]
+    owned_lots: Mapping[str, tuple[LotOwner, ...]]
+    cash: float
+
+
+def plan_adoption(request: AdoptionRequest) -> AdoptPlan:
+    """The adoption rows *request.scope* needs to match the broker's positions (pure).
 
     A residual is per LOT KEY — ``broker signed qty - owned_by_key[position.key]``
     — so an unbooked lot is never netted away by a sibling key of the same symbol.
     A zero residual is skipped as already owned (that lot key is booked at that
-    size); a symbol outside *universe* is skipped; a symbol the broker reports as
-    several lots is skipped, never netted (per-trade lots name no single lot key).
-    Anything else becomes one fill of ``abs(residual)`` at the position's
+    size); a symbol outside the universe is skipped; a symbol the broker reports
+    as several lots is skipped, never netted (per-trade lots name no single lot
+    key). Anything else becomes one fill of ``abs(residual)`` at the position's
     ``avg_cost`` with ``cash_delta = -residual * price`` — UNLESS another scope
     already has an open lot on that lot key at ANY size: a summed residual cannot
     say whose lot is short, and two scopes on one lot key is a double-booking.
@@ -145,8 +152,10 @@ def plan_adoption(
     is skipped with both numbers named, because an adopted row is an OPENING fill
     and must book the side the account actually holds.
     """
+    scope, positions = request.scope, request.positions
+    owned_by_key, owned_lots = request.owned_by_key, request.owned_lots
     grouped = _by_symbol(positions)
-    allowed = frozenset(normalise_symbol(symbol) for symbol in universe)
+    allowed = frozenset(normalise_symbol(symbol) for symbol in request.universe)
     rows: list[AdoptRow] = []
     skipped: list[str] = []
     for symbol in sorted(grouped):
@@ -183,8 +192,8 @@ def plan_adoption(
         scope=scope,
         rows=tuple(rows),
         skipped=tuple(skipped),
-        cash_before=cash,
-        cash_after=cash + sum(row.cash_delta for row in rows),
+        cash_before=request.cash,
+        cash_after=request.cash + sum(row.cash_delta for row in rows),
     )
 
 
@@ -262,6 +271,7 @@ def _by_symbol(
 __all__ = [
     "AdoptPlan",
     "AdoptRow",
+    "AdoptionRequest",
     "BookPosition",
     "LotOwner",
     "Side",

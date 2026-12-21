@@ -1,6 +1,7 @@
 # Engine module for backtesting
 from src.bt.engine.backtest import (  # noqa: F401
     Backtest,
+    BacktestInputs,
     build_benchmark_curves,
     candle_generator,
     run,

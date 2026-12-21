@@ -14,11 +14,14 @@ from typing import cast
 import pandas as pd
 
 from src.data.db import query_candles
-from src.research.types import PanelInfo
+from src.data.types import CandleWindow
+from src.research.types import DateBounds, PanelInfo
 
 # Retained members must have started within this many days of the earliest
 # founder, so a late-added / partial-sync name cannot truncate the window.
 _FOUNDER_TOLERANCE_DAYS = 120
+
+_DEFAULT_BOUNDS = DateBounds()
 
 
 @dataclass(frozen=True)
@@ -69,15 +72,13 @@ def select_full_history(
 
 def _daily(ticker: str) -> pd.DataFrame:
     """One ticker's full daily OHLCV frame from the local candle DB."""
-    return query_candles(ticker.upper(), bar="1d")
+    return query_candles(ticker.upper(), CandleWindow(bar="1d"))
 
 
 def load_daily_panel(
     universe_symbols: list[str],
     bench: str,
-    *,
-    from_date: str | None = None,
-    to_date: str | None = None,
+    bounds: DateBounds = _DEFAULT_BOUNDS,
 ) -> tuple[pd.DataFrame, pd.Series, PanelInfo]:
     """Edge loader: daily closes for full-history members + the benchmark.
 
@@ -104,7 +105,7 @@ def load_daily_panel(
 
     lo = max(spans[t].start for t in kept)
     hi = min(spans[t].end for t in kept)
-    lo, hi = _narrow_window(lo, hi, from_date, to_date)
+    lo, hi = _narrow_window(lo, hi, bounds)
     if lo > hi:
         raise ValueError("full-history members have disjoint or empty windows")
 
@@ -137,15 +138,14 @@ def load_daily_panel(
 def _narrow_window(
     lo: pd.Timestamp,
     hi: pd.Timestamp,
-    from_date: str | None,
-    to_date: str | None,
+    bounds: DateBounds,
 ) -> tuple[pd.Timestamp, pd.Timestamp]:
     """Narrow the panel to an optional user date range (inclusive bounds)."""
-    if from_date:
-        cand = _as_ts(from_date)
+    if bounds.from_date:
+        cand = _as_ts(bounds.from_date)
         lo = max(lo, cand)
-    if to_date:
-        cand = _as_ts(to_date)
+    if bounds.to_date:
+        cand = _as_ts(bounds.to_date)
         hi = min(hi, cand)
     return lo, hi
 

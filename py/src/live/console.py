@@ -8,12 +8,43 @@ compact running log instead of unstructured text.
 from __future__ import annotations
 
 import datetime
+from dataclasses import dataclass
 
 import click
 
 
 def _ts() -> str:
     return datetime.datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
+
+
+@dataclass(frozen=True)
+class _OrderNotice:
+    """One order-line event: the symbol/action stub plus what the venue returned.
+
+    The console's four order methods render different subsets of the same facts,
+    so they share ONE frame: ``symbol``/``action`` are the stub, ``qty``/``price``
+    the execution figures, ``order_id`` the broker's id, ``ref`` the reference the
+    venue echoed back (a cOID, an adopted ref, a confirm reply id) and
+    ``message`` an optional parenthetical detail.
+    """
+
+    symbol: str = ""
+    action: str = ""
+    qty: float = 0.0
+    price: float = 0.0
+    order_id: str = ""
+    ref: str = ""
+    message: str = ""
+
+
+@dataclass(frozen=True)
+class _CohortTotals:
+    """One cash-scaled cohort: the shared scale, what was asked and what was left."""
+
+    scale: float
+    requested: float
+    budget: float
+    members: str
 
 
 class LiveConsole:
@@ -41,56 +72,50 @@ class LiveConsole:
 
     # -- placement events -------------------------------------------------------
 
-    def placed(
-        self,
-        symbol: str,
-        action: str,
-        qty: float,
-        price: float,
-        order_id: str = "",
-        ref: str = "",
-    ) -> None:
+    def placed(self, notice: _OrderNotice) -> None:
         """Order filled/placed successfully."""
-        rest = f"@{price:.4f}" if price else ""
-        ident = f"order_id={order_id}" if order_id else ""
+        rest = f"@{notice.price:.4f}" if notice.price else ""
+        ident = f"order_id={notice.order_id}" if notice.order_id else ""
         click.echo(
             self._ts_prefix()
             + click.style(" ✓", fg="green")
             + " "
-            + self._sym(symbol, action, f"{qty:g}", rest, ident),
+            + self._sym(notice.symbol, notice.action, f"{notice.qty:g}", rest, ident),
             err=True,
         )
 
-    def submitted(self, symbol: str, action: str, qty: float, order_ref: str) -> None:
+    def submitted(self, notice: _OrderNotice) -> None:
         """Order submitted, waiting for fill."""
         click.echo(
             self._ts_prefix()
             + click.style(" ▶", fg="cyan")
             + " "
-            + self._sym(symbol, action, f"{qty:g}", f"cOID={order_ref}"),
+            + self._sym(
+                notice.symbol, notice.action, f"{notice.qty:g}", f"cOID={notice.ref}"
+            ),
             err=True,
         )
 
-    def adopted(self, symbol: str, action: str, order_id: str, ref: str) -> None:
+    def adopted(self, notice: _OrderNotice) -> None:
         """Working order adopted instead of re-submitted."""
         click.echo(
             self._ts_prefix()
             + click.style(" ↩", fg="blue")
             + " "
-            + self._sym(symbol, action, "adopted", f"order_id={order_id}"),
+            + self._sym(
+                notice.symbol, notice.action, "adopted", f"order_id={notice.order_id}"
+            ),
             err=True,
         )
 
-    def confirming(
-        self, symbol: str, action: str, reply_id: str, message: str = ""
-    ) -> None:
+    def confirming(self, notice: _OrderNotice) -> None:
         """Auto-confirming a reply (STP challenge, OTH prompt)."""
-        msg = f"({message})" if message else ""
+        msg = f"({notice.message})" if notice.message else ""
         click.echo(
             self._ts_prefix()
             + click.style(" ↻", fg="cyan")
             + " "
-            + self._sym(symbol, action, f"confirm {reply_id}", msg),
+            + self._sym(notice.symbol, notice.action, f"confirm {notice.ref}", msg),
             err=True,
         )
 
@@ -148,15 +173,13 @@ class LiveConsole:
 
     # -- cohort / structural ----------------------------------------------------
 
-    def cohort_scaled(
-        self, scale: float, requested: float, budget: float, members: str
-    ) -> None:
+    def cohort_scaled(self, totals: _CohortTotals) -> None:
         """Open cohort was cash-scaled."""
         click.echo(
             self._ts_prefix()
             + click.style(" §", fg="yellow")
-            + f" cohort scaled x{scale:.4f}: {members} reduced "
-            + click.style(f"${requested:.2f}→${budget:.2f}", fg="yellow"),
+            + f" cohort scaled x{totals.scale:.4f}: {totals.members} reduced "
+            + click.style(f"${totals.requested:.2f}→${totals.budget:.2f}", fg="yellow"),
             err=True,
         )
 
@@ -249,7 +272,9 @@ def console_log(message: str) -> None:
         cns.raw(m)
     elif m.startswith("cohort scaled "):
         # cohort scaled x{scale}: requested {r} > budget {b}; reduced {members}
-        cns.cohort_scaled(0, 0, 0, m)  # simplified; raw for now
+        cns.cohort_scaled(
+            _CohortTotals(scale=0.0, requested=0.0, budget=0.0, members=m)
+        )  # simplified; raw for now
     elif m.startswith("order failed "):
         # order failed {symbol}: {kind}: {message}
         rest = m[len("order failed ") :]
@@ -291,7 +316,7 @@ def console_log(message: str) -> None:
             except ValueError:
                 qty = 0.0
             ref = parts[4].replace("cOID=", "") if len(parts) > 4 else ""
-            cns.submitted(sym, action, qty, ref)
+            cns.submitted(_OrderNotice(symbol=sym, action=action, qty=qty, ref=ref))
         else:
             cns.raw(m)
     elif m.startswith("confirming "):
@@ -299,10 +324,10 @@ def console_log(message: str) -> None:
         parts = m.split()
         if len(parts) >= 4:
             cns.confirming(
-                "",
-                "",
-                parts[3] if len(parts) > 3 else "",
-                parts[4] if len(parts) > 4 else "",
+                _OrderNotice(
+                    ref=parts[3] if len(parts) > 3 else "",
+                    message=parts[4] if len(parts) > 4 else "",
+                )
             )
         else:
             cns.raw(m)
@@ -311,10 +336,14 @@ def console_log(message: str) -> None:
         ref = m[:ref_end] if ref_end > 0 else ""
         order_id_start = m.find("order_id=")
         cns.adopted(
-            "?",
-            "?",
-            m[order_id_start:].replace("order_id=", "") if order_id_start >= 0 else "",
-            ref,
+            _OrderNotice(
+                symbol="?",
+                action="?",
+                order_id=m[order_id_start:].replace("order_id=", "")
+                if order_id_start >= 0
+                else "",
+                ref=ref,
+            )
         )
     elif m.startswith("protect ") and "already resting" in m:
         sym = m.split()[1] if len(m.split()) > 1 else "?"

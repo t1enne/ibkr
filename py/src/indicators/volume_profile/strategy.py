@@ -33,7 +33,10 @@ from typing import cast
 import pandas as pd
 
 from src.indicators.volume_profile.online import OnlineVolumeProfile
-from src.indicators.volume_profile.types import VolumeProfileSnapshot
+from src.indicators.volume_profile.types import (
+    VolumeProfileConfig,
+    VolumeProfileSnapshot,
+)
 
 
 class OnlineVP:
@@ -49,14 +52,12 @@ class OnlineVP:
 
     def __init__(
         self,
-        num_bins: int = 50,
-        value_area_pct: float = 0.70,
+        config: VolumeProfileConfig | None = None,
         window: int | None = 200,
         warmup_bars: int = 50,
     ) -> None:
         self._profile = OnlineVolumeProfile(
-            num_bins=num_bins,
-            value_area_pct=value_area_pct,
+            config=config,
             window=window,
             warmup_bars=warmup_bars,
         )

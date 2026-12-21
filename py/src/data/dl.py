@@ -26,6 +26,7 @@ import shutil
 import sys
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from typing import TextIO
 
@@ -35,6 +36,11 @@ from src.bt.table import Col, Table
 from src.bt.table import render as render_table
 from src.data._shared import resolve_symbol_list
 from src.data.fundamentals.dl import download as download_fundamentals
+from src.data.fundamentals.types import (
+    FilingWindow,
+    FundamentalsDownloadRequest,
+    SecFetchConfig,
+)
 from src.data.ibkr.candles import (
     candles_batch,
     gap_range,
@@ -49,21 +55,43 @@ from src.data.progress import (
     plan_total,
 )
 from src.data.symbols import resolve_symbols, validate_tickers
-from src.data.types import CandleDict, ISymbol, SymbolOutcome, SyncResult
+from src.data.types import (
+    CandleDict,
+    CandleRequest,
+    CandleSinks,
+    CandleWindow,
+    ISymbol,
+    SymbolOutcome,
+    SyncResult,
+)
+from src.shared.cli import TypedCommand
 from src.shared.runtime_log import info as _log_info
 from src.shared.runtime_log import set_verbose as _set_verbose
 from src.shared.style import Styler
 
 #: Sink for a fetched chunk of candles (I/O boundary — default writes to the DB).
 type ChunkSink = Callable[[list[CandleDict]], None]
-#: Called once per conid with its gaps still missing, or ``None`` on failure.
-type ItemFn = Callable[[int, list[tuple[datetime, datetime]] | None], None]
 #: Called with the measured candle state as bars land (I/O boundary).
 type CandleFn = Callable[[CandleProgress], None]
 #: Called with each landed chunk's candle count (I/O boundary).
 type RowsFn = Callable[[int], None]
 #: Runs one phase under a progress line; returns the lines it wants printed.
 type PhaseFn[T] = Callable[[CandleFn], Awaitable[T]]
+
+_NO_SINKS = CandleSinks()
+
+
+@dataclass(frozen=True)
+class DownloadRequest:
+    """One candle download: tickers, date range, bar size and optional sinks."""
+
+    tickers: tuple[str, ...]
+    from_date: date
+    to_date: date | None = None
+    bar: str = "1h"
+    exchange: str | None = None
+    on_candles: CandleFn | None = None
+    on_chunk: ChunkSink | None = None
 
 
 # ── Progress line ──────────────────────────────────────────────
@@ -184,12 +212,8 @@ async def run_phase[T](body: PhaseFn[T], *, label: str) -> T:
 
 async def _get_candles(
     symbols: list[ISymbol],
-    from_dt: datetime,
-    to_dt: datetime,
-    bar: str = "1h",
-    on_chunk: ChunkSink | None = None,
-    on_item: ItemFn | None = None,
-    on_rows: RowsFn | None = None,
+    window: CandleWindow,
+    sinks: CandleSinks = _NO_SINKS,
 ) -> dict[str, list[tuple[datetime, datetime]] | None]:
     """Fetch missing candle data for resolved symbols.
 
@@ -199,30 +223,23 @@ async def _get_candles(
     of one contract into a single silent outcome; the key is the series, which
     cannot be shared (``symbol.ticker`` is unique).
     """
-    by_conid = await candles_batch(
-        [symbol.conid for symbol in symbols],
-        from_datetime=from_dt,
-        to_datetime=to_dt,
-        bar=bar,
-        on_chunk=on_chunk,
-        on_item=on_item,
-        on_rows=on_rows,
-    )
+    requests = [
+        CandleRequest(symbol.conid, symbol.ticker, window) for symbol in symbols
+    ]
+    by_conid = await candles_batch(requests, sinks)
     key_of = {symbol.conid: symbol.ticker for symbol in symbols}
     return {key_of[conid]: gaps for conid, gaps in by_conid.items()}
 
 
-def _window(from_date: date, to_date: date | None) -> tuple[datetime, datetime]:
+def _window(from_date: date, to_date: date | None, bar: str = "1h") -> CandleWindow:
     """The datetime window a download covers: midnight of *from_date* to the last
     instant of *to_date* (now when unset)."""
     start = datetime.combine(from_date, datetime.min.time())
     end = datetime.combine(to_date, datetime.max.time()) if to_date else datetime.now()
-    return start, end
+    return CandleWindow(from_datetime=start, to_datetime=end, bar=bar)
 
 
-async def _plan_candles(
-    symbols: list[ISymbol], from_dt: datetime, to_dt: datetime
-) -> int | None:
+async def _plan_candles(symbols: list[ISymbol], window: CandleWindow) -> int | None:
     """Candles this run is expected to download, or ``None`` when unmeasurable.
 
     Per symbol: the gap ranges the fetch will walk (:func:`planned_gaps`), counted
@@ -234,7 +251,8 @@ async def _plan_candles(
     """
 
     async def _span(symbol: ISymbol) -> tuple[float, float | None]:
-        gaps = await planned_gaps(symbol.ticker, from_dt, to_dt, symbol.market)
+        sym_window = replace(window, market=symbol.market)
+        gaps = await planned_gaps(symbol.ticker, sym_window)
         sessions = gap_sessions(gaps, symbol.market)
         if sessions <= 0:
             return 0.0, None
@@ -246,8 +264,7 @@ async def _plan_candles(
 
 async def _progress_sink(
     symbols: list[ISymbol],
-    from_dt: datetime,
-    to_dt: datetime,
+    window: CandleWindow,
     sink: CandleFn,
 ) -> RowsFn:
     """Plan the candle total, open the line with it, and count bars as they land.
@@ -258,7 +275,7 @@ async def _progress_sink(
     contained inside :class:`_ProgressLine`, so no callback here can escape into
     the fetch and be retried as if the gateway had failed.
     """
-    total = await _plan_candles(symbols, from_dt, to_dt)
+    total = await _plan_candles(symbols, window)
     enabled = True
 
     def _emit(snapshot: CandleProgress) -> None:
@@ -342,30 +359,12 @@ async def _resolve(
     return symbols, unresolved
 
 
-async def download(
-    tickers: list[str],
-    from_date: date,
-    to_date: date | None = None,
-    bar: str = "1h",
-    on_candles: CandleFn | None = None,
-    on_chunk: ChunkSink | None = None,
-    exchange: str | None = None,
-) -> SyncResult:
-    """Sync historical candle data for the given tickers.
+async def download(request: DownloadRequest) -> SyncResult:
+    """Sync historical candle data for the given request.
 
     Args:
-        tickers: List of ticker symbols to sync
-        from_date: Start date for historical data (required)
-        to_date: End date for historical data (defaults to now)
-        bar: Bar size (e.g. "1h", "1d")
-        on_candles: Optional measured-progress callback (I/O boundary). When set,
-            the run plans its candle total first, opening the stream with a
-            zero-candle snapshot, then reports one snapshot per landed chunk.
-            ``None`` skips the planning queries entirely (the bot path).
-        on_chunk: Optional sink for fetched candles (default: write to the DB)
-        exchange: IBKR venue code the tickers list on (``None`` = US path). A
-            ticker carrying its own known suffix keeps it, so one list can span
-            venues.
+        request: Tickers, date range, bar size, venue and optional sinks
+            (measured-progress callback, chunk sink).
 
     Returns:
         SyncResult with per-symbol outcomes — failures, remaining gaps and
@@ -376,18 +375,20 @@ async def download(
         ValueError: If no symbols could be resolved
         UnmappedVenueError: If the venue has no series-key rule
     """
-    symbols, unresolved = await _resolve(tickers, exchange)
+    symbols, unresolved = await _resolve(list(request.tickers), request.exchange)
 
     # One window for the plan and the fetch both: the plan counts the gaps the
     # fetch will walk, so an unset ``to_date`` (now) is sampled once here.
-    from_dt, to_dt = _window(from_date, to_date)
+    window = _window(request.from_date, request.to_date, request.bar)
     rows = (
-        await _progress_sink(symbols, from_dt, to_dt, on_candles)
-        if on_candles is not None
+        await _progress_sink(symbols, window, request.on_candles)
+        if request.on_candles is not None
         else None
     )
     fetched = await _get_candles(
-        symbols, from_dt, to_dt, bar=bar, on_chunk=on_chunk, on_rows=rows
+        symbols,
+        window,
+        CandleSinks(on_chunk=request.on_chunk, on_rows=rows),
     )
 
     return _result(symbols, fetched, unresolved)
@@ -416,13 +417,7 @@ def _result(
     )
 
 
-async def run_candles(
-    tickers: list[str],
-    from_date: date,
-    to_date: date | None = None,
-    bar: str = "1h",
-    exchange: str | None = None,
-) -> SyncResult:
+async def run_candles(request: DownloadRequest) -> SyncResult:
     """Candle phase: one ``candles`` progress line, then the outcome table.
 
     Owns everything the merged command needs, so the command itself stays a
@@ -431,43 +426,43 @@ async def run_candles(
     """
 
     async def _body(on_candles: CandleFn) -> SyncResult:
-        result = await download(
-            tickers,
-            from_date=from_date,
-            to_date=to_date,
-            bar=bar,
-            on_candles=on_candles,
-            exchange=exchange,
-        )
+        result = await download(replace(request, on_candles=on_candles))
         _report(result)
         return result
 
     return await run_phase(_body, label="candles")
 
 
-async def run_fundamentals(
-    tickers: list[str],
-    from_date: date | None = None,
-    to_date: date | None = None,
-    refresh: bool = False,
-    cache: str | None = None,
-) -> int:
+async def run_fundamentals(request: FundamentalsDownloadRequest) -> int:
     """Fundamentals phase: one ``fundamentals`` bar, then the written-row count.
 
     Reads as the candle phase's twin, but the bar is SEC's own — its download
     already reports progress per symbol, so this adds no second one. Returns the
     total rows written so a caller need not parse the printed summary.
     """
-    recaps = await download_fundamentals(
-        tickers, from_date=from_date, to_date=to_date, refresh=refresh, cache=cache
-    )
+    recaps = await download_fundamentals(request)
     return sum(r.rows for r in recaps)
 
 
 # ── Command ────────────────────────────────────────────────────
 
 
-@click.command(name="dl")
+@dataclass(frozen=True)
+class DlCli:
+    """Click payload for ``data dl`` (field names == click parameter names)."""
+
+    symbols: tuple[str, ...]
+    universe: tuple[str, ...]
+    from_date: str
+    to_date: str | None
+    bar: str
+    fundamentals_from: str | None
+    fundamentals_to: str | None
+    refresh_fundamentals: bool
+    fundamentals_cache: str | None
+
+
+@click.command(name="dl", cls=TypedCommand)
 @click.argument("symbols", nargs=-1, required=False)
 @click.option(
     "--universe",
@@ -503,17 +498,7 @@ async def run_fundamentals(
     default=None,
     help="SEC payload cache dir (default: ../data/fundamentals_cache).",
 )
-def dl_cmd(
-    symbols: tuple[str, ...],
-    universe: tuple[str, ...],
-    from_date: str,
-    to_date: str | None,
-    bar: str,
-    fundamentals_from: str | None,
-    fundamentals_to: str | None,
-    refresh_fundamentals: bool,
-    fundamentals_cache: str | None,
-):
+def dl_cmd(args: DlCli) -> None:
     """Download IBKR candles + SEC fundamentals for SYMBOLS or --universe.
 
     Candles come from the Gateway, bounded by `--from`/`--to`; fundamentals come
@@ -522,23 +507,29 @@ def dl_cmd(
     needs the earliest filings, so the candle window is never silently imposed on
     it).
     """
-    symbols_list = resolve_symbol_list(symbols, universe)
+    symbols_list = resolve_symbol_list(args.symbols, args.universe)
+    fundamentals_request = FundamentalsDownloadRequest(
+        symbols=tuple(symbols_list.tickers),
+        window=FilingWindow(
+            from_date=_opt_date(args.fundamentals_from),
+            to_date=_opt_date(args.fundamentals_to),
+        ),
+        fetch=SecFetchConfig(
+            cache=args.fundamentals_cache,
+            refresh=args.refresh_fundamentals,
+        ),
+    )
+    candle_request = DownloadRequest(
+        tickers=tuple(symbols_list.tickers),
+        from_date=date.fromisoformat(args.from_date),
+        to_date=_opt_date(args.to_date),
+        bar=args.bar,
+        exchange=symbols_list.exchange,
+    )
 
     async def _run() -> None:
-        await run_fundamentals(
-            list(symbols_list.tickers),
-            from_date=_opt_date(fundamentals_from),
-            to_date=_opt_date(fundamentals_to),
-            refresh=refresh_fundamentals,
-            cache=fundamentals_cache,
-        )
-        result = await run_candles(
-            list(symbols_list.tickers),
-            from_date=date.fromisoformat(from_date),
-            to_date=_opt_date(to_date),
-            bar=bar,
-            exchange=symbols_list.exchange,
-        )
+        await run_fundamentals(fundamentals_request)
+        result = await run_candles(candle_request)
         if result.unresolved:
             _log_info(f"unresolved: {', '.join(result.unresolved)}")
 

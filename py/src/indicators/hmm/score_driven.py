@@ -90,6 +90,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.optimize import minimize_scalar
 
+from src.indicators.hmm.types import AllocationPolicy, ForecastMoments
+
 _LOG_2PI = float(np.log(2.0 * np.pi))
 _N_STATES = 2
 #: theta index permutation that swaps the two states: mu_0<->mu_1,
@@ -163,6 +165,16 @@ _PRIOR_GAMMA_OFF = 1.05
 #: variance is 2): the ``log sigma`` score's mean square, independent of the
 #: parameter and therefore bounded -- the whole point of using the expectation.
 _E_SIGMA_SCORE_SQ = 2.0
+
+
+@dataclass(frozen=True)
+class _FilterState:
+    """Filtered state distribution and its exact pathwise derivative."""
+
+    a0: float
+    a1: float
+    da0: tuple[float, ...]
+    da1: tuple[float, ...]
 
 
 # ---------------------------------------------------------------------------
@@ -328,7 +340,7 @@ _INFO_GRID_SPAN = 9.0
 
 
 def _mixture_integrals(
-    pred0: np.ndarray, pred1: np.ndarray, mu: np.ndarray, sigma: np.ndarray
+    pred: np.ndarray, mu: np.ndarray, sigma: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """``(A, B, C) = int N0^2/p, int N0 N1/p, int N1^2/p``, one per bar.
 
@@ -348,9 +360,10 @@ def _mixture_integrals(
     component's peak under-resolved (measured: K drifted 10% and had not
     converged at 32 nodes when the sigma ratio is 3).
     """
-    assert pred0.shape == pred1.shape
+    assert pred.ndim == 2 and pred.shape[1] == _N_STATES
     assert mu.shape == sigma.shape == (_N_STATES,)
     assert np.all(sigma > 0.0) and np.all(np.isfinite(mu))
+    pred0, pred1 = pred[:, 0], pred[:, 1]
     h = _INFO_GRID_STEP * float(np.min(sigma))
     lo = float(np.min(mu)) - _INFO_GRID_SPAN * float(np.max(sigma))
     hi = float(np.max(mu)) + _INFO_GRID_SPAN * float(np.max(sigma))
@@ -376,31 +389,36 @@ def _mixture_integrals(
 def _transition_block(
     coef: np.ndarray,
     pred: np.ndarray,
-    weights: np.ndarray,
-    mu: np.ndarray,
-    sigma: np.ndarray,
+    theta: np.ndarray,
 ) -> tuple[float, float, float]:
     """Marginal information of the transition block: ``(i44, i45, i55)``.
 
     ``coef`` carries the two score coefficients per bar for each logit
-    (``(a_4, b_4, a_5, b_5)``), ``pred`` the bar's predictive weights and
-    ``weights`` the window's exponential weights. The block is a quadratic form
-    in the three mixture integrals, and the CROSS TERM is carried, not dropped:
-    the block is very nearly rank one (both logits are driven by the same
+    (``(a_4, b_4, a_5, b_5)``) already scaled by the square root of the window's
+    exponential weights (so the quadratic form below carries ``w_n``), and
+    ``pred`` the bar's predictive weights. The block is a quadratic form in the
+    three mixture integrals, and the CROSS TERM is carried, not dropped: the
+    block is very nearly rank one (both logits are driven by the same
     ``N_1 - N_0``), so a diagonal here invents a direction the data does not
     constrain -- measured ``rho(s_4, s_5)`` of -0.40..-0.95 on real SPY against
     the 0 a diagonal asserts (``dev_est6.md`` §2).
     """
-    n_bars = weights.size
+    n_bars = coef.shape[0]
     assert coef.shape == (n_bars, 4)
     assert pred.shape == (n_bars, 2)
-    int_00, int_01, int_11 = _mixture_integrals(pred[:, 0], pred[:, 1], mu, sigma)
-    m00, m01, m11 = weights * int_00, weights * int_01, weights * int_11
+    mu, sigma, _gamma = _unpack(theta)
+    int_00, int_01, int_11 = _mixture_integrals(pred, mu, sigma)
     t4a, t4b, t5a, t5b = coef[:, 0], coef[:, 1], coef[:, 2], coef[:, 3]
-    i44 = float(np.sum(t4a * t4a * m00 + 2.0 * t4a * t4b * m01 + t4b * t4b * m11))
-    i55 = float(np.sum(t5a * t5a * m00 + 2.0 * t5a * t5b * m01 + t5b * t5b * m11))
+    i44 = float(
+        np.sum(t4a * t4a * int_00 + 2.0 * t4a * t4b * int_01 + t4b * t4b * int_11)
+    )
+    i55 = float(
+        np.sum(t5a * t5a * int_00 + 2.0 * t5a * t5b * int_01 + t5b * t5b * int_11)
+    )
     i45 = float(
-        np.sum(t4a * t5a * m00 + (t4a * t5b + t4b * t5a) * m01 + t4b * t5b * m11)
+        np.sum(
+            t4a * t5a * int_00 + (t4a * t5b + t4b * t5a) * int_01 + t4b * t5b * int_11
+        )
     )
     # Positive AND negative space: a 2x2 covariance sits inside its own
     # Cauchy-Schwarz cone, and this one is very nearly singular (the null
@@ -416,13 +434,10 @@ def _transition_block(
 
 
 def _step_scalars(
-    a0: float,
-    a1: float,
-    da0: list[float],
-    da1: list[float],
+    state: _FilterState,
     y: float,
     theta: np.ndarray,
-) -> tuple[float, float, list[float], list[float], list[float], float, float, float]:
+) -> tuple[_FilterState, list[float], float, float, float]:
     """One filter step in plain floats: the whole estimator's arithmetic.
 
     Both :func:`_forward_step` (one call per bar) and
@@ -432,11 +447,13 @@ def _step_scalars(
     apart, and the 260-step inner loop does not pay numpy's per-op overhead on
     six-element arrays (measured 2.7x: 37 -> 14 us per step).
 
-    Returns ``(alpha_0, alpha_1, dalpha_0, dalpha_1, score, loglik, p_0, p_1)``:
-    the new filtered distribution, its exact derivative, the exact score of
-    ``log p(y | y_<t)``, that log-likelihood and the two unnormalised emission
-    densities (the caller needs them for the joint ``xi``).
+    Returns ``(state, score, loglik, p_0, p_1)``: the new filtered state and its
+    exact derivative, the exact score of ``log p(y | y_<t)``, that
+    log-likelihood and the two unnormalised emission densities (the caller
+    needs them for the joint ``xi``).
     """
+    a0, a1 = state.a0, state.a1
+    da0, da1 = state.da0, state.da1
     mu, sigma, gamma = _unpack(theta)
     g01 = _sigmoid(float(theta[4]))
     g10 = _sigmoid(float(theta[5]))
@@ -500,51 +517,43 @@ def _step_scalars(
         ((dpred1[k] + pred1 * (d1[k] - dm[k])) * p1 - alpha1 * total[k]) / lik
         for k in range(_N_PARAMS)
     ]
-    return alpha0, alpha1, nda0, nda1, score, m + math.log(lik), p0, p1
+    new_state = _FilterState(a0=alpha0, a1=alpha1, da0=tuple(nda0), da1=tuple(nda1))
+    return new_state, score, m + math.log(lik), p0, p1
 
 
 def _forward_step(
-    alpha_prev: np.ndarray,
-    dalpha_prev: np.ndarray,
+    state: _FilterState,
     y: float,
     theta: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, np.ndarray]:
+) -> tuple[_FilterState, np.ndarray, float, np.ndarray]:
     """Advance the filter one observation and return its exact score.
 
-    ``alpha_prev`` is ``alpha_{t-1|t-1}``, ``dalpha_prev`` its derivative
-    ``(2, 6)`` under the same parameter vector ``theta``. Returns the filtered
-    ``alpha_t``, its derivative, the score of ``log p(y_t | y_{<t})`` at
-    ``theta``, that predictive log-likelihood, and the two-state filtered joint
-    ``xi[i, j] = P(S_{t-1}=i, S_t=j | y_1..y_t)`` (whose off-diagonal mass is the
-    probability that a regime change occurred at ``t``).
+    ``state`` is ``alpha_{t-1|t-1}`` and its derivative under the same
+    parameter vector ``theta``. Returns the next filtered state, the score of
+    ``log p(y_t | y_{<t})`` at ``theta``, that predictive log-likelihood, and
+    the two-state filtered joint ``xi[i, j] = P(S_{t-1}=i, S_t=j | y_1..y_t)``
+    (whose off-diagonal mass is the probability that a regime change occurred at
+    ``t``).
     """
-    assert alpha_prev.shape == (_N_STATES,)
-    assert dalpha_prev.shape == (_N_STATES, _N_PARAMS)
+    assert len(state.da0) == _N_PARAMS and len(state.da1) == _N_PARAMS
     assert np.isfinite(y)
-    a0, a1, da0, da1, score, loglik, p0, p1 = _step_scalars(
-        float(alpha_prev[0]),
-        float(alpha_prev[1]),
-        [float(v) for v in dalpha_prev[0]],
-        [float(v) for v in dalpha_prev[1]],
-        y,
-        theta,
-    )
+    new_state, score, loglik, p0, p1 = _step_scalars(state, y, theta)
     _mu, _sigma, gamma = _unpack(theta)
-    alpha = np.array([a0, a1])
+    alpha_prev = np.array([state.a0, state.a1])
     lik = p0 * (alpha_prev @ gamma)[0] + p1 * (alpha_prev @ gamma)[1]
     xi = np.array(
         [
             [
-                float(alpha_prev[0]) * gamma[0, 0] * p0 / lik,
-                float(alpha_prev[0]) * gamma[0, 1] * p1 / lik,
+                state.a0 * gamma[0, 0] * p0 / lik,
+                state.a0 * gamma[0, 1] * p1 / lik,
             ],
             [
-                float(alpha_prev[1]) * gamma[1, 0] * p0 / lik,
-                float(alpha_prev[1]) * gamma[1, 1] * p1 / lik,
+                state.a1 * gamma[1, 0] * p0 / lik,
+                state.a1 * gamma[1, 1] * p1 / lik,
             ],
         ]
     )
-    return alpha, np.array([da0, da1]), np.array(score), loglik, xi
+    return new_state, np.array(score), loglik, xi
 
 
 # ---------------------------------------------------------------------------
@@ -653,12 +662,16 @@ def _em_fit(y: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         gamma = gamma[::-1, ::-1].copy()
     theta = _pack(mu, sigma, gamma)
     mu, sigma, gamma = _unpack(theta)
-    alpha_last = np.array([0.5, 0.5])
-    dalpha = np.zeros((_N_STATES, _N_PARAMS))
+    state = _FilterState(
+        a0=0.5,
+        a1=0.5,
+        da0=(0.0,) * _N_PARAMS,
+        da1=(0.0,) * _N_PARAMS,
+    )
     for t in range(y.size):
-        alpha_last, dalpha, _score, _ll, _xi = _forward_step(
-            alpha_last, dalpha, y[t], theta
-        )
+        state, _score, _ll, _xi = _forward_step(state, float(y[t]), theta)
+    alpha_last = np.array([state.a0, state.a1])
+    dalpha = np.array([state.da0, state.da1], dtype=float)
     return theta, alpha_last, dalpha
 
 
@@ -763,14 +776,18 @@ class ScoreDrivenHMM:
         self._dalpha = dalpha
         self._win_y = []
         self._win_alpha = []
-        a = np.array([0.5, 0.5])
-        da = np.zeros((_N_STATES, _N_PARAMS))
+        state = _FilterState(
+            a0=0.5,
+            a1=0.5,
+            da0=(0.0,) * _N_PARAMS,
+            da1=(0.0,) * _N_PARAMS,
+        )
         for obs in y:
             self._win_y.append(float(obs))
-            self._win_alpha.append(a.copy())
-            a, da, _s, _ll, _xi = _forward_step(a, da, float(obs), theta)
+            self._win_alpha.append(np.array([state.a0, state.a1]))
+            state, _s, _ll, _xi = _forward_step(state, float(obs), theta)
         assert len(self._win_y) == self.em_obs
-        assert abs(float(np.sum(a)) - 1.0) < 1e-9
+        assert abs(state.a0 + state.a1 - 1.0) < 1e-9
 
     def _recursive_step(self) -> np.ndarray:
         """One GAS update: the weighted score and Fisher at the CURRENT theta.
@@ -875,10 +892,12 @@ class ScoreDrivenHMM:
         assert len(self._win_y) == len(self._win_alpha)
         assert self.em_obs <= len(self._win_y) <= self.window
         theta = self._theta
-        a0 = float(self._win_alpha[0][0])
-        a1 = float(self._win_alpha[0][1])
-        da0 = [0.0] * _N_PARAMS
-        da1 = [0.0] * _N_PARAMS
+        state = _FilterState(
+            a0=float(self._win_alpha[0][0]),
+            a1=float(self._win_alpha[0][1]),
+            da0=(0.0,) * _N_PARAMS,
+            da1=(0.0,) * _N_PARAMS,
+        )
         grad = np.zeros(_N_PARAMS)
         # Expected information only: a function of theta, so its per-state
         # constants are hoisted out of the window loop.
@@ -909,7 +928,7 @@ class ScoreDrivenHMM:
         for value in self._win_y:
             # Predictive state weights, evaluated BEFORE this bar's emission:
             # the expectation is over p(S_n | y_<n), which cannot see y_n.
-            prev0, prev1 = a0, a1  # = P(S_{n-1} = i | y_<n)
+            prev0, prev1 = state.a0, state.a1  # = P(S_{n-1} = i | y_<n)
             pred0 = prev0 * gamma_t[0, 0] + prev1 * gamma_t[1, 0]
             pred1 = prev0 * gamma_t[0, 1] + prev1 * gamma_t[1, 1]
             # This bar's exact logit scores, in closed form
@@ -920,13 +939,19 @@ class ScoreDrivenHMM:
             # they match the kernel's own use of them.
             occ_c01 = prev0 * bern[0]  # occ_n0 g_01 (1 - g_01)
             occ_c10 = prev1 * bern[1]  # occ_n1 g_10 (1 - g_10)
-            tr_a4 = gamma_t[0, 0] * da0[4] + gamma_t[1, 0] * da1[4] - occ_c01
-            tr_b4 = gamma_t[0, 1] * da0[4] + gamma_t[1, 1] * da1[4] + occ_c01
-            tr_a5 = gamma_t[0, 0] * da0[5] + gamma_t[1, 0] * da1[5] + occ_c10
-            tr_b5 = gamma_t[0, 1] * da0[5] + gamma_t[1, 1] * da1[5] - occ_c10
-            a0, a1, da0, da1, score, _ll, p0, p1 = _step_scalars(
-                a0, a1, da0, da1, value, theta
+            tr_a4 = (
+                gamma_t[0, 0] * state.da0[4] + gamma_t[1, 0] * state.da1[4] - occ_c01
             )
+            tr_b4 = (
+                gamma_t[0, 1] * state.da0[4] + gamma_t[1, 1] * state.da1[4] + occ_c01
+            )
+            tr_a5 = (
+                gamma_t[0, 0] * state.da0[5] + gamma_t[1, 0] * state.da1[5] + occ_c10
+            )
+            tr_b5 = (
+                gamma_t[0, 1] * state.da0[5] + gamma_t[1, 1] * state.da1[5] - occ_c10
+            )
+            state, score, _ll, p0, p1 = _step_scalars(state, value, theta)
             grad += weight * np.asarray(score)
             # Pair assertion: the closed form and the kernel's own score are the
             # same object (the kernel's ``p0``/``p1`` already carry the common
@@ -958,8 +983,8 @@ class ScoreDrivenHMM:
             # variant fires on the sigma block in the crisis, where ``G_sigma^2``
             # exceeds the sigma information by construction, and it halved the
             # crisis ``sd_hi`` response (224.3 -> 209.2 bp, ``dev_est4`` §5).
-            w_emit0 = max(pred0, a0)
-            w_emit1 = max(pred1, a1)
+            w_emit0 = max(pred0, state.a0)
+            w_emit1 = max(pred1, state.a1)
             assert 0.0 <= pred0 <= w_emit0 <= 1.0
             assert 0.0 <= pred1 <= w_emit1 <= 1.0
             info[0, 0] += weight * w_emit0 * inv_var[0]
@@ -984,8 +1009,9 @@ class ScoreDrivenHMM:
         predn = np.asarray(tr_pred, dtype=float)
         # Same weight order as the loop above: ``w_n = f**(t-n)``, newest heaviest.
         wts = self.f ** np.arange(coef.shape[0] - 1, -1, -1, dtype=float)
+        scaled_coef = coef * np.sqrt(wts)[:, None]
         info[4, 4], info[4, 5], info[5, 5] = _transition_block(
-            coef, predn, wts, _mu_t, sigma_t
+            scaled_coef, predn, theta
         )
         info[5, 4] = info[4, 5]
         # -- MAP: the objective is the weighted posterior, not the likelihood.
@@ -1096,9 +1122,15 @@ class ScoreDrivenHMM:
             zeros = np.zeros((_N_STATES, _N_STATES))
             return self._observation(alpha, zeros, 0.0)
 
-        alpha, dalpha, _score, loglik, xi = _forward_step(
-            self._alpha, self._dalpha, y, self._theta
+        state = _FilterState(
+            a0=float(self._alpha[0]),
+            a1=float(self._alpha[1]),
+            da0=tuple(float(v) for v in self._dalpha[0]),
+            da1=tuple(float(v) for v in self._dalpha[1]),
         )
+        state, _score, loglik, xi = _forward_step(state, y, self._theta)
+        alpha = np.array([state.a0, state.a1])
+        dalpha = np.array([state.da0, state.da1], dtype=float)
         # Window bookkeeping: pair this observation with the filtered
         # distribution that preceded it, then bound the window.
         self._win_y.append(y)
@@ -1120,9 +1152,7 @@ class ScoreDrivenHMM:
 # ---------------------------------------------------------------------------
 
 
-def forecast_moments(
-    obs: GasObservation, horizon: int
-) -> tuple[np.ndarray, np.ndarray]:
+def forecast_moments(obs: GasObservation, horizon: int) -> ForecastMoments:
     """Forecast mean/variance for ``k = 0 .. horizon-1`` ahead -- paper (9)-(13).
 
     ``alpha_{t+k|t} = alpha_t|t Gamma^k`` (Eq. 9) mixes the state-level
@@ -1146,14 +1176,12 @@ def forecast_moments(
         )
         alpha = alpha @ gamma
     assert np.all(np.isfinite(means)) and np.all(np.isfinite(variances))
-    return means, variances
+    return ForecastMoments(means=means, variances=variances)
 
 
 def banded_weight(
-    means: np.ndarray,
-    variances: np.ndarray,
-    risk_aversion: float,
-    rho: float,
+    forecast: ForecastMoments,
+    policy: AllocationPolicy,
     w_prev: float,
 ) -> float:
     """Paper (21)-(23)/(25): mean-variance weight minus a trading penalty band.
@@ -1182,6 +1210,8 @@ def banded_weight(
     ONE-step problem would freeze the position entirely while the same ``rho``
     on the paper's ``K = 100`` plan leaves a usable band.
     """
+    means, variances = forecast.means, forecast.variances
+    risk_aversion, rho = policy.risk_aversion, policy.rho
     assert risk_aversion > 0.0, "risk aversion must be positive"
     assert rho >= 0.0, "trading aversion cannot be negative"
     assert 0.0 <= w_prev <= 1.0
@@ -1203,7 +1233,7 @@ def banded_weight(
     return weight
 
 
-def optimal_weight(mean: float, variance: float, risk_aversion: float) -> float:
+def optimal_weight(mean: float, variance: float, policy: AllocationPolicy) -> float:
     """Long-only mean-variance weight in [0, 1] for one risky asset + cash.
 
     The paper's stage cost is ``psi = gamma * h' Sigma h / V`` (§3.1), so with
@@ -1216,6 +1246,7 @@ def optimal_weight(mean: float, variance: float, risk_aversion: float) -> float:
     express (costs are a fill-time price haircut). See the strategy module for
     the consequence -- no no-trade band, and hence higher turnover.
     """
+    risk_aversion = policy.risk_aversion
     assert risk_aversion > 0.0, "risk aversion must be positive"
     assert np.isfinite(mean) and np.isfinite(variance)
     if variance <= 0.0:

@@ -35,13 +35,18 @@ import bisect
 import itertools
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import cast
 
 import pandas as pd
 
-from src.indicators.macro import DEFAULT_ASSETS_DIR, load_macro_series
+from src.indicators.macro import (
+    DEFAULT_ASSETS_DIR,
+    MacroSourceConfig,
+    load_macro_series,
+)
 
 #: A cursor: ``pd.Timestamp``-normalizable, or None before the engine advances.
 Cursor = pd.Timestamp | str | date | datetime | None
@@ -126,35 +131,44 @@ def visible_prints(
     return bisect.bisect_right(dates, cutoff)
 
 
+@dataclass(frozen=True)
+class MacroPane:
+    """One loaded macro print series: its stem and its forward-filled daily grid.
+
+    Loaded once per run and memoised on :class:`Macro`; every :class:`MacroSeries`
+    read is a cursor-bounded window onto this one immutable grid.
+    """
+
+    name: str
+    dates: tuple[pd.Timestamp, ...]
+    values: tuple[float, ...]
+
+
 class MacroSeries:
     """Cursor-safe view of one macro print series (``ctx.macro.vix``).
 
-    ``dates``/``values`` are the daily forward-filled grid loaded once per run;
-    visibility is re-derived from the *bound cursor* at every read
-    (:meth:`_visible`), never snapshotted, so a series object captured on an
-    earlier bar cannot serve a stale or future window.
+    ``pane`` holds the daily forward-filled grid loaded once per run; visibility
+    is re-derived from the *bound cursor* at every read (:meth:`_visible`), never
+    snapshotted, so a series object captured on an earlier bar cannot serve a
+    stale or future window.
     """
 
-    __slots__ = ("_cursor", "_dates", "_interval", "_name", "_values")
+    __slots__ = ("_cursor", "_interval", "_pane")
 
     def __init__(
         self,
-        name: str,
-        dates: tuple[pd.Timestamp, ...],
-        values: tuple[float, ...],
+        pane: MacroPane,
         cursor: Callable[[], Cursor] | None,
         interval: str | None,
     ) -> None:
-        self._name = name
-        self._dates = dates
-        self._values = values
+        self._pane = pane
         self._cursor = cursor
         self._interval = interval
 
     @property
     def name(self) -> str:
         """On-disk stem this series was loaded from (e.g. ``"vix"``)."""
-        return self._name
+        return self._pane.name
 
     def _visible(self) -> int:
         """Prints visible right now.
@@ -166,11 +180,11 @@ class MacroSeries:
         before the first bar.
         """
         if self._cursor is None:
-            return len(self._values)
+            return len(self._pane.values)
         stamp = self._cursor()
         if stamp is None:
             return 0
-        return visible_prints(self._dates, stamp, self._interval)
+        return visible_prints(self._pane.dates, stamp, self._interval)
 
     def __len__(self) -> int:
         return self._visible()
@@ -180,9 +194,9 @@ class MacroSeries:
         idx = i if i >= 0 else n + i
         if idx < 0 or idx >= n:
             raise IndexError(
-                f"index {i} out of range on {n}-print macro series {self._name!r}"
+                f"index {i} out of range on {n}-print macro series {self._pane.name!r}"
             )
-        return self._values[idx]
+        return self._pane.values[idx]
 
     def __getitem__(self, i: int | slice) -> float | tuple[float, ...]:
         """Value at ``i`` (negative counts back from the latest visible print).
@@ -194,7 +208,7 @@ class MacroSeries:
         if isinstance(i, slice):
             n = self._visible()
             start, stop, step = i.indices(n)
-            return tuple(self._values[j] for j in range(start, stop, step))
+            return tuple(self._pane.values[j] for j in range(start, stop, step))
         return self._at(i)
 
     def last(self) -> float:
@@ -211,8 +225,10 @@ class MacroSeries:
         """
         n = self._visible()
         if n == 0:
-            raise IndexError(f"no visible print yet for macro series {self._name!r}")
-        return self._dates[n - 1]
+            raise IndexError(
+                f"no visible print yet for macro series {self._pane.name!r}"
+            )
+        return self._pane.dates[n - 1]
 
     def rank(self, window: int) -> float:
         """Fraction of the prior visible prints below the latest.
@@ -232,18 +248,21 @@ class MacroSeries:
             raise ValueError(f"rank window must be >= 1, got {window}")
         n = self._visible()
         if n == 0:
-            raise IndexError(f"no visible print yet for macro series {self._name!r}")
+            raise IndexError(
+                f"no visible print yet for macro series {self._pane.name!r}"
+            )
         start = max(0, n - 1 - window)
-        history = self._values[start : n - 1]
+        values = self._pane.values
+        history = values[start : n - 1]
         if not history:
             raise IndexError(
-                f"rank needs a prior visible print; {self._name!r} has only one"
+                f"rank needs a prior visible print; {self._pane.name!r} has only one"
             )
-        latest = self._values[n - 1]
+        latest = values[n - 1]
         return sum(1 for value in history if value < latest) / len(history)
 
     def __repr__(self) -> str:
-        return f"MacroSeries({self._name!r}, visible={self._visible()})"
+        return f"MacroSeries({self._pane.name!r}, visible={self._visible()})"
 
 
 class Macro:
@@ -271,7 +290,7 @@ class Macro:
         self._dir = Path(source_dir) if source_dir is not None else _DEFAULT_DIR
         self._cursor = cursor
         self._interval = interval
-        self._cache: dict[str, tuple[tuple[pd.Timestamp, ...], tuple[float, ...]]] = {}
+        self._cache: dict[str, MacroPane] = {}
         self._stems: tuple[str, ...] | None = None
 
     @property
@@ -316,20 +335,22 @@ class Macro:
             )
         cached = self._cache.get(name)
         if cached is None:
-            series = load_macro_series(name, source_dir=self._dir)
+            series = load_macro_series(
+                name, source=MacroSourceConfig(source_dir=self._dir)
+            )
             dates = tuple(cast(pd.Timestamp, pd.Timestamp(ts)) for ts in series.index)
             # ``visible_prints`` bisects this grid, so ascending order is a
             # precondition of every read; assert it once per run at load.
             assert all(a <= b for a, b in itertools.pairwise(dates)), (
                 f"macro series {name!r} dates are not ascending"
             )
-            cached = (
-                dates,
-                tuple(float(v) for v in series.to_numpy(dtype=float)),
+            cached = MacroPane(
+                name=name,
+                dates=dates,
+                values=tuple(float(v) for v in series.to_numpy(dtype=float)),
             )
             self._cache[name] = cached
-        dates, values = cached
-        return MacroSeries(name, dates, values, self._cursor, self._interval)
+        return MacroSeries(cached, self._cursor, self._interval)
 
     def __dir__(self) -> list[str]:
         """Expose the filesystem-derived stems to introspection."""
@@ -347,6 +368,7 @@ def load_macro(source_dir: str | Path | None = None) -> Macro:
 __all__ = [
     "Cursor",
     "Macro",
+    "MacroPane",
     "MacroSeries",
     "is_daily_or_larger",
     "load_macro",

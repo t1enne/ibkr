@@ -29,7 +29,7 @@ import pandas as pd
 import pytest
 from click.testing import CliRunner
 
-from src.bot.cli import StartOutcome, bot_group, load_scope, start_one
+from src.bot.cli import StartOutcome, StartRequest, bot_group, load_scope, start_one
 from src.bot.registry import BotRegistry
 from src.bot.spawn import (
     READY_TIMEOUT_S,
@@ -39,6 +39,7 @@ from src.bot.spawn import (
 )
 from src.bot.targets import BotTarget
 from src.db.path import resolve_live_db_path
+from src.live.ports import LifeStamp
 
 BASE_CONFIG = {
     "name": "bot_test",
@@ -98,10 +99,8 @@ class FakeChildSpawner:
         fd = registry.acquire_lifetime(scope)
         self.held_fds.append(fd)
         registry.write_pid_record(
-            scope,
-            pid=os.getpid(),
-            started_at=pd.Timestamp.now(),
-            config_path=str(Path(cfg).resolve()),
+            LifeStamp(scope, os.getpid(), pd.Timestamp.now()),
+            str(Path(cfg).resolve()),
         )
         ready = ready_fd_of(argv)
         if ready is not None:
@@ -154,10 +153,8 @@ class SelectiveClaimSpawner:
         fd = self.registry.acquire_lifetime(scope)
         self.held_fds.append(fd)
         self.registry.write_pid_record(
-            scope,
-            pid=os.getpid(),
-            started_at=pd.Timestamp.now(),
-            config_path=str(Path(cfg).resolve()),
+            LifeStamp(scope, os.getpid(), pd.Timestamp.now()),
+            str(Path(cfg).resolve()),
         )
         ready = ready_fd_of(argv)
         if ready is not None:
@@ -208,7 +205,7 @@ def test_concurrent_double_start_spawns_once(tmp_path: Path) -> None:
     def run_start() -> None:
         barrier.wait()
         try:
-            outcomes.append(start_one(registry, spawner, _target(config), None, False))
+            outcomes.append(start_one(StartRequest(registry, spawner, _target(config))))
         except BaseException as exc:  # surface thread failures instead of hanging  # noqa: BLE001  # surface a thread failure instead of hanging
             errors.append(exc)
 
@@ -326,7 +323,7 @@ def test_double_start_loser_is_ok_false(tmp_path: Path) -> None:
 
     def run_start() -> None:
         try:
-            outcomes.append(start_one(registry, spawner, _target(config), None, False))
+            outcomes.append(start_one(StartRequest(registry, spawner, _target(config))))
         except BaseException as exc:  # surface failures instead of hanging  # noqa: BLE001  # surface a thread failure instead of hanging
             errors.append(exc)
 
@@ -336,7 +333,7 @@ def test_double_start_loser_is_ok_false(tmp_path: Path) -> None:
 
     # Second start while the winner still HOLDS the spawning claim: the loser
     # must be refused (ok False); a benign interleaving must never flip it.
-    loser = start_one(registry, spawner, _target(config), None, False)
+    loser = start_one(StartRequest(registry, spawner, _target(config)))
     release.set()
     winner.join(timeout=30)
     assert not winner.is_alive(), "winner hung"
@@ -356,20 +353,20 @@ _CHILD_SCRIPT = """
 import os, sys, time
 import pandas as pd
 from src.bot.registry import BotRegistry
+from src.live.ports import LifeStamp
 
 db, runtime, scope, config_path, ready_fd = sys.argv[1:]
 registry = BotRegistry(db, runtime)
 registry.acquire_lifetime(scope)
 started_at = pd.Timestamp.now()
-registry.write_pid_record(
-    scope, pid=os.getpid(), started_at=started_at, config_path=config_path
-)
+life = LifeStamp(scope, os.getpid(), started_at)
+registry.write_pid_record(life, config_path)
 os.write(int(ready_fd), b"1")
 os.close(int(ready_fd))
 flag = registry.stop_flag_path(scope)
 while not flag.exists():
     time.sleep(0.02)
-registry.record_exit_code(scope, 0, pid=os.getpid(), started_at=started_at)
+registry.record_exit_code(life, 0)
 """
 
 

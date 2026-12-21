@@ -7,11 +7,14 @@ then renders a plain-text research report. No fills/costs/backtest.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
 from src.data.db import query_candles
 from src.data.symbols import load_universe_config
+from src.data.types import CandleWindow
 from src.research.panel import load_daily_panel
 from src.research.stats import (
     bench_regimes,
@@ -24,26 +27,35 @@ from src.research.stats import (
 )
 from src.research.types import (
     CatalystResult,
+    DateBounds,
     DispersionResult,
     MomentumCell,
     PanelInfo,
     RegimeCell,
+    ScanRequest,
     VolClusterResult,
 )
 
 
-def run_scan(
-    universe_path: str,
-    bench: str,
-    from_date: str | None,
-    to_date: str | None,
-) -> str:
+@dataclass(frozen=True)
+class _SummaryInputs:
+    """The five family results the summary block renders."""
+
+    disp: DispersionResult
+    mom: tuple[MomentumCell, ...]
+    vol: VolClusterResult
+    cataly: CatalystResult
+    regimes: tuple[RegimeCell, ...]
+
+
+def run_scan(request: ScanRequest) -> str:
     """Build the panel, compute every family, return the rendered report."""
-    conf = load_universe_config(universe_path)
+    conf = load_universe_config(request.universe_path)
+    bench = request.bench
     names: list[str] = [s for s in conf.symbols if s.upper() != bench.upper()]
 
     close_frame, bench_close, info = load_daily_panel(
-        conf.symbols, bench, from_date=from_date, to_date=to_date
+        conf.symbols, bench, request.bounds
     )
 
     ret = close_frame.pct_change(fill_method=None)
@@ -56,10 +68,10 @@ def run_scan(
     bucket = bench_regimes(bench_ret)
     regimes = regime_stats(bucket, resid)
 
-    cataly = _catalyst_scan(names, info, from_date, to_date)
+    cataly = _catalyst_scan(names, info, request.bounds)
 
     lines: list[str] = []
-    lines.append(f"# Research scan — {universe_path}")
+    lines.append(f"# Research scan — {request.universe_path}")
     lines.append(f"Panel benchmark: {bench}")
     _push_panel(lines, info)
     lines.append("")
@@ -84,7 +96,7 @@ def run_scan(
     for cell in regimes:
         lines.append(_fmt_regime(cell))
     lines.append("")
-    lines.append(_summary_block(disp, mom, vol, cataly, regimes))
+    lines.append(_summary_block(_SummaryInputs(disp, mom, vol, cataly, regimes)))
     return "\n".join(lines)
 
 
@@ -202,8 +214,7 @@ def _fmt_regime(cell: RegimeCell) -> str:
 def _catalyst_scan(
     names: list[str],
     info: PanelInfo,
-    from_date: str | None,
-    to_date: str | None,
+    bounds: DateBounds,
 ) -> CatalystResult:
     """Load native 1h log-returns for retained members, run the drift/fade test."""
     hourly: dict[str, pd.Series] = {}
@@ -211,15 +222,15 @@ def _catalyst_scan(
         if ticker not in info.members:
             continue
         try:
-            df = query_candles(ticker.upper(), bar="1h")
+            df = query_candles(ticker.upper(), CandleWindow(bar="1h"))
         except Exception:  # noqa: S112, BLE001  # skip tickers without candles
             continue
         if df.empty:
             continue
-        if from_date:
-            df = df.loc[pd.Timestamp(from_date) :]
-        if to_date:
-            df = df.loc[: pd.Timestamp(to_date)]
+        if bounds.from_date:
+            df = df.loc[pd.Timestamp(bounds.from_date) :]
+        if bounds.to_date:
+            df = df.loc[: pd.Timestamp(bounds.to_date)]
         close = df["close"].astype(float)
         hourly[ticker] = np.log(close).diff().dropna()
     return catalyst_intraday(hourly)
@@ -231,14 +242,15 @@ def _dispersion_hint(disp: DispersionResult) -> str:
     return "low effective independent count (one-blob residual) -> limited single-name dispersion money"
 
 
-def _summary_block(
-    disp: DispersionResult,
-    mom: tuple[MomentumCell, ...],
-    vol: VolClusterResult,
-    cataly: CatalystResult,
-    regimes: tuple[RegimeCell, ...],
-) -> str:
+def _summary_block(summary: _SummaryInputs) -> str:
     """Short, honest read of which families offer strategy-buildable edge."""
+    disp, mom, vol, cataly, regimes = (
+        summary.disp,
+        summary.mom,
+        summary.vol,
+        summary.cataly,
+        summary.regimes,
+    )
     momentum_read = _momentum_verdict(mom)
     if (vol.mean_ac1 or 0) > 0.9:
         vol_read = "vol clustering strong; "

@@ -14,8 +14,9 @@ from pathlib import Path
 import pytest
 
 from src.data.db import query_candles
+from src.data.types import CandleWindow
 from src.timestamps import parse_timestamp
-from src.utils import get_local_candles
+from src.utils import LocalCandleRequest, get_local_candles
 
 _COLS = ("ticker", "timestamp", "open", "high", "low", "close", "volume")
 
@@ -64,9 +65,11 @@ def test_daily_query_candles_drops_the_forming_day(
     _seed(tmp_path, monkeypatch)
     out = query_candles(
         "SPY",
-        start_ts=parse_timestamp("2024-01-02"),
-        end_ts=parse_timestamp("2024-01-03 14:30"),
-        bar="1d",
+        CandleWindow(
+            parse_timestamp("2024-01-02"),
+            parse_timestamp("2024-01-03 14:30"),
+            "1d",
+        ),
         db_path=str(tmp_path / "candles.db"),
     )
     assert list(out.index) == [parse_timestamp("2024-01-02")]
@@ -78,10 +81,12 @@ def test_daily_get_local_candles_drops_the_forming_day(
     """The backtest/screen loader shares the same forming-bucket contract."""
     _seed(tmp_path, monkeypatch)
     out = get_local_candles(
-        "SPY",
-        parse_timestamp("2024-01-02"),
-        parse_timestamp("2024-01-03 14:30"),
-        "1d",
+        LocalCandleRequest(
+            "SPY",
+            parse_timestamp("2024-01-02"),
+            parse_timestamp("2024-01-03 14:30"),
+            "1d",
+        )
     )
     assert list(out.index) == [parse_timestamp("2024-01-02")]
 
@@ -92,10 +97,12 @@ def test_intraday_loader_drops_the_forming_bucket(
     """The session-anchored intraday path must honour the same clock."""
     _seed(tmp_path, monkeypatch)
     out = get_local_candles(
-        "SPY",
-        parse_timestamp("2024-01-02"),
-        parse_timestamp("2024-01-03 15:00"),
-        "4h",
+        LocalCandleRequest(
+            "SPY",
+            parse_timestamp("2024-01-02"),
+            parse_timestamp("2024-01-03 15:00"),
+            "4h",
+        )
     )
     assert list(out.index) == [
         parse_timestamp("2024-01-02 14:30"),
@@ -110,9 +117,11 @@ def test_end_at_next_day_start_keeps_prior_completed_day(
     _seed(tmp_path, monkeypatch)
     out = query_candles(
         "SPY",
-        start_ts=parse_timestamp("2024-01-02"),
-        end_ts=parse_timestamp("2024-01-03 00:00"),
-        bar="1d",
+        CandleWindow(
+            parse_timestamp("2024-01-02"),
+            parse_timestamp("2024-01-03 00:00"),
+            "1d",
+        ),
         db_path=str(tmp_path / "candles.db"),
     )
     assert list(out.index) == [parse_timestamp("2024-01-02")]
@@ -123,7 +132,9 @@ def test_local_candles_without_end_keeps_history(
 ) -> None:
     """No explicit end uses the 2099 sentinel clock: history is not dropped."""
     _seed(tmp_path, monkeypatch)
-    out = get_local_candles("SPY", parse_timestamp("2024-01-02"), None, "1d")
+    out = get_local_candles(
+        LocalCandleRequest("SPY", parse_timestamp("2024-01-02"), None, "1d")
+    )
     assert list(out.index) == [
         parse_timestamp("2024-01-02"),
         parse_timestamp("2024-01-03"),

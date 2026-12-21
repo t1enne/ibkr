@@ -5,10 +5,14 @@ from __future__ import annotations
 import pandas as pd
 
 from src.data.resample import (
+    ResampleOptions,
     _intraday_hours,
     resample_multiindex,
     resample_ohlcv,
 )
+
+# Tests below inspect buckets without the forming-bar clock filter.
+_KEEP_FORMING = ResampleOptions(completed_only=False)
 
 
 def _hourly(day: str, hours: list[str]) -> pd.DataFrame:
@@ -38,7 +42,7 @@ def test_4h_gives_exactly_two_bars_per_session() -> None:
     df = _hourly(
         "2024-01-02", ["14:30", "15:00", "16:00", "17:00", "18:00", "19:00", "20:00"]
     )
-    out = resample_ohlcv(df, "4h", completed_only=False)
+    out = resample_ohlcv(df, "4h", _KEEP_FORMING)
     assert len(out) == 2
     # anchored at 14:30 -> buckets 14:30 and 18:30
     assert list(out.index) == [
@@ -65,7 +69,7 @@ def test_4h_two_bars_per_day_across_days_and_dst_shift() -> None:
     winter = _hourly(
         "2024-01-02", ["14:30", "15:30", "16:30", "17:30", "18:30", "19:30", "20:30"]
     )
-    out = resample_ohlcv(pd.concat([summer, winter]), "4h", completed_only=False)
+    out = resample_ohlcv(pd.concat([summer, winter]), "4h", _KEEP_FORMING)
     assert len(out) == 4
     per_day = out.groupby([t.date() for t in out.index]).size().to_dict()
     assert all(v == 2 for v in per_day.values())
@@ -73,7 +77,7 @@ def test_4h_two_bars_per_day_across_days_and_dst_shift() -> None:
 
 def test_partial_session_yields_fewer_buckets() -> None:
     half_day = _hourly("2024-11-29", ["14:30", "15:30", "16:30"])  # early close
-    out = resample_ohlcv(half_day, "4h", completed_only=False)
+    out = resample_ohlcv(half_day, "4h", _KEEP_FORMING)
     assert len(out) == 1  # all three bars fall inside the first 4h bucket
 
 
@@ -84,14 +88,14 @@ def test_daily_resample_stays_calendar_aligned() -> None:
             _hourly("2024-01-03", ["14:30", "16:00", "20:00"]),
         ]
     )
-    out = resample_ohlcv(df, "1d", completed_only=False)
+    out = resample_ohlcv(df, "1d", _KEEP_FORMING)
     assert len(out) == 2
     assert list(out.index) == [pd.Timestamp("2024-01-02"), pd.Timestamp("2024-01-03")]
 
 
 def test_empty_input() -> None:
     empty = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
-    assert resample_ohlcv(empty, "4h", completed_only=False).empty
+    assert resample_ohlcv(empty, "4h", _KEEP_FORMING).empty
 
 
 def test_multiindex_uses_session_anchoring_per_symbol() -> None:
@@ -102,6 +106,6 @@ def test_multiindex_uses_session_anchoring_per_symbol() -> None:
     df = pd.concat([a, b])
     df.index.name = "timestamp"
     df = df.set_index("symbol", append=True).reorder_levels(["symbol", "timestamp"])
-    out = resample_multiindex(df, "4h", completed_only=False)
+    out = resample_multiindex(df, "4h", _KEEP_FORMING)
     counts = out.groupby(level="symbol").size().to_dict()
     assert counts == {"AAA": 2, "BBB": 2}

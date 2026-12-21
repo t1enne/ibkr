@@ -14,7 +14,10 @@ import select
 import subprocess
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from src.bot.loop import BotOptions
 
 #: How long ``start`` waits for the child's ready byte before reporting
 #: failure. Generous by design: the child boots the full CLI before it can
@@ -45,18 +48,21 @@ class PopenSpawner:
         return proc.pid
 
 
-def child_argv(
-    config_path: str,
-    *,
-    ready_fd: int | None,
-    adapter: str,
-    interval: int | None = None,
-    max_age: int | None = None,
-    no_sync: bool = False,
-    retries: int | None = None,
-    allow_oth: bool = False,
-    accept_intent_change: bool = False,
-) -> list[str]:
+@dataclass(frozen=True)
+class ChildSpec:
+    """The resolved child invocation: identity (config/adapter/ready fd) + options.
+
+    ``options`` is the merged ``BotOptions`` the parent already resolved, so
+    the child argv is one deterministic function of the parent's decision.
+    """
+
+    config_path: str
+    adapter: str
+    ready_fd: int | None = None
+    options: BotOptions = field(default_factory=BotOptions)
+
+
+def child_argv(spec: ChildSpec) -> list[str]:
     """The hidden child invocation for one config.
 
     Uses our own interpreter + the repo's ``main.py`` by absolute path (the
@@ -71,22 +77,23 @@ def child_argv(
         str(main_script),
         "bot",
         "_run",
-        str(Path(config_path).resolve()),
+        str(Path(spec.config_path).resolve()),
     ]
-    argv += ["--adapter", adapter]
-    if ready_fd is not None:
-        argv += ["--ready-fd", str(ready_fd)]
-    if interval is not None:
-        argv += ["--interval", str(interval)]
-    if max_age is not None:
-        argv += ["--max-age", str(max_age)]
-    if no_sync:
+    argv += ["--adapter", spec.adapter]
+    if spec.ready_fd is not None:
+        argv += ["--ready-fd", str(spec.ready_fd)]
+    options = spec.options
+    if options.interval is not None:
+        argv += ["--interval", str(options.interval)]
+    if options.max_age is not None:
+        argv += ["--max-age", str(options.max_age)]
+    if options.no_sync:
         argv += ["--no-sync"]
-    if retries is not None:
-        argv += ["--retries", str(retries)]
-    if allow_oth:
+    if options.retries is not None:
+        argv += ["--retries", str(options.retries)]
+    if options.allow_oth:
         argv += ["--allow-oth"]
-    if accept_intent_change:
+    if options.accept_intent_change:
         argv += ["--accept-intent-change"]
     return argv
 
@@ -136,6 +143,7 @@ def wait_ready(read_fd: int, timeout_s: float = READY_TIMEOUT_S) -> bool:
 
 __all__ = [
     "READY_TIMEOUT_S",
+    "ChildSpec",
     "PopenSpawner",
     "adapter_flag_of",
     "child_argv",

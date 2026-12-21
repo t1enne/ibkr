@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pandas as pd
@@ -26,14 +27,18 @@ from src.bt.state import ActionType, PortfolioState, Position
 from src.live.adapters.etoro.adapter import (
     EtoroAdapter,
     EtoroClient,
+    EtoroReadRequest,
     build_etoro_adapter,
     parse_position,
     read_etoro_account,
 )
+from src.live.adapters.etoro.seed import SeedRow
 from src.live.adapters.etoro.tests.conftest import (
     BASE,
     CFG,
     FIXTURES,
+    AdapterOpts,
+    EtoroEnv,
     RecordingRouter,
     broker_rows,
     fixture_body,
@@ -48,7 +53,7 @@ from src.live.divergence import book_from_executions, guard_divergence
 from src.live.ledger import SqliteLedger
 from src.live.result import Err, Ok
 from src.live.tests.ledgers import live_ledger
-from src.live.types import OrderIntent
+from src.live.types import AdapterBuildRequest, OrderIntent
 
 pytestmark = pytest.mark.asyncio
 
@@ -56,22 +61,30 @@ pytestmark = pytest.mark.asyncio
 SCOPE = "etoro_momo_breadth_div_us"
 
 
+#: ``_adapter``'s baseline: a dry-run read path over a fresh ledger.
+_ADAPTER_OPTS = AdapterOpts(dry_run=True)
+
+
 def _adapter(
     tmp_path: Path,
     data_db: Path,
-    client: EtoroClient | None = None,
-    *,
-    dry_run: bool = True,
-    ledger: SqliteLedger | None = None,
+    opts: AdapterOpts = _ADAPTER_OPTS,
 ) -> EtoroAdapter:
     """An etoro adapter over temp ledger/data DBs (demo client, fake keys)."""
     return build_etoro_adapter(
-        CFG,
-        SCOPE,
-        ledger if ledger is not None else live_ledger(tmp_path / "ledger.sqlite"),
-        dry_run,
-        lambda _msg: None,
-        client=client or EtoroClient(public_key="PUB", user_key="USR"),
+        AdapterBuildRequest(
+            cfg=CFG,
+            scope=SCOPE,
+            ledger=(
+                opts.ledger
+                if opts.ledger is not None
+                else live_ledger(tmp_path / "ledger.sqlite")
+            ),
+            dry_run=opts.dry_run,
+            log=lambda _msg: None,
+            allow_oth=opts.allow_oth,
+        ),
+        EtoroClient(public_key="PUB", user_key="USR"),
         data_db_path=data_db,
     )
 
@@ -179,7 +192,7 @@ async def test_read_book_captured_two_lots_per_trade_sentinel_levels_dropped(
 ) -> None:
     """Q3 partial-lift on the executed capture: 2 lots, distinct pids, one
     Position per lot; sentinel SL 0.01/0.21 and TP 0.0 map to ``None``."""
-    seed_broker_row(data_db, "etoro", "BTC", "100000", source="capture:2026-12-13")
+    seed_broker_row(data_db, SeedRow("etoro", "BTC", "100000", "capture:2026-12-13"))
     serve_portfolio(router, "portfolio_executed_positions.json")
     ledger = live_ledger(tmp_path / "ledger.sqlite")
     _own(
@@ -187,7 +200,9 @@ async def test_read_book_captured_two_lots_per_trade_sentinel_levels_dropped(
         ("BTC", "etoro:910000001", 0.01, 47957.95),
         ("BTC", "etoro:910000002", 0.01, 47959.21),
     )
-    result = await _adapter(tmp_path, data_db, ledger=ledger).read_book()
+    result = await _adapter(
+        tmp_path, data_db, replace(_ADAPTER_OPTS, ledger=ledger)
+    ).read_book()
     assert isinstance(result, Ok)
     lots = result.value.portfolio.positions["BTC"]
     assert [lot.position_id for lot in lots] == ["etoro:910000001", "etoro:910000002"]
@@ -209,11 +224,13 @@ async def test_read_book_returns_only_owned_lots_and_never_diverges_on_foreign(
     cycle exited 3 on DIVERGENCE. The owned lot alone must read back AND agree
     with the fill fold the cycle compares against.
     """
-    seed_broker_row(data_db, "etoro", "BTC", "100000", source="capture:2026-12-13")
+    seed_broker_row(data_db, SeedRow("etoro", "BTC", "100000", "capture:2026-12-13"))
     serve_portfolio(router, "portfolio_executed_positions.json")
     ledger = live_ledger(tmp_path / "ledger.sqlite")
     _own(ledger, ("BTC", "etoro:910000001", 0.01, 47957.95))
-    result = await _adapter(tmp_path, data_db, ledger=ledger).read_book()
+    result = await _adapter(
+        tmp_path, data_db, replace(_ADAPTER_OPTS, ledger=ledger)
+    ).read_book()
     assert isinstance(result, Ok)
     book = result.value.portfolio
     assert [lot.position_id for lot in book.positions["BTC"]] == ["etoro:910000001"]
@@ -229,11 +246,13 @@ async def test_read_book_captured_armed_tp_exact_sl_clamped_kept(
 ) -> None:
     """Armed capture as-is: TP exact as requested, broker-clamped SL kept
     verbatim (semantics truth beyond the fixture is NOT asserted)."""
-    seed_broker_row(data_db, "etoro", "BTC", "100000", source="capture:2026-12-13")
+    seed_broker_row(data_db, SeedRow("etoro", "BTC", "100000", "capture:2026-12-13"))
     serve_portfolio(router, "portfolio_executed_armed.json")
     ledger = live_ledger(tmp_path / "ledger.sqlite")
     _own(ledger, ("BTC", "etoro:910000003", 0.01, 47967.44))
-    result = await _adapter(tmp_path, data_db, ledger=ledger).read_book()
+    result = await _adapter(
+        tmp_path, data_db, replace(_ADAPTER_OPTS, ledger=ledger)
+    ).read_book()
     assert isinstance(result, Ok)
     (lot,) = result.value.portfolio.positions["BTC"]
     assert lot.position_id == "etoro:910000003"
@@ -242,17 +261,27 @@ async def test_read_book_captured_armed_tp_exact_sl_clamped_kept(
     assert router.posts == []
 
 
-def _level_lot(is_buy: bool, open_rate: float, sl: object, tp: object):
-    """One synthetic parse_position row for _level edge pins."""
+@dataclass(frozen=True)
+class _LevelCase:
+    """One synthetic position row's inputs for the protective-level edge pins."""
+
+    is_buy: bool
+    open_rate: float
+    sl: object
+    tp: object
+
+
+def _level_lot(case: _LevelCase):
+    """One synthetic parse_position row for the protective-level edge pins."""
     return parse_position(
         {
             "positionID": 910000099,
             "instrumentID": 3000,
-            "isBuy": is_buy,
+            "isBuy": case.is_buy,
             "units": 1.0,
-            "openRate": open_rate,
-            "stopLossRate": sl,
-            "takeProfitRate": tp,
+            "openRate": case.open_rate,
+            "stopLossRate": case.sl,
+            "takeProfitRate": case.tp,
         },
         {"3000": "SPY"},
     )
@@ -260,19 +289,19 @@ def _level_lot(is_buy: bool, open_rate: float, sl: object, tp: object):
 
 async def test_level_guard_exactly_50pct_kept_more_drops_wrong_side_drops() -> None:
     """Boundary: exactly 50% away kept; >50%, wrong-side, equal-to-open drop."""
-    long50 = _level_lot(True, 100.0, 50.0, 150.0)
+    long50 = _level_lot(_LevelCase(True, 100.0, 50.0, 150.0))
     assert (long50.stop_loss, long50.take_profit) == (50.0, 150.0)
-    long_far = _level_lot(True, 100.0, 49.99, 150.01)
+    long_far = _level_lot(_LevelCase(True, 100.0, 49.99, 150.01))
     assert (long_far.stop_loss, long_far.take_profit) == (None, None)
-    wrong = _level_lot(True, 100.0, 101.0, 99.0)
+    wrong = _level_lot(_LevelCase(True, 100.0, 101.0, 99.0))
     assert (wrong.stop_loss, wrong.take_profit) == (None, None)
-    equal = _level_lot(True, 100.0, 100.0, 100.0)
+    equal = _level_lot(_LevelCase(True, 100.0, 100.0, 100.0))
     assert (equal.stop_loss, equal.take_profit) == (None, None)
-    short50 = _level_lot(False, 100.0, 150.0, 50.0)
+    short50 = _level_lot(_LevelCase(False, 100.0, 150.0, 50.0))
     assert (short50.stop_loss, short50.take_profit) == (150.0, 50.0)
-    short_wrong = _level_lot(False, 100.0, 99.0, 101.0)
+    short_wrong = _level_lot(_LevelCase(False, 100.0, 99.0, 101.0))
     assert (short_wrong.stop_loss, short_wrong.take_profit) == (None, None)
-    sentinel = _level_lot(True, 47957.95, 0.01, 0.0)
+    sentinel = _level_lot(_LevelCase(True, 47957.95, 0.01, 0.0))
     assert (sentinel.stop_loss, sentinel.take_profit) == (None, None)
 
 
@@ -294,8 +323,8 @@ async def test_attest_agrees_then_disagrees_on_attached_rates(
     tmp_path: Path, data_db: Path, router: RecordingRouter
 ) -> None:
     """Agreement is silent; a moved stop is UNPROTECTED; a dead read too."""
-    seed_broker_row(data_db, "etoro", "SPY", "3000")
-    seed_broker_row(data_db, "etoro", "QQQ", "3006")
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "3000", "seed"))
+    seed_broker_row(data_db, SeedRow("etoro", "QQQ", "3006", "seed"))
     serve_portfolio(router, "portfolio_with_positions.json")
     adapter = _adapter(tmp_path, data_db)
     book = _armed_book()
@@ -331,8 +360,8 @@ async def test_attest_failed_read_reports_every_armed_target(
     tmp_path: Path, data_db: Path, router: RecordingRouter
 ) -> None:
     """A 500 portfolio read mid-attest: armed lots are naked, never clean."""
-    seed_broker_row(data_db, "etoro", "SPY", "3000")
-    seed_broker_row(data_db, "etoro", "QQQ", "3006")
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "3000", "seed"))
+    seed_broker_row(data_db, SeedRow("etoro", "QQQ", "3006", "seed"))
     serve_portfolio(router, "portfolio_with_positions.json")
     adapter = _adapter(tmp_path, data_db)
     book = _armed_book()
@@ -374,9 +403,7 @@ async def test_placement_methods_refuse_with_zero_posts(
 )
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "non-dry"])
 async def test_resolver_seed_legal_sources_pass_on_captured_metadata(
-    tmp_path: Path,
-    data_db: Path,
-    router: RecordingRouter,
+    env: EtoroEnv,
     dry_run: bool,
     source: str,
 ) -> None:
@@ -384,10 +411,13 @@ async def test_resolver_seed_legal_sources_pass_on_captured_metadata(
     triple-anchor agrees on the captured field-free metadata, zero DB
     writes, zero POSTs, in BOTH modes (§E gate).
     """
-    seed_broker_row(data_db, "etoro", "SPY", "3000", source=source)
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "3000", source))
     serve_search_and_instruments(router)
     before = broker_rows(data_db)
-    result = await _adapter(tmp_path, data_db, dry_run=dry_run).resolve_ticker("SPY")
+    result = await _adapter(
+        tmp_path, data_db, replace(_ADAPTER_OPTS, dry_run=dry_run)
+    ).resolve_ticker("SPY")
     assert isinstance(result, Ok)
     assert result.value == "3000"
     assert broker_rows(data_db) == before
@@ -401,9 +431,7 @@ async def test_resolver_seed_legal_sources_pass_on_captured_metadata(
 )
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "non-dry"])
 async def test_resolver_malformed_source_fails_closed_zero_writes(
-    tmp_path: Path,
-    data_db: Path,
-    router: RecordingRouter,
+    env: EtoroEnv,
     dry_run: bool,
     source: str,
 ) -> None:
@@ -413,10 +441,13 @@ async def test_resolver_malformed_source_fails_closed_zero_writes(
     ``seed``/``search:<date>``/``capture:<date>`` => Err(rejected), and the
     data DB is identical afterwards in BOTH modes (§E gate).
     """
-    seed_broker_row(data_db, "etoro", "SPY", "3000", source=source)
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "3000", source))
     serve_search_and_instruments(router)
     before = broker_rows(data_db)
-    result = await _adapter(tmp_path, data_db, dry_run=dry_run).resolve_ticker("SPY")
+    result = await _adapter(
+        tmp_path, data_db, replace(_ADAPTER_OPTS, dry_run=dry_run)
+    ).resolve_ticker("SPY")
     assert isinstance(result, Err)
     assert result.error.kind == "rejected"
     assert "source unproven" in result.error.message
@@ -429,7 +460,7 @@ async def test_resolver_accepts_dot_us_listing_label(
 ) -> None:
     """``<TICKER>.US`` is a naming variant of the same listing: when no bare
     item exists and both anchors carry the ``.US`` label, the open resolves."""
-    seed_broker_row(data_db, "etoro", "ADI", "4264", source="seed")
+    seed_broker_row(data_db, SeedRow("etoro", "ADI", "4264", "seed"))
     router.get(f"{BASE}/market-data/search", params={"internalSymbolFull": "ADI"}).mock(
         return_value=Response(
             200,
@@ -478,7 +509,7 @@ async def test_resolver_refuses_rth_only_listing_label(
     tmp_path: Path, data_db: Path, router: RecordingRouter
 ) -> None:
     """A ``.RTH`` (extended-hours) variant is still NOT the instrument."""
-    seed_broker_row(data_db, "etoro", "ADI", "14755", source="capture:2026-12-18")
+    seed_broker_row(data_db, SeedRow("etoro", "ADI", "14755", "capture:2026-12-18"))
     router.get(f"{BASE}/market-data/search", params={"internalSymbolFull": "ADI"}).mock(
         return_value=Response(
             200,
@@ -525,7 +556,7 @@ async def test_resolver_miss_and_id_mismatch_refuse(
     missing = await adapter.resolve_ticker("SPY")
     assert isinstance(missing, Err) and missing.error.kind == "rejected"
     assert "no etoro mapping row" in missing.error.message
-    seed_broker_row(data_db, "etoro", "SPY", "999", source="search:2026-12-13")
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "999", "search:2026-12-13"))
     before = broker_rows(data_db)
     mismatched = await adapter.resolve_ticker("SPY")
     assert isinstance(mismatched, Err) and mismatched.error.kind == "rejected"
@@ -538,7 +569,7 @@ async def test_resolver_instruments_symbolfull_mismatch_refuses(
 ) -> None:
     """Search id+label agree, but the instruments row's ``symbolFull`` does
     not match the search label => Err(rejected), zero writes."""
-    seed_broker_row(data_db, "etoro", "SPY", "3000", source="search:2026-12-13")
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "3000", "search:2026-12-13"))
     router.get(f"{BASE}/market-data/search", params={"internalSymbolFull": "SPY"}).mock(
         return_value=Response(
             200,
@@ -568,7 +599,7 @@ async def test_resolver_ambiguous_search_refuses(
 ) -> None:
     """Two exact ``internalSymbolFull == ticker`` items are ambiguous =>
     Err(rejected), even when one carries the stored id."""
-    seed_broker_row(data_db, "etoro", "SPY", "3000", source="seed")
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "3000", "seed"))
     router.get(f"{BASE}/market-data/search", params={"internalSymbolFull": "SPY"}).mock(
         return_value=Response(
             200,
@@ -590,7 +621,7 @@ async def test_resolver_ambiguous_search_refuses(
 
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "non-dry"])
 async def test_read_and_attest_write_nothing_to_data_db(
-    tmp_path: Path, data_db: Path, router: RecordingRouter, dry_run: bool
+    env: EtoroEnv, dry_run: bool
 ) -> None:
     """Contents contract (§E): read_book + attest write nothing, dry or not,
     when every position id is already mapped (an unmapped id on a live read
@@ -599,8 +630,9 @@ async def test_read_and_attest_write_nothing_to_data_db(
     Non-flat hand-built fixture maps lots (Q3 partial-lift) — still zero
     writes, and a QQQ short lot with 0.0 levels reads as unarmed (None).
     """
-    seed_broker_row(data_db, "etoro", "SPY", "3000")
-    seed_broker_row(data_db, "etoro", "QQQ", "3006")
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "3000", "seed"))
+    seed_broker_row(data_db, SeedRow("etoro", "QQQ", "3006", "seed"))
     seed_symbol_row(data_db, "SPY")
     serve_portfolio(router, "portfolio_with_positions.json")
     before = broker_rows(data_db)
@@ -610,7 +642,9 @@ async def test_read_and_attest_write_nothing_to_data_db(
         ("SPY", "etoro:910000001", 1.5, 500.0),
         ("QQQ", "etoro:910000002", 2.0, 10.0),
     )
-    adapter = _adapter(tmp_path, data_db, dry_run=dry_run, ledger=ledger)
+    adapter = _adapter(
+        tmp_path, data_db, replace(_ADAPTER_OPTS, dry_run=dry_run, ledger=ledger)
+    )
     result = await adapter.read_book()
     assert isinstance(result, Ok)
     assert set(result.value.portfolio.positions) == {"SPY", "QQQ"}
@@ -620,7 +654,7 @@ async def test_read_and_attest_write_nothing_to_data_db(
 
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "non-dry"])
 async def test_unmapped_position_resolves_in_memory_on_dry_run_only_live_persists(
-    tmp_path: Path, data_db: Path, router: RecordingRouter, dry_run: bool
+    env: EtoroEnv, dry_run: bool
 ) -> None:
     """Durability INV-6: a dry read resolves in memory only; a live read persists.
 
@@ -628,6 +662,7 @@ async def test_unmapped_position_resolves_in_memory_on_dry_run_only_live_persist
     the dry run parses the resolved ticker while writing NO ``broker_symbol``
     row, and the live read upserts the validated ``search:`` row.
     """
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
     seed_symbol_row(data_db, "SPY")
     serve_portfolio(router, "portfolio_equity_executed.json")
     serve_search_and_instruments(router)
@@ -635,7 +670,7 @@ async def test_unmapped_position_resolves_in_memory_on_dry_run_only_live_persist
     ledger = live_ledger(tmp_path / "ledger.sqlite")
     _own(ledger, ("SPY", "etoro:910000001", 1.0, 708.9))
     result = await _adapter(
-        tmp_path, data_db, dry_run=dry_run, ledger=ledger
+        tmp_path, data_db, replace(_ADAPTER_OPTS, dry_run=dry_run, ledger=ledger)
     ).read_book()
     assert isinstance(result, Ok)
     (lot,) = result.value.portfolio.positions["SPY"]
@@ -651,9 +686,10 @@ async def test_unmapped_position_resolves_in_memory_on_dry_run_only_live_persist
 
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry", "non-dry"])
 async def test_unresolvable_position_fails_closed_with_no_write_in_both_modes(
-    tmp_path: Path, data_db: Path, router: RecordingRouter, dry_run: bool
+    env: EtoroEnv, dry_run: bool
 ) -> None:
     """An unresolvable id is the same typed error naming it, dry or not."""
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
     seed_symbol_row(data_db, "SPY")
     serve_portfolio(router, "portfolio_equity_executed.json")
     status, body = fixture_body("error_auth.json")
@@ -661,7 +697,9 @@ async def test_unresolvable_position_fails_closed_with_no_write_in_both_modes(
         return_value=Response(status, json=body)
     )
     before = broker_rows(data_db)
-    result = await _adapter(tmp_path, data_db, dry_run=dry_run).read_book()
+    result = await _adapter(
+        tmp_path, data_db, replace(_ADAPTER_OPTS, dry_run=dry_run)
+    ).read_book()
     assert isinstance(result, Err)
     assert result.error.kind == "rejected"
     assert "3000" in result.error.message
@@ -677,11 +715,13 @@ async def test_conflicting_stronger_mapping_fails_closed_and_writes_nothing(
     ``search:`` auto-resolve: the read fails closed naming the conflict and
     leaves the stored row untouched."""
     seed_symbol_row(data_db, "SPY")
-    seed_broker_row(data_db, "etoro", "SPY", "9999", source="capture:2026-12-13")
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "9999", "capture:2026-12-13"))
     serve_portfolio(router, "portfolio_equity_executed.json")
     serve_search_and_instruments(router)
     before = broker_rows(data_db)
-    result = await _adapter(tmp_path, data_db, dry_run=False).read_book()
+    result = await _adapter(
+        tmp_path, data_db, replace(_ADAPTER_OPTS, dry_run=False)
+    ).read_book()
     assert isinstance(result, Err)
     assert result.error.kind == "rejected"
     assert "3000" in result.error.message
@@ -724,15 +764,15 @@ async def test_read_book_and_read_account_scope_lots_agree(
     foreign pid too and fails. ``marks=False`` is the cycle read, so no lot
     carries a guessed mark (``book_to_state`` falls back to the entry price).
     """
-    seed_broker_row(data_db, "etoro", "BTC", "100000", source="capture:2026-12-13")
+    seed_broker_row(data_db, SeedRow("etoro", "BTC", "100000", "capture:2026-12-13"))
     serve_portfolio(router, "portfolio_executed_positions.json")
     ledger = live_ledger(tmp_path / "ledger.sqlite")
     _own(ledger, ("BTC", "etoro:910000001", 0.01, 47957.95))
-    adapter = _adapter(tmp_path, data_db, ledger=ledger)
+    adapter = _adapter(tmp_path, data_db, replace(_ADAPTER_OPTS, ledger=ledger))
 
     book = await adapter.read_book()
     account = await read_etoro_account(
-        adapter.client, data_db, dry_run=True, marks=False
+        EtoroReadRequest(adapter.client, data_db, dry_run=True, marks=False)
     )
 
     assert isinstance(book, Ok) and isinstance(account, Ok)

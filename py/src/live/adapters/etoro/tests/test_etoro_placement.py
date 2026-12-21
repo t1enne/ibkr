@@ -15,7 +15,7 @@ against the real captured instruments.json in the adapter tests).
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -27,13 +27,17 @@ from src.bt.state import ActionType, PortfolioState, Position
 from src.exec.types import OrderType
 from src.live.adapters.etoro.adapter import (
     DEMO_ENDPOINTS,
+    EtoroAdapter,
     EtoroClient,
     EtoroError,
     build_etoro_adapter,
 )
+from src.live.adapters.etoro.seed import SeedRow
 from src.live.adapters.etoro.tests.conftest import (
     BASE,
     CFG,
+    AdapterOpts,
+    EtoroEnv,
     MovingBroker,
     RecordingRouter,
     seed_broker_row,
@@ -45,7 +49,7 @@ from src.live.identity import OrderOutcome
 from src.live.ledger import SqliteLedger
 from src.live.result import Err, Ok
 from src.live.tests.ledgers import live_ledger
-from src.live.types import OrderIntent
+from src.live.types import AdapterBuildRequest, OrderIntent
 
 #: Whole module marked slow: every case builds a temp ledger + data DB and runs
 #: a full place_cohort plan (~57ms each, 2.6s of `make check`). Same money-path
@@ -55,22 +59,26 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.slow]
 SCOPE = "etoro_momo_breadth_div_us"
 
 
+#: ``_adapter``'s baseline: a live (non-dry) placement adapter over a fresh ledger.
+_PLACEMENT_OPTS = AdapterOpts()
+
+
 def _adapter(
     tmp_path: Path,
     data_db: Path,
-    *,
-    dry_run: bool = False,
-    allow_oth: bool = False,
-):
+    opts: AdapterOpts = _PLACEMENT_OPTS,
+) -> EtoroAdapter:
     return build_etoro_adapter(
-        CFG,
-        SCOPE,
-        live_ledger(tmp_path / "ledger.sqlite"),
-        dry_run,
-        lambda _m: None,
-        client=EtoroClient(public_key="PUB", user_key="USR"),
+        AdapterBuildRequest(
+            cfg=CFG,
+            scope=SCOPE,
+            ledger=live_ledger(tmp_path / "ledger.sqlite"),
+            dry_run=opts.dry_run,
+            log=lambda _m: None,
+            allow_oth=opts.allow_oth,
+        ),
+        EtoroClient(public_key="PUB", user_key="USR"),
         data_db_path=data_db,
-        allow_oth=allow_oth,
     )
 
 
@@ -80,14 +88,27 @@ def _book(cash: float = 100_000.0) -> PortfolioState:
     )
 
 
-def _open(symbol: str = "SPY", qty: float = 1.0, price: float = 500.0, bound=100_000.0):
+@dataclass(frozen=True)
+class _OpenSpec:
+    """The order-shape knobs a placement test varies on a long open intent."""
+
+    symbol: str = "SPY"
+    qty: float = 1.0
+    price: float = 500.0
+    bound: float = 100_000.0
+
+
+_OPEN = _OpenSpec()
+
+
+def _open(spec: _OpenSpec = _OPEN) -> OrderIntent:
     return OrderIntent(
-        symbol=symbol,
+        symbol=spec.symbol,
         action=ActionType.long,
-        qty=qty,
-        ref_price=price,
+        qty=spec.qty,
+        ref_price=spec.price,
         reason="open long",
-        cash_bound=bound,
+        cash_bound=spec.bound,
         stop_loss=490.0,
         take_profit=520.0,
     )
@@ -100,8 +121,8 @@ def _posts(router: RecordingRouter) -> list[Request]:
 def _seed_spy(data_db: Path) -> None:
     # Q5 gate (§D.7): any seed-legal stored source passes when live anchors
     # agree; the live captured-metadata test below pins an anchor mismatch.
-    seed_broker_row(data_db, "etoro", "SPY", "3000", source="capture:2026-12-13")
-    seed_broker_row(data_db, "etoro", "QQQ", "3006", source="capture:2026-12-13")
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "3000", "capture:2026-12-13"))
+    seed_broker_row(data_db, SeedRow("etoro", "QQQ", "3006", "capture:2026-12-13"))
 
 
 async def test_live_captured_metadata_opens_fail_closed_no_post(
@@ -109,8 +130,8 @@ async def test_live_captured_metadata_opens_fail_closed_no_post(
 ) -> None:
     """Stored id disagrees with the live captured search => open Err at the
     Q5 gate, 0 POSTs."""
-    seed_broker_row(data_db, "etoro", "SPY", "999", source="search:2026-12-13")
-    seed_broker_row(data_db, "etoro", "QQQ", "3006", source="capture:2026-12-13")
+    seed_broker_row(data_db, SeedRow("etoro", "SPY", "999", "search:2026-12-13"))
+    seed_broker_row(data_db, SeedRow("etoro", "QQQ", "3006", "capture:2026-12-13"))
     serve_portfolio(router)
     from src.live.adapters.etoro.tests.conftest import serve_search_and_instruments
 
@@ -139,7 +160,7 @@ async def test_dry_run_zero_posts(
     broker = MovingBroker()
     broker.install(router)
     _seed_spy(data_db)
-    adapter = _adapter(tmp_path, data_db, dry_run=True)
+    adapter = _adapter(tmp_path, data_db, replace(_PLACEMENT_OPTS, dry_run=True))
     result = await adapter.place_cohort(_book(), (_open(),))
     assert isinstance(result, Err)
     assert router.posts == []
@@ -154,7 +175,7 @@ async def test_happy_open_close_round_trip_ledger(
     _seed_spy(data_db)
     adapter = _adapter(tmp_path, data_db)
     ledger = adapter.ledger
-    opened = await adapter.place_cohort(_book(), (_open(qty=2.0),))
+    opened = await adapter.place_cohort(_book(), (_open(_OpenSpec(qty=2.0)),))
     assert isinstance(opened, Ok)
     row = opened.value[0]
     assert row.ok and row.position_id == "etoro:920000001"
@@ -189,8 +210,10 @@ async def test_happy_open_close_round_trip_ledger(
 
 @pytest.mark.parametrize("mode", ["ambiguous_fill", "ambiguous_none"])
 async def test_ambiguous_post_settles_no_retry(
-    tmp_path: Path, data_db: Path, router: RecordingRouter, mode: str
+    env: EtoroEnv,
+    mode: str,
 ) -> None:
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
     broker = MovingBroker(post_mode=mode)
     broker.install(router)
     _seed_spy(data_db)
@@ -230,7 +253,7 @@ async def test_queued_closed_market_open_pending_with_allow_oth(
     broker = MovingBroker(post_mode="queue")
     broker.install(router)
     _seed_spy(data_db)
-    adapter = _adapter(tmp_path, data_db, allow_oth=True)
+    adapter = _adapter(tmp_path, data_db, replace(_PLACEMENT_OPTS, allow_oth=True))
     result = await adapter.place_cohort(_book(), (_open(),))
     assert isinstance(result, Ok)
     row = result.value[0]
@@ -334,7 +357,7 @@ async def test_close_by_pid_with_resolver_down(
         reason="close",
         position_id="etoro:920000009",
     )
-    blocked_open = _open(symbol="QQQ", qty=1.0)
+    blocked_open = _open(_OpenSpec(symbol="QQQ", qty=1.0))
     result = await adapter.place_cohort(book, (close, blocked_open))
     assert isinstance(result, Ok)
     by_symbol = {r.intent.symbol: r for r in result.value}
@@ -353,8 +376,8 @@ async def test_cohort_scale_and_lone_reject(
     _seed_spy(data_db)
     adapter = _adapter(tmp_path, data_db)
     # Two opens over one shared bound: scaled by cohort_cash_scale.
-    a = _open("SPY", qty=100.0, price=500.0, bound=10_000.0)
-    b = _open("QQQ", qty=100.0, price=500.0, bound=10_000.0)
+    a = _open(_OpenSpec("SPY", qty=100.0, price=500.0, bound=10_000.0))
+    b = _open(_OpenSpec("QQQ", qty=100.0, price=500.0, bound=10_000.0))
     result = await adapter.place_cohort(_book(cash=10_000.0), (a, b))
     assert isinstance(result, Ok)
     assert all(r.ok for r in result.value)
@@ -366,7 +389,7 @@ async def test_cohort_scale_and_lone_reject(
     assert qtys[0] < 100.0 and qtys[0] == qtys[1]  # equal scale, floored 4dp
     # Lone open over its bound: refused, no POST.
     lone = await adapter.place_cohort(
-        _book(), (_open("SPY", qty=100.0, bound=1_000.0),)
+        _book(), (_open(_OpenSpec("SPY", qty=100.0, bound=1_000.0)),)
     )
     assert isinstance(lone, Ok) and not lone.value[0].ok
     assert len([p for p in _posts(router) if p.method == "POST"]) == 2
@@ -489,8 +512,8 @@ def _posts_only(router: RecordingRouter) -> list[Request]:
     return [p for p in _posts(router) if p.method == "POST"]
 
 
-def _seed_lot(ledger: SqliteLedger, scope: str, lot_key: str, qty: float = 2.0) -> None:
-    """Book one OPEN SPY lot into *scope*'s fill fold (the guard's booked side)."""
+def _seed_lot(ledger: SqliteLedger, scope: str, lot_key: str) -> None:
+    """Book one OPEN SPY lot (2 units at 500) into *scope*'s fill fold."""
     ledger.adopt_executions(
         scope,
         (
@@ -498,9 +521,9 @@ def _seed_lot(ledger: SqliteLedger, scope: str, lot_key: str, qty: float = 2.0) 
                 symbol="SPY",
                 lot_key=lot_key,
                 side="BUY",
-                qty=qty,
+                qty=2.0,
                 price=500.0,
-                cash_delta=-qty * 500.0,
+                cash_delta=-1000.0,
                 execution_id=f"seed-{scope}-{lot_key}",
             ),
         ),
@@ -589,8 +612,10 @@ async def test_close_guard_foreign_pid_refuses_zero_posts(
 
 @pytest.mark.parametrize("pid", ["920000032", 920000032])
 async def test_close_guard_unprefixed_pid_fails_closed(
-    tmp_path: Path, data_db: Path, router: RecordingRouter, pid: object
+    env: EtoroEnv,
+    pid: object,
 ) -> None:
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
     broker = MovingBroker()
     broker.install(router)
     _seed_spy(data_db)
@@ -619,8 +644,10 @@ async def test_close_guard_unprefixed_pid_fails_closed(
     ids=["lmt", "short", "protective"],
 )
 async def test_validate_refusals_zero_posts(
-    tmp_path: Path, data_db: Path, router: RecordingRouter, intent: OrderIntent
+    env: EtoroEnv,
+    intent: OrderIntent,
 ) -> None:
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
     broker = MovingBroker()
     broker.install(router)
     _seed_spy(data_db)
@@ -652,7 +679,9 @@ async def test_partial_units_books_actual_no_topup(
     broker = MovingBroker(post_mode="partial")
     broker.install(router)
     _seed_spy(data_db)
-    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (_open(qty=2.0),))
+    result = await _adapter(tmp_path, data_db).place_cohort(
+        _book(), (_open(_OpenSpec(qty=2.0)),)
+    )
     assert isinstance(result, Ok)
     assert result.value[0].ok and result.value[0].filled_qty == 1.0
     assert len(_posts_only(router)) == 1
@@ -664,8 +693,11 @@ async def test_scale_to_zero_unfunded(
     broker = MovingBroker()
     broker.install(router)
     _seed_spy(data_db)
-    a = _open("SPY", qty=0.001, price=500.0, bound=1.1)
-    b = _open("QQQ", qty=0.001, price=500.0, bound=1.1)
+    # The shared bound must cover the ~0.0100 commission reserve (two 0.001-qty
+    # legs under the IBKR fixed cap) yet scale below 0.1 so the 4dp floor zeroes
+    # each 0.001 qty; 0.05 leaves margin on both sides.
+    a = _open(_OpenSpec("SPY", qty=0.001, price=500.0, bound=0.05))
+    b = _open(_OpenSpec("QQQ", qty=0.001, price=500.0, bound=0.05))
     result = await _adapter(tmp_path, data_db).place_cohort(_book(), (a, b))
     assert isinstance(result, Ok)
     assert all(r.outcome is OrderOutcome.UNFUNDED for r in result.value)
@@ -689,7 +721,7 @@ async def test_close_fail_drops_opens(
         position_id="etoro:920000033",
     )
     result = await _adapter(tmp_path, data_db).place_cohort(
-        book, (close, _open(symbol="QQQ"))
+        book, (close, _open(_OpenSpec(symbol="QQQ")))
     )
     assert isinstance(result, Ok)
     assert not result.value[0].ok and not result.value[1].ok
@@ -734,9 +766,9 @@ async def test_queued_duplicate_guard_allow_oth_is_pending_no_post(
             "totalExternalCosts": 1.0,
         }
     )
-    result = await _adapter(tmp_path, data_db, allow_oth=True).place_cohort(
-        _book(), (_open(),)
-    )
+    result = await _adapter(
+        tmp_path, data_db, replace(_PLACEMENT_OPTS, allow_oth=True)
+    ).place_cohort(_book(), (_open(),))
     assert isinstance(result, Ok)
     row = result.value[0]
     assert row.ok is True and row.outcome is OrderOutcome.PENDING
@@ -747,8 +779,10 @@ async def test_queued_duplicate_guard_allow_oth_is_pending_no_post(
 
 @pytest.mark.parametrize("attached", [True, False], ids=["attached", "unattached"])
 async def test_armed_settle_attached_ok_unattached_unprotected(
-    tmp_path: Path, data_db: Path, router: RecordingRouter, attached: bool
+    env: EtoroEnv,
+    attached: bool,
 ) -> None:
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
     broker = MovingBroker()
     broker.attach_rates = attached
     broker.install(router)
@@ -829,8 +863,11 @@ async def test_client_profile_gates_writes_and_addresses_its_paths(
     ids=["gone-ok", "present-unresolved"],
 )
 async def test_cancel_ambiguous_delete_reread_confirms(
-    tmp_path: Path, data_db: Path, router: RecordingRouter, mode: str, ok: bool
+    env: EtoroEnv,
+    mode: str,
+    ok: bool,
 ) -> None:
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
     broker = MovingBroker(post_mode="queue")
     broker.delete_mode = mode
     broker.install(router)
@@ -880,7 +917,7 @@ async def test_price_guard_wrong_instrument_rejects_zero_posts(
     broker.install(router)
     _seed_spy(data_db)
     result = await _adapter(tmp_path, data_db).place_cohort(
-        _book(), (_open(qty=0.01, price=20.47),)
+        _book(), (_open(_OpenSpec(qty=0.01, price=20.47)),)
     )
     assert isinstance(result, Ok)
     row = result.value[0]
@@ -929,15 +966,18 @@ async def test_price_guard_rates_read_failure_rejects_zero_posts(
     ids=["inside-5pct", "outside-5pct"],
 )
 async def test_price_guard_session_boundary_pinned(
-    tmp_path: Path, data_db: Path, router: RecordingRouter, ref_price: float, posts: int
+    env: EtoroEnv,
+    ref_price: float,
+    posts: int,
 ) -> None:
     """mid 500 (bid=ask=500): 4.98% passes, 5.02% refuses — 5% session line."""
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
     broker = MovingBroker()
     broker.rates_by_id = {3000: (500.0, 500.0)}
     broker.install(router)
     _seed_spy(data_db)
     result = await _adapter(tmp_path, data_db).place_cohort(
-        _book(), (_open(qty=1.0, price=ref_price, bound=100_000.0),)
+        _book(), (_open(_OpenSpec(qty=1.0, price=ref_price, bound=100_000.0)),)
     )
     assert isinstance(result, Ok)
     assert len([p for p in _posts(router) if p.method == "POST"]) == posts
@@ -950,15 +990,18 @@ async def test_price_guard_session_boundary_pinned(
     ids=["inside-10pct", "outside-10pct"],
 )
 async def test_price_guard_crypto_boundary_pinned(
-    tmp_path: Path, data_db: Path, router: RecordingRouter, ref_price: float, posts: int
+    env: EtoroEnv,
+    ref_price: float,
+    posts: int,
 ) -> None:
     """instrumentTypeID 10 (crypto-class, 24/7) gets the 10% line, not 5%."""
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
     broker = MovingBroker()  # 3006 rates 510/511 => mid 510.5
     broker.types_by_id[3006] = 10
     broker.install(router)
     _seed_spy(data_db)
     result = await _adapter(tmp_path, data_db).place_cohort(
-        _book(), (_open(symbol="QQQ", qty=1.0, price=ref_price),)
+        _book(), (_open(_OpenSpec(symbol="QQQ", qty=1.0, price=ref_price)),)
     )
     assert isinstance(result, Ok)
     assert len([p for p in _posts(router) if p.method == "POST"]) == posts
@@ -971,9 +1014,12 @@ async def test_price_guard_crypto_boundary_pinned(
     ids=["crossed", "zero-bid"],
 )
 async def test_price_guard_crossed_or_zero_quote_rejects_zero_posts(
-    tmp_path: Path, data_db: Path, router: RecordingRouter, bid: float, ask: float
+    env: EtoroEnv,
+    bid: float,
+    ask: float,
 ) -> None:
     """An inverted or non-positive quote is unusable, not a pass: 0 POSTs."""
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
     broker = MovingBroker()
     broker.rates_by_id = {3000: (bid, ask)}
     broker.install(router)
@@ -992,20 +1038,19 @@ async def test_price_guard_crossed_or_zero_quote_rejects_zero_posts(
     ids=["absent-type-strict-5pct", "stringified-10-gets-10pct"],
 )
 async def test_price_guard_unknown_type_strict_boundary_pinned(
-    tmp_path: Path,
-    data_db: Path,
-    router: RecordingRouter,
+    env: EtoroEnv,
     type_id: int | str | None,
     posts: int,
 ) -> None:
     """7.5% off mid negotiates the band: an absent type stays strict (5%,
     refuses) while a stringified "10" still earns the 10% crypto band."""
+    tmp_path, data_db, router = env.tmp_path, env.data_db, env.router
     broker = MovingBroker()  # 3006 rates 510/511 => mid 510.5
     broker.types_by_id[3006] = type_id
     broker.install(router)
     _seed_spy(data_db)
     result = await _adapter(tmp_path, data_db).place_cohort(
-        _book(), (_open(symbol="QQQ", qty=1.0, price=549.0),)
+        _book(), (_open(_OpenSpec(symbol="QQQ", qty=1.0, price=549.0)),)
     )
     assert isinstance(result, Ok)
     assert len([p for p in _posts(router) if p.method == "POST"]) == posts
@@ -1021,7 +1066,7 @@ async def test_price_guard_nan_ref_price_rejects_zero_posts(
     broker.install(router)
     _seed_spy(data_db)
     result = await _adapter(tmp_path, data_db).place_cohort(
-        _book(), (_open(qty=1.0, price=float("nan")),)
+        _book(), (_open(_OpenSpec(qty=1.0, price=float("nan"))),)
     )
     assert isinstance(result, Ok)
     row = result.value[0]

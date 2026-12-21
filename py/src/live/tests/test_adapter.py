@@ -12,9 +12,16 @@ from pathlib import Path
 import pytest
 
 from src.config import LiveConfig, read_live_config
-from src.live.options import LiveOptions, adapter_names, merge_live_options
+from src.live.options import (
+    LiveOptionOverrides,
+    LiveOptions,
+    adapter_names,
+    merge_live_options,
+)
 
 _DEFAULT = LiveOptions()
+#: No CLI flag set: every layer below the flags decides.
+_NO_FLAGS = LiveOptionOverrides()
 
 
 def test_every_layer_shares_one_adapter_vocabulary() -> None:
@@ -30,18 +37,18 @@ def test_every_layer_shares_one_adapter_vocabulary() -> None:
 
 
 def test_code_default_is_used_when_nothing_is_configured() -> None:
-    assert merge_live_options(None, None, LiveConfig(), _DEFAULT) == _DEFAULT
+    assert merge_live_options(_NO_FLAGS, LiveConfig(), _DEFAULT) == _DEFAULT
 
 
 def test_unknown_cli_flag_raises() -> None:
     with pytest.raises(ValueError, match="adapter must be one of"):
-        merge_live_options("ibkrr", None, LiveConfig(), _DEFAULT)
+        merge_live_options(LiveOptionOverrides(adapter="ibkrr"), LiveConfig(), _DEFAULT)
 
 
 def test_config_file_typo_raises() -> None:
     """``[live] adapter`` is refused exactly like a bad flag."""
     with pytest.raises(ValueError, match="adapter must be one of"):
-        merge_live_options(None, None, LiveConfig(adapter="smi"), _DEFAULT)
+        merge_live_options(_NO_FLAGS, LiveConfig(adapter="smi"), _DEFAULT)
 
 
 def test_every_option_takes_the_configured_value() -> None:
@@ -49,7 +56,7 @@ def test_every_option_takes_the_configured_value() -> None:
     cfg = LiveConfig(
         adapter="sim", allow_oth=True, max_age=9, dry_run=True, format="json"
     )
-    merged = merge_live_options(None, None, cfg, _DEFAULT)
+    merged = merge_live_options(_NO_FLAGS, cfg, _DEFAULT)
     assert merged == LiveOptions(
         adapter="sim", allow_oth=True, max_age=9, dry_run=True, format="json"
     )
@@ -61,7 +68,11 @@ def test_each_flag_overrides_its_own_key_only() -> None:
         adapter="sim", allow_oth=True, max_age=9, dry_run=True, format="json"
     )
     merged = merge_live_options(
-        "ibkr", False, cfg, _DEFAULT, max_age=1, dry_run=False, fmt="text"
+        LiveOptionOverrides(
+            adapter="ibkr", allow_oth=False, max_age=1, dry_run=False, fmt="text"
+        ),
+        cfg,
+        _DEFAULT,
     )
     assert merged == LiveOptions(
         adapter="ibkr", allow_oth=False, max_age=1, dry_run=False, format="text"
@@ -71,7 +82,7 @@ def test_each_flag_overrides_its_own_key_only() -> None:
 def test_unknown_configured_format_raises() -> None:
     """``[live] format`` is refused exactly like a bad ``--format``."""
     with pytest.raises(ValueError, match="format must be one of"):
-        merge_live_options(None, None, LiveConfig(format="xml"), _DEFAULT)
+        merge_live_options(_NO_FLAGS, LiveConfig(format="xml"), _DEFAULT)
 
 
 def test_reader_rejects_bad_types_and_values(

@@ -11,16 +11,12 @@ from __future__ import annotations
 from peewee import SqliteDatabase
 
 from src.db.introspect import table_exists
+from src.db.migrations.types import ColumnSpec
 
 
 def add_column(
     db: SqliteDatabase,
-    table: str,
-    column: str,
-    ddl_type: str,
-    *,
-    default: object | None = None,
-    not_null: bool = False,
+    spec: ColumnSpec,
 ) -> bool:
     """Add *table*.*column* if absent; return whether the ALTER ran.
 
@@ -30,6 +26,10 @@ def add_column(
     is REQUIRED there and enforced here rather than surfacing as an operator's
     first-cycle crash.
     """
+    table = spec.table
+    column = spec.column
+    default = spec.default
+    not_null = spec.not_null
     if not table_exists(db, table):
         return False
     columns = {str(row[1]) for row in db.execute_sql(f"PRAGMA table_info({table})")}
@@ -40,7 +40,7 @@ def add_column(
             f"add_column({table}.{column}): not_null without default — SQLite "
             "rejects that ALTER on a table with rows"
         )
-    clause = f"{column} {ddl_type}"
+    clause = f"{column} {spec.ddl_type}"
     if default is not None:
         clause += (
             f" NOT NULL DEFAULT {_literal(default)}"

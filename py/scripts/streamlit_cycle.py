@@ -38,7 +38,7 @@ from src.data import resample_ohlcv
 _proj_root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_proj_root))
 
-from src.utils import get_local_candles
+from src.utils import LocalCandleRequest, get_local_candles
 
 # ── Page config ────────────────────────────────────────────────
 
@@ -47,6 +47,7 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
 
 # ── Ratio definitions ordered by signal hierarchy ──
 # A deliberately lean set — each ratio earns its place on a DISTINCT axis of
@@ -61,16 +62,25 @@ st.set_page_config(
 # NEGATIVE predictor (the SPY numerator makes it a trailing-equity-momentum
 # proxy, contaminating a cross-asset regime read); the equity outcome is better
 # signalled by HYG, IEF/TLT curve and XLF credit legs (see scripts/check_legs*).
-_RATIO_DEFS: list[tuple[str, str, str]] = [
-    ("HYG / TLT (credit risk)", "HYG", "TLT"),
-    ("IEF / TLT (curve slope)", "IEF", "TLT"),
-    ("IWM / SPY (equity breadth)", "IWM", "SPY"),
-    ("CPER / GLD (copper demand)", "CPER", "GLD"),
-    ("XLF / XLU (credit-financials)", "XLF", "XLU"),
-]
+@dataclass(frozen=True)
+class RatioDef:
+    """One cross-asset ratio leg: display label plus numerator/denominator tickers."""
+
+    label: str
+    num: str
+    den: str
+
+
+_RATIO_DEFS: tuple[RatioDef, ...] = (
+    RatioDef("HYG / TLT (credit risk)", "HYG", "TLT"),
+    RatioDef("IEF / TLT (curve slope)", "IEF", "TLT"),
+    RatioDef("IWM / SPY (equity breadth)", "IWM", "SPY"),
+    RatioDef("CPER / GLD (copper demand)", "CPER", "GLD"),
+    RatioDef("XLF / XLU (credit-financials)", "XLF", "XLU"),
+)
 # Composite = the full (fresh) ratio set: every signal shown votes on the
 # health verdict, so the verdict is transparently the plotted legs.
-_COMPOSITE_LEGS: tuple[tuple[str, str, str], ...] = tuple(_RATIO_DEFS)
+_COMPOSITE_LEGS: tuple[RatioDef, ...] = _RATIO_DEFS
 
 RiskPhase = Literal["RISK-ON", "NEUTRAL", "RISK-OFF", "INSUFFICIENT"]
 
@@ -97,7 +107,7 @@ HEALTH_RISKON_Z: float = 0.5
 @st.cache_resource
 def fetch_daily_close(symbol: str) -> pd.Series:
     """Fetch daily close prices for a symbol."""
-    df = get_local_candles(symbol, bar="1h")
+    df = get_local_candles(LocalCandleRequest(symbol, bar="1h"))
     if df.empty:
         return pd.Series(dtype=float)
     daily = resample_ohlcv(df, "1d")
@@ -218,16 +228,24 @@ def count_trailing_days(index: pd.DatetimeIndex, after: pd.Timestamp) -> int:
     return int((index > after).sum())
 
 
+@dataclass(frozen=True)
+class _HealthInputs:
+    """Per-run closing series, trading calendar and freshest timestamp."""
+
+    closes: Mapping[str, pd.Series]
+    calendar: pd.DatetimeIndex
+    freshest: pd.Timestamp
+
+
 def _classify_leg(
-    closes: Mapping[str, pd.Series],
-    calendar: pd.DatetimeIndex,
-    label: str,
-    num_ticker: str,
-    den_ticker: str,
-    freshest: pd.Timestamp,
+    inputs: _HealthInputs,
+    leg: RatioDef,
 ) -> tuple[LegReading, float | None]:
     """Classify one ratio leg: a reading plus the z to vote (None = no vote)."""
-    joint = _skim_closes(closes, num_ticker, den_ticker)
+    closes = inputs.closes
+    label = leg.label
+    freshest = inputs.freshest
+    joint = _skim_closes(closes, leg.num, leg.den)
     n_points = len(joint)
     if n_points == 0:
         return (LegReading(label, 0.0, 0, freshest, False, "no joint data"), None)
@@ -243,7 +261,7 @@ def _classify_leg(
     if ratio.empty:
         return (LegReading(label, 0.0, n_points, freshest, False, "empty ratio"), None)
     last_date = _dt_ix_last(pd.DatetimeIndex(ratio.index))
-    stale_days = count_trailing_days(calendar, last_date)
+    stale_days = count_trailing_days(inputs.calendar, last_date)
     if stale_days > STALE_TRADING_DAYS:
         return (
             LegReading(
@@ -300,13 +318,12 @@ def build_health_snapshot(
     """
     candidate_count: int = len(_COMPOSITE_LEGS)
     freshest = _dt_ix_last(calendar)
+    inputs = _HealthInputs(closes=closes, calendar=calendar, freshest=freshest)
     readings: list[LegReading] = []
     used_z: list[float] = []
 
-    for label, num_ticker, den_ticker in _COMPOSITE_LEGS:
-        reading, vote = _classify_leg(
-            closes, calendar, label, num_ticker, den_ticker, freshest
-        )
+    for leg in _COMPOSITE_LEGS:
+        reading, vote = _classify_leg(inputs, leg)
         readings.append(reading)
         if vote is not None:
             used_z.append(vote)
@@ -620,7 +637,7 @@ def build_cycle_narrative(kpis: Sequence[MacroKpi]) -> tuple[str, ...]:
 # ── Fetch all needed data ──────────────────────────────────────
 
 _NEEDED_TICKERS: list[str] = sorted(
-    {den for _, _, den in _RATIO_DEFS} | {num for _, num, _ in _RATIO_DEFS}
+    {leg.den for leg in _RATIO_DEFS} | {leg.num for leg in _RATIO_DEFS}
 )
 
 with st.spinner("Fetching data for all cross-asset tickers..."):
@@ -708,13 +725,13 @@ def composite_wave(closes: Mapping[str, pd.Series]) -> pd.DataFrame:
     if len(calendar) == 0:
         return pd.DataFrame()
     z_by_leg: dict[str, pd.Series] = {}
-    for label, num_ticker, den_ticker in _COMPOSITE_LEGS:
-        z = _leg_z_series(closes, num_ticker, den_ticker)
+    for leg in _COMPOSITE_LEGS:
+        z = _leg_z_series(closes, leg.num, leg.den)
         # Carry a fresh leg's value forward up to STALE_TRADING_DAYS so a leg
         # that printed within the freshness window still votes on the following
         # global days — mirror of the "7 trading days" staleness gate. No
         # forward-fill beyond that limit keeps the wave as-of honest.
-        z_by_leg[label] = z.reindex(calendar).ffill(limit=STALE_TRADING_DAYS)
+        z_by_leg[leg.label] = z.reindex(calendar).ffill(limit=STALE_TRADING_DAYS)
     stack = pd.DataFrame(z_by_leg)  # columns = legs, index = calendar
     n_contrib = stack.notna().sum(axis=1)
     mean_z = stack.mean(axis=1, skipna=True)
@@ -996,20 +1013,27 @@ def _add_mean_trace(
     )
 
 
+@dataclass(frozen=True)
+class _RatioReadout:
+    """Latest ratio value, rolling mean and band-width z for one chart title."""
+
+    current: float
+    sma: float
+    z: float
+
+
 def _set_ratio_layout(
     fig: go.Figure,
     label: str,
-    current: float,
-    sma_val: float,
-    z_score: float,
+    readout: _RatioReadout,
 ) -> None:
     """Apply the chart title, template, and axis styling for a ratio plot."""
     fig.update_layout(
         title={
             "text": (
                 f"{label}<br>"
-                f"<sup>current: {current:.4f} | z≈{z_score:+.1f} "
-                f"| sma: {sma_val:.4f}</sup>"
+                f"<sup>current: {readout.current:.4f} | z≈{readout.z:+.1f} "
+                f"| sma: {readout.sma:.4f}</sup>"
             ),
             "x": 0.01,
         },
@@ -1025,14 +1049,13 @@ def _set_ratio_layout(
 
 
 def _plot_ratio(
-    label: str,
-    num_ticker: str,
-    den_ticker: str,
+    leg: RatioDef,
     col: DeltaGenerator,
 ) -> None:
     """Plot a single ratio with rolling statistics into a Streamlit column."""
-    num_s = closes.get(num_ticker)
-    den_s = closes.get(den_ticker)
+    label = leg.label
+    num_s = closes.get(leg.num)
+    den_s = closes.get(leg.den)
 
     if num_s is None or den_s is None:
         with col:
@@ -1046,9 +1069,11 @@ def _plot_ratio(
         return
 
     stats = compute_rolling_stats(ratio, rolling_window)
-    current = ratio.iloc[-1]
-    sma_val = stats["sma"].iloc[-1]
-    z_score = band_z(ratio, stats) or 0.0
+    readout = _RatioReadout(
+        current=float(ratio.iloc[-1]),
+        sma=float(stats["sma"].iloc[-1]),
+        z=band_z(ratio, stats) or 0.0,
+    )
 
     # Build plot
     fig = go.Figure()
@@ -1057,7 +1082,7 @@ def _plot_ratio(
     _add_band_fill(fig, ratio, stats)
     _add_ratio_trace(fig, ratio, label)
     _add_mean_trace(fig, stats)
-    _set_ratio_layout(fig, label, current, sma_val, z_score)
+    _set_ratio_layout(fig, label, readout)
 
     with col:
         st.plotly_chart(fig, width="stretch")
@@ -1067,8 +1092,8 @@ def _plot_ratio(
 
 for i in range(0, len(_RATIO_DEFS), 2):
     cols = st.columns(2)
-    for j, (label, num, den) in enumerate(_RATIO_DEFS[i : i + 2]):
-        _plot_ratio(label, num, den, cols[j])  # type: ignore[arg-type]
+    for j, leg in enumerate(_RATIO_DEFS[i : i + 2]):
+        _plot_ratio(leg, cols[j])  # type: ignore[arg-type]
 
 # ── Summary table ──────────────────────────────────────────────
 
@@ -1095,9 +1120,10 @@ def _na_row(label: str) -> dict[str, object]:
 
 
 rows: list[dict[str, object]] = []
-for label, num, den in _RATIO_DEFS:
-    num_s = closes.get(num)
-    den_s = closes.get(den)
+for leg in _RATIO_DEFS:
+    label = leg.label
+    num_s = closes.get(leg.num)
+    den_s = closes.get(leg.den)
     if num_s is None or den_s is None:
         rows.append(_na_row(label))
         continue

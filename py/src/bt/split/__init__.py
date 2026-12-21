@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from src.bt.types import PortfolioResult, StrategyConfig
-from src.bt.window import run_window, window_has_data
+from src.bt.window import WindowRun, run_window, window_has_data
 from src.utils import parse_timestamp
 
 DAY = pd.offsets.BDay(1)
@@ -125,13 +125,29 @@ def anchor_split(
     ]
 
 
-def walk_forward_folds(
-    cfg: StrategyConfig,
-    n_folds: int,
-    *,
-    min_is_years: float = 5.0,
-    oos_length: str | pd.DateOffset = "auto",
-) -> list[TestFold]:
+@dataclass(frozen=True)
+class FoldSpec:
+    """Walk-forward fold-shaping knobs (expanding IS anchored at trading_start)."""
+
+    n_folds: int
+    min_is_years: float = 5.0
+    oos_length: str | pd.DateOffset = "auto"
+
+
+@dataclass(frozen=True)
+class SplitRequest:
+    """Everything one ``run_split`` needs, in one frozen payload."""
+
+    cfg: StrategyConfig
+    folds: tuple[TestFold, ...]
+    on_result: Callable[[TestFold, PortfolioResult, PortfolioResult], None] | None = (
+        None
+    )
+    workers: int = 1
+    max_gap: pd.Timedelta | None = None
+
+
+def walk_forward_folds(cfg: StrategyConfig, spec: FoldSpec) -> list[TestFold]:
     """Expansion-window walk-forward: IS always starts at trading_start, grows.
 
     Produces exactly `n_folds` non-empty folds. With `oos_length="auto"` the
@@ -152,6 +168,9 @@ def walk_forward_folds(
 
     Warns once when the first fold's IS is shorter than min_is_years.
     """
+    n_folds = spec.n_folds
+    min_is_years = spec.min_is_years
+    oos_length = spec.oos_length
     start = parse_timestamp(cfg.trading_start)
     end = parse_timestamp(cfg.trading_end)
     span = end - start
@@ -237,19 +256,16 @@ def _split_fold_worker(fold: TestFold) -> FoldMetrics:
     bm_df = WORKER_STATE.get("bm_df")
 
     strat_mod = init_strat(cfg.strategy_type)
-    is_result = run_window(cfg, strat_mod, data, bm_df, fold.is_start, fold.is_end)
-    oos_result = run_window(cfg, strat_mod, data, bm_df, fold.oos_start, fold.oos_end)
+    is_result = run_window(
+        WindowRun(cfg, strat_mod, data, bm_df, fold.is_start, fold.is_end)
+    )
+    oos_result = run_window(
+        WindowRun(cfg, strat_mod, data, bm_df, fold.oos_start, fold.oos_end)
+    )
     return FoldMetrics(fold=fold, in_sample=is_result, out_of_sample=oos_result)
 
 
-def run_split(
-    cfg: StrategyConfig,
-    folds: list[TestFold],
-    on_result: Callable[[TestFold, PortfolioResult, PortfolioResult], None]
-    | None = None,
-    workers: int = 1,
-    max_gap: pd.Timedelta | None = None,
-) -> SplitReport:
+def run_split(request: SplitRequest) -> SplitReport:
     """Run one backtest per IS and OOS window of every fold.
 
     - strategy_params are NEVER mutated across folds (locked params).
@@ -265,37 +281,34 @@ def run_split(
     ``workers`` parallelizes folds over a process pool (default 1 = sequential).
     The shared candle + benchmark feeds pickle once per worker, not per fold.
     """
+    cfg = request.cfg
+    folds = request.folds
     if not folds:
         raise ValueError("No folds to run — check the split windows")
 
     from src.bt import warmup_load_start
-    from src.bt.data_feed import DEFAULT_MAX_GAP, load_candles
-    from src.bt.parallel import run_in_processes
+    from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy, load_candles
+    from src.bt.parallel import ProcessPoolOptions, run_in_processes
+    from src.data.types import CandleWindow
 
-    effective_max_gap = DEFAULT_MAX_GAP if max_gap is None else max_gap
+    effective_max_gap = DEFAULT_MAX_GAP if request.max_gap is None else request.max_gap
     # Every fold is fed ``warmup + fold bars``: the load reaches back far enough
     # that the EARLIEST fold's ``is_start`` has its own warmup span of history
     # in front of it. Each window then re-derives its warmup from its own
     # ``trading_start`` inside ``run_window``.
     load_start = warmup_load_start(cfg, min(f.is_start for f in folds))
-    data = load_candles(
-        cfg.symbols,
-        load_start,
-        parse_timestamp(cfg.trading_end),
-        cfg.bars[0],
-        max_gap=effective_max_gap,
+    policy = GapPolicy(max_gap=effective_max_gap)
+    data_window = CandleWindow(
+        from_datetime=load_start,
+        to_datetime=parse_timestamp(cfg.trading_end),
+        bar=cfg.bars[0],
     )
+    data = load_candles(cfg.symbols, data_window, policy)
 
     # Benchmark candles are stateless — load once, slice per window.
     bm_df: pd.DataFrame | None = None
     if cfg.benchmark_symbols:
-        bm_df = load_candles(
-            cfg.benchmark_symbols,
-            load_start,
-            parse_timestamp(cfg.trading_end),
-            cfg.bars[0],
-            max_gap=effective_max_gap,
-        )
+        bm_df = load_candles(cfg.benchmark_symbols, data_window, policy)
 
     # Fail fast on windows that fall in a data gap before dispatching workers.
     for fold in folds:
@@ -316,15 +329,17 @@ def run_split(
             )
 
     def _stream(i: int, fm: FoldMetrics) -> None:
-        if on_result is not None:
-            on_result(fm.fold, fm.in_sample, fm.out_of_sample)
+        if request.on_result is not None:
+            request.on_result(fm.fold, fm.in_sample, fm.out_of_sample)
 
     fold_metrics = run_in_processes(
         _split_fold_worker,
         list(folds),
-        workers=workers,
-        init_data={"cfg": cfg, "data": data, "bm_df": bm_df},
-        on_complete=_stream,
+        ProcessPoolOptions(
+            workers=request.workers,
+            init_data={"cfg": cfg, "data": data, "bm_df": bm_df},
+            on_complete=_stream,
+        ),
     )
 
     return SplitReport(
@@ -442,7 +457,9 @@ def split_report_to_dict(report: SplitReport) -> dict:
 
 __all__ = [
     "FoldMetrics",
+    "FoldSpec",
     "SplitReport",
+    "SplitRequest",
     "TestFold",
     "anchor_split",
     "render_split_report",

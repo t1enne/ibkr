@@ -111,6 +111,31 @@ class Ticket:
 
 
 @dataclass(frozen=True)
+class TicketSpec:
+    """Everything a ticket needs beyond the intent: the resolved target and cOID.
+
+    ``conid`` is the resolved contract, ``side`` the intent's resolved wire side
+    (a close's lot side comes from the replayed book), ``order_ref`` the cOID the
+    caller minted, and ``exchange`` the venue the conid was resolved on (``None``
+    = the US path, where the field is omitted).
+    """
+
+    conid: int
+    side: OrderSide
+    order_ref: str
+    exchange: str | None = None
+
+
+@dataclass(frozen=True)
+class FillOrigin:
+    """What an ``orderStatus`` body does not echo: the cOID, symbol and side."""
+
+    order_ref: str
+    symbol: str
+    side: OrderSide
+
+
+@dataclass(frozen=True)
 class ReplyOutcome:
     """What a submission/reply response asks of us next."""
 
@@ -245,23 +270,16 @@ def _validate_protective(intent: OrderIntent) -> None:
         )
 
 
-def build_ticket(
-    intent: OrderIntent,
-    *,
-    conid: int,
-    side: OrderSide,
-    order_ref: str,
-    exchange: str | None = None,
-) -> Ticket:
-    """Pure: intent + resolved conid + resolved side -> the IBKR ticket body.
+def build_ticket(intent: OrderIntent, spec: TicketSpec) -> Ticket:
+    """Pure: intent + resolved target spec -> the IBKR ticket body.
 
-    ``order_ref`` is the ``cOID`` the CALLER minted (``identity.order_ref`` or
-    ``protect.protective_ref``). ``exchange`` is the venue the conid was resolved
-    ON; the body carries it so a non-US order names its listing instead of
-    defaulting to SMART routing (``None`` = the US path, where the field is
+    ``spec.order_ref`` is the ``cOID`` the CALLER minted (``identity.order_ref``
+    or ``protect.protective_ref``). ``spec.exchange`` is the venue the conid was
+    resolved ON; the body carries it so a non-US order names its listing instead
+    of defaulting to SMART routing (``None`` = the US path, where the field is
     omitted and today's body is unchanged). ``tif`` is kind-driven (the spec's
-    ticket table, Step 3): an entry is ``DAY``, a protective child is ``GTC`` (it must
-    outlive the session; there is no rollover rule because nothing local
+    ticket table, Step 3): an entry is ``DAY``, a protective child is ``GTC`` (it
+    must outlive the session; there is no rollover rule because nothing local
     remembers it). A protective body carries the level on ``price`` — the STP
     trigger field is ``price`` (spec §0), never ``auxPrice``. Quantities are
     whole shares: a fractional ``qty`` is rounded and flagged, never sent as-is
@@ -272,12 +290,12 @@ def build_ticket(
     validate_order(intent)
     whole = whole_quantity(intent)
     body: dict[str, object] = {
-        "conid": conid,
-        "side": side.value,
+        "conid": spec.conid,
+        "side": spec.side.value,
         "quantity": float(whole),
         "orderType": intent.order_type.value,
         "tif": "GTC" if intent.protective else "DAY",
-        "cOID": order_ref,
+        "cOID": spec.order_ref,
     }
     if intent.protective:
         body["price"] = (
@@ -285,14 +303,14 @@ def build_ticket(
             if intent.order_type is OrderType.STP
             else intent.take_profit
         )
-    if exchange:
+    if spec.exchange:
         # A BVME/IBIS listing must never be routed as a naked SMART order: the
         # venue is part of the instruction, not a default the broker guesses.
-        body["exchange"] = exchange
+        body["exchange"] = spec.exchange
     return Ticket(
-        order_ref=order_ref,
-        side=side,
-        conid=conid,
+        order_ref=spec.order_ref,
+        side=spec.side,
+        conid=spec.conid,
         rounded=abs(intent.qty - whole) > 1e-9,
         body=body,
     )
@@ -617,26 +635,20 @@ def order_state(status: Mapping[str, object]) -> OrderState:
     return _STATUS_TO_STATE.get(order_status_of(status), OrderState.PENDING)
 
 
-def status_to_fill(
-    status: Mapping[str, object],
-    *,
-    order_ref: str,
-    symbol: str,
-    side: OrderSide,
-) -> Fill | None:
+def status_to_fill(status: Mapping[str, object], origin: FillOrigin) -> Fill | None:
     """``orderStatus`` -> the shared ``Fill`` (``cum_fill`` @ ``average_price``).
 
     ``orderStatus`` does not echo the ``cOID`` or the symbol, so the caller (who
-    submitted the order) supplies them. ``None`` when nothing has filled yet —
-    a zero-quantity ``Fill`` would read as a real trade.
+    submitted the order) supplies them in *origin*. ``None`` when nothing has
+    filled yet — a zero-quantity ``Fill`` would read as a real trade.
     """
     qty = num(status.get("cum_fill"))
     if qty <= 0:
         return None
     return Fill(
-        order_ref=order_ref,
-        symbol=symbol,
-        side=side,
+        order_ref=origin.order_ref,
+        symbol=origin.symbol,
+        side=origin.side,
         qty=qty,
         price=num(status.get("average_price")),
     )
@@ -659,9 +671,11 @@ def is_fully_filled(status: Mapping[str, object], filled: float) -> bool:
 
 
 __all__ = [
+    "FillOrigin",
     "OrderMappingError",
     "ReplyOutcome",
     "Ticket",
+    "TicketSpec",
     "UnknownCloseLot",
     "UnsupportedOrderType",
     "build_ticket",

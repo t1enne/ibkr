@@ -75,6 +75,17 @@ class KalmanStats:
     n_observations: int
 
 
+@dataclass(frozen=True)
+class OnlineLevelConfig:
+    """Configuration for the online single-symbol level Kalman filter."""
+
+    process_noise: float = 1e-4
+    measurement_noise: float = 1e-3
+    warmup_bars: int = 150
+    drift: bool = True
+    sigma_alpha: float = 1.0 / 60.0
+
+
 # ---------------------------------------------------------------------------
 # pairs-trading types
 # ---------------------------------------------------------------------------

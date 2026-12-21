@@ -14,11 +14,24 @@ from __future__ import annotations
 
 import datetime
 import sys
+from dataclasses import dataclass
 from typing import IO
 
 import click
 
 from src.shared.style import Styler
+
+
+@dataclass(frozen=True)
+class Progress:
+    """How far a bounded operation has got: ``done`` steps out of ``total``.
+
+    Shared by :func:`retry` (attempt N of M) and :func:`step` (N/M done) so the
+    two progress lines render the same counter shape.
+    """
+
+    done: int
+    total: int
 
 
 def _ts() -> str:
@@ -74,16 +87,19 @@ def error(msg: str, *, file: IO[str] | None = None) -> None:
     )
 
 
-def retry(
-    name: str, attempt: int, total: int, detail: str, *, file: IO[str] | None = None
-) -> None:
-    """Compact retry line — NO flood of 4 lines per attempt."""
+def retry(label: str, progress: Progress, *, file: IO[str] | None = None) -> None:
+    """Compact retry line — NO flood of 4 lines per attempt.
+
+    ``label`` is the whole free-form text (operation name plus a detail), so the
+    line reads ``[ts] RETRY <label> (attempt N/M)`` with no quoting or separator
+    of its own.
+    """
     s = _styler(file)
-    label = f"attempt {attempt}/{total}"
-    if attempt == total:
-        label = s.role("exhausted", "bad")
+    status = f"attempt {progress.done}/{progress.total}"
+    if progress.done == progress.total:
+        status = s.role("exhausted", "bad")
     click.echo(
-        _ts() + " " + s.role("RETRY", "warn") + f" {name} {detail} ({label})",
+        _ts() + " " + s.role("RETRY", "warn") + f" {label} ({status})",
         err=file is None,
         file=file,
     )
@@ -99,13 +115,11 @@ def success(name: str, detail: str = "", *, file: IO[str] | None = None) -> None
     )
 
 
-def step(
-    done: int, total: int, label: str = "", *, file: IO[str] | None = None
-) -> None:
+def step(progress: Progress, label: str = "", *, file: IO[str] | None = None) -> None:
     """Compact progress line — ``[HH:MM:SS] N/M label``."""
-    pct = f"{done / total * 100:.0f}%" if total else ""
+    pct = f"{progress.done / progress.total * 100:.0f}%" if progress.total else ""
     click.echo(
-        _ts() + f" {done}/{total} {pct} {label}".rstrip(),
+        _ts() + f" {progress.done}/{progress.total} {pct} {label}".rstrip(),
         err=file is None,
         file=file,
     )

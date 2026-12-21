@@ -40,10 +40,8 @@ preamble, because the build made none.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from pathlib import Path
-
 from src.bt.combo.build import (
+    BuildInputs,
     ComboData,
     Inputs,
     Labels,
@@ -93,31 +91,25 @@ def _build_combo_data(
     assert len(request.paths) >= 1
     assert request.benchmark
     weights = weight_groups(request.weights_spec, len(request.paths))
-    legs, clamp = load_runs(request.paths, request.start, request.end, request.workers)
+    legs, clamp = load_runs(request)
     labels = resolve_labels(legs, weights, request.benchmark)
     frame = leg_frame(legs, labels.legs, clamp)
     bench = load_benchmark(request.benchmark, frame)
     data: ComboData = build_combo(
-        frame,
-        clamp,
-        weights,
-        bench,
-        labels,
-        clipped=any(leg.mode == "clipped" for leg in legs),
+        BuildInputs(
+            frame=frame,
+            clamp=clamp,
+            labels=labels,
+            weights=tuple(weights),
+            bench=bench,
+            clipped=any(leg.mode == "clipped" for leg in legs),
+        )
     )
     assert len(weights) == len(data.labels.blends)
     return data, weights
 
 
-def render_combo(
-    paths: Sequence[Path],
-    weights_spec: str | None,
-    start: str | None,
-    end: str | None,
-    benchmark: str,
-    workers: int | None,
-    style: Styler = PLAIN,
-) -> list[str]:
+def render_combo(request: ComboRequest, style: Styler = PLAIN) -> list[str]:
     """Full ``bt combo`` report as lines, in the original section order.
 
     Only orchestration lives here: load the legs, build the tables, hand each
@@ -126,9 +118,7 @@ def render_combo(
     arguments are bundled into one ``ComboRequest`` for the build, which
     validates them.
     """
-    data, weights = _build_combo_data(
-        ComboRequest(tuple(paths), weights_spec, start, end, benchmark, workers)
-    )
+    data, weights = _build_combo_data(request)
     lines = [
         *render_inputs(data.inputs, style),
         *render_performance(data.performance, style),
@@ -144,7 +134,7 @@ def render_combo(
             (
                 f"Per-year and monthly tables, blend column = "
                 f"{short_label(blend)} "
-                f"({_source(weights_spec, len(weights))}):"
+                f"({_source(request.weights_spec, len(weights))}):"
             ),
         ]
     lines += render_per_year(data.per_year, style)
@@ -152,23 +142,15 @@ def render_combo(
     return lines
 
 
-def render_combo_json(
-    paths: Sequence[Path],
-    weights_spec: str | None,
-    start: str | None,
-    end: str | None,
-    benchmark: str,
-    workers: int | None,
-) -> ComboPayload:
+def render_combo_json(request: ComboRequest) -> ComboPayload:
     """JSON-ready ``bt combo`` report over the SAME tables as the text report."""
-    data, weights = _build_combo_data(
-        ComboRequest(tuple(paths), weights_spec, start, end, benchmark, workers)
-    )
+    data, weights = _build_combo_data(request)
     return combo_payload(data, weights)
 
 
 __all__ = [
     "Benchmark",
+    "BuildInputs",
     "Clamp",
     "ComboData",
     "ComboPayload",

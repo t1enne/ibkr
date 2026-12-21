@@ -8,18 +8,35 @@ effects and holds no state — the whole range is profiled in one vectorized cal
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
-from src.indicators.volume_profile.types import VolumeProfile
+from src.indicators.types import OhlcvBars
+from src.indicators.volume_profile.types import VolumeProfile, VolumeProfileConfig
+
+
+@dataclass(frozen=True)
+class _BinFrame:
+    """Equal-width price bins shared by the batch and online accumulators."""
+
+    bin_lo: np.ndarray
+    bin_hi: np.ndarray
+    mids: np.ndarray
+
+
+@dataclass(frozen=True)
+class _CandleBatch:
+    """Valid candle arrays aggregated onto a bin frame."""
+
+    lows: np.ndarray
+    highs: np.ndarray
+    volumes: np.ndarray
 
 
 def volume_profile(
-    high: pd.Series,
-    low: pd.Series,
-    volume: pd.Series,
-    num_bins: int = 50,
-    value_area_pct: float = 0.70,
+    bars: OhlcvBars, config: VolumeProfileConfig | None = None
 ) -> VolumeProfile:
     """Compute a fixed-range Volume Profile over the given candles.
 
@@ -29,13 +46,8 @@ def volume_profile(
     length, so a wide candle contributes to every level it passed through.
 
     Args:
-        high: High prices for the candles in the range.
-        low: Low prices for the candles in the range.
-        volume: Trade volume for each candle.
-        num_bins: Number of price bins (default 50).
-        value_area_pct: Fraction of total volume that defines the Value Area,
-            centered on the POC and expanded until this share is covered
-            (classic default 0.70).
+        bars: High, low, close and volume price series.
+        config: Bin count and Value Area fraction.
 
     Returns:
         A :class:`VolumeProfile` with the per-bin distribution and the POC /
@@ -45,14 +57,11 @@ def volume_profile(
         ValueError: If ``num_bins < 1``, value_area_pct is not in ``(0, 1]``,
             or the candles span a non-positive (empty / NaN) price range.
     """
-    if num_bins < 1:
-        raise ValueError(f"num_bins must be >= 1, got {num_bins}")
-    if not 0.0 < value_area_pct <= 1.0:
-        raise ValueError(f"value_area_pct must be in (0, 1], got {value_area_pct}")
-
-    _high = pd.to_numeric(high, errors="coerce")
-    _low = pd.to_numeric(low, errors="coerce")
-    _vol = pd.to_numeric(volume, errors="coerce")
+    cfg = config if config is not None else VolumeProfileConfig()
+    num_bins = cfg.num_bins
+    _high = pd.to_numeric(bars.high, errors="coerce")
+    _low = pd.to_numeric(bars.low, errors="coerce")
+    _vol = pd.to_numeric(bars.volume, errors="coerce")
 
     # Drop invalid rows (NaN or high < low); keep them out of the distribution.
     valid = _high.notna() & _low.notna() & _vol.notna() & (_high >= _low)
@@ -73,21 +82,19 @@ def volume_profile(
     bin_lo = edges[:-1]
     bin_hi = edges[1:]
     mids = (bin_lo + bin_hi) / 2.0
+    frame = _BinFrame(bin_lo=bin_lo, bin_hi=bin_hi, mids=mids)
 
-    bin_volume = _aggregate_overlap(
-        valid_low.values, valid_high.values, valid_vol.values, bin_lo, bin_hi
+    batch = _CandleBatch(
+        lows=valid_low.values,
+        highs=valid_high.values,
+        volumes=valid_vol.values,
     )
+    bin_volume = _aggregate_overlap(batch, frame)
 
-    return _levels_to_profile(bin_lo, bin_hi, mids, bin_volume, value_area_pct)
+    return _levels_to_profile(frame, bin_volume, cfg.value_area_pct)
 
 
-def _aggregate_overlap(
-    lows: np.ndarray,
-    highs: np.ndarray,
-    volumes: np.ndarray,
-    bin_lo: np.ndarray,
-    bin_hi: np.ndarray,
-) -> np.ndarray:
+def _aggregate_overlap(candles: _CandleBatch, frame: _BinFrame) -> np.ndarray:
     """Distribute each candle's volume across fixed price bins (overlap-weighted).
 
     For every candle ``[low, high]`` and bin ``[bin_lo, bin_hi]`` the overlap
@@ -95,6 +102,8 @@ def _aggregate_overlap(
     bins proportionally to overlap length, so a wide candle contributes to
     every level it passed through. Returns the per-bin volume histogram.
     """
+    lows, highs, volumes = candles.lows, candles.highs, candles.volumes
+    bin_lo, bin_hi = frame.bin_lo, frame.bin_hi
     left = np.maximum(lows[:, None], bin_lo[None, :])
     right = np.minimum(highs[:, None], bin_hi[None, :])
     overlap = np.maximum(0.0, right - left)
@@ -104,7 +113,7 @@ def _aggregate_overlap(
     # nearest bin so a flat level keeps its volume instead of vanishing.
     point = (highs - lows) <= np.finfo(np.float64).eps
     if np.any(point):
-        mids = (bin_lo + bin_hi) / 2.0
+        mids = frame.mids
         idxs = np.flatnonzero(point)
         for i in idxs:
             center = float(lows[i] + highs[i]) / 2.0
@@ -114,9 +123,7 @@ def _aggregate_overlap(
     return (weights * volumes[:, None]).sum(axis=0)
 
 
-def _candle_overlap(
-    low: float, high: float, bin_lo: np.ndarray, bin_hi: np.ndarray
-) -> np.ndarray:
+def _candle_overlap(low: float, high: float, frame: _BinFrame) -> np.ndarray:
     """Overlap weights for a single candle against a fixed bin frame.
 
     Row sums to 1 when the candle sits fully inside the frame; a candle that
@@ -126,25 +133,24 @@ def _candle_overlap(
     if high - low <= np.finfo(np.float64).eps:
         # Zero-width (flat) candle: snap its full volume to the nearest bin so
         # it is not silently dropped (interval overlap at a point is ~0).
-        mids = (bin_lo + bin_hi) / 2.0
+        mids = frame.mids
         idx = int(np.argmin(np.abs(mids - (low + high) / 2.0)))
-        out = np.zeros(bin_lo.shape[0], dtype=float)
+        out = np.zeros(mids.shape[0], dtype=float)
         out[idx] = 1.0
         return out
-    left = np.maximum(low, bin_lo)
-    right = np.minimum(high, bin_hi)
+    left = np.maximum(low, frame.bin_lo)
+    right = np.minimum(high, frame.bin_hi)
     overlap = np.maximum(0.0, right - left)
     return overlap / max(high - low, 1e-12)
 
 
 def _levels_to_profile(
-    bin_lo: np.ndarray,
-    bin_hi: np.ndarray,
-    mids: np.ndarray,
+    frame: _BinFrame,
     bin_volume: np.ndarray,
     value_area_pct: float,
 ) -> VolumeProfile:
     """Derive POC and Value Area levels from a completed bin histogram."""
+    bin_lo, bin_hi, mids = frame.bin_lo, frame.bin_hi, frame.mids
     total = float(bin_volume.sum())
     poc_idx = int(np.argmax(bin_volume))
     poc = float(mids[poc_idx])

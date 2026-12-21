@@ -20,22 +20,24 @@ from click.testing import CliRunner
 
 from src.bot.cli import bot_group, load_scope
 from src.bot.journal import FileJournal, rotate
-from src.bot.logs import follow, read_tail
+from src.bot.logs import FollowStart, follow, read_tail
 from src.bot.logschema import Level, LogLine
-from src.bot.loop import BotOptions, run_loop
+from src.bot.loop import BotOptions, LoopRequest, run_loop
 from src.bot.registry import BotRegistry
-from src.bot.render import LogStream, render_logs
-from src.bot.targets import name_of, resolve_targets
+from src.bot.render import LogRender, LogStream, render_logs
+from src.bot.targets import TargetOptions, name_of, resolve_targets
 from src.live.adapters.ibkr.tests.conftest import (
     BASE,
     ORDER_ID,
     SUBMIT,
+    BrokerCase,
     FakeExposure,
     broker,
     failure,
     open_intent,
 )
 from src.live.cycle import CycleOutcome
+from src.live.ports import LifeStamp
 from src.live.types import LiveConfig
 
 OPEN_ORDERS = f"{BASE}iserver/account/orders"
@@ -167,9 +169,7 @@ def test_dry_run_writes_nothing(
     _, scope = load_scope(config)
     fd = registry.acquire_lifetime(scope)
     try:
-        registry.write_pid_record(
-            scope, pid=4242, started_at=pd.Timestamp.now(), config_path=config
-        )
+        registry.write_pid_record(LifeStamp(scope, 4242, pd.Timestamp.now()), config)
         before = {p.name for p in tmp_path.iterdir()}
         started = isolated.invoke(bot_group, ["start", config, "--dry-run"])
         restarted = isolated.invoke(bot_group, ["restart", config, "--dry-run"])
@@ -200,15 +200,17 @@ def test_log_write_failure_does_not_change_cycle_code(tmp_path: Path) -> None:
     registry = _registry(tmp_path)
 
     code = run_loop(
-        "/cfg.json",
-        cfg=_mini_cfg(),
-        scope=scope,
-        registry=registry,
-        options=BotOptions(retries=0),
-        run_cycle=ScriptedCycle([0]),
-        sync=lambda cfg, *, today: None,
-        sleep=StopAtSleep(registry.stop_flag_path(scope)),
-        journal=journal,
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(retries=0),
+            run_cycle=ScriptedCycle([0]),
+            sync=lambda cfg, *, today: None,
+            sleep=StopAtSleep(registry.stop_flag_path(scope)),
+            journal=journal,
+        )
     )
 
     assert code == 0
@@ -223,15 +225,17 @@ def test_stop_observed_logged_then_exit_zero(tmp_path: Path) -> None:
     registry = _registry(tmp_path)
 
     code = run_loop(
-        "/cfg.json",
-        cfg=_mini_cfg(),
-        scope=scope,
-        registry=registry,
-        options=BotOptions(retries=0),
-        run_cycle=ScriptedCycle([0]),
-        sync=lambda cfg, *, today: None,
-        sleep=StopAtSleep(registry.stop_flag_path(scope)),
-        journal=journal,
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(retries=0),
+            run_cycle=ScriptedCycle([0]),
+            sync=lambda cfg, *, today: None,
+            sleep=StopAtSleep(registry.stop_flag_path(scope)),
+            journal=journal,
+        )
     )
 
     assert code == 0
@@ -247,15 +251,17 @@ def test_transient_retries_exhaust_logs_terminal_code(tmp_path: Path) -> None:
     cycle = ScriptedCycle([1])  # always transient
 
     code = run_loop(
-        "/cfg.json",
-        cfg=_mini_cfg(),
-        scope=scope,
-        registry=registry,
-        options=BotOptions(retries=1),  # first + 1 retry, then the bound bites
-        run_cycle=cycle,
-        sync=lambda cfg, *, today: None,
-        sleep=lambda seconds: None,  # never writes the flag: run to the bound
-        journal=journal,
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(retries=1),  # first + 1 retry, then the bound bites
+            run_cycle=cycle,
+            sync=lambda cfg, *, today: None,
+            sleep=lambda seconds: None,  # never writes the flag: run to the bound
+            journal=journal,
+        )
     )
 
     assert code == 1
@@ -302,7 +308,7 @@ def test_rotation_keeps_n_files_and_follow_reopens(tmp_path: Path) -> None:
         journal_after.emit("INFO", "cycle.exit", {"n": "after-rotation"})
         return ""
 
-    seen = list(follow(path, offset, tick))
+    seen = list(follow(FollowStart(path, offset), tick))
 
     rotated_inode = path.stat().st_ino
     assert rotated_inode != before_inode, "the rotation must replace the live file"
@@ -344,7 +350,7 @@ def test_follow_ignores_a_garbled_line_but_keeps_the_stream(tmp_path: Path) -> N
 
     rendered = render_logs(
         [LogStream(tail.scope, tail.path, tail.lines, tail.offset, tail.missing)],
-        "json",
+        LogRender("json"),
     )
     parsed = [json.loads(line) for line in rendered.splitlines()]
 
@@ -364,9 +370,7 @@ def test_ambiguous_target_is_a_cli_usage_error(
     for name in ("bot_alpha_long", "bot_alpha_short"):
         config = write_config(tmp_path / f"{name}.json", name=name)
         _, scope = load_scope(config)
-        registry.write_pid_record(
-            scope, pid=4242, started_at=pd.Timestamp.now(), config_path=config
-        )
+        registry.write_pid_record(LifeStamp(scope, 4242, pd.Timestamp.now()), config)
 
     result = isolated.invoke(bot_group, ["stop", "ibkr_bot_alpha"])
 
@@ -382,9 +386,7 @@ def test_target_resolves_from_registry_after_config_edit(tmp_path: Path) -> None
     registry = _registry(tmp_path)
     config = write_config(tmp_path / "cfg.json")
     _, original = load_scope(config)
-    registry.write_pid_record(
-        original, pid=4242, started_at=pd.Timestamp.now(), config_path=config
-    )
+    registry.write_pid_record(LifeStamp(original, 4242, pd.Timestamp.now()), config)
     # A strategy-intent edit cannot re-mint the filename scope, so the row
     # and the mint agree by construction; registry-first still wins.
     edited = {**BASE_CONFIG, "symbols": ["AAPL", "MSFT", "NVDA"], "name": "bot_regress"}
@@ -392,7 +394,9 @@ def test_target_resolves_from_registry_after_config_edit(tmp_path: Path) -> None
     minted = load_scope(config)[1]
     assert minted == original
 
-    resolved = resolve_targets(registry, [name_of(config)], mint=lambda p: minted)
+    resolved = resolve_targets(
+        registry, [name_of(config)], TargetOptions(mint=lambda p: minted)
+    )
 
     assert resolved[0].scope == original
     assert resolved[0].from_registry is True
@@ -406,9 +410,7 @@ def test_scope_is_never_reminted_by_read_only_commands(
     monkeypatch.setattr("src.bot.cli._build_registry", lambda: registry)
     config = write_config(tmp_path / "cfg.json")
     _, scope = load_scope(config)
-    registry.write_pid_record(
-        scope, pid=4242, started_at=pd.Timestamp.now(), config_path=config
-    )
+    registry.write_pid_record(LifeStamp(scope, 4242, pd.Timestamp.now()), config)
     before = {p.name for p in tmp_path.iterdir()}
 
     for argv in (
@@ -449,9 +451,7 @@ def test_start_refuses_a_row_whose_scope_is_not_the_filename_scope(
     _, minted = load_scope(config)
     original = f"{minted}_deadbeef"  # a pre-filename legacy hash scope
     fd = registry.acquire_lifetime(original)
-    registry.write_pid_record(
-        original, pid=4242, started_at=pd.Timestamp.now(), config_path=config
-    )
+    registry.write_pid_record(LifeStamp(original, 4242, pd.Timestamp.now()), config)
     rows_before = sorted(row.scope for row in registry.list_bots())
     try:
         started = isolated.invoke(bot_group, ["start", config])
@@ -494,16 +494,20 @@ async def test_order_safety_unchanged_by_journal(
     registry = _registry(tmp_path)
     scope = "sim_ordersafety_deadbeef"
 
-    error = failure(await broker(exposure=FakeExposure()).place(open_intent()))
+    error = failure(
+        await broker(BrokerCase(exposure=FakeExposure())).place(open_intent())
+    )
     code = run_loop(
-        "/cfg.json",
-        cfg=_mini_cfg(),
-        scope=scope,
-        registry=registry,
-        options=BotOptions(retries=0),
-        run_cycle=ScriptedCycle([0]),
-        sync=lambda cfg, *, today: None,
-        sleep=StopAtSleep(registry.stop_flag_path(scope)),
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(retries=0),
+            run_cycle=ScriptedCycle([0]),
+            sync=lambda cfg, *, today: None,
+            sleep=StopAtSleep(registry.stop_flag_path(scope)),
+        )
     )
 
     assert error.kind in {"transport", "auth", "rate_limit"}
@@ -528,8 +532,10 @@ def test_render_logs_filters_by_since_and_level(tmp_path: Path) -> None:
     path.write_text("".join(f"{line}\n" for line in lines))
     stream = LogStream("sim_x", path, lines, path.stat().st_size, False)
 
-    by_level = render_logs([stream], "json", minimum="WARN")
-    by_since = render_logs([stream], "json", since=_stamp("2026-08-15T09:45:00Z"))
+    by_level = render_logs([stream], LogRender("json", minimum="WARN"))
+    by_since = render_logs(
+        [stream], LogRender("json", since=_stamp("2026-08-15T09:45:00Z"))
+    )
 
     levels = [json.loads(line)["level"] for line in by_level.splitlines()[:-1]]
     times = [json.loads(line) for line in by_since.splitlines()[:-1]]

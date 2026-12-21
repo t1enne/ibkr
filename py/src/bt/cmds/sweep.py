@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 
 import click
 
@@ -14,9 +15,24 @@ from src.bt.cmds._shared import (
     resolved_bt_config,
 )
 from src.bt.parallel import MAX_WORKERS
+from src.shared.cli import TypedCommand
 
 
-@click.command(name="sweep")
+@dataclass(frozen=True)
+class SweepCli:
+    """Frozen Click payload: field names match the ``sweep`` Click params."""
+
+    strategy_file: str
+    param_grid: str
+    sort_by: str
+    top_n: int | None
+    workers: int
+    max_gap: str | None
+    fmt: str
+    fill_next_bar: bool | None
+
+
+@click.command(name="sweep", cls=TypedCommand)
 @click.argument("strategy_file", type=click.Path(exists=True))
 @click.argument("param_grid", type=str)
 @click.option(
@@ -54,16 +70,7 @@ from src.bt.parallel import MAX_WORKERS
     default=None,
     help=FILL_NEXT_BAR_HELP,
 )
-def sweep(
-    strategy_file: str,
-    param_grid: str,
-    sort_by: str,
-    top_n: int | None,
-    workers: int,
-    max_gap: str | None,
-    fmt: str,
-    fill_next_bar: bool | None,
-):
+def sweep(args: SweepCli) -> None:
     """Sweep a strategy's params over a grid and rank backtest results.
 
     PARAM_GRID: a partial config JSON that deep-merges into the strategy
@@ -77,43 +84,49 @@ def sweep(
     """
     from src.bt import load_strategy
     from src.bt.sweep import (
+        SweepRequest,
         render_sweep_report,
         run_sweep,
         sweep_report_to_json,
     )
 
     try:
-        grid: dict = parse_param_grid(param_grid)
+        grid: dict = parse_param_grid(args.param_grid)
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc
 
-    cfg = load_strategy(strategy_file)
-    cfg = resolved_bt_config(cfg, fill_next_bar)
+    cfg = load_strategy(args.strategy_file)
+    cfg = resolved_bt_config(cfg, args.fill_next_bar)
 
     # Stream results to stdout as each combo finishes, then re-render the
     # ranked table once at the end.
-    def _stream_result(idx: int, total: int, overrides: dict, pf) -> None:
-        params_desc = " ".join(f"{k}={v}" for k, v in overrides.items())
+    def _stream_result(progress, result) -> None:
+        params_desc = " ".join(f"{k}={v}" for k, v in result.overrides.items())
+        pf = result.pf
         click.echo(
-            f"[{idx + 1}/{total}] {params_desc}  "
+            f"[{progress.index + 1}/{progress.total}] {params_desc}  "
             f"ann={pf.annual_return:.2%}  sharpe={pf.sharpe_ratio:.2f}  "
             f"maxdd={pf.max_drawdown:.2%}  trades={len(pf.trades)}"
         )
 
     results = run_sweep(
-        cfg,
-        grid,
-        sort_metric=sort_by,
-        on_result=None if fmt == "json" else _stream_result,
-        workers=workers,
-        max_gap=parse_max_gap(max_gap),
+        SweepRequest(
+            cfg=cfg,
+            merge=grid,
+            sort_metric=args.sort_by,
+            on_result=None if args.fmt == "json" else _stream_result,
+            workers=args.workers,
+            max_gap=parse_max_gap(args.max_gap),
+        )
     )
 
-    if fmt == "json":
+    if args.fmt == "json":
         click.echo(json.dumps(sweep_report_to_json(results), indent=2))
     else:
         click.echo()
-        click.echo(render_sweep_report(results, sort_metric=sort_by, limit=top_n))
+        click.echo(
+            render_sweep_report(results, sort_metric=args.sort_by, limit=args.top_n)
+        )
 
 
 def register(group: click.Group) -> None:

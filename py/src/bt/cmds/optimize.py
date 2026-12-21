@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from datetime import datetime
 
 import click
 
@@ -15,9 +17,26 @@ from src.bt.cmds._shared import (
     resolved_bt_config,
 )
 from src.bt.parallel import MAX_WORKERS
+from src.shared.cli import TypedCommand
 
 
-@click.command(name="optimize")
+@dataclass(frozen=True)
+class OptimizeCli:
+    """Frozen Click payload: field names match the ``optimize`` Click params."""
+
+    strategy_file: str
+    param_grid: str
+    is_end: datetime | None
+    folds: int | None
+    min_is_years: float
+    sort_by: str
+    workers: int
+    max_gap: str | None
+    fmt: str
+    fill_next_bar: bool | None
+
+
+@click.command(name="optimize", cls=TypedCommand)
 @click.argument("strategy_file", type=click.Path(exists=True))
 @click.argument("param_grid", type=str)
 @click.option(
@@ -65,18 +84,7 @@ from src.bt.parallel import MAX_WORKERS
     default=None,
     help=FILL_NEXT_BAR_HELP,
 )
-def optimize(
-    strategy_file: str,
-    param_grid: str,
-    is_end,
-    folds,
-    min_is_years,
-    sort_by: str,
-    workers: int,
-    max_gap: str | None,
-    fmt: str,
-    fill_next_bar: bool | None,
-):
+def optimize(args: OptimizeCli) -> None:
     """Walk-forward optimize: tune params per fold's IS, validate on its OOS.
 
     Per fold: sweep PARAM_GRID on the in-sample window, pick the best combo
@@ -98,58 +106,64 @@ def optimize(
     """
     from src.bt import load_strategy
     from src.bt.optimize import (
+        OptimizeRequest,
         optimize_report_to_json,
         render_optimize_report,
         run_optimize,
     )
-    from src.bt.split import anchor_split, walk_forward_folds
+    from src.bt.split import FoldSpec, anchor_split, walk_forward_folds
 
-    cfg = load_strategy(strategy_file)
-    cfg = resolved_bt_config(cfg, fill_next_bar)
+    cfg = load_strategy(args.strategy_file)
+    cfg = resolved_bt_config(cfg, args.fill_next_bar)
 
-    def _stream_fold(fold, best_params: dict, is_metrics: dict, oos) -> None:
-        if fmt == "json":
+    def _stream_fold(result) -> None:
+        if args.fmt == "json":
             return  # keep stdout a single parseable JSON document
-        params_desc = " ".join(f"{k}={v}" for k, v in best_params.items())
+        fold = result.fold
+        params_desc = " ".join(f"{k}={v}" for k, v in result.best_params.items())
         click.echo(
             f"[fold {fold.index + 1}]  "
             f"IS {fold.is_start.date()}→{fold.is_end.date()} | "
             f"OOS {fold.oos_start.date()}→{fold.oos_end.date()}\n"
             f"  params: {params_desc or '(none)'}\n"
-            f"  IS sharpe={is_metrics['sharpe_ratio']:.2f}  "
-            f"OOS sharpe={oos.sharpe_ratio:.2f}  "
-            f"OOS ann={oos.annual_return:.2%}  "
-            f"OOS maxdd={oos.max_drawdown:.2%}"
+            f"  IS sharpe={result.is_metrics['sharpe_ratio']:.2f}  "
+            f"OOS sharpe={result.oos.sharpe_ratio:.2f}  "
+            f"OOS ann={result.oos.annual_return:.2%}  "
+            f"OOS maxdd={result.oos.max_drawdown:.2%}"
         )
 
     try:
-        grid: dict = parse_param_grid(param_grid)
+        grid: dict = parse_param_grid(args.param_grid)
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc
 
     try:
-        if folds is not None:
-            folds_list = walk_forward_folds(cfg, folds, min_is_years=min_is_years)
-        elif is_end is not None:
-            folds_list = anchor_split(cfg, cli_ts(is_end))
+        if args.folds is not None:
+            folds_list = walk_forward_folds(
+                cfg, FoldSpec(n_folds=args.folds, min_is_years=args.min_is_years)
+            )
+        elif args.is_end is not None:
+            folds_list = anchor_split(cfg, cli_ts(args.is_end))
         else:
             raise click.UsageError(
                 "Provide one of --is-end (single split) or --folds (walk-forward)."
             )
 
         results, agg = run_optimize(
-            cfg,
-            folds_list,
-            grid,
-            sort_metric=sort_by,
-            on_result=_stream_fold,
-            workers=workers,
-            max_gap=parse_max_gap(max_gap),
+            OptimizeRequest(
+                cfg=cfg,
+                folds=tuple(folds_list),
+                merge=grid,
+                sort_metric=args.sort_by,
+                on_result=_stream_fold,
+                workers=args.workers,
+                max_gap=parse_max_gap(args.max_gap),
+            )
         )
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc
 
-    if fmt == "json":
+    if args.fmt == "json":
         click.echo(json.dumps(optimize_report_to_json(results, agg), indent=2))
     else:
         click.echo(render_optimize_report(results, agg))

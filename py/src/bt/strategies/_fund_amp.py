@@ -43,7 +43,7 @@ import bisect
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from typing import Literal
+from typing import Literal, cast
 
 import numpy as np
 import pandas as pd
@@ -194,6 +194,19 @@ class FundCross:
 
     pct: dict[str, float]
     mean_mult: float
+
+
+@dataclass(frozen=True)
+class FundTilt:
+    """A strategy's fundamentals tilt: which metric to read and how hard.
+
+    ``kind == "off"`` or ``strength == 0.0`` is the neutral (never-read) mode --
+    one value type so the two knobs travel together to ``fund_cross_section``
+    and ``fund_score``.
+    """
+
+    kind: FundKind = "off"
+    strength: float = 0.0
 
 
 def _visible_spans(series: SeriesPIT) -> tuple[_Span, ...]:
@@ -696,15 +709,13 @@ def _ranked(kind: FundMetric, value: float) -> float:
     return -value if kind == _INVERTED_METRIC else value
 
 
-def fund_cross_section(
-    ctx: StrategyContext, kind: FundMetric, strength: float
-) -> FundCross:
+def fund_cross_section(ctx: StrategyContext, tilt: FundTilt) -> FundCross:
     """One bucket's fundamentals cross-section, cached in ``ctx.shared``.
 
     ``pct`` is the fraction of readable names strictly below each symbol (ties
     split) -- ``pct_rank``'s rule, so this ranks exactly like the dollar-volume
-    factor -- and ``mean_mult`` is the mean multiplier at ``strength`` over that
-    same population.
+    factor -- and ``mean_mult`` is the mean multiplier at ``tilt.strength`` over
+    that same population.
     Names with no read are ABSENT, which is what makes their multiplier exactly
     1.0 and keeps them out of the divisor as well.
 
@@ -715,6 +726,11 @@ def fund_cross_section(
     cache: dict[tuple[str, float, object], FundCross] = ctx.shared.setdefault(
         _FUND_XS_KEY, {}
     )
+    kind, strength = tilt.kind, tilt.strength
+    # A concrete metric only: callers gate the ``"off"`` mode before reading
+    # (``fund_score`` returns 1.0), so an ``"off"`` reach here stays a loud
+    # lookup failure rather than a silently empty cross-section.
+    metric: FundMetric = cast("FundMetric", kind)
     # Keyed on the CURSOR as well as the read: visibility grows bar by bar, so a
     # cross-section is only valid for the timestamp it was built on.
     key = (kind, strength, ctx.candle.timestamp)
@@ -724,9 +740,9 @@ def fund_cross_section(
     for sym in ctx.symbols:
         if sym.startswith("GATE_"):
             continue
-        v = _fund_value(ctx, sym, kind)
+        v = _fund_value(ctx, sym, metric)
         if v is not None and np.isfinite(v):
-            vals[sym] = _ranked(kind, v)
+            vals[sym] = _ranked(metric, v)
     pct = {sym: pct_rank(vals, sym) for sym in vals}
     mean = (
         float(np.mean([fund_mult(strength, r) for r in pct.values()])) if pct else 1.0
@@ -738,9 +754,7 @@ def fund_cross_section(
     return out
 
 
-def fund_score(
-    ctx: StrategyContext, kind: FundKind, strength: float, sym: str
-) -> float:
+def fund_score(ctx: StrategyContext, sym: str, tilt: FundTilt) -> float:
     """CONSERVED-IN-EXPECTATION fundamentals amplifier: the multiplier over its
     readable cohort's mean.
 
@@ -759,10 +773,10 @@ def fund_score(
     Neutral (1.0, and never 0) when the mode is off, the strength is 0, or the
     name has no readable fundamental: a missing filing is not a weak company.
     """
-    if kind == "off" or strength == 0.0:
+    if tilt.kind == "off" or tilt.strength == 0.0:
         return 1.0
-    cross = fund_cross_section(ctx, kind, strength)
+    cross = fund_cross_section(ctx, tilt)
     r = cross.pct.get(sym)
     if r is None or not np.isfinite(cross.mean_mult) or cross.mean_mult <= 0.0:
         return 1.0
-    return fund_mult(strength, r) / cross.mean_mult
+    return fund_mult(tilt.strength, r) / cross.mean_mult

@@ -26,10 +26,10 @@ from typing import cast
 
 import numpy as np
 
-from src.bt.size.pure import risk_sized_qty
+from src.bt.size.pure import RiskSizingRequest, risk_sized_qty
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.series import SeriesView
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 
 STRATEGY_TYPE = "trend_pullback_atr_trail_dsl"
 
@@ -158,7 +158,9 @@ def on_candle(ctx: StrategyContext):
             if _trail_broken(o.low, ctx.params.trail_lookback):
                 shared["in_trail"].discard(pid)
                 shared["cooldowns"][sym] = ctx.params.cooldown_bars
-                ctx.close(sym, reason="[trail] MA20 recovered -> trail broken")
+                ctx.close(
+                    sym, CloseSpec(reason="[trail] MA20 recovered -> trail broken")
+                )
             continue
 
         cd = shared["cooldowns"].get(sym, 0)
@@ -185,10 +187,12 @@ def on_candle(ctx: StrategyContext):
         price = float(o.close[-1])
         cash = ctx.state.portfolio.cash
         qty = risk_sized_qty(
-            equity=cash,
-            price=price,
-            stop_dist=atr_val * ctx.params.atr_mult,
-            risk_pct=ctx.params.risk_pct,
+            RiskSizingRequest(
+                equity=cash,
+                price=price,
+                stop_dist=atr_val * ctx.params.atr_mult,
+                risk_pct=ctx.params.risk_pct,
+            )
         )
         size = qty * price / ctx.state.portfolio.initial_capital
 
@@ -200,8 +204,10 @@ def on_candle(ctx: StrategyContext):
         )
         ctx.long(
             sym,
-            size=size,
-            sl=sl,
-            tp=tp,
-            reason="[trail] 50wSMA up + ATR oversold",
+            OrderSpec(
+                size=size,
+                sl=sl,
+                tp=tp,
+                reason="[trail] 50wSMA up + ATR oversold",
+            ),
         )

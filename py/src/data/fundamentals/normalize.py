@@ -13,6 +13,7 @@ and those must show up as absent series, never as a fabricated 0.0.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import pandas as pd
@@ -231,11 +232,9 @@ _INSTANT_STATEMENTS: frozenset[Statement] = frozenset({"balance"})
 
 
 def _rows_for_tag(
-    ticker: str,
-    payload: dict[str, Any],
+    source: _PayloadSource,
     tag: str,
-    statement: Statement,
-    field: str,
+    slot: _TagSlot,
 ) -> list[FundamentalRow]:
     """Rows for one tag, deduped on ``(start, end, filed)``.
 
@@ -244,11 +243,11 @@ def _rows_for_tag(
     """
     seen: set[tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]] = set()
     rows: list[FundamentalRow] = []
-    positive_only = (statement, field) in _POSITIVE_ONLY
-    for value, fact in _facts_for_tag(payload, tag):
+    positive_only = (slot.statement, slot.field) in _POSITIVE_ONLY
+    for value, fact in _facts_for_tag(source.payload, tag):
         if positive_only and value <= 0:
             continue
-        period = _fact_period(fact, instant_ok=statement in _INSTANT_STATEMENTS)
+        period = _fact_period(fact, instant_ok=slot.statement in _INSTANT_STATEMENTS)
         if period is None:
             continue
         start, end, filed, form = period
@@ -258,9 +257,9 @@ def _rows_for_tag(
         seen.add(key)
         rows.append(
             FundamentalRow(
-                ticker=ticker,
-                statement=statement,
-                field=field,
+                ticker=source.ticker,
+                statement=slot.statement,
+                field=slot.field,
                 value=value,
                 period_start=start,
                 period_end=end,
@@ -286,21 +285,36 @@ def sec_payload_to_rows(ticker: str, payload: dict[str, Any]) -> list[Fundamenta
     for the statement/field pairs we read).
     """
     symbol = normalise(ticker)
+    source = _PayloadSource(symbol, payload)
     rows: list[FundamentalRow] = []
     for (statement, field), tags in TAG_MAP.items():
-        rows.extend(_first_tag_rows(symbol, payload, tags, statement, field))
+        rows.extend(_first_tag_rows(source, tags, _TagSlot(statement, field)))
     rows.extend(_free_cash_flow_rows(symbol, rows))
     return rows
 
 
+@dataclass(frozen=True)
+class _PayloadSource:
+    """One normalized ticker + its companyfacts payload, shared by tag lookups."""
+
+    ticker: str
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class _TagSlot:
+    """The statement/field target a tag tuple fills."""
+
+    statement: Statement
+    field: str
+
+
 def _first_tag_rows(
-    ticker: str,
-    payload: dict[str, Any],
+    source: _PayloadSource,
     tags: tuple[str, ...],
-    statement: Statement,
-    field: str,
+    slot: _TagSlot,
 ) -> list[FundamentalRow]:
-    """Rows for ``field``, resolving the tag **per fiscal period**.
+    """Rows for ``slot.field``, resolving the tag **per fiscal period**.
 
     Each period takes the most specific tag that reports it, falling back to
     coarser tags only for periods the preferred one does not cover. First-match
@@ -317,7 +331,7 @@ def _first_tag_rows(
     seen: set[tuple[pd.Timestamp, pd.Timestamp, pd.Timestamp]] = set()
     out: list[FundamentalRow] = []
     for tag in tags:
-        for row in _rows_for_tag(ticker, payload, tag, statement, field):
+        for row in _rows_for_tag(source, tag, slot):
             key = (row.period_start, row.period_end, row.filed)
             if key in seen:
                 continue

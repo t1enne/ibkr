@@ -1,6 +1,7 @@
 import asyncio
 import math
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import cast
 
@@ -12,7 +13,15 @@ from ib_rest_api_client.models import (
 )
 from peewee import SQL, fn
 
-from src.data.types import CandleDict, CandleSchema, SymbolSchema, db
+from src.data.types import (
+    CandleDict,
+    CandleRequest,
+    CandleSchema,
+    CandleSinks,
+    CandleWindow,
+    SymbolSchema,
+    db,
+)
 from src.data.xcal import is_non_trading_day
 from src.db.models.broker_symbol import broker_id_for, canonical_broker_id
 from src.shared.runtime_log import error as _log_error
@@ -20,7 +29,7 @@ from src.shared.runtime_log import info as _log_info
 from src.shared.runtime_log import warn as _log_warn
 
 from .client import default_client
-from .rate_limiter import with_retry
+from .rate_limiter import RateLimitConfig, with_retry
 from .shared import get_contract_info
 
 # Maximum number of candles per API request. The gateway truncates a history
@@ -52,6 +61,8 @@ CHUNK_THROTTLE_STATUSES = frozenset({429, 503})
 
 #: Throttled retries one window may burn before the symbol is reported failed.
 CHUNK_THROTTLE_ATTEMPTS = 6
+
+_NO_SINKS = CandleSinks()
 
 #: SQL day bucket of a candle timestamp (UTC epoch millis). The same key
 #: :func:`find_internal_gaps` scans, so a stored "session" and a missing day are
@@ -266,11 +277,8 @@ def _today_utc() -> date:
 
 
 def calculate_gaps(
-    requested_from: datetime,
-    requested_to: datetime,
-    oldest_existing: int | None,
-    newest_existing: int | None,
-    market: str | None = None,
+    window: CandleWindow,
+    existing: tuple[int | None, int | None],
 ) -> list[tuple[datetime, datetime]]:
     """Calculate gaps between requested date range and existing data.
 
@@ -289,16 +297,19 @@ def calculate_gaps(
     granularity, while this function uses exact timestamp precision.
 
     Args:
-        requested_from: Start of the requested datetime range
-        requested_to: End of the requested datetime range
-        oldest_existing: Oldest timestamp in DB (ms), or None if empty
-        newest_existing: Newest timestamp in DB (ms), or None if empty
-        market: Venue whose holiday calendar filters the edges (``None`` = US)
+        window: Requested datetime range + venue calendar
+        existing: (oldest, newest) ms timestamps, or (None, None) if empty
 
     Returns:
         List of (start_datetime, end_datetime) tuples for gaps to fetch,
         sorted chronologically.
     """
+    requested_from = window.from_datetime
+    requested_to = window.to_datetime
+    assert requested_from is not None, "calculate_gaps needs a start bound"
+    assert requested_to is not None, "calculate_gaps needs an end bound"
+    oldest_existing, newest_existing = existing
+    market = window.market
     gaps: list[tuple[datetime, datetime]] = []
 
     if oldest_existing is None and newest_existing is None:
@@ -332,10 +343,8 @@ def calculate_gaps(
 
 def find_internal_gaps(
     ticker: str,
-    requested_from: datetime,
-    requested_to: datetime,
+    window: CandleWindow,
     max_gap_hours: float = 48.0,
-    market: str | None = None,
 ) -> list[tuple[datetime, datetime]]:
     """Find missing data INTERNAL to the existing range by scanning
     consecutive candle timestamps.
@@ -352,16 +361,19 @@ def find_internal_gaps(
 
     Args:
         ticker: Symbol to check for internal gaps
-        requested_from: Lower bound for gap detection
-        requested_to: Upper bound for gap detection
+        window: Range bounds + venue whose holiday calendar decides which
+            missing days are real gaps (``None`` = New York)
         max_gap_hours: Max allowed hours between consecutive candles.
                         Default 48h (covers weekend Fri 21:00 → Mon 15:30).
-        market: Venue whose holiday calendar decides which missing days are
-                        real gaps (``None`` = New York).
 
     Returns:
         List of (gap_start, gap_end) tuples for internal gaps found.
     """
+    requested_from = window.from_datetime
+    requested_to = window.to_datetime
+    assert requested_from is not None, "find_internal_gaps needs a start bound"
+    assert requested_to is not None, "find_internal_gaps needs an end bound"
+    market = window.market
     from peewee import SQL
 
     # Get all distinct trading days within the requested range
@@ -473,13 +485,8 @@ async def get_existing_range(ticker: str) -> tuple[int | None, int | None]:
 
 
 async def _fetch_candles_iterative(
-    conid: int,
-    ticker: str,
-    bar: str,
-    from_datetime: datetime,
-    to_datetime: datetime,
-    on_chunk: Callable[[list[CandleDict]], None] | None = None,
-    on_rows: Callable[[int], None] | None = None,
+    request: CandleRequest,
+    sinks: CandleSinks,
 ) -> list[CandleDict]:
     """Iteratively fetch candles from IBKR API for a given datetime range.
 
@@ -507,6 +514,16 @@ async def _fetch_candles_iterative(
     supplied it is called with each chunk's candle count as it arrives — the
     measurement a progress line is built from.
     """
+    conid = request.conid
+    ticker = request.ticker
+    assert ticker is not None, "a fetch request must carry its resolved ticker"
+    bar = request.window.bar
+    from_datetime = request.window.from_datetime
+    to_datetime = request.window.to_datetime
+    assert from_datetime is not None, "a fetch window needs a start bound"
+    assert to_datetime is not None, "a fetch window needs an end bound"
+    on_chunk = sinks.on_chunk
+    on_rows = sinks.on_rows
     first_chunk = True
     current_to = to_datetime
     accumulated_data: list[CandleDict] = []
@@ -626,54 +643,43 @@ async def _fetch_candles_iterative(
     return accumulated_data
 
 
-@with_retry(max_retries=3, base_delay_ms=1000, max_delay_ms=10000)
+@with_retry(
+    config=RateLimitConfig(max_retries=3, base_delay_ms=1000, max_delay_ms=10000)
+)
 async def candles(
-    conid: int,
-    from_datetime: datetime,
-    to_datetime: datetime | None = None,
-    bar: str = "1h",
-    force_fetch: bool = False,
-    ticker: str | None = None,
-    on_chunk: Callable[[list[CandleDict]], None] | None = None,
-    on_rows: Callable[[int], None] | None = None,
-    market: str | None = None,
+    request: CandleRequest,
+    sinks: CandleSinks = _NO_SINKS,
 ) -> list[tuple[datetime, datetime]]:
     """Fetch candles from IBKR API with rate limiting and retry support.
 
     Args:
-        conid: Contract ID
-        from_datetime: Start datetime for fetching
-        to_datetime: End datetime for fetching (defaults to now)
-        bar: Bar size (e.g., "1h", "1d")
-        force_fetch: If True, ignore existing data and fetch all (default: False)
-        ticker: Optional ticker symbol. If not provided, will fetch from API.
-        on_chunk: Called with each fetched chunk as it arrives, so a caller can
-            write candles without buffering a multi-year backfill. ``None``
-            writes each chunk to the DB (the default, standalone behaviour).
-        on_rows: Called with each chunk's candle count as it arrives, for
-            progress measurement. Independent of ``on_chunk`` so a progress
-            reader never has to take over the write.
-        market: Venue whose holiday calendar filters the gaps. Defaults to the
-            symbol row's stored market, so a European listing is not asked for
-            bars on its own holidays.
+        request: Contract id, series key (resolved if omitted), window and
+            force-fetch flag
+        sinks: Optional chunk/row callbacks. ``on_chunk=None`` writes each
+            chunk to the DB (the default, standalone behaviour); ``on_rows``
+            is called with each chunk's candle count as it arrives.
 
     Returns:
         The merged gap ranges still missing AFTER the fetch — empty means the
         symbol holds the full requested window. One slice is the contract the
         operator report and a bot's health both read.
     """
-    if to_datetime is None:
-        to_datetime = datetime.now()
+    from_datetime = request.window.from_datetime
+    assert from_datetime is not None, "a fetch window needs a start bound"
+    window = request.window
+    if window.to_datetime is None:
+        window = replace(window, to_datetime=datetime.now())
 
+    ticker = request.ticker
     if ticker is None:
-        symbol_info = await get_contract_info(conid)
+        symbol_info = await get_contract_info(request.conid)
         ticker = symbol_info.ticker
+    market = window.market
     if market is None:
         market = _stored_market(ticker)
+        window = replace(window, market=market)
 
-    gaps = await planned_gaps(
-        ticker, from_datetime, to_datetime, market, force_fetch=force_fetch
-    )
+    gaps = await planned_gaps(ticker, window, force_fetch=request.force_fetch)
     if not gaps:
         return []
 
@@ -683,25 +689,28 @@ async def candles(
         # Write each chunk as it arrives so a multi-year backfill never buffers
         # the whole range in memory.
         try:
-            _chunked_insert(conid, chunk, batch_size=500)
+            _chunked_insert(request.conid, chunk, batch_size=500)
         except Exception:
             _log_error(f"bulk insert failed for {ticker}")
             raise
 
-    sink = on_chunk if on_chunk is not None else _write_chunk
+    sink = sinks.on_chunk if sinks.on_chunk is not None else _write_chunk
+    resolved = replace(request, ticker=ticker, window=window)
     for gap_start, gap_end in gaps:
         await _fetch_candles_iterative(
-            conid, ticker, bar, gap_start, gap_end, on_chunk=sink, on_rows=on_rows
+            replace(
+                resolved,
+                window=replace(window, from_datetime=gap_start, to_datetime=gap_end),
+            ),
+            CandleSinks(on_chunk=sink, on_rows=sinks.on_rows),
         )
 
-    return await remaining_gaps(ticker, from_datetime, to_datetime, market)
+    return await remaining_gaps(ticker, window)
 
 
 async def planned_gaps(
     ticker: str,
-    from_datetime: datetime,
-    to_datetime: datetime,
-    market: str | None = None,
+    window: CandleWindow,
     *,
     force_fetch: bool = False,
 ) -> list[tuple[datetime, datetime]]:
@@ -711,15 +720,15 @@ async def planned_gaps(
     these ranges and the download planner counts exactly these, so a progress
     total cannot drift from the work actually queued. Merged and chronological.
     """
+    from_datetime = window.from_datetime
+    to_datetime = window.to_datetime
+    assert from_datetime is not None, "planned_gaps needs a start bound"
+    assert to_datetime is not None, "planned_gaps needs an end bound"
     if force_fetch:
         return [(from_datetime, to_datetime)]
     oldest_existing, newest_existing = await get_existing_range(ticker)
-    edge = calculate_gaps(
-        from_datetime, to_datetime, oldest_existing, newest_existing, market
-    )
-    internal = await asyncio.to_thread(
-        find_internal_gaps, ticker, from_datetime, to_datetime, 48.0, market
-    )
+    edge = calculate_gaps(window, (oldest_existing, newest_existing))
+    internal = await asyncio.to_thread(find_internal_gaps, ticker, window, 48.0)
     return _merge_and_sort_gaps(edge + internal)
 
 
@@ -789,27 +798,21 @@ def stored_bars_per_session(ticker: str) -> float | None:
 
 async def remaining_gaps(
     ticker: str,
-    from_datetime: datetime,
-    to_datetime: datetime,
-    market: str | None = None,
+    window: CandleWindow,
 ) -> list[tuple[datetime, datetime]]:
     """Gaps still missing for *ticker* over the window, after a fetch.
 
     Re-reads the stored edges and re-scans internals, so it reports what a
     later reader would actually find rather than what a fetch claimed to write.
-    *market* is the venue whose holidays are not owed bars.
+    *window.market* is the venue whose holidays are not owed bars.
     """
     oldest, newest = await get_existing_range(ticker)
-    edge = calculate_gaps(from_datetime, to_datetime, oldest, newest, market)
-    internal = await asyncio.to_thread(
-        find_internal_gaps, ticker, from_datetime, to_datetime, 48.0, market
-    )
+    edge = calculate_gaps(window, (oldest, newest))
+    internal = await asyncio.to_thread(find_internal_gaps, ticker, window, 48.0)
     return _merge_and_sort_gaps(edge + internal)
     oldest, newest = await get_existing_range(ticker)
-    edge = calculate_gaps(from_datetime, to_datetime, oldest, newest)
-    internal = await asyncio.to_thread(
-        find_internal_gaps, ticker, from_datetime, to_datetime
-    )
+    edge = calculate_gaps(window, (oldest, newest))
+    internal = await asyncio.to_thread(find_internal_gaps, ticker, window)
     return _merge_and_sort_gaps(edge + internal)
 
 
@@ -825,59 +828,43 @@ def gap_range(
 
 
 async def candles_batch(
-    conids: list[int],
-    from_datetime: datetime,
-    to_datetime: datetime | None = None,
-    max_concurrent: int = 1,
-    bar: str = "1h",
-    on_chunk: Callable[[list[CandleDict]], None] | None = None,
+    requests: Sequence[CandleRequest],
+    sinks: CandleSinks = _NO_SINKS,
     on_item: Callable[[int, list[tuple[datetime, datetime]] | None], None]
     | None = None,
-    on_rows: Callable[[int], None] | None = None,
 ) -> dict[int, list[tuple[datetime, datetime]] | None]:
-    """Fetch candles for multiple conids with rate limiting and batching.
+    """Fetch candles for multiple requests with rate limiting and batching.
 
     Args:
-        conids: List of conids to fetch candles for
-        from_datetime: Start datetime for fetching
-        to_datetime: End datetime for fetching (defaults to now)
-        max_concurrent: Maximum concurrent requests
-        bar: Bar size (e.g., "1h", "1d")
-        on_chunk: Sink for fetched chunks (default: write straight to the DB)
+        requests: One :class:`CandleRequest` per contract to fetch
+        sinks: Shared chunk/row sinks passed to every candle fetch
         on_item: Called once per conid with its gaps still missing, or ``None``
             when the fetch raised — the only per-symbol signal a progress bar
             and a report need.
-        on_rows: Called with each landed chunk's candle count, for progress
-            measurement across every conid in the batch.
 
     Returns:
         ``{conid: gaps still missing}`` for every conid; a ``None`` value means
         that symbol's fetch raised. ``candles()`` already computed those gaps, so
         they are passed through rather than re-scanned here.
+
+    Requests run one at a time, matching the historical default batch limit.
     """
-    semaphore = asyncio.Semaphore(max_concurrent)
+    semaphore = asyncio.Semaphore(1)
 
     async def fetch_with_limit(
-        c: int,
+        request: CandleRequest,
     ) -> tuple[int, list[tuple[datetime, datetime]] | None]:
         gaps: list[tuple[datetime, datetime]] | None = None
         try:
             async with semaphore:
-                gaps = await candles(
-                    c,
-                    from_datetime,
-                    to_datetime,
-                    bar,
-                    on_chunk=on_chunk,
-                    on_rows=on_rows,
-                )
+                gaps = await candles(request, sinks)
         except Exception as e:  # noqa: BLE001  # log and continue on a per-conid fetch failure
-            _log_error(f"failed to fetch conid {c}: {e}")
+            _log_error(f"failed to fetch conid {request.conid}: {e}")
             gaps = None
         if on_item is not None:
-            on_item(c, gaps)
-        return c, gaps
+            on_item(request.conid, gaps)
+        return request.conid, gaps
 
-    results = await asyncio.gather(*[fetch_with_limit(c) for c in conids])
+    results = await asyncio.gather(*[fetch_with_limit(r) for r in requests])
 
     return dict(results)

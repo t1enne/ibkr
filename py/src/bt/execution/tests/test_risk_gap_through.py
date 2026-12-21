@@ -10,19 +10,21 @@ from src.bt.execution import create_execution_params, execute_risk_event
 from src.bt.state import (
     ActionType,
     Candle,
+    ExecutionParamsConfig,
     StopLossEvent,
     TakeProfitEvent,
 )
+from src.exec.types import BarPrices
 from src.utils import get_ts
 
 
-def _candle(open_, high, low, close):
+def _candle(bar: BarPrices, close: float) -> Candle:
     return Candle(
         timestamp=get_ts("2025-01-02"),
         symbol="AAPL",
-        open=open_,
-        high=high,
-        low=low,
+        open=bar.open_,
+        high=bar.high,
+        low=bar.low,
         close=close,
         volume=1000,
     )
@@ -30,7 +32,9 @@ def _candle(open_, high, low, close):
 
 def _params(spread=5.0, slip=2.0, commission=0.5):
     return create_execution_params(
-        spread_bps=spread, slippage_bps=slip, fixed_commission=commission
+        ExecutionParamsConfig(
+            spread_bps=spread, slippage_bps=slip, fixed_commission=commission
+        )
     )
 
 
@@ -47,7 +51,7 @@ def test_long_stop_gaps_down_to_open():
         position_type=ActionType.long,
     )
     fill = execute_risk_event(
-        event, _candle(open_=85.0, high=88.0, low=84.0, close=86.0), _params()
+        event, _candle(BarPrices(85.0, 88.0, 84.0), 86.0), _params()
     )
     # Long closes by selling → fills below the open (spread+slippage).
     assert fill.executed_price < 85.0
@@ -66,7 +70,7 @@ def test_long_stop_no_gap_fills_at_trigger():
         position_type=ActionType.long,
     )
     fill = execute_risk_event(
-        event, _candle(open_=95.0, high=96.0, low=89.0, close=91.0), _params()
+        event, _candle(BarPrices(95.0, 96.0, 89.0), 91.0), _params()
     )
     assert fill.executed_price < 90.0  # near trigger, spread+slippage off it
 
@@ -84,7 +88,7 @@ def test_short_stop_gaps_up_to_open():
         position_type=ActionType.short,
     )
     fill = execute_risk_event(
-        event, _candle(open_=115.0, high=118.0, low=114.0, close=117.0), _params()
+        event, _candle(BarPrices(115.0, 118.0, 114.0), 117.0), _params()
     )
     # Short closes by buying to cover → pays above the open (spread+slippage).
     assert fill.executed_price > 115.0
@@ -104,7 +108,7 @@ def test_long_tp_gaps_up_to_open():
         position_type=ActionType.long,
     )
     fill = execute_risk_event(
-        event, _candle(open_=125.0, high=127.0, low=124.0, close=126.0), _params()
+        event, _candle(BarPrices(125.0, 127.0, 124.0), 126.0), _params()
     )
     assert fill.executed_price < 125.0  # sells beneath the favorable open
     assert fill.executed_price > 120.0  # but better than the trigger
@@ -122,7 +126,7 @@ def test_short_tp_gaps_down_to_open():
         position_type=ActionType.short,
     )
     fill = execute_risk_event(
-        event, _candle(open_=75.0, high=77.0, low=73.0, close=74.0), _params()
+        event, _candle(BarPrices(75.0, 77.0, 73.0), 74.0), _params()
     )
     assert fill.executed_price > 75.0  # short covers by buying → above the open
     assert fill.executed_price < 80.0  # but better than the trigger
@@ -144,7 +148,7 @@ def test_gap_stop_through_full_risk_flow():
         last_price=100.0,
         type=ActionType.long,
     )
-    tick = _candle(open_=85.0, high=88.0, low=84.0, close=86.0)
+    tick = _candle(BarPrices(85.0, 88.0, 84.0), 86.0)
     cfg = create_risk_config(stop_loss_pct=0.1, take_profit_pct=0.2)
 
     _new_pos, event = check_position_risk(position, tick, cfg)

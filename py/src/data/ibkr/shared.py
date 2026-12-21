@@ -34,6 +34,7 @@ from src.db.models.broker_symbol import (
     record_broker_id,
     ticker_for_broker_id,
 )
+from src.db.types import MappingClaim
 
 #: ``source`` spelling for a mapping learned from a gateway search (the seed tool
 #: validates the same shape: ``search:<YYYY-MM-DD>``).
@@ -108,7 +109,7 @@ async def get_contract_info(
             market=venue,
             currency=cinfo["currency"],
         )
-        record_broker_id(key, conid, source=f"{_SOURCE}:{_today()}")
+        record_broker_id(key, MappingClaim(conid, f"{_SOURCE}:{_today()}"))
     return ISymbol(
         conid=int(conid),
         ticker=key,

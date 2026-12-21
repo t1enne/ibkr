@@ -35,29 +35,15 @@ TS_OLDER: pd.Timestamp = cast(pd.Timestamp, pd.Timestamp("2025-06-05"))
 TS_NEWER: pd.Timestamp = cast(pd.Timestamp, pd.Timestamp("2025-06-12"))
 
 
-def _sig(
-    action: ActionType,
-    sym: str = "AAPL",
-    ts: pd.Timestamp = TS,
-    *,
-    qty: float = 0.0,
-    price: float = 100.0,
-    stop_loss: float | None = None,
-    take_profit: float | None = None,
-    position_id: str | None = None,
-    tag: str = "",
-) -> TradeSignal:
+def _sig(action: ActionType, sym: str = "AAPL", ts: pd.Timestamp = TS) -> TradeSignal:
+    """A strategy signal on ``sym`` at ``ts`` (engine-sized, 100.00 signal price)."""
     return TradeSignal(
         action=action,
         symbol=sym,
         timestamp=ts,
-        price=price,
-        qty=qty,
+        price=100.0,
+        qty=0.0,
         reason=f"{action.value} {sym}",
-        stop_loss=stop_loss,
-        take_profit=take_profit,
-        position_id=position_id,
-        tag=tag,
     )
 
 
@@ -86,9 +72,7 @@ def test_per_symbol_freshness_not_shared_feed_max():
     TS_LATER = cast(pd.Timestamp, pd.Timestamp("2025-06-11"))
     collector = SignalCollector(("AAPL", "NVDA"))
     collector.on_signal(_sig(ActionType.long, "AAPL", ts=TS))  # own fresh
-    rows = _project(
-        collector, ("AAPL", "NVDA"), Posture(), {"AAPL": TS, "NVDA": TS_LATER}
-    )
+    rows = _project(collector, Posture(), {"AAPL": TS, "NVDA": TS_LATER})
     by_sym = {r.symbol: r for r in rows}
     assert by_sym["AAPL"].score == Posture().base_score_open  # 1.0, not 0.8
     assert by_sym["AAPL"].ts == TS
@@ -103,7 +87,6 @@ def test_projection_orders_by_signal_bar_desc_not_score():
     collector.on_signal(_sig(ActionType.long, "AAA", ts=TS_PRIOR))
     rows = _project(
         collector,
-        ("ZZZ", "AAA", "FLAT"),
         Posture(),
         {"ZZZ": TS_OLDER, "AAA": TS, "FLAT": TS_NEWER},
     )
@@ -121,7 +104,6 @@ def test_projection_ties_break_on_score_then_symbol():
     collector.on_signal(_sig(ActionType.long, "CCC", ts=TS_PRIOR))
     rows = _project(
         collector,
-        ("BBB", "AAA", "CCC"),
         Posture(),
         {"BBB": TS, "AAA": TS_PRIOR, "CCC": TS},
     )

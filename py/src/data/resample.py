@@ -4,11 +4,20 @@ Provides bt-agnostic resampling with lookahead protection.
 """
 
 import re
+from dataclasses import dataclass
 from typing import Any, cast
 
 import pandas as pd
 
 OHLCV_COLS: list[str] = ["open", "high", "low", "close", "volume"]
+
+
+@dataclass(frozen=True)
+class ResampleOptions:
+    """Completion filtering knobs shared by both resampling entry points."""
+
+    completed_only: bool = True
+    current_ts: pd.Timestamp | None = None
 
 
 _HOUR_FREQ_RE = re.compile(r"^(\d+)h$")
@@ -72,17 +81,14 @@ def _normalize_freq(freq: str) -> str:
 def resample_ohlcv(
     df: pd.DataFrame,
     freq: str,
-    *,
-    completed_only: bool = True,
-    current_ts: pd.Timestamp | None = None,
+    options: ResampleOptions = ResampleOptions(),
 ) -> pd.DataFrame:
     """Resample OHLCV data to a higher timeframe.
 
     Args:
         df: DataFrame with timestamp index and OHLCV columns
         freq: Resample frequency (e.g., "1h", "4h", "1D")
-        completed_only: If True, exclude the current incomplete bucket (no lookahead)
-        current_ts: Current timestamp for completed_only filtering
+        options: Completed-bar filtering rules (drop the forming bucket?)
 
     Returns:
         Resampled DataFrame with OHLCV columns
@@ -97,9 +103,9 @@ def resample_ohlcv(
     hours = _intraday_hours(freq)
     if hours is not None:
         resampled = _session_anchored_resample(df, hours)
-        if completed_only and current_ts is not None:
+        if options.completed_only and options.current_ts is not None:
             width = pd.Timedelta(hours=hours)
-            cur = pd.Timestamp(current_ts)
+            cur = pd.Timestamp(options.current_ts)
             forming = (resampled.index <= cur) & (cur < resampled.index + width)
             resampled = resampled[~forming]
         return resampled
@@ -109,8 +115,8 @@ def resample_ohlcv(
     )
     resampled = resampled.dropna()
 
-    if completed_only and current_ts is not None:
-        bucket_end = pd.Timestamp(current_ts.floor(freq))
+    if options.completed_only and options.current_ts is not None:
+        bucket_end = pd.Timestamp(options.current_ts.floor(freq))
         resampled = resampled[resampled.index < bucket_end]
 
     return resampled
@@ -119,21 +125,14 @@ def resample_ohlcv(
 def resample_multiindex(
     df: pd.DataFrame,
     freq: str,
-    *,
-    completed_only: bool = True,
-    current_ts: pd.Timestamp | None = None,
-    symbol_col: str = "symbol",
-    ts_col: str = "timestamp",
+    options: ResampleOptions = ResampleOptions(),
 ) -> pd.DataFrame:
     """Resample MultiIndex (symbol, timestamp) OHLCV data.
 
     Args:
         df: MultiIndex DataFrame with (symbol, timestamp) index and OHLCV columns
         freq: Resample frequency (e.g., "1h", "4h", "1D")
-        completed_only: If True, exclude the current incomplete bucket (no lookahead)
-        current_ts: Current timestamp for completed_only filtering
-        symbol_col: Column name for symbol (if df is not MultiIndex)
-        ts_col: Column name for timestamp (if df is not MultiIndex)
+        options: Completed-bar filtering rules (drop the forming bucket?)
 
     Returns:
         Resampled DataFrame with MultiIndex (symbol, timestamp)
@@ -152,7 +151,7 @@ def resample_multiindex(
         for symbol in symbols:
             sym_df = df.xs(symbol, level="symbol")
             sym_resampled = resample_ohlcv(
-                sym_df, freq, completed_only=False, current_ts=None
+                sym_df, freq, ResampleOptions(completed_only=False)
             )
             if not sym_resampled.empty:
                 sym_resampled = sym_resampled.reset_index()
@@ -168,12 +167,10 @@ def resample_multiindex(
 
         result = pd.concat(resampled_frames)
 
-        if completed_only and current_ts is not None:
-            bucket_end = pd.Timestamp(current_ts.floor(freq))
+        if options.completed_only and options.current_ts is not None:
+            bucket_end = pd.Timestamp(options.current_ts.floor(freq))
             result = result[result.index.get_level_values("timestamp") < bucket_end]
 
         return cast(pd.DataFrame, result)
     else:
-        return resample_ohlcv(
-            df, freq, completed_only=completed_only, current_ts=current_ts
-        )
+        return resample_ohlcv(df, freq, options)

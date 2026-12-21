@@ -30,7 +30,7 @@ import os
 import shlex
 import sqlite3
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -78,6 +78,32 @@ class Probe:
         return self.error is not None or self.unresolved or self.new.rows == 0
 
 
+@dataclass(frozen=True)
+class _LivePaths:
+    """The repo's live data/book paths, resolved independent of ambient env."""
+
+    data: Path
+    book: Path
+
+
+@dataclass(frozen=True)
+class _Paths:
+    """Target and source db paths for one repopulation run."""
+
+    target: Path
+    source: Path
+
+
+@dataclass(frozen=True)
+class _Repopulation:
+    """The immutable job inputs shared by fetch, plan and report stages."""
+
+    paths: _Paths
+    bar: str
+    conn: sqlite3.Connection
+    series: Mapping[str, SeriesStats]
+
+
 # ── Paths (stdlib only — nothing here may import src.*) ────────
 
 
@@ -99,7 +125,7 @@ def _load_path_module() -> ModuleType:
     return module
 
 
-def _pristine_paths() -> tuple[Path, Path]:
+def _pristine_paths() -> _LivePaths:
     """The repo's live data/book paths, ignoring any ambient ``IBKR_DB_PATH``.
 
     The leaf reads the env at import, so exec it with the variable removed;
@@ -113,7 +139,7 @@ def _pristine_paths() -> tuple[Path, Path]:
     finally:
         if saved is not None:
             os.environ[_DB_PATH_ENV] = saved
-    return leaf.DEFAULT_DB_PATH, leaf.LIVE_DB_PATH
+    return _LivePaths(data=leaf.DEFAULT_DB_PATH, book=leaf.LIVE_DB_PATH)
 
 
 def _invocation(argv: Sequence[str], target: Path) -> str:
@@ -126,10 +152,12 @@ def _invocation(argv: Sequence[str], target: Path) -> str:
     return f"IBKR_DB_PATH={target} uv run python {script} {shlex.join(argv)}"
 
 
-def _guard_paths(target: Path, source: Path, live_data: Path, live_book: Path) -> None:
+def _guard_paths(paths: _Paths, live: _LivePaths) -> None:
     """Refuse a target that would write the live db or read it as the target."""
-    live_data = live_data.resolve()
-    live_book = live_book.resolve()
+    target = paths.target
+    source = paths.source
+    live_data = live.data.resolve()
+    live_book = live.book.resolve()
     assert live_data != live_book, (live_data, live_book)
     if target == live_data:
         raise GuardError(f"target {target} IS the live data db")
@@ -295,18 +323,18 @@ def _day(ms: int | None) -> str:
 async def _run_one(
     ticker: str,
     from_date: date,
-    bar: str,
-    conn: sqlite3.Connection,
-    source: SeriesStats,
+    run: _Repopulation,
 ) -> Probe:
     """Download one ticker into the target, measure it, and print its line."""
-    from src.data.dl import download
+    from src.data.dl import DownloadRequest, download
 
     error: str | None = None
     unresolved = False
     gaps = 0
     try:
-        result = await download([ticker], from_date=from_date, bar=bar)
+        result = await download(
+            DownloadRequest((ticker,), from_date=from_date, bar=run.bar)
+        )
     except Exception as exc:  # noqa: BLE001  # one ticker must never abort the run
         error = f"{type(exc).__name__}: {exc}"
     else:
@@ -318,8 +346,8 @@ async def _run_one(
     probe = Probe(
         ticker=ticker,
         from_date=from_date,
-        source=source,
-        new=_target_series(conn, ticker),
+        source=run.series[ticker],
+        new=_target_series(run.conn, ticker),
         error=error,
         unresolved=unresolved,
         gaps=gaps,
@@ -360,9 +388,7 @@ def _echo_probe(probe: Probe) -> None:
 async def _run_all(
     tickers: Sequence[str],
     from_dates: dict[str, date],
-    bar: str,
-    conn: sqlite3.Connection,
-    source: dict[str, SeriesStats],
+    run: _Repopulation,
 ) -> list[Probe]:
     """Repopulate *tickers* one at a time, in order.
 
@@ -371,7 +397,7 @@ async def _run_all(
     fresh ``asyncio.run`` per ticker would poison every call after the first.
     """
     assert tickers, "no tickers selected"
-    return [await _run_one(t, from_dates[t], bar, conn, source[t]) for t in tickers]
+    return [await _run_one(t, from_dates[t], run) for t in tickers]
 
 
 # ── Report / CLI ───────────────────────────────────────────────
@@ -389,11 +415,12 @@ def _failure_reason(probe: Probe) -> str:
 def _report(
     probes: Sequence[Probe],
     missing: Sequence[str],
-    target: Path,
-    source: Path,
-    bar: str,
+    run: _Repopulation,
 ) -> int:
     """Print the run summary and return the process exit code."""
+    target = run.paths.target
+    source = run.paths.source
+    bar = run.bar
     failed = [p for p in probes if p.failed]
     print("=" * 72)
     print(f"target {target}")
@@ -470,15 +497,14 @@ def _select_tickers(
     return selected, missing
 
 
-def _plan(
-    tickers: Sequence[str], source: dict[str, SeriesStats], target: Path, bar: str
-) -> None:
+def _plan(tickers: Sequence[str], run: _Repopulation) -> None:
     """Print the dry-run plan: what would be fetched from which date."""
+    target = run.paths.target
     print(
-        f"dry-run: would repopulate {len(tickers)} ticker(s) at bar={bar} -> {target}"
+        f"dry-run: would repopulate {len(tickers)} ticker(s) at bar={run.bar} -> {target}"
     )
     for ticker in tickers:
-        stats = source[ticker]
+        stats = run.series[ticker]
         oldest = stats.oldest
         assert oldest is not None, ticker
         print(
@@ -490,15 +516,16 @@ def _plan(
 def main(argv: Sequence[str]) -> int:
     """CLI entry point: guard, migrate, seed, repopulate, report."""
     args = _parse_args(argv)
-    live_data, live_book = _pristine_paths()
+    live = _pristine_paths()
     target = (
         Path(args.target).expanduser().resolve()
         if args.target
-        else live_data.parent / "ibkr-30min.db"
+        else live.data.parent / "ibkr-30min.db"
     )
-    source = Path(args.source).expanduser().resolve() if args.source else live_data
+    source = Path(args.source).expanduser().resolve() if args.source else live.data
+    paths = _Paths(target=target, source=source)
     try:
-        _guard_paths(target, source, live_data, live_book)
+        _guard_paths(paths, live)
         _bind_env(target, argv)
         target.parent.mkdir(parents=True, exist_ok=True)
         _assert_bound(target, argv)
@@ -518,19 +545,18 @@ def main(argv: Sequence[str]) -> int:
         # Autocommit from here on: every per-ticker read must see the latest
         # committed candle rows written by the peewee handle.
         conn.isolation_level = None
-        return _execute(args, source, target, conn)
+        return _execute(args, paths, conn)
     finally:
         conn.close()
 
 
 def _execute(
     args: argparse.Namespace,
-    source: Path,
-    target: Path,
+    paths: _Paths,
     conn: sqlite3.Connection,
 ) -> int:
     """Enumerate source tickers, then fetch (or plan) and report."""
-    source_series = _source_series(source)
+    source_series = _source_series(paths.source)
     wanted = (
         [t.strip() for t in args.tickers.split(",") if t.strip()]
         if args.tickers
@@ -540,12 +566,13 @@ def _execute(
     if not tickers:
         print("repopulate: no tickers selected", file=sys.stderr, flush=True)
         return 1
+    run = _Repopulation(paths=paths, bar=args.bar, conn=conn, series=source_series)
     if args.dry_run:
-        _plan(tickers, source_series, target, args.bar)
+        _plan(tickers, run)
         return 0
     from_dates = {t: _epoch_to_date(_oldest_of(source_series[t])) for t in tickers}
-    probes = asyncio.run(_run_all(tickers, from_dates, args.bar, conn, source_series))
-    return _report(probes, missing, target, source, args.bar)
+    probes = asyncio.run(_run_all(tickers, from_dates, run))
+    return _report(probes, missing, run)
 
 
 def _oldest_of(stats: SeriesStats) -> int:

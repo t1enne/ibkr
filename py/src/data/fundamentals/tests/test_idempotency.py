@@ -27,7 +27,6 @@ from src.data.fundamentals.query import load_stated
 from src.data.fundamentals.schema import (
     NATURAL_KEY_COLUMNS,
     NATURAL_KEY_INDEX,
-    Form,
     FundamentalRow,
     FundamentalSchema,
     _using,
@@ -51,25 +50,17 @@ def conn(tmp_path: Path) -> SqliteDatabase:
     return database
 
 
-def _row(
-    value: float,
-    filed: str,
-    *,
-    field: str = "net_income",
-    period_start: str = "2023-01-01",
-    period_end: str = "2023-03-31",
-    form: Form = "10-Q",
-    ticker: str = "DEMO",
-) -> FundamentalRow:
+def _row(value: float, filed: str, period_end: str = "2023-03-31") -> FundamentalRow:
+    """Baseline income/net_income row; vary form or span with ``replace``."""
     return FundamentalRow(
-        ticker=ticker,
+        ticker="DEMO",
         statement="income",
-        field=field,
+        field="net_income",
         value=value,
-        period_start=ts(period_start),
+        period_start=ts("2023-01-01"),
         period_end=ts(period_end),
         filed=ts(filed),
-        form=form,
+        form="10-Q",
     )
 
 
@@ -105,7 +96,7 @@ def test_inserting_the_same_rows_twice_is_idempotent(conn: SqliteDatabase) -> No
 def test_restatement_is_preserved_across_a_double_insert(conn: SqliteDatabase) -> None:
     """Two filings of one period differ by ``filed`` — both are real facts."""
     original = _row(10.0, "2023-11-06")
-    restated = _row(99.0, "2024-02-01", form="10-K")
+    restated = replace(_row(99.0, "2024-02-01"), form="10-K")
 
     assert insert_fundamentals([original, restated], db_conn=conn) == 2
     assert insert_fundamentals([original, restated], db_conn=conn) == 0
@@ -151,7 +142,10 @@ def test_a_new_filing_of_a_known_period_is_still_inserted(conn: SqliteDatabase) 
     """The natural key must not swallow genuinely new facts (a later restatement)."""
     assert insert_fundamentals([_row(10.0, "2023-11-06")], db_conn=conn) == 1
     assert (
-        insert_fundamentals([_row(10.0, "2024-02-01", form="10-K")], db_conn=conn) == 1
+        insert_fundamentals(
+            [replace(_row(10.0, "2024-02-01"), form="10-K")], db_conn=conn
+        )
+        == 1
     )
     assert _count(conn) == 2
 
@@ -180,7 +174,10 @@ def test_same_span_filed_with_two_forms_keeps_both_rows(
     """Real filings put two forms on one span+filed; neither may overwrite the other."""
     assert insert_fundamentals([_row(10.0, "2023-05-01")], db_conn=conn) == 1
     assert (
-        insert_fundamentals([_row(12.0, "2023-05-01", form="10-K")], db_conn=conn) == 1
+        insert_fundamentals(
+            [replace(_row(12.0, "2023-05-01"), form="10-K")], db_conn=conn
+        )
+        == 1
     )
     assert _count(conn) == 2
     with _using(conn):

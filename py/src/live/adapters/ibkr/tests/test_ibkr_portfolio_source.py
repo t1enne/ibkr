@@ -11,12 +11,13 @@ import pandas as pd
 import pytest
 import respx
 
-from src.data.ibkr.client import IbkrClient
+from src.data.ibkr.client import IbkrClient, IbkrClientConfig
 from src.exec.refs import scope_tag
 from src.exec.types import OrderSide
 from src.live.adapters.ibkr.mapping import series_symbols
 from src.live.adapters.ibkr.portfolio_source import (
     IbkrPortfolioSource,
+    SnapshotInputs,
     build_snapshot,
 )
 from src.live.adapters.ibkr.trades import BookRow, Execution, StrategyBook, reconcile
@@ -87,22 +88,26 @@ def test_build_snapshot_warns_only_for_our_own_conid_net_mismatch() -> None:
     foreign = _lot(99, "GOOG", 20.0)
 
     mismatch = build_snapshot(
-        (row,),
-        cash=10000.0,
-        initial_capital=50000.0,
-        account=_account(_lot(1, "AAPL", 4.0), foreign),
-        warnings=(),
-        as_of=AS_OF,
+        SnapshotInputs(
+            rows=(row,),
+            cash=10000.0,
+            initial_capital=50000.0,
+            account=_account(_lot(1, "AAPL", 4.0), foreign),
+            warnings=(),
+            as_of=AS_OF,
+        )
     )
     assert len(mismatch.warnings) == 1  # our conid 1 disagrees (ours +10, acct +4)
 
     agree = build_snapshot(
-        (row,),
-        cash=10000.0,
-        initial_capital=50000.0,
-        account=_account(_lot(1, "AAPL", 10.0), foreign),
-        warnings=(),
-        as_of=AS_OF,
+        SnapshotInputs(
+            rows=(row,),
+            cash=10000.0,
+            initial_capital=50000.0,
+            account=_account(_lot(1, "AAPL", 10.0), foreign),
+            warnings=(),
+            as_of=AS_OF,
+        )
     )
     assert agree.warnings == ()  # our net agrees; GOOG is not ours to alarm on
 
@@ -130,7 +135,7 @@ async def test_fetch_dry_run_writes_nothing(tmp_path: Path) -> None:
     )
     ledger = SqliteLedger(tmp_path / "l.sqlite")
     source = IbkrPortfolioSource(
-        IbkrClient(base_url=BASE, account="DU1"),
+        IbkrClient(IbkrClientConfig(base_url=BASE, account="DU1")),
         scope=SCOPE,
         ledger=ledger,
         initial_capital=51000.0,
@@ -210,7 +215,7 @@ async def test_a_foreign_book_is_keyed_by_series_key_and_never_diverges(
     )
     ledger = live_ledger(tmp_path / "l.sqlite")
     source = IbkrPortfolioSource(
-        IbkrClient(base_url=BASE, account="DU1"),
+        IbkrClient(IbkrClientConfig(base_url=BASE, account="DU1")),
         scope=SCOPE,
         ledger=ledger,
         initial_capital=51000.0,

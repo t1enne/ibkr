@@ -26,6 +26,7 @@ from src.indicators.kalman.types import (
     FilterResult,
     KalmanConfig,
     KalmanStats,
+    OnlineLevelConfig,
     PairsKalmanConfig,
     PairsKalmanResult,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "FilterResult",
     "KalmanConfig",
     "KalmanStats",
+    "OnlineLevelConfig",
     "OnlinePairs",
     "OnlinePairsResult",
     "PairsKalmanConfig",

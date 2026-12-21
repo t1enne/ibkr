@@ -13,7 +13,7 @@ from pathlib import Path
 import pandas as pd
 
 from src.db.connection import get_connection
-from src.live.types import FeedError
+from src.live.types import FeedError, FreshnessCheck
 
 
 class StaleDataError(RuntimeError):
@@ -24,20 +24,15 @@ class StaleDataError(RuntimeError):
         self.error = error
 
 
-def assert_data_fresh(
-    symbols: tuple[str, ...],
-    max_age_days: int,
-    now: pd.Timestamp,
-    db_path: str | Path | None = None,
-) -> None:
+def assert_data_fresh(check: FreshnessCheck) -> None:
     """Raise ``StaleDataError`` when the universe's newest bar is too old.
 
-    ``max_age_days <= 0`` disables the gate; an empty universe is skipped. A
-    universe with NO candle at all is stale by definition — it cannot be traded.
+    ``check.max_age_days <= 0`` disables the gate; an empty universe is skipped.
+    A universe with NO candle at all is stale by definition — it cannot be traded.
     """
-    if max_age_days <= 0 or not symbols:
+    if check.max_age_days <= 0 or not check.symbols:
         return
-    newest_ms = _newest_ms(symbols, db_path)
+    newest_ms = _newest_ms(check.symbols, check.db_path)
     if newest_ms is None:
         raise StaleDataError(
             FeedError(kind="stale_data", message="no data for universe")
@@ -45,13 +40,14 @@ def assert_data_fresh(
     # Compare like epochs: the DB stores ms-epoch UTC, so anchor both sides to
     # UTC. A naive local ``now`` would skew the age by the host's UTC offset.
     newest = pd.Timestamp(int(newest_ms), unit="ms", tz="UTC")
-    age = _utc(now) - newest
-    if age > pd.Timedelta(days=max_age_days):
+    age = _utc(check.now) - newest
+    if age > pd.Timedelta(days=check.max_age_days):
         raise StaleDataError(
             FeedError(
                 kind="stale_data",
                 message=(
-                    f"universe newest bar {newest} is {age} old (> {max_age_days}d)"
+                    f"universe newest bar {newest} is {age} old "
+                    f"(> {check.max_age_days}d)"
                 ),
             )
         )
@@ -81,4 +77,4 @@ def _newest_ms(symbols: tuple[str, ...], db_path: str | Path | None) -> int | No
     return row[0] if row else None
 
 
-__all__ = ["StaleDataError", "assert_data_fresh"]
+__all__ = ["FreshnessCheck", "StaleDataError", "assert_data_fresh"]

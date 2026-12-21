@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -27,12 +28,22 @@ import pytest
 from src.bt.state import PortfolioState
 from src.data.db import get_connection
 from src.live.adapters.ibkr.mapping import num, opt_str
-from src.live.adapters.sim.adapter import build_sim_adapter, read_sim_account
+from src.live.adapters.sim.adapter import (
+    SimAdapter,
+    build_sim_adapter,
+    read_sim_account,
+)
 from src.live.adapters.sim.store import SimBook, SimBookStore
 from src.live.cycle import exit_code_of
-from src.live.pipeline import run_cycle
+from src.live.ledger import SqliteLedger
+from src.live.pipeline import CycleInputs, run_cycle
 from src.live.tests.ledgers import live_ledger
-from src.live.types import LiveConfig, LiveSignal, SignalAction
+from src.live.types import (
+    AdapterBuildRequest,
+    LiveConfig,
+    LiveSignal,
+    SignalAction,
+)
 
 TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03 15:00"))
 
@@ -87,23 +98,44 @@ SHORT_10: tuple[tuple[SignalAction, float], ...] = (("short", 10.0),)
 CLOSE: tuple[tuple[SignalAction, float], ...] = (("close", 0.0),)
 
 
-def _adapter(ledger, scope: str, store: SimBookStore, *, dry_run: bool = False):
-    return build_sim_adapter(CFG, scope, ledger, dry_run, _NO_LOG, store=store)
+_SCOPE = "sim_x_1"
 
 
-def _run(ledger, scope: str, store: SimBookStore, acts, *, dry_run: bool = False):
+@dataclass(frozen=True)
+class _SimEnv:
+    """The SQLite ledger + JSON store one scope's sim cycle runs over."""
+
+    ledger: SqliteLedger
+    store: SimBookStore
+
+
+def _adapter(env: _SimEnv, *, dry_run: bool = False) -> SimAdapter:
+    request = AdapterBuildRequest(
+        cfg=CFG, scope=_SCOPE, ledger=env.ledger, dry_run=dry_run, log=_NO_LOG
+    )
+    return build_sim_adapter(request, store=env.store)
+
+
+def _run(
+    env: _SimEnv,
+    acts: tuple[tuple[SignalAction, float], ...],
+    *,
+    dry_run: bool = False,
+):
     return run_cycle(
-        CFG,
-        _adapter(ledger, scope, store, dry_run=dry_run),
-        ledger=ledger,
-        strategy_id="S1",
-        scope=scope,
-        config_path="x.json",
-        now=TS,
-        db_path=None,
-        signal_source=_source_fn(acts),
-        dry_run=dry_run,
-        max_age_days=0,
+        CycleInputs(
+            config=CFG,
+            adapter=_adapter(env, dry_run=dry_run),
+            ledger=env.ledger,
+            strategy_id="S1",
+            scope=_SCOPE,
+            config_path="x.json",
+            max_age_days=0,
+            dry_run=dry_run,
+            db_path=None,
+            now=TS,
+            signal_source=_source_fn(acts),
+        )
     )
 
 
@@ -174,7 +206,7 @@ async def test_a_cycle_writes_position_trade_and_cash(tmp_path: Path) -> None:
     scope = "sim_x_1"
     store = SimBookStore(tmp_path / "sim.json")
 
-    await _run(ledger, scope, store, LONG_10)
+    await _run(_SimEnv(ledger, store), LONG_10)
 
     book = store.read(scope)
     assert len(book.positions) == 1
@@ -196,8 +228,8 @@ async def test_a_close_zeroes_the_position_row(tmp_path: Path) -> None:
     scope = "sim_x_1"
     store = SimBookStore(tmp_path / "sim.json")
 
-    await _run(ledger, scope, store, LONG_10)
-    await _run(ledger, scope, store, CLOSE)
+    await _run(_SimEnv(ledger, store), LONG_10)
+    await _run(_SimEnv(ledger, store), CLOSE)
 
     book = store.read(scope)
     assert book.positions and num(book.positions[0]["position"]) == 0.0
@@ -214,14 +246,14 @@ async def test_a_short_cycle_writes_a_short_row_and_does_not_diverge(
     scope = "sim_x_1"
     store = SimBookStore(tmp_path / "sim.json")
 
-    await _run(ledger, scope, store, SHORT_10)
+    await _run(_SimEnv(ledger, store), SHORT_10)
     book = store.read(scope)
     (row,) = book.positions
     assert opt_str(row["side"]) == "short"
     assert num(row["position"]) < 0.0
 
     # Our fill fold also holds a short, so the unedited pair agrees.
-    again = await _run(ledger, scope, store, SHORT_10)
+    again = await _run(_SimEnv(ledger, store), SHORT_10)
     assert again.divergences == ()
 
 
@@ -259,7 +291,7 @@ async def test_a_hand_edit_diverges_and_is_unsafe(tmp_path: Path) -> None:
     scope = "sim_x_1"
     store = SimBookStore(tmp_path / "sim.json")
 
-    first = await _run(ledger, scope, store, LONG_10)
+    first = await _run(_SimEnv(ledger, store), LONG_10)
     assert first.divergences == ()  # unedited is clean
 
     # Hand-edit: bump the position qty the fills do not explain.
@@ -268,7 +300,7 @@ async def test_a_hand_edit_diverges_and_is_unsafe(tmp_path: Path) -> None:
     positions[0]["position"] = num(positions[0]["position"]) + 5.0
     store.write(scope, SimBook(account="SIM", positions=tuple(positions)))
 
-    edited = await _run(ledger, scope, store, LONG_10)
+    edited = await _run(_SimEnv(ledger, store), LONG_10)
     assert edited.divergences != ()
     assert edited.is_unsafe()
 
@@ -304,7 +336,7 @@ async def test_a_hand_added_lot_is_missing_ours_and_exits_three(tmp_path: Path) 
         ),
     )
 
-    report = await _run(ledger, scope, store, CLOSE)
+    report = await _run(_SimEnv(ledger, store), CLOSE)
 
     assert [(d.position_id, d.kind) for d in report.divergences] == [
         ("HAND_1", "missing_ours")
@@ -320,9 +352,8 @@ async def test_dry_run_writes_no_json(tmp_path: Path) -> None:
     db = tmp_path / "c.sqlite"
     _make_candle_db(db, "AAPL", TS)
     ledger = live_ledger(tmp_path / "l.sqlite")
-    scope = "sim_x_1"
     store = SimBookStore(tmp_path / "sim.json")
 
-    await _run(ledger, scope, store, LONG_10, dry_run=True)
+    await _run(_SimEnv(ledger, store), LONG_10, dry_run=True)
 
     assert not (tmp_path / "sim.json").exists()

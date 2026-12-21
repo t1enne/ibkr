@@ -149,7 +149,6 @@ def render_from_dicts(
     rows: Sequence[dict[str, str]],
     *,
     align: Align = "<",
-    sep: str = "  ",
 ) -> list[str]:
     """Convenience: build and render a Table from list-of-dicts.
 
@@ -160,4 +159,4 @@ def render_from_dicts(
 
     cols = tuple(Col(label=h, align=align) for h in headers)
     str_rows = tuple(tuple(str(row.get(h, "")) for h in headers) for row in rows)
-    return render(Table(columns=cols, rows=str_rows), sep=sep)
+    return render(Table(columns=cols, rows=str_rows))

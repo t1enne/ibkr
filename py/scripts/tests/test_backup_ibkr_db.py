@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from stat import S_IMODE
 
@@ -55,18 +56,28 @@ def _wal_db(path: Path) -> sqlite3.Connection:
     return conn
 
 
+@dataclass(frozen=True)
+class _RunSpec:
+    """Interpreter and environment for one script subprocess invocation."""
+
+    python: str
+    env: dict[str, str] | None = None
+
+
+_DEFAULT_RUN = _RunSpec(sys.executable)
+
+
 def _run(
     db: Path,
     cwd: Path,
-    python: str = sys.executable,
-    env: dict[str, str] | None = None,
+    spec: _RunSpec = _DEFAULT_RUN,
 ) -> subprocess.CompletedProcess[str]:
     """Run the backup script on *db* from *cwd* (never the repo)."""
     return subprocess.run(
-        [python, str(SCRIPT), str(db)],
+        [spec.python, str(SCRIPT), str(db)],
         check=False,
         cwd=cwd,
-        env=env,
+        env=spec.env,
         capture_output=True,
         text=True,
         timeout=60,
@@ -215,11 +226,11 @@ def test_runs_under_system_interpreter_with_cron_minimal_env(tmp_path: Path) -> 
     try:
         elsewhere = tmp_path / "cron-cwd"
         elsewhere.mkdir()
+        assert SYSTEM_PYTHON is not None  # guarded by the skipif above
         result = _run(
             db,
             elsewhere,
-            python=SYSTEM_PYTHON,
-            env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
+            _RunSpec(SYSTEM_PYTHON, {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}),
         )
         assert result.returncode == 0, result.stderr
         assert _closes(db.with_name("ibkr.db.bak.1")) == [1.5]

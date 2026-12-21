@@ -137,15 +137,16 @@ def resolved_bt_config(
     value has to ride in it rather than in a side channel. A bad ``[bt]`` value
     is a CLI usage error, never a traceback.
     """
-    from src.bt.options import BtOptions, merge_bt_options
+    from src.bt.options import BtOptionOverrides, BtOptions, merge_bt_options
     from src.config import read_bt_config
 
     try:
         options = merge_bt_options(
-            fill_next_bar,
+            BtOptionOverrides(
+                fill_next_bar=fill_next_bar, strategy_field=cfg.fill_next_bar
+            ),
             read_bt_config(),
             BtOptions(),
-            strategy_field=cfg.fill_next_bar,
         )
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc

@@ -6,6 +6,7 @@ import pandas as pd
 
 import src.bt.optimize as _impl
 from src.bt.optimize import (
+    OptimizeRequest,
     run_optimize,
 )
 from src.bt.split import TestFold
@@ -75,12 +76,12 @@ def test_run_optimize_tunes_on_oos_bounded_by_scoped_windows(monkeypatch):
 
     seen: dict[str, list] = {"oos_x": []}
 
-    def fake_run_window(cfg, strat_mod, data, bm_df, t_start, t_end):
-        x = cfg.strategy_params["x"]
+    def fake_run_window(run):
+        x = run.cfg.strategy_params["x"]
         # A tuning window is one whose END equals a fold's IS end. We detect
         # it by comparing to the fold set — but simpler: OOS runs pass a
         # config whose trading_start == oos_start of a known fold.
-        if t_start >= pd.Timestamp("2021-01-04"):
+        if run.trading_start >= pd.Timestamp("2021-01-04"):
             seen["oos_x"].append(x)
             return _fake_pf(float(x), float(x) / 10.0)
         return _fake_pf(float(x), float(x) / 100.0)
@@ -99,7 +100,9 @@ def test_run_optimize_tunes_on_oos_bounded_by_scoped_windows(monkeypatch):
         )(),
     )
 
-    results, agg = run_optimize(cfg, _folds(), merge, sort_metric="sharpe_ratio")
+    results, agg = run_optimize(
+        OptimizeRequest(cfg=cfg, folds=tuple(_folds()), merge=merge)
+    )
 
     assert len(results) == 2
     # Best IS sharpe per fold is x=3 (largest sharpe by construction).

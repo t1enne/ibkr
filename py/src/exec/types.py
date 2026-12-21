@@ -148,3 +148,32 @@ class FrictionResult:
     executed_price: float
     spread_cost: float  # qty-scaled $ (never a per-share fraction)
     slippage_cost: float  # qty-scaled $
+
+
+@dataclass(frozen=True)
+class BarPrices:
+    """The three prices a candle matcher may honestly use for one bar.
+
+    ``close`` is deliberately absent: no matching rule reads it — a limit fill
+    is decided by the bar's range against its open, nothing else.
+    """
+
+    open_: float
+    high: float
+    low: float
+
+
+@dataclass(frozen=True)
+class FrictionRequest:
+    """One fill's friction inputs: mid price, direction, size, and the bps knobs.
+
+    ``adverse_multiplier`` scales slippage only and defaults to the plain (no-gap)
+    model, so existing call sites keep their exact cost.
+    """
+
+    base_price: float
+    qty: float
+    is_buy: bool
+    spread_bps: float
+    slippage_bps: float
+    adverse_multiplier: float = 1.0

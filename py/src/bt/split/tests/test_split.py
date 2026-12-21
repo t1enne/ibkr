@@ -95,10 +95,8 @@ def _fold(i: int) -> split_mod.TestFold:
     )
 
 
-def _candle_df(
-    start: str, end: str, freq: str = "D", symbols: tuple[str, ...] = ("A",)
-) -> pd.DataFrame:
-    idx = pd.date_range(start, end, freq=freq)
+def _candle_df(start: str, end: str, symbols: tuple[str, ...] = ("A",)) -> pd.DataFrame:
+    idx = pd.date_range(start, end, freq="D")
     syms = {
         s: pd.DataFrame({"open": range(1, len(idx) + 1)}, index=idx) for s in symbols
     }

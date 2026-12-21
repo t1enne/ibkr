@@ -11,13 +11,13 @@ import httpx
 import pytest
 import respx
 
-from src.data.ibkr.client import IbkrClient
+from src.data.ibkr.client import IbkrClient, IbkrClientConfig
 
 BASE = "https://localhost:5000/v1/api/"
 
 
 def _client() -> IbkrClient:
-    return IbkrClient(base_url=BASE, account="DU1234567")
+    return IbkrClient(IbkrClientConfig(base_url=BASE, account="DU1234567"))
 
 
 @respx.mock
@@ -59,7 +59,9 @@ def test_both_clients_carry_the_same_timeout() -> None:
     gateway otherwise accepts the connection and never answers, and every `rest`
     call waits indefinitely.
     """
-    client = IbkrClient(base_url=BASE, account="DU1234567", timeout=7.5)
+    client = IbkrClient(
+        IbkrClientConfig(base_url=BASE, account="DU1234567", timeout=7.5)
+    )
 
     assert client.timeout_s == 7.5
     assert client.http.timeout.read == 7.5
@@ -74,7 +76,9 @@ def test_candle_history_gets_the_long_read_timeout() -> None:
     timeout; under it, a backfill dies as a message-less ``ReadTimeout`` that
     reads like a rate limit.
     """
-    client = IbkrClient(base_url=BASE, account="DU1234567", timeout=7.5)
+    client = IbkrClient(
+        IbkrClientConfig(base_url=BASE, account="DU1234567", timeout=7.5)
+    )
 
     assert client.history_timeout_s > client.timeout_s
     assert client.history_rest._timeout == httpx.Timeout(client.history_timeout_s)

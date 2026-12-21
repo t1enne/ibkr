@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from datetime import datetime
 
 import click
 
@@ -14,9 +16,24 @@ from src.bt.cmds._shared import (
     resolved_bt_config,
 )
 from src.bt.parallel import MAX_WORKERS
+from src.shared.cli import TypedCommand
 
 
-@click.command(name="split")
+@dataclass(frozen=True)
+class SplitCli:
+    """Frozen Click payload: field names match the ``split`` Click params."""
+
+    strategy_file: str
+    is_end: datetime | None
+    folds: int | None
+    min_is_years: float
+    workers: int
+    max_gap: str | None
+    fmt: str
+    fill_next_bar: bool | None
+
+
+@click.command(name="split", cls=TypedCommand)
 @click.argument("strategy_file", type=click.Path(exists=True))
 @click.option(
     "--is-end",
@@ -58,16 +75,7 @@ from src.bt.parallel import MAX_WORKERS
     default=None,
     help=FILL_NEXT_BAR_HELP,
 )
-def split(
-    strategy_file: str,
-    is_end,
-    folds,
-    min_is_years,
-    workers: int,
-    max_gap: str | None,
-    fmt: str,
-    fill_next_bar: bool | None,
-):
+def split(args: SplitCli) -> None:
     """Walk-forward / single-split in-sample vs out-of-sample validation.
 
     Evaluates the strategy's FIXED params across IS/OOS windows. Reports
@@ -75,6 +83,8 @@ def split(
     """
     from src.bt import load_strategy
     from src.bt.split import (
+        FoldSpec,
+        SplitRequest,
         anchor_split,
         render_split_report,
         run_split,
@@ -82,8 +92,8 @@ def split(
         walk_forward_folds,
     )
 
-    cfg = load_strategy(strategy_file)
-    cfg = resolved_bt_config(cfg, fill_next_bar)
+    cfg = load_strategy(args.strategy_file)
+    cfg = resolved_bt_config(cfg, args.fill_next_bar)
 
     def _stream_fold(fold, is_result, oos_result) -> None:
         click.echo(
@@ -96,30 +106,31 @@ def split(
         )
 
     try:
-        if folds is not None:
+        if args.folds is not None:
             folds_list = walk_forward_folds(
                 cfg,
-                folds,
-                min_is_years=min_is_years,
+                FoldSpec(n_folds=args.folds, min_is_years=args.min_is_years),
             )
-        elif is_end is not None:
-            folds_list = anchor_split(cfg, cli_ts(is_end))
+        elif args.is_end is not None:
+            folds_list = anchor_split(cfg, cli_ts(args.is_end))
         else:
             raise click.UsageError(
                 "Provide one of --is-end (single split) or --folds (walk-forward)."
             )
 
         report = run_split(
-            cfg,
-            folds_list,
-            on_result=None if fmt == "json" else _stream_fold,
-            workers=workers,
-            max_gap=parse_max_gap(max_gap),
+            SplitRequest(
+                cfg=cfg,
+                folds=tuple(folds_list),
+                on_result=None if args.fmt == "json" else _stream_fold,
+                workers=args.workers,
+                max_gap=parse_max_gap(args.max_gap),
+            )
         )
     except ValueError as exc:
         raise click.UsageError(str(exc)) from exc
 
-    if fmt == "json":
+    if args.fmt == "json":
         click.echo(json.dumps(split_report_to_dict(report), indent=2))
     else:
         click.echo(render_split_report(report))

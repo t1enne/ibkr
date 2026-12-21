@@ -18,10 +18,9 @@ from __future__ import annotations
 
 from typing import Protocol
 
-from src.bt.portfolio.pure import FillRejection, ScaleRecord
+from src.bt.portfolio.pure import FillRejection, ScaleRecord, SettlementOptions
 from src.bt.state import (
     Candle,
-    CommissionModel,
     ExecutionParams,
     FillEvent,
     PortfolioState,
@@ -49,7 +48,5 @@ class FillSurface(Protocol):
         self,
         portfolio: PortfolioState,
         fills: tuple[FillEvent, ...],
-        *,
-        scale_cohorts: bool = True,
-        commission_model: CommissionModel,
+        options: SettlementOptions | None = None,
     ) -> tuple[PortfolioState, tuple[FillRejection, ...], tuple[ScaleRecord, ...]]: ...

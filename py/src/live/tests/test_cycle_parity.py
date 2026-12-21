@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -33,10 +34,11 @@ from src.bt.state import ActionType, PortfolioState
 from src.live.adapter import LiveAdapter
 from src.live.cycle import BotLiveRefusal, CycleRequest, run_live_cycle
 from src.live.options import LiveOptions
-from src.live.ports import BotStateView, RegistryPort
+from src.live.pipeline import CycleInputs
+from src.live.ports import BotStateView, LifeStamp, RegistryPort
 from src.live.pure import OrderResult
 from src.live.report import CycleReport
-from src.live.run_once import load_strat_config, run_once
+from src.live.run_once import RunOnceRequest, load_strat_config, run_once
 from src.live.scope import config_hash as intent_config_hash
 from src.live.types import ExecutionRecord, LiveSignal, OrderIntent
 
@@ -147,10 +149,10 @@ class _FakeRegistry(RegistryPort):
     def probe(self, scope: str) -> _Record | None:
         return _Record(self._state)
 
-    def write_pid_record(self, scope: str, **k: object) -> None:
+    def write_pid_record(self, life: LifeStamp, config_path: str) -> None:
         self.writes += 1
 
-    def record_exit_code(self, scope: str, code: int, **k: object) -> bool:
+    def record_exit_code(self, life: LifeStamp, code: int) -> bool:
         return True
 
     @contextmanager
@@ -166,13 +168,14 @@ def _install(
     fake = ledger if ledger is not None else _FakeLedger()
     monkeypatch.setattr("src.live.run_once.SqliteLedger", lambda *a, **k: fake)
 
-    async def fake_cycle(*a: object, **k: object) -> CycleReport:
-        seen.update(k)
+    async def fake_cycle(inputs: CycleInputs) -> CycleReport:
+        seen.update(
+            {"max_age_days": inputs.max_age_days, "allow_oth": inputs.allow_oth}
+        )
         # Mimic the pipeline contract: the in-lease guard runs BEFORE
         # placement, so a refusal here means nothing was placed (calls 0).
-        pre_place = k.get("pre_place")
-        if callable(pre_place):
-            pre_place()
+        if callable(inputs.pre_place):
+            inputs.pre_place()
         calls = seen.get("calls", 0)
         seen["calls"] = calls + 1 if isinstance(calls, int) else 1
         return _report()
@@ -224,17 +227,21 @@ def test_manual_run_refused_while_bot_live(
     registry = _FakeRegistry("live")
     with pytest.raises(BotLiveRefusal):
         run_once(
-            path,
-            options=LiveOptions(adapter="sim"),
-            registry=registry,
+            RunOnceRequest(
+                config_path=path,
+                options=LiveOptions(adapter="sim"),
+                registry=registry,
+            )
         )
     assert seen.get("calls", 0) == 0
     # The explicit override proceeds.
     code = run_once(
-        path,
-        options=LiveOptions(adapter="sim"),
-        registry=registry,
-        force_with_bot=True,
+        RunOnceRequest(
+            config_path=path,
+            options=LiveOptions(adapter="sim"),
+            registry=registry,
+            force_with_bot=True,
+        )
     )
     assert code == 0
     assert seen["calls"] == 1
@@ -327,18 +334,34 @@ def test_bot_live_appearing_after_claim_refuses_before_placement(
     _install(monkeypatch, seen)
     path = _write(tmp_path)
     with pytest.raises(BotLiveRefusal, match="live under a bot"):
-        run_once(path, options=LiveOptions(adapter="sim"), registry=_FlipRegistry())
+        run_once(
+            RunOnceRequest(
+                config_path=path,
+                options=LiveOptions(adapter="sim"),
+                registry=_FlipRegistry(),
+            )
+        )
     assert seen.get("calls", 0) == 0
 
 
+@dataclass(frozen=True)
+class _AllowOthCase:
+    adapter: str
+    expected: bool
+
+
 @pytest.mark.parametrize(
-    ("adapter", "expected"), [("ibkr", True), ("etoro", True), ("sim", False)]
+    "case",
+    [
+        _AllowOthCase("ibkr", True),
+        _AllowOthCase("etoro", True),
+        _AllowOthCase("sim", False),
+    ],
 )
 def test_allow_oth_reaches_cycle_only_when_adapter_honours_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    adapter: str,
-    expected: bool,
+    case: _AllowOthCase,
 ) -> None:
     seen: dict[str, object] = {}
     _install(monkeypatch, seen)
@@ -350,8 +373,8 @@ def test_allow_oth_reaches_cycle_only_when_adapter_honours_it(
     outcome = run_live_cycle(
         CycleRequest(
             config_path=path,
-            options=LiveOptions(adapter=adapter, allow_oth=True, dry_run=True),
+            options=LiveOptions(adapter=case.adapter, allow_oth=True, dry_run=True),
         )
     )
     assert outcome.exit_code == 0
-    assert seen["allow_oth"] is expected
+    assert seen["allow_oth"] is case.expected

@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 from typing import Any, NamedTuple, cast
@@ -20,9 +21,10 @@ import numpy as np
 import pandas as pd
 
 from src.bt.combo.pure import to_daily
-from src.bt.combo.types import Benchmark, Clamp, Leg, Window
-from src.bt.data_feed import load_candles
+from src.bt.combo.types import Benchmark, Clamp, ComboRequest, Leg, Window
+from src.bt.data_feed import GapPolicy, load_candles
 from src.bt.parallel import MAX_WORKERS
+from src.data.types import CandleWindow
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -142,11 +144,20 @@ def _curve_from_payload(payload: dict[str, Any]) -> pd.Series:
     ).sort_index()
 
 
-def _leg(path: Path, payload: dict[str, Any], mode: str, window: Window) -> Leg:
+@dataclass(frozen=True)
+class _LegRequest:
+    """Which input path, mode and declared window one payload becomes a leg for."""
+
+    path: Path
+    mode: str
+    window: Window
+
+
+def _leg(payload: dict[str, Any], request: _LegRequest) -> Leg:
     """One combiner leg from a run payload, carrying the window it asked for."""
     series = _curve_from_payload(payload)
-    label = payload.get("config", {}).get("name") or path.stem
-    return Leg(str(label), series, mode, window)
+    label = payload.get("config", {}).get("name") or request.path.stem
+    return Leg(str(label), series, request.mode, request.window)
 
 
 def _leg_date(value: object, where: str) -> date:
@@ -161,9 +172,7 @@ def _leg_date(value: object, where: str) -> date:
         ) from exc
 
 
-def _declared_window(
-    path: Path, raw: dict[str, Any], start: str | None, end: str | None
-) -> Window:
+def _declared_window(path: Path, raw: dict[str, Any], request: ComboRequest) -> Window:
     """The window a leg asks for, read BEFORE any re-run.
 
     A payload cannot be re-run, so its own curve's first and last day IS its
@@ -175,8 +184,8 @@ def _declared_window(
         if curve.empty:
             raise SystemExit(f"{path}: run payload has an empty equity curve")
         return curve.index.min().date(), curve.index.max().date()
-    cfg_start = start if start is not None else raw.get("trading_start")
-    cfg_end = end if end is not None else raw.get("trading_end")
+    cfg_start = request.start if request.start is not None else raw.get("trading_start")
+    cfg_end = request.end if request.end is not None else raw.get("trading_end")
     return (
         _leg_date(cfg_start, f"{path} trading_start"),
         _leg_date(cfg_end, f"{path} trading_end"),
@@ -200,12 +209,7 @@ def clamp_windows(windows: Sequence[Window], paths: Sequence[Path]) -> Clamp:
     return Clamp(start, end, any(window != (start, end) for window in windows))
 
 
-def load_runs(
-    paths: Sequence[Path],
-    start: str | None,
-    end: str | None,
-    workers: int | None,
-) -> tuple[list[Leg], Clamp]:
+def load_runs(request: ComboRequest) -> tuple[list[Leg], Clamp]:
     """One combiner leg per input path in INPUT ORDER, plus the clamped window.
 
     The leg windows are read first and intersected, and every config leg is then
@@ -215,11 +219,10 @@ def load_runs(
     config and is re-run in the worker pool. Each leg is slotted back at its input
     index, so the pool's completion order can never reorder the report.
     """
+    paths = request.paths
     assert len(paths) >= 1
     raws = [_read_json(path) for path in paths]
-    windows = [
-        _declared_window(path, raw, start, end) for path, raw in zip(paths, raws)
-    ]
+    windows = [_declared_window(path, raw, request) for path, raw in zip(paths, raws)]
     clamp = clamp_windows(windows, paths)
     legs: list[Leg | None] = [None] * len(paths)
     config_legs: list[_ConfigLeg] = []
@@ -230,7 +233,7 @@ def load_runs(
             if "equity_curve" in raw:
                 trimmed = window != (clamp.start, clamp.end)
                 mode = "clipped" if trimmed else "as-reported"
-                legs[index] = _leg(path, raw, mode, window)
+                legs[index] = _leg(raw, _LegRequest(path, mode, window))
             else:
                 config_legs.append(
                     _ConfigLeg(
@@ -242,12 +245,13 @@ def load_runs(
                         clamp.end.isoformat(),
                     )
                 )
-        payloads = _run_configs(config_legs, workers)
+        payloads = _run_configs(config_legs, request.workers)
         for config_leg, payload in zip(config_legs, payloads):
             assert "equity_curve" in payload
             assert legs[config_leg.index] is None
             legs[config_leg.index] = _leg(
-                config_leg.path, payload, "re-run", windows[config_leg.index]
+                payload,
+                _LegRequest(config_leg.path, "re-run", windows[config_leg.index]),
             )
     assert all(leg is not None for leg in legs)
     return [leg for leg in legs if leg is not None], clamp
@@ -277,12 +281,10 @@ def load_benchmark(symbol: str, frame: pd.DataFrame) -> Benchmark:
     tail_end = cast(pd.Timestamp, end_ts + pad)
     loaded = load_candles(
         [symbol],
-        warm_start,
-        tail_end,
-        "1d",
+        CandleWindow(from_datetime=warm_start, to_datetime=tail_end, bar="1d"),
         # A benchmark holiday hole must not veto the report; the alignment below
         # is what drops the missing dates.
-        max_gap=pd.Timedelta.max,
+        GapPolicy(max_gap=pd.Timedelta.max),
     )
     if loaded.empty:
         raise SystemExit(f"benchmark {symbol}: no daily candles over {start} -> {end}")

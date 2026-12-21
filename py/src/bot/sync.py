@@ -29,7 +29,7 @@ from datetime import date, timedelta
 from typing import Protocol
 
 from src.bt.warmup import parse_warmup_days
-from src.data.dl import download
+from src.data.dl import DownloadRequest, download
 from src.db.path import resolve_db_path
 from src.live.types import LiveConfig
 
@@ -83,13 +83,9 @@ def _exclusive_sync_lock() -> Generator[None]:
         os.close(fd)
 
 
-async def _download(
-    symbols: list[str], from_date: date, bar: str, timeout_s: float
-) -> None:
-    """Fetch candles under a bot-owned deadline (``download`` has no timeout)."""
-    await asyncio.wait_for(
-        download(symbols, from_date=from_date, bar=bar), timeout=timeout_s
-    )
+async def _download(request: DownloadRequest, timeout_s: float) -> None:
+    """Fetch the request's candles under a bot-owned deadline (no timeout in dl)."""
+    await asyncio.wait_for(download(request), timeout=timeout_s)
 
 
 def sync_cfg(
@@ -103,8 +99,9 @@ def sync_cfg(
     """
     bar = cfg.bars[0]
     from_date = derive_from_date(cfg, today)
+    request = DownloadRequest(tuple(cfg.symbols), from_date=from_date, bar=bar)
     with _exclusive_sync_lock():
-        asyncio.run(_download(list(cfg.symbols), from_date, bar, timeout_s))
+        asyncio.run(_download(request, timeout_s))
 
 
 __all__ = [

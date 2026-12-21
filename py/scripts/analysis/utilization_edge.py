@@ -40,6 +40,7 @@ import argparse
 import json
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -230,8 +231,27 @@ def bursts_table(frame: pd.DataFrame) -> pd.DataFrame:
     return table
 
 
-def trailing_vol(equity: pd.Series, ts: pd.Timestamp, window: int) -> float:
+@dataclass(frozen=True)
+class _QueryWindow:
+    """A point-in-time cursor and trailing bar window for one feature read."""
+
+    ts: pd.Timestamp
+    window: int
+
+
+@dataclass(frozen=True)
+class _FeatureSources:
+    """The bar frame, trade table and candle store feeding burst features."""
+
+    frame: pd.DataFrame
+    trades: pd.DataFrame
+    store: CandleStore
+
+
+def trailing_vol(equity: pd.Series, query: _QueryWindow) -> float:
     """Std-dev of the last ``window`` daily log equity returns ending at ``ts``."""
+    ts = query.ts
+    window = query.window
     series = equity.loc[:ts]
     if len(series) <= window:
         return math.nan
@@ -241,9 +261,11 @@ def trailing_vol(equity: pd.Series, ts: pd.Timestamp, window: int) -> float:
 
 
 def cross_sectional_vol(
-    store: CandleStore, symbols: Sequence[str], ts: pd.Timestamp, window: int
+    store: CandleStore, symbols: Sequence[str], query: _QueryWindow
 ) -> float:
     """Mean trailing ``window``-bar close vol of the symbols held at ``ts``."""
+    ts = query.ts
+    window = query.window
     vols: list[float] = []
     for symbol in symbols:
         candles = store.get((symbol, "1d"))
@@ -266,8 +288,10 @@ def held_symbols(trades: pd.DataFrame, ts: pd.Timestamp) -> list[str]:
     return sorted(set(live["symbol"]))
 
 
-def candidate_symbols(store: CandleStore, ts: pd.Timestamp, min_bars: int) -> int:
+def candidate_symbols(store: CandleStore, query: _QueryWindow) -> int:
     """Proxy for the selector's candidate pool: symbols with ``min_bars`` bars."""
+    ts = query.ts
+    min_bars = query.window
     count = 0
     for key in store:
         candles = store[key]
@@ -289,11 +313,12 @@ def concurrency(frame: pd.DataFrame, trades: pd.DataFrame) -> np.ndarray:
 
 def burst_features(
     bursts: pd.DataFrame,
-    frame: pd.DataFrame,
-    trades: pd.DataFrame,
-    store: CandleStore,
+    sources: _FeatureSources,
 ) -> pd.DataFrame:
     """Attach point-in-time features to each burst, measured at its start bar."""
+    frame = sources.frame
+    trades = sources.trades
+    store = sources.store
     equity = frame["equity"]
     util = frame["utilization"]
     rows = []
@@ -307,6 +332,7 @@ def burst_features(
             else math.nan
         )
         prev_end = bursts["end"].iloc[pos - 1] if pos > 0 else pd.NaT
+        query = _QueryWindow(ts=start, window=VOL_WINDOW)
         rows.append(
             {
                 "start": start,
@@ -315,15 +341,17 @@ def burst_features(
                 "return_pct": float(burst["return_pct"]),
                 "peak_util": float(burst["peak_util"]),
                 "mean_util": float(burst["mean_util"]),
-                "vol_equity": trailing_vol(equity, start, VOL_WINDOW),
-                "vol_held_xs": cross_sectional_vol(store, held, start, VOL_WINDOW),
+                "vol_equity": trailing_vol(equity, query),
+                "vol_held_xs": cross_sectional_vol(store, held, query),
                 "trailing_util": prior_util,
                 "days_since_last": (
                     float((start - prev_end).total_seconds() / 86400.0)
                     if pos > 0
                     else math.nan
                 ),
-                "candidate_symbols": candidate_symbols(store, start, PROXY_MIN_BARS),
+                "candidate_symbols": candidate_symbols(
+                    store, _QueryWindow(ts=start, window=PROXY_MIN_BARS)
+                ),
                 "held_symbols": len(held),
             }
         )
@@ -405,7 +433,12 @@ def median_split(
 
 def trade_vol_terciles(trades: pd.DataFrame, equity: pd.Series) -> dict[str, Any]:
     """Trade outcome conditioned on entry-time trailing portfolio equity vol."""
-    vol = np.array([trailing_vol(equity, ts, VOL_WINDOW) for ts in trades["entry"]])
+    vol = np.array(
+        [
+            trailing_vol(equity, _QueryWindow(ts=ts, window=VOL_WINDOW))
+            for ts in trades["entry"]
+        ]
+    )
     ok = np.isfinite(vol)
     if int(ok.sum()) < 6:
         return {"n": int(ok.sum()), "note": "too few trades with a vol history"}
@@ -805,15 +838,81 @@ def _flat_cause(
     }
 
 
+@dataclass(frozen=True)
+class _AnalysisFrames:
+    """The bar frame, trade table and burst features of one analysis run."""
+
+    frame: pd.DataFrame
+    trades: pd.DataFrame
+    features: pd.DataFrame
+
+
+def _run_section(
+    results: BacktestResults, frame: pd.DataFrame, trades: pd.DataFrame
+) -> dict[str, Any]:
+    """Headline run counters and utilization summary."""
+    util = frame["utilization"].to_numpy()
+    return {
+        "bars": len(frame),
+        "mean_utilization": float(util.mean()),
+        "pct_flat": float((util <= FLAT_EPS).mean() * 100.0),
+        "peak_utilization": float(util.max()),
+        "total_trades": len(trades),
+        "scaled_trades": int(results.pf.scaled_trades),
+        "rejected_trades": int(results.pf.rejected_trades),
+        "reported_capital_utilization": float(results.pf.capital_utilization),
+    }
+
+
+def _q1_section(trades: pd.DataFrame) -> dict[str, Any]:
+    """Trade outcome, annual and per-symbol sections."""
+    return {
+        "overall": pnl_stats(
+            trades["pnl"].to_numpy(), trades["holding_days"].to_numpy()
+        ),
+        "per_year": yearly_stats(trades),
+        "symbols": symbol_concentration(trades),
+    }
+
+
+def _q2_section(
+    frame: pd.DataFrame, features: pd.DataFrame, flat_cause: dict[str, Any]
+) -> dict[str, Any]:
+    """Utilization buckets, burst features and flatness causes."""
+    return {
+        "utilization_buckets": util_buckets(frame),
+        "bursts": features.to_dict("records"),
+        "flat_cause": flat_cause,
+    }
+
+
+def _q3_section(
+    features: pd.DataFrame,
+    prediction: dict[str, dict[str, Any]],
+    trade_vol: dict[str, Any],
+) -> dict[str, Any]:
+    """Conditional-sizing evidence: distributions, splits and correlations."""
+    return {
+        "sweep_report": str(SWEEP_REPORT),
+        "burst_return_distribution": return_summary(features, "return_pct"),
+        "vol_conditioning": {
+            "vol_equity": median_split(features, "vol_equity"),
+            "vol_held_xs": median_split(features, "vol_held_xs"),
+        },
+        "trade_vol_terciles": trade_vol,
+        "prediction": prediction,
+    }
+
+
 def build_payload(
     config: Path,
     results: BacktestResults,
-    frame: pd.DataFrame,
-    trades: pd.DataFrame,
-    features: pd.DataFrame,
+    frames: _AnalysisFrames,
 ) -> dict[str, Any]:
     """Assemble every aggregate the markdown and JSON deliverables report."""
-    util = frame["utilization"].to_numpy()
+    frame = frames.frame
+    trades = frames.trades
+    features = frames.features
     prediction = correlations(
         features,
         [
@@ -828,38 +927,12 @@ def build_payload(
     )
     return {
         "config": str(config),
-        "run": {
-            "bars": len(frame),
-            "mean_utilization": float(util.mean()),
-            "pct_flat": float((util <= FLAT_EPS).mean() * 100.0),
-            "peak_utilization": float(util.max()),
-            "total_trades": len(trades),
-            "scaled_trades": int(results.pf.scaled_trades),
-            "rejected_trades": int(results.pf.rejected_trades),
-            "reported_capital_utilization": float(results.pf.capital_utilization),
-        },
-        "q1": {
-            "overall": pnl_stats(
-                trades["pnl"].to_numpy(), trades["holding_days"].to_numpy()
-            ),
-            "per_year": yearly_stats(trades),
-            "symbols": symbol_concentration(trades),
-        },
-        "q2": {
-            "utilization_buckets": util_buckets(frame),
-            "bursts": features.to_dict("records"),
-            "flat_cause": _flat_cause(results, frame, trades),
-        },
-        "q3": {
-            "sweep_report": str(SWEEP_REPORT),
-            "burst_return_distribution": return_summary(features, "return_pct"),
-            "vol_conditioning": {
-                "vol_equity": median_split(features, "vol_equity"),
-                "vol_held_xs": median_split(features, "vol_held_xs"),
-            },
-            "trade_vol_terciles": trade_vol_terciles(trades, frame["equity"]),
-            "prediction": prediction,
-        },
+        "run": _run_section(results, frame, trades),
+        "q1": _q1_section(trades),
+        "q2": _q2_section(frame, features, _flat_cause(results, frame, trades)),
+        "q3": _q3_section(
+            features, prediction, trade_vol_terciles(trades, frame["equity"])
+        ),
     }
 
 
@@ -916,8 +989,14 @@ def main() -> None:
     frame = bar_frame(results.final_state.portfolio.equity_curve)
     trades = trades_frame(results.pf.trades)
     bursts = bursts_table(frame)
-    features = burst_features(bursts, frame, trades, results.data)
-    payload = build_payload(args.config, results, frame, trades, features)
+    features = burst_features(
+        bursts, _FeatureSources(frame=frame, trades=trades, store=results.data)
+    )
+    payload = build_payload(
+        args.config,
+        results,
+        _AnalysisFrames(frame=frame, trades=trades, features=features),
+    )
 
     args.md.parent.mkdir(parents=True, exist_ok=True)
     args.json.parent.mkdir(parents=True, exist_ok=True)

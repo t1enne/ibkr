@@ -55,6 +55,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 from src.bt.strategies._fund_amp import (
     FundMetric,
+    FundTilt,
     _fund_pit,
     _ttm,
     fund_cross_section,
@@ -62,7 +63,7 @@ from src.bt.strategies._fund_amp import (
     pct_rank,
 )
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 
 STRATEGY_TYPE = "vol_mr_weekly_dsl"
 _STATE_KEY = "vol_mr_weekly_state"
@@ -174,6 +175,16 @@ class _SymState:
     closes: list[float] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class _VolSignal:
+    """One evaluated symbol bar: its percentile, close and realized vol."""
+
+    sym: str
+    pct: float
+    close_t: float
+    vol_w: float | None
+
+
 @strategy(stateful=True)
 def on_candle(ctx: StrategyContext) -> None:
     params: Params = ctx.params
@@ -219,7 +230,7 @@ def on_candle(ctx: StrategyContext) -> None:
         # vol_w is only needed by the break-even stop.
         vol_w = _vol_now(st.closes, params.vol_win) if params.be_k > 0.0 else None
         close_t = float(st.closes[-1])  # the just-completed week's close
-        _evaluate(ctx, params, sym, pct, close_t, vol_w)
+        _evaluate(ctx, _VolSignal(sym, pct, close_t, vol_w))
 
 
 def _on_candle_daily(ctx: StrategyContext, p: Params) -> None:
@@ -249,7 +260,7 @@ def _on_candle_daily(ctx: StrategyContext, p: Params) -> None:
             continue  # warmup: accumulate only, never emit
         close_t = float(arr[-1])  # completed signal-bar close
         vol_w = _vol_now(arr, p.vol_win) if p.be_k > 0.0 else None
-        _evaluate(ctx, p, sym, pct, close_t, vol_w)
+        _evaluate(ctx, _VolSignal(sym, pct, close_t, vol_w))
 
 
 def _vol_now(closes: Sequence[float] | np.ndarray, vol_win: int) -> float | None:
@@ -310,19 +321,14 @@ def _vol_percentile(
     return pct
 
 
-def _evaluate(
-    ctx: StrategyContext,
-    p: Params,
-    sym: str,
-    pct: float,
-    close_t: float,
-    vol_w: float | None,
-) -> None:
-    """Emit the exit (holding) or the score-sized long entry (flat) for ``sym``.
+def _evaluate(ctx: StrategyContext, sig: _VolSignal) -> None:
+    """Emit the exit (holding) or the score-sized long entry (flat) for ``sig``.
 
-    ``close_t`` is the completed signal close that produced ``pct``, and
-    ``vol_w`` its realized vol (``None`` when unreadable/skipped).
+    ``sig.close_t`` is the completed signal close that produced ``sig.pct``, and
+    ``sig.vol_w`` its realized vol (``None`` when unreadable/skipped).
     """
+    p: Params = ctx.params
+    sym, pct, close_t, vol_w = sig.sym, sig.pct, sig.close_t, sig.vol_w
     holding = ctx.position(sym) is not None
     # The running peak close (``hi``) backs the break-even stop; no stop -> no
     # map.
@@ -364,7 +370,9 @@ def _evaluate(
                 held.pop(sym, None)
             ctx.close(
                 sym,
-                reason=f"[vol-mr] breakeven c={close_t:.2f} entry={entry:.2f}",
+                CloseSpec(
+                    reason=f"[vol-mr] breakeven c={close_t:.2f} entry={entry:.2f}"
+                ),
             )
             return
         if pct <= _EXIT_PCT:
@@ -372,16 +380,16 @@ def _evaluate(
                 hold_hi.pop(sym, None)
             if held is not None:
                 held.pop(sym, None)
-            ctx.close(sym, reason=f"[vol-mr] vol normalized p={pct:.2f}")
+            ctx.close(sym, CloseSpec(reason=f"[vol-mr] vol normalized p={pct:.2f}"))
             return
         if p.exit_on_rank_loss:
-            r = _fund_pct(ctx, p.fund_turnover, p.fund_revaccel, p.entry_ret).get(sym)
+            r = _fund_pct(ctx).get(sym)
             if r is not None and r < 0.5:
                 if hold_hi is not None:
                     hold_hi.pop(sym, None)
                 if held is not None:
                     held.pop(sym, None)
-                ctx.close(sym, reason=f"[vol-mr] rank lost r={r:.2f}")
+                ctx.close(sym, CloseSpec(reason=f"[vol-mr] rank lost r={r:.2f}"))
                 return
         if held is not None:
             weeks = held.get(sym, 0) + 1
@@ -389,7 +397,7 @@ def _evaluate(
                 held.pop(sym, None)
                 if hold_hi is not None:
                     hold_hi.pop(sym, None)
-                ctx.close(sym, reason=f"[vol-mr] time stop {weeks}w")
+                ctx.close(sym, CloseSpec(reason=f"[vol-mr] time stop {weeks}w"))
             else:
                 held[sym] = weeks
         return
@@ -410,7 +418,7 @@ def _evaluate(
     if p.fund_rank_q > 0.0:
         # Rank gate REPLACES fund_amp: both read the same composite, so
         # multiplying would double-count it.
-        r = _fund_pct(ctx, p.fund_turnover, p.fund_revaccel, p.entry_ret).get(sym)
+        r = _fund_pct(ctx).get(sym)
         if r is None:
             return  # unreadable composite cannot be ranked -> no entry
         if p.fund_rank_tilt:
@@ -420,13 +428,7 @@ def _evaluate(
         elif r < 1.0 - p.fund_rank_q:
             return
     else:
-        fund_amp = _fund_composite(
-            ctx,
-            p.fund_str,
-            p.fund_turnover,
-            p.fund_revaccel,
-            p.entry_ret,
-        ).get(sym, 1.0)
+        fund_amp = _fund_composite(ctx, p.fund_str).get(sym, 1.0)
     n = max(1, len(ctx.symbols))
     size = (
         (_MAX_GROSS / (_VOL_SCORE_MAX * n)) * vol_score * fund_amp * mult * p.size_mult
@@ -441,11 +443,13 @@ def _evaluate(
         sl = ctx.price(sym) * (1.0 - p.stop_pct)
     ctx.long(
         sym,
-        size=size,
-        sl=sl,
-        tag="vol-mr",
-        reason=reason,
-        size_mode="equity",
+        OrderSpec(
+            size=size,
+            sl=sl,
+            tag="vol-mr",
+            reason=reason,
+            size_mode="equity",
+        ),
     )
 
 
@@ -537,12 +541,7 @@ def _entry_ret_pct(ctx: StrategyContext) -> dict[str, float]:
     return out
 
 
-def _fund_pct(
-    ctx: StrategyContext,
-    turnover: bool = False,
-    revaccel: bool = False,
-    entry_ret: bool = False,
-) -> dict[str, float]:
+def _fund_pct(ctx: StrategyContext) -> dict[str, float]:
     """Raw composite fundamental percentile keyed by symbol, per cursor.
 
     Each kind in ``_FUND_KINDS`` contributes its cross-section percentile over
@@ -559,6 +558,8 @@ def _fund_pct(
     Cached per cursor AND all flags in ``ctx.shared`` under its own bounded key.
     """
     cache: dict[object, dict[str, float]] = ctx.shared.setdefault(_FUND_PCT_KEY, {})
+    p: Params = ctx.params
+    turnover, revaccel, entry_ret = p.fund_turnover, p.fund_revaccel, p.entry_ret
     stamp: object = (ctx.candle.timestamp, turnover, revaccel, entry_ret)
     if stamp in cache:
         return cache[stamp]
@@ -569,7 +570,7 @@ def _fund_pct(
     # Percentiles do not depend on the multiplier strength (only mean_mult does),
     # so one fixed strength serves every config; the key carries the flags.
     for kind in kinds:
-        for sym, r in fund_cross_section(ctx, kind, 1.0).pct.items():
+        for sym, r in fund_cross_section(ctx, FundTilt(kind, 1.0)).pct.items():
             per_kind.setdefault(sym, []).append(r)
     if turnover:
         for sym, r in _turnover_pct(ctx).items():
@@ -589,13 +590,7 @@ def _fund_pct(
     return out
 
 
-def _fund_composite(
-    ctx: StrategyContext,
-    strength: float,
-    turnover: bool = False,
-    revaccel: bool = False,
-    entry_ret: bool = False,
-) -> dict[str, float]:
+def _fund_composite(ctx: StrategyContext, strength: float) -> dict[str, float]:
     """Conserved composite fundamental multiplier keyed by symbol.
 
     Reads the per-kind percentile means from ``_fund_pct`` (all flags
@@ -610,10 +605,12 @@ def _fund_composite(
     if strength == 0.0:
         return {}
     cache: dict[object, dict[str, float]] = ctx.shared.setdefault(_FUND_XS_KEY, {})
+    p: Params = ctx.params
+    turnover, revaccel, entry_ret = p.fund_turnover, p.fund_revaccel, p.entry_ret
     stamp: object = (ctx.candle.timestamp, turnover, revaccel, entry_ret)
     if stamp in cache:
         return cache[stamp]
-    pct = _fund_pct(ctx, turnover, revaccel, entry_ret)
+    pct = _fund_pct(ctx)
     if not pct:
         out: dict[str, float] = {}
     else:

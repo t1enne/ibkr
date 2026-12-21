@@ -16,9 +16,10 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from src.bt.engine.backtest import Backtest, run
+from src.bt.engine.backtest import Backtest, BacktestInputs, run
 from src.bt.state.types import Trade
 from src.bt.strategies.dsl import StrategyContext, strategy
+from src.bt.strategies.types import OrderSpec
 from src.bt.types import StrategyConfig
 
 #: Bar k's open and close. Every number differs from its neighbours, so a fill
@@ -44,7 +45,7 @@ def _enter_on_second_bar(ctx: StrategyContext):
     n = ctx.shared.setdefault("_n", 0)
     ctx.shared["_n"] = n + 1
     if n == 1:
-        ctx.long(ctx.candle.symbol, size=0.05, reason="entry")
+        ctx.long(ctx.candle.symbol, OrderSpec(size=0.05, reason="entry"))
 
 
 def _feed() -> pd.DataFrame:
@@ -86,7 +87,9 @@ def _cfg(fill_next_bar: bool) -> StrategyConfig:
 def _entry(fill_next_bar: bool) -> Trade:
     """The single entry trade of a run over the shared feed."""
     results = run(
-        Backtest(_cfg(fill_next_bar)), _feed(), _FixtureMod(_enter_on_second_bar)
+        Backtest(_cfg(fill_next_bar)),
+        _feed(),
+        BacktestInputs(strategy_mod=_FixtureMod(_enter_on_second_bar)),
     )
     assert len(results.pf.trades) == 1
     return results.pf.trades[0]

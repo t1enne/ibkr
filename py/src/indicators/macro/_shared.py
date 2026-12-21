@@ -46,6 +46,8 @@ from typing import BinaryIO
 import numpy as np
 import pandas as pd
 
+from src.indicators.macro.types import MacroSourceConfig
+
 #: Repo root, resolved file-relative so a macro read never depends on the
 #: process cwd (``src/db/path.py``'s rule: never read the wrong file because
 #: the process started elsewhere). ``parents[3]`` = the ``py/`` package root.
@@ -220,8 +222,7 @@ def deflated_log_prices(
 def init_macro_indicator(
     name: str,
     series: pd.Series | None = None,
-    source_dir: str | Path | None = None,
-    country: str = _USA,
+    source: MacroSourceConfig | None = None,
 ) -> MacroIndicator:
     """Return a lookahead-free callable ``f(ts) -> float | None`` for ``name``.
 
@@ -244,23 +245,21 @@ def init_macro_indicator(
         series: optional already-loaded daily Series to bind directly, skipping
             all file I/O. This is the fast path for backtest loops that load a
             bundle once.
-        source_dir: directory holding the asset CSVs (default ``assets/``). For
-            ``"cpi"`` the file ``<source_dir>/cpi.csv`` is used.
-        country: country code for the CPI load (default ``"USA"``); ignored for
-            FRED series.
+        source: source directory and CPI country config (default
+            :class:`MacroSourceConfig`).
 
     Returns:
         Callable ``f(ts)`` returning the latest ``float`` known at or before
         ``ts``, or ``None`` when ``ts`` precedes the series coverage.
     """
-    s = series if series is not None else load_macro_series(name, source_dir, country)
+    resolved = source if source is not None else MacroSourceConfig()
+    s = series if series is not None else load_macro_series(name, source=resolved)
     return MacroIndicatorLambda(s)
 
 
 def load_macro_series(
     name: str,
-    source_dir: str | Path | None = None,
-    country: str = _USA,
+    source: MacroSourceConfig | None = None,
 ) -> pd.Series:
     """Load one macro asset as a daily forward-filled Series (dispatch by name).
 
@@ -273,11 +272,16 @@ def load_macro_series(
         FileNotFoundError: the named asset file does not exist (the message
             names the fetch script).
     """
+    resolved = source if source is not None else MacroSourceConfig()
     if name == "cpi":
         # World Bank chained-index loader takes a file path (or None for default).
-        src = Path(source_dir) / "cpi.csv" if source_dir is not None else None
-        return load_cpi_price_index(source=src, country=country)
-    return load_daily(name, source_dir=source_dir)
+        src = (
+            Path(resolved.source_dir) / "cpi.csv"
+            if resolved.source_dir is not None
+            else None
+        )
+        return load_cpi_price_index(source=src, country=resolved.country)
+    return load_daily(name, source_dir=resolved.source_dir)
 
 
 class MacroIndicatorLambda:

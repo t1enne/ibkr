@@ -21,11 +21,17 @@ Usage in a strategy module:
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
 from datetime import datetime
-from typing import Literal, Self, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar, cast
 
 import pandas as pd
+
+if TYPE_CHECKING:
+    from src.bt.strategies.fundamentals_context import Fundamentals
+    from src.bt.strategies.macro_context import Macro
+    from src.bt.strategies.ta_context import TaContext
 
 T = TypeVar("T", bound="StrategyParams")
 
@@ -174,3 +180,149 @@ class PlotSpec:
     markers: tuple[Marker, ...] = ()
     legs: tuple[Leg, ...] = ()
     profiles: tuple[Profile, ...] = ()
+
+
+# ---------------------------------------------------------------------------
+# DSL contracts — frozen payloads exchanged between the engine, the strategy
+# context and the strategy modules. None of these is a strategy JSON field:
+# ``Params`` (a ``StrategyParams`` subclass) stays the only JSON surface.
+# ---------------------------------------------------------------------------
+
+#: Headroom a :meth:`StrategyContext.resize` BUY leaves inside cash. It is not
+#: merely a spread haircut: the qty is computed at the DECISION bar's close and
+#: the fill lands at the NEXT OPEN, so the dollar cost of a fully-funded order is
+#: ``cash * (1 - reserve) * (1 + gap)``. 1% therefore rejects on any overnight gap
+#: above 1% -- measured on SPY daily, three entries at +1.10%, +1.11% and +1.83%
+#: were dropped for exactly that. 2% covers the largest gap seen on that feed
+#: with margin, and costs at most 2% of the entry weight (a capped fill lands
+#: UNDER the requested weight, never over).
+RESIZE_CASH_RESERVE = 0.02
+
+
+@dataclass(frozen=True)
+class DslEnv:
+    """Everything a ``StrategyContext`` reads beyond the bar it was built for.
+
+    ``params`` is the strategy module's typed ``Params`` instance (``Any``
+    because the engine resolves it to whichever dataclass the module declares).
+    ``fundamentals``/``macro`` are ``None`` when the run attached no such store,
+    so ``ctx.fundamentals``/``ctx.macro`` can fail loud instead of serving an
+    empty one.
+    """
+
+    params: Any
+    ta: TaContext
+    symbols: tuple[str, ...]
+    interval: str
+    fundamentals: Fundamentals | None = None
+    macro: Macro | None = None
+
+
+@dataclass(frozen=True)
+class OrderSpec:
+    """Payload of ``ctx.long``/``ctx.short``: one fresh lot's size and levels.
+
+    ``size`` is a 0..1 fraction of the ``size_mode`` capital base; ``None`` emits
+    ``qty=0`` so the engine's shared sizing layer computes the share count.
+    ``sl``/``tp`` are ABSOLUTE prices (the ``set_stops`` convention), never
+    fractions. ``reason=None`` maps to the action's own name (``"long"`` /
+    ``"short"``) at emit time -- the leg default.
+    """
+
+    size: float | None = None
+    sl: float | None = None
+    tp: float | None = None
+    tag: str = ""
+    reason: Any = None
+    size_mode: Literal["capital", "equity"] = "equity"
+
+
+@dataclass(frozen=True)
+class CloseSpec:
+    """Payload of ``ctx.close``: the exit reason and an optional intra-bar guard.
+
+    ``guard_price`` models an intra-bar stop trigger: the engine fills at the
+    adverse worse-of ``(guard, next_open)`` instead of naively at next open.
+    """
+
+    reason: Any = "close"
+    guard_price: float | None = None
+
+
+@dataclass(frozen=True)
+class PartialCloseSpec:
+    """Payload of ``ctx.partial_close``: the shed fraction and the lot target.
+
+    ``qty`` is a fraction ``(0, 1]`` of the target lot's current quantity. ``lot``
+    targets by ``position_id``; ``tag`` targets by the ``ctx.long(..., tag=...)``
+    label; for neither, the newest lot is used.
+    """
+
+    qty: float
+    lot: str = ""
+    tag: str = ""
+    reason: str = "partial close"
+
+
+@dataclass(frozen=True)
+class ResizeSpec:
+    """Payload of ``ctx.resize``: the target weight and its cash headroom.
+
+    ``size`` is the NET LONG target as a 0..1 fraction of live MTM equity;
+    ``cash_reserve`` bounds a BUY so the fill cannot overspend cash.
+    """
+
+    size: float
+    cash_reserve: float = RESIZE_CASH_RESERVE
+    reason: str = "resize"
+    tag: str = ""
+
+
+@dataclass(frozen=True)
+class StopSpec:
+    """Payload of ``ctx.set_stops``: absolute SL/TP levels for every open lot.
+
+    ``None`` for a leg leaves it unchanged; the portfolio layer ratchets the
+    levels (tighten-only, never widen).
+    """
+
+    sl: float | None = None
+    tp: float | None = None
+    reason: Any = "stops"
+    tag: str = ""
+
+
+@dataclass(frozen=True)
+class PlotView:
+    """What a post-run ``plot(ctx, params)`` call needs: symbol, interval, params."""
+
+    symbol: str
+    interval: str
+    params: Any = None
+
+
+@dataclass(frozen=True)
+class TaInit:
+    """Inputs of ``init_ta``/``TaContext.from_data``: which feeds to prefetch.
+
+    ``htf_feeds`` must be the SAME mapping instance handed to ``candle_generator``
+    so HTF feed rows equal the rows the engine accumulates. ``fundamentals``,
+    when given, is bound for the ``ctx.fundamentals`` metric accessors.
+    """
+
+    symbols: Sequence[str]
+    base_interval: str
+    htf_feeds: Mapping[str, pd.DataFrame] | None = None
+    fundamentals: Fundamentals | None = None
+
+
+@dataclass(frozen=True)
+class RollingSpan:
+    """Two rolling widths for a ``TaContext`` accessor (``vwatr_baseline``).
+
+    ``period`` is the inner indicator window and ``window`` the outer plain
+    rolling mean applied to it.
+    """
+
+    period: int = 14
+    window: int = 60

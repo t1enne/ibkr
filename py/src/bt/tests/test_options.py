@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from src.bt.engine.backtest import Backtest
-from src.bt.options import BtOptions, merge_bt_options
+from src.bt.options import BtOptionOverrides, BtOptions, merge_bt_options
 from src.bt.types import StrategyConfig
 from src.config import BtConfig, read_bt_config
 
@@ -85,22 +85,23 @@ def test_reader_rejects_a_non_bool(
 
 
 def test_default_wins_when_every_layer_is_unset() -> None:
-    merged = merge_bt_options(None, BtConfig(), _DEFAULT)
+    merged = merge_bt_options(BtOptionOverrides(), BtConfig(), _DEFAULT)
     assert merged == BtOptions(fill_next_bar=True)
 
 
 def test_config_toml_beats_the_code_default() -> None:
-    merged = merge_bt_options(None, BtConfig(fill_next_bar=False), _DEFAULT)
+    merged = merge_bt_options(
+        BtOptionOverrides(), BtConfig(fill_next_bar=False), _DEFAULT
+    )
     assert merged.fill_next_bar is False
 
 
 @pytest.mark.parametrize("strategy_field", [True, False])
 def test_strategy_field_beats_config_toml(strategy_field: bool) -> None:
     merged = merge_bt_options(
-        None,
+        BtOptionOverrides(strategy_field=strategy_field),
         BtConfig(fill_next_bar=not strategy_field),
         _DEFAULT,
-        strategy_field=strategy_field,
     )
     assert merged.fill_next_bar is strategy_field
 
@@ -108,10 +109,9 @@ def test_strategy_field_beats_config_toml(strategy_field: bool) -> None:
 @pytest.mark.parametrize("flag", [True, False])
 def test_flag_beats_every_layer(flag: bool) -> None:
     merged = merge_bt_options(
-        flag,
+        BtOptionOverrides(fill_next_bar=flag, strategy_field=not flag),
         BtConfig(fill_next_bar=not flag),
         _DEFAULT,
-        strategy_field=not flag,
     )
     assert merged.fill_next_bar is flag
 

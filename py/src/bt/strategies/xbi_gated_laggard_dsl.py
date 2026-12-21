@@ -47,7 +47,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 
 STRATEGY_TYPE = "xbi_gated_laggard_dsl"
 
@@ -209,7 +209,7 @@ def _flatten_long(ctx: StrategyContext, params: Params, reason: str) -> None:
         if _is_gate(sym, params.gate_symbol):
             continue
         if ctx.quantity(sym) > 1e-6:
-            ctx.close(sym, reason=reason)
+            ctx.close(sym, CloseSpec(reason=reason))
 
 
 def _refresh(ctx: StrategyContext, st: _Ctx, params: Params) -> None:
@@ -225,7 +225,7 @@ def _refresh(ctx: StrategyContext, st: _Ctx, params: Params) -> None:
         if _is_gate(sym, params.gate_symbol):
             continue
         if ctx.quantity(sym) > 1e-6 and sym not in targets:
-            ctx.close(sym, reason=f"[xbi-gld] rotate out {sym}")
+            ctx.close(sym, CloseSpec(reason=f"[xbi-gld] rotate out {sym}"))
 
     # (b) open fresh laggards, equal-weight
     current = {sym for sym in ctx.symbols if ctx.quantity(sym) > 1e-6}
@@ -234,9 +234,11 @@ def _refresh(ctx: StrategyContext, st: _Ctx, params: Params) -> None:
             continue
         ctx.long(
             sym,
-            size=params.position_size,
-            reason=f"[xbi-gld] long laggard {sym}",
-            size_mode="equity",
+            OrderSpec(
+                size=params.position_size,
+                reason=f"[xbi-gld] long laggard {sym}",
+                size_mode="equity",
+            ),
         )
 
     st.bars_to_refresh = params.hold_days

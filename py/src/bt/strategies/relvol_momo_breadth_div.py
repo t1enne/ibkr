@@ -45,7 +45,7 @@ from typing import Literal, cast
 import numpy as np
 
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 
 STRATEGY_TYPE = "relvol_momo_breadth_div"
 
@@ -89,16 +89,14 @@ class Book:
     mode: Literal["d", "zc"]
 
 
-def _coerce_books(
-    raw: object, bench: str, momo_sym: str, breadth_sym: str
-) -> tuple[Book, ...]:
+def _coerce_books(raw: object, p: Params) -> tuple[Book, ...]:
     """Coerce config rows (``["a", "b", "mode"]``) to frozen Books, LOUD.
 
     The engine holds ONE position per symbol, so a repeated or colliding symbol
     would make two surfaces fight over one engine book: refused before any trade.
     """
     assert isinstance(raw, (list, tuple)), f"books must be rows, got {raw!r}"
-    reserved = sorted({momo_sym, breadth_sym, bench})
+    reserved = sorted({p.momo_sym, p.breadth_sym, p.bench})
     seen: set[str] = set()
     books: list[Book] = []
     for row in raw:
@@ -122,6 +120,35 @@ def _coerce_books(
             seen.add(sym)
         books.append(Book(a=a, b=b, mode=cast('Literal["d", "zc"]', mode)))
     return tuple(books)
+
+
+@dataclass(frozen=True)
+class _OpenRequest:
+    """One surface's open order: its legs, per-leg size, reason and bucket."""
+
+    legs: tuple[str, ...]
+    size: float
+    reason: str
+    bucket: int
+
+
+@dataclass(frozen=True)
+class _ManageRequest:
+    """One holding surface's exit check: its legs, label, signal and caps."""
+
+    legs: tuple[str, ...]
+    label: str
+    sig: float
+    cap: int
+    bucket: int
+
+
+@dataclass(frozen=True)
+class _BarStep:
+    """This bar's bucket clock and VIX de-risking score."""
+
+    bucket: int
+    vix: float
 
 
 @dataclass(frozen=True)
@@ -171,7 +198,7 @@ class Params(StrategyParams):
         object.__setattr__(
             self,
             "books",
-            _coerce_books(self.books, self.bench, self.momo_sym, self.breadth_sym),
+            _coerce_books(self.books, self),
         )
         # ``_slots`` IS the floor of that expression, so this cannot fail -- assert
         # it anyway: a bad edit here must die at construction, not mid-run.
@@ -438,27 +465,27 @@ def _books_busy(ctx: StrategyContext, p: Params) -> int:
 def _shut(ctx: StrategyContext, legs: tuple[str, ...], reason: str) -> None:
     """Close both legs under one shared reason string."""
     for sym in legs:
-        ctx.close(sym, reason=reason)
+        ctx.close(sym, CloseSpec(reason=reason))
 
 
-def _open(
-    ctx: StrategyContext, legs: tuple[str, ...], size: float, reason: str, bucket: int
-) -> SurfaceState:
+def _open(ctx: StrategyContext, req: _OpenRequest) -> SurfaceState:
     """Open both legs at one share and stamp the episode's entry bucket."""
-    assert len(legs) == 2, f"a surface trades exactly two legs, got {legs!r}"
-    ctx.long(legs[0], size=size, reason=reason, size_mode="equity")
-    ctx.short(legs[1], size=size, reason=reason, size_mode="equity")
-    return SurfaceState(entry_bucket=bucket)
+    assert len(req.legs) == 2, f"a surface trades exactly two legs, got {req.legs!r}"
+    ctx.long(
+        req.legs[0],
+        OrderSpec(size=req.size, reason=req.reason, size_mode="equity"),
+    )
+    ctx.short(
+        req.legs[1],
+        OrderSpec(size=req.size, reason=req.reason, size_mode="equity"),
+    )
+    return SurfaceState(entry_bucket=req.bucket)
 
 
 def _manage(
     ctx: StrategyContext,
     st: SurfaceState,
-    legs: tuple[str, ...],
-    label: str,
-    sig: float,
-    cap: int,
-    bucket: int,
+    req: _ManageRequest,
 ) -> SurfaceState:
     """One HOLDING surface's bar: revert first, then the staleness cap.
 
@@ -468,16 +495,16 @@ def _manage(
     unknown, so only the revert rule applies — never age it out on this run's
     clock.
     """
-    reason = _revert_exit(label, sig)
+    reason = _revert_exit(req.label, req.sig)
     if reason is not None:
-        _shut(ctx, legs, reason)
+        _shut(ctx, req.legs, reason)
         return st
     if st.entry_bucket is None:
         return st
-    reason = _stale_exit(label, bucket - st.entry_bucket, cap)
+    reason = _stale_exit(req.label, req.bucket - st.entry_bucket, req.cap)
     if reason is None:
         return st
-    _shut(ctx, legs, reason)
+    _shut(ctx, req.legs, reason)
     # A cap exit arms the re-entry lock. The episode itself survives the close:
     # the fill lands next bar, and only a NEW entry rewrites the anchor.
     return replace(st, lock=True)
@@ -488,17 +515,21 @@ def _manage(
 # ---------------------------------------------------------------------------
 
 
-def _step_pair(
-    ctx: StrategyContext, p: Params, st: State, bucket: int, vix: float
-) -> State:
+def _step_pair(ctx: StrategyContext, st: State, step: _BarStep) -> State:
     """Advance the canonical pair: manage the open episode, else gate a new one."""
+    p: Params = ctx.params
     d = st.signal.pair
     if d is None:
         return st
     legs = _pair_legs(p)
     if _pair_held(ctx, legs):
         return replace(
-            st, pair=_manage(ctx, st.pair, legs, _PAIR_LABEL, d, _MAX_HOLD, bucket)
+            st,
+            pair=_manage(
+                ctx,
+                st.pair,
+                _ManageRequest(legs, _PAIR_LABEL, d, _MAX_HOLD, step.bucket),
+            ),
         )
     # Flat: a revert releases the lock; nothing else does.
     flat = replace(st.pair, lock=st.pair.lock and d >= _REVERT)
@@ -509,7 +540,13 @@ def _step_pair(
     return replace(
         st,
         pair=_open(
-            ctx, legs, _LEG_SIZE * vix, f"{_PAIR_LABEL} d={d:.2f} vix={vix:.2f}", bucket
+            ctx,
+            _OpenRequest(
+                legs,
+                _LEG_SIZE * step.vix,
+                f"{_PAIR_LABEL} d={d:.2f} vix={step.vix:.2f}",
+                step.bucket,
+            ),
         ),
     )
 
@@ -528,9 +565,7 @@ def _admit_order(p: Params, signals: Signals, flat: tuple[int, ...]) -> tuple[in
     )
 
 
-def _step_books(
-    ctx: StrategyContext, p: Params, st: State, bucket: int, vix: float
-) -> State:
+def _step_books(ctx: StrategyContext, st: State, step: _BarStep) -> State:
     """Advance every configured book: manage what holds, then admit the strongest.
 
     Cash is bounded by STRUCTURE: the pair is checked first, then at most
@@ -538,13 +573,14 @@ def _step_books(
     conviction and takes the top ``free = slots - busy``; a tie falls back to
     config order. An exit never frees its slot on the bar it fires.
     """
+    p: Params = ctx.params
     assert len(st.books) == len(p.books) == len(st.signal.books), (
         f"{len(st.books)} slots / {len(p.books)} books / {len(st.signal.books)} "
         "signals -- index alignment is broken"
     )
     # The pair entered THIS bucket cannot be seen as a position or a pending
     # order yet, so its entry bucket is the third tell.
-    blocked = _pair_busy(ctx, _pair_legs(p)) or st.pair.entry_bucket == bucket
+    blocked = _pair_busy(ctx, _pair_legs(p)) or st.pair.entry_bucket == step.bucket
     free = _slots(p) - _books_busy(ctx, p)
     states = list(st.books)
     qualified: list[int] = []
@@ -555,7 +591,11 @@ def _step_books(
         legs = (book.a, book.b)
         label = f"book {legs[0]}/{legs[1]}"
         if _held(ctx, book):
-            states[i] = _manage(ctx, states[i], legs, label, sig, p.book_cap, bucket)
+            states[i] = _manage(
+                ctx,
+                states[i],
+                _ManageRequest(legs, label, sig, p.book_cap, step.bucket),
+            )
             continue
         if _pending(ctx, legs):  # still filling (or closing): not flat yet
             continue
@@ -573,10 +613,12 @@ def _step_books(
         label = f"book {book.a}/{book.b}"
         states[i] = _open(
             ctx,
-            (book.a, book.b),
-            _conviction_size(p, sig) * vix,
-            f"{label} ({book.mode}) sig={sig:.2f} vix={vix:.2f} entry",
-            bucket,
+            _OpenRequest(
+                (book.a, book.b),
+                _conviction_size(p, sig) * step.vix,
+                f"{label} ({book.mode}) sig={sig:.2f} vix={step.vix:.2f} entry",
+                step.bucket,
+            ),
         )
     return replace(st, books=tuple(states))
 
@@ -591,6 +633,7 @@ def on_candle(ctx: StrategyContext) -> None:
     st = replace(st, signal=_resolve(ctx, p, st.signal))
     bucket = _bucket(st.signal.stamp)
     vix = _vix_score(ctx)
-    st = _step_pair(ctx, p, st, bucket, vix)
-    st = _step_books(ctx, p, st, bucket, vix)
+    step = _BarStep(bucket, vix)
+    st = _step_pair(ctx, st, step)
+    st = _step_books(ctx, st, step)
     _save(ctx, st)

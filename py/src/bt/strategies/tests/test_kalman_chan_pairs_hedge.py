@@ -29,8 +29,14 @@ from src.bt.state import (
     create_initial_portfolio,
 )
 from src.bt.strategies.dsl import StrategyContext
-from src.bt.strategies.kalman_chan_pairs_dsl import Params, _leg_sizes, _open_spread
+from src.bt.strategies.kalman_chan_pairs_dsl import (
+    Params,
+    _leg_sizes,
+    _open_spread,
+    _SpreadLegs,
+)
 from src.bt.strategies.ta_context import TaContext
+from src.bt.strategies.types import DslEnv, TaInit
 
 X, Y = "GDX", "SLV"  # (regressor, observed leg), the configs' own order
 CAPITAL = 100_000.0
@@ -87,12 +93,14 @@ def _ctx(px: float, py: float) -> StrategyContext:
         interval="1d",
     )
     ctx = StrategyContext(
-        state=state,
-        candle=candle,
-        params=Params(pair=(X, Y)),
-        ta=TaContext.from_data(data, (X, Y), "1d"),
-        symbols=(X, Y),
-        interval="1d",
+        state,
+        candle,
+        DslEnv(
+            params=Params(pair=(X, Y)),
+            ta=TaContext.from_data(data, TaInit(symbols=(X, Y), base_interval="1d")),
+            symbols=(X, Y),
+            interval="1d",
+        ),
     )
     ctx.shared = {}  # the engine's per-run holder; ``_open_spread`` records the side
     return ctx
@@ -107,7 +115,7 @@ def test_hedge_qty_is_floor_beta_times_y_shares():
     The pre-fix notional hedge emitted 0.3*0.75*100_000/32 = 703.125 shares.
     """
     ctx = _ctx(PX, PY)
-    _open_spread(ctx, X, Y, 1.0, BETA, PX, PY)
+    _open_spread(ctx, _SpreadLegs(X, Y, PX, PY, BETA), 1.0)
     signals = {signal.symbol: signal for signal in ctx._signals}
     y_shares = signals[Y].qty
     x_shares = signals[X].qty
@@ -126,8 +134,8 @@ def test_hedge_side_follows_the_spread_side_with_the_same_share_count():
     """Both legs mirror with the same share counts (item 9's short spread)."""
     long_ctx = _ctx(PX, PY)
     short_ctx = _ctx(PX, PY)
-    _open_spread(long_ctx, X, Y, 1.0, BETA, PX, PY)
-    _open_spread(short_ctx, X, Y, -1.0, BETA, PX, PY)
+    _open_spread(long_ctx, _SpreadLegs(X, Y, PX, PY, BETA), 1.0)
+    _open_spread(short_ctx, _SpreadLegs(X, Y, PX, PY, BETA), -1.0)
 
     long_sig = {signal.symbol: signal for signal in long_ctx._signals}
     short_sig = {signal.symbol: signal for signal in short_ctx._signals}
@@ -143,8 +151,10 @@ def test_leg_sizes_floors_off_the_y_count_that_actually_fills():
     """The floor is on the ABSOLUTE count, applied to the rounded y qty."""
     # beta*y_shares = 0.9996 -> 0 hedge shares, which must raise, not go naked.
     with pytest.raises(AssertionError, match="floors to zero"):
-        _leg_sizes(CAPITAL, PX, PY, 0.0006664, 0.3)
+        _leg_sizes(_SpreadLegs(X, Y, PX, PY, 0.0006664), CAPITAL, 0.3)
     # A fractional product drops the fraction: floor(1.9999) = 1 share.
-    y_frac, x_frac = _leg_sizes(CAPITAL, PX, PY, 1.9999 / 1_500.0, 0.3)
+    y_frac, x_frac = _leg_sizes(
+        _SpreadLegs(X, Y, PX, PY, 1.9999 / 1_500.0), CAPITAL, 0.3
+    )
     assert y_frac * CAPITAL / PY == pytest.approx(1_500.0)
     assert x_frac * CAPITAL / PX == pytest.approx(1.0)

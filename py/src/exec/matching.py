@@ -23,16 +23,10 @@ from __future__ import annotations
 
 import pandas as pd
 
-from src.exec.types import Fill, OrderRequest, OrderSide, OrderType
+from src.exec.types import BarPrices, Fill, OrderRequest, OrderSide, OrderType
 
 
-def match_price(
-    order: OrderRequest,
-    *,
-    open_: float,
-    high: float,
-    low: float,
-) -> float | None:
+def match_price(order: OrderRequest, bar: BarPrices) -> float | None:
     """Base fill price for one bar, or ``None`` when the bar does not fill it.
 
     MKT is unconditional (the bar's open is the fill). LMT requires the bar's
@@ -40,14 +34,14 @@ def match_price(
     or an unknown order type, never fills.
     """
     if order.order_type is OrderType.MKT:
-        return open_
+        return bar.open_
     if order.order_type is OrderType.LMT:
         limit = order.limit_price
         if limit is None:
             return None
         if order.side is OrderSide.BUY:
-            return min(limit, open_) if low <= limit else None
-        return max(limit, open_) if high >= limit else None
+            return min(limit, bar.open_) if bar.low <= limit else None
+        return max(limit, bar.open_) if bar.high >= limit else None
     return None
 
 
@@ -65,7 +59,8 @@ def match_bar(order: OrderRequest, bars: pd.DataFrame) -> Fill | None:
     if bars is None or bars.empty:
         return None
     row = bars.iloc[0]
-    price = match_price(order, open_=row["open"], high=row["high"], low=row["low"])
+    bar = BarPrices(open_=row["open"], high=row["high"], low=row["low"])
+    price = match_price(order, bar)
     if price is None:
         return None
     ts = bars.index[0]

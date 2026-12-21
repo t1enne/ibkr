@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -11,6 +12,20 @@ import click
 
 from src.bt.cmds._shared import format_option
 from src.bt.parallel import MAX_WORKERS
+from src.shared.cli import TypedCommand
+
+
+@dataclass(frozen=True)
+class ComboCli:
+    """Frozen Click payload: field names match the ``combo`` Click params."""
+
+    runs: tuple[Path, ...]
+    weights_spec: str | None
+    start: str | None
+    end: str | None
+    benchmark: str
+    workers: int | None
+    fmt: str
 
 
 def _iso_date(
@@ -26,7 +41,7 @@ def _iso_date(
     return value
 
 
-@click.command(name="combo")
+@click.command(name="combo", cls=TypedCommand)
 @click.argument(
     "runs",
     nargs=-1,
@@ -74,27 +89,25 @@ def _iso_date(
     ),
 )
 @format_option()
-def combo(
-    runs: tuple[Path, ...],
-    weights_spec: str | None,
-    start: str | None,
-    end: str | None,
-    benchmark: str,
-    workers: int | None,
-    fmt: str,
-) -> None:
+def combo(args: ComboCli) -> None:
     """Blend N ``bt run -F json`` payloads / strategy configs into one report."""
-    from src.bt.combo import render_combo, render_combo_json
+    from src.bt.combo import ComboRequest, render_combo, render_combo_json
     from src.shared.style import COLOR, PLAIN
 
-    if fmt == "json":
-        payload = render_combo_json(runs, weights_spec, start, end, benchmark, workers)
+    request = ComboRequest(
+        paths=args.runs,
+        weights_spec=args.weights_spec,
+        start=args.start,
+        end=args.end,
+        benchmark=args.benchmark,
+        workers=args.workers,
+    )
+    if args.fmt == "json":
+        payload = render_combo_json(request)
         click.echo(json.dumps(payload, indent=2, allow_nan=False))
         return
     style = COLOR if sys.stdout.isatty() else PLAIN
-    lines = render_combo(
-        runs, weights_spec, start, end, benchmark, workers, style=style
-    )
+    lines = render_combo(request, style=style)
     click.echo("\n".join(lines))
 
 

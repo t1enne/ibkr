@@ -21,8 +21,6 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import date
-from pathlib import Path
 from types import MappingProxyType
 
 import click
@@ -31,6 +29,7 @@ import pandas as pd
 from src.data.fundamentals.normalize import is_ifrs_only, sec_payload_to_rows
 from src.data.fundamentals.schema import FundamentalRow, bootstrap, insert_fundamentals
 from src.data.fundamentals.sec_client import download_fundamentals
+from src.data.fundamentals.types import FilingWindow, FundamentalsDownloadRequest
 from src.data.symbols import market_for_ticker
 from src.data.ticker import SEP, parse
 from src.data.venue import is_bare_venue, venue_of
@@ -115,15 +114,15 @@ def _sec_listed_symbols(
 
 def _window(
     rows: list[FundamentalRow],
-    from_date: date | None,
-    to_date: date | None,
+    window: FilingWindow,
 ) -> list[FundamentalRow]:
-    """Filter rows to filings inside ``[from_date, to_date]`` (inclusive).
+    """Filter rows to filings inside ``window`` (inclusive bounds).
 
     Bounds the *filed* date, not the fiscal period: a download window is about
     which filings to pull, and a 10-K filed in 2024 restates 2022's period —
     excluding it by period date would drop exactly the PIT facts we keep.
     """
+    from_date, to_date = window.from_date, window.to_date
     if from_date is None and to_date is None:
         return rows
     low = pd.Timestamp(from_date) if from_date else None
@@ -136,13 +135,9 @@ def _window(
 
 
 async def download(
-    symbols: list[str],
-    from_date: date | None = None,
-    to_date: date | None = None,
-    refresh: bool = False,
-    cache: str | Path | None = None,
+    request: FundamentalsDownloadRequest,
 ) -> tuple[DownloadRecap, ...]:
-    """Fetch and persist fundamentals for ``symbols``; returns per-symbol recap.
+    """Fetch and persist fundamentals for ``request.symbols``; per-symbol recap.
 
     Shows its own ``fundamentals`` progress bar on stderr. The merged ``data dl``
     command runs ``dl.run_fundamentals`` instead, which owns a bar for the whole
@@ -164,12 +159,13 @@ async def download(
 
     No history is re-downloaded: ``companyfacts`` is cached per symbol on disk,
     so a warm run makes no HTTP call at all and an unchanged payload writes
-    nothing (``Unchanged``). ``--refresh`` is the only way to bypass the cache.
+    nothing (``Unchanged``). ``request.fetch.refresh`` is the only way to bypass
+    the cache.
     """
     bootstrap()
 
-    asked, foreign, qualified = _sec_listed_symbols(symbols)
-    payloads = await download_fundamentals(asked, cache=cache, refresh=refresh)
+    asked, foreign, qualified = _sec_listed_symbols(list(request.symbols))
+    payloads = await download_fundamentals(asked, request.fetch)
     tallies: dict[str, list[str]] = {status: [] for status in _STATUSES}
 
     def _rows(advance: Callable[[int, str], None]) -> list[DownloadRecap]:
@@ -177,9 +173,7 @@ async def download(
         recaps: list[DownloadRecap] = []
         for i, symbol in enumerate(asked, 1):
             canonical = parse(symbol).text
-            recap, status = _persist(
-                canonical, payloads.get(canonical), from_date, to_date
-            )
+            recap, status = _persist(canonical, payloads.get(canonical), request.window)
             tallies[status].append(recap.symbol)
             recaps.append(recap)
             advance(i, recap.symbol)
@@ -218,8 +212,7 @@ _LABELS: Mapping[str, str] = MappingProxyType(
 def _persist(
     ticker: str,
     payload: dict[str, object] | None,
-    from_date: date | None,
-    to_date: date | None,
+    window: FilingWindow,
 ) -> tuple[DownloadRecap, str]:
     """Persist one symbol's payload; return its recap and one of :data:`_STATUSES`.
 
@@ -231,7 +224,7 @@ def _persist(
     if payload is None:
         return DownloadRecap(ticker, 0, 0, None, None), "not_found"
     try:
-        rows = _window(sec_payload_to_rows(ticker, payload), from_date, to_date)
+        rows = _window(sec_payload_to_rows(ticker, payload), window)
         written = insert_fundamentals(rows)
         if not rows and is_ifrs_only(payload):
             # IFRS-only filers (AZN, NU, NVO, STNE) are a documented gap, not a miss.
@@ -324,4 +317,9 @@ def report(
         echo(_recap_line(recap))
 
 
-__all__ = ["DownloadRecap", "download", "is_sec_listed", "report"]
+__all__ = [
+    "DownloadRecap",
+    "download",
+    "is_sec_listed",
+    "report",
+]

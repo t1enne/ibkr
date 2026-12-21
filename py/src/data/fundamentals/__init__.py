@@ -37,15 +37,27 @@ from src.data.fundamentals.sec_client import (
     download_fundamentals,
     fetch_companyfacts,
 )
+from src.data.fundamentals.types import (
+    FilingIdentity,
+    FilingWindow,
+    FundamentalsDownloadRequest,
+    SecFetchConfig,
+    SnapshotQuery,
+)
 
 __all__ = [
     "TAG_MAP",
     "BalanceSheet",
     "CashFlow",
+    "FilingIdentity",
+    "FilingWindow",
     "Form",
     "FundamentalRow",
     "FundamentalSchema",
+    "FundamentalsDownloadRequest",
     "Income",
+    "SecFetchConfig",
+    "SnapshotQuery",
     "Statement",
     "StatementSnapshot",
     "as_first_stated",

@@ -24,17 +24,18 @@ from src.research.types import (
     CatalystResult,
     CatalystSide,
     DispersionResult,
+    ForecastSpec,
     MomentumCell,
+    MomentumSpec,
     RegimeCell,
     VolClusterResult,
+    VolClusterSpec,
 )
 
 _BETA_WINDOW = 63
-_MOM_LOOKBACKS = (5, 21)
-_MOM_HORIZONS = (5, 21)
-_VOL_LAGS = (1, 5, 20)
-_VOL_WINDOW = 20
-_SPIKE_MULT = 1.5
+_DEFAULT_FORECAST = ForecastSpec()
+_DEFAULT_MOMENTUM = MomentumSpec()
+_DEFAULT_VOL = VolClusterSpec()
 _SLOPE_DAYS = 21
 _VOL_HALFLIFE = 20
 
@@ -127,8 +128,7 @@ def residual_dispersion(resid: pd.DataFrame) -> DispersionResult:
 def momentum_sweep(
     ret: pd.DataFrame,
     resid: pd.DataFrame,
-    lookbacks: Sequence[int] = _MOM_LOOKBACKS,
-    horizons: Sequence[int] = _MOM_HORIZONS,
+    spec: MomentumSpec = _DEFAULT_MOMENTUM,
 ) -> tuple[MomentumCell, ...]:
     """Spearman rank forecast + decile spread per (lookback, horizon).
 
@@ -136,8 +136,8 @@ def momentum_sweep(
     spread so benchmark contamination is visible.
     """
     cells: list[MomentumCell] = []
-    for lookback in lookbacks:
-        for horizon in horizons:
+    for lookback in spec.lookbacks:
+        for horizon in spec.horizons:
             prior_net = _cum_signal(resid, lookback)
             fwd_net = _cum_forward(resid, horizon)
             net_rho, net_t, net_spread, net_n = _rank_forecast(prior_net, fwd_net)
@@ -151,7 +151,9 @@ def momentum_sweep(
             # independent row; the effective t on the stride-decimated
             # subsample is the honest gate for a strategy decision.
             s_eff, t_eff, n_eff, too_small = _effective_rank_forecast(
-                prior_net, fwd_net, lookback, horizon
+                prior_net,
+                fwd_net,
+                ForecastSpec(lookback=lookback, horizon=horizon),
             )
 
             cells.append(
@@ -199,8 +201,7 @@ def _independent_stride(lookback: int, horizon: int) -> int:
 def _effective_rank_forecast(
     signal: pd.DataFrame,
     target: pd.DataFrame,
-    lookback: int,
-    horizon: int,
+    spec: ForecastSpec,
 ) -> tuple[float | None, float | None, int, bool]:
     """Spearman rho/t on a stride-decimated, near-independent subsample.
 
@@ -211,7 +212,7 @@ def _effective_rank_forecast(
     (the pooled ``_rank_forecast``) are untouched; this only restates
     significance without overlap inflation.
     """
-    stride = _independent_stride(lookback, horizon)
+    stride = _independent_stride(spec.lookback, spec.horizon)
     if stride <= 1 or signal.shape[1] == 0:
         return None, None, 0, True
     alive = signal.notna().any(axis=1) & target.notna().any(axis=1)
@@ -230,38 +231,21 @@ def _effective_rank_forecast(
 
 def vol_clustering(
     resid: pd.DataFrame,
-    lags: Sequence[int] = _VOL_LAGS,
-    vol_window: int = _VOL_WINDOW,
-    spike_mult: float = _SPIKE_MULT,
+    spec: VolClusterSpec = _DEFAULT_VOL,
 ) -> VolClusterResult:
     """Autocorr of realized residual vol across names + next-day response to a spike.
 
-    Realized vol_t = rolling std of residual returns over ``vol_window`` days.
-    A spike at t means realized vol_t > ``spike_mult`` times the prior EWMA-vol
-    (halflife 20 days). Forward response is next-day pooled residual return.
+    Realized vol_t = rolling std of residual returns over ``spec.vol_window``
+    days. A spike at t means realized vol_t > ``spec.spike_mult`` times the prior
+    EWMA-vol (halflife 20 days). Forward response is next-day pooled residual
+    return.
     """
-    if resid.shape[1] == 0 or resid.shape[0] < vol_window + 5:
+    if resid.shape[1] == 0 or resid.shape[0] < spec.vol_window + 5:
         return VolClusterResult(None, None, None, int(resid.shape[1]), None, 0, None)
 
-    realized = resid.rolling(vol_window).std()
-    ac: dict[int, float | None] = {}
-    for lag in lags:
-        vals: list[float] = []
-        for member in resid.columns:
-            s = realized[member].dropna()
-            if len(s) > lag + 5:
-                vals.append(_corr_lag(s, lag))
-        ac[lag] = float(np.mean(vals)) if vals else None
-
-    alpha = _ewma_alpha(_VOL_HALFLIFE)
-    spike_fwd: list[float] = []
-    for member in resid.columns:
-        col = resid[member]
-        rv = col.rolling(vol_window).std()
-        ewma = rv.ewm(alpha=alpha, adjust=False).mean().shift(1)
-        spike = (rv > spike_mult * ewma) & ewma.notna()
-        fwd = col.shift(-1)
-        spike_fwd.extend(fwd[spike].dropna().tolist())
+    realized = resid.rolling(spec.vol_window).std()
+    ac = _ac_means(realized, spec)
+    spike_fwd = _spike_samples(resid, spec)
 
     fwd_all = resid.shift(-1).stack().dropna().to_numpy(dtype=float)
     return VolClusterResult(
@@ -273,6 +257,39 @@ def vol_clustering(
         spike_n=len(spike_fwd),
         unconditional_resid_mean=float(np.mean(fwd_all)) if len(fwd_all) else None,
     )
+
+
+def _ac_means(
+    realized: pd.DataFrame,
+    spec: VolClusterSpec,
+) -> dict[int, float | None]:
+    """Mean realized-vol autocorrelation per requested lag across names."""
+    ac: dict[int, float | None] = {}
+    for lag in spec.lags:
+        vals: list[float] = []
+        for member in realized.columns:
+            s = realized[member].dropna()
+            if len(s) > lag + 5:
+                vals.append(_corr_lag(s, lag))
+        ac[lag] = float(np.mean(vals)) if vals else None
+    return ac
+
+
+def _spike_samples(
+    resid: pd.DataFrame,
+    spec: VolClusterSpec,
+) -> list[float]:
+    """Next-day residual returns observed after a vol spike."""
+    alpha = _ewma_alpha(_VOL_HALFLIFE)
+    spike_fwd: list[float] = []
+    for member in resid.columns:
+        col = resid[member]
+        rv = col.rolling(spec.vol_window).std()
+        ewma = rv.ewm(alpha=alpha, adjust=False).mean().shift(1)
+        spike = (rv > spec.spike_mult * ewma) & ewma.notna()
+        fwd = col.shift(-1)
+        spike_fwd.extend(fwd[spike].dropna().tolist())
+    return spike_fwd
 
 
 def _corr_lag(series: pd.Series, lag: int) -> float:
@@ -309,32 +326,31 @@ def bench_regimes(bench_ret: pd.Series, slope_days: int = _SLOPE_DAYS) -> pd.Ser
 def regime_stats(
     bucket: pd.Series,
     resid: pd.DataFrame,
-    lookback: int = 21,
-    horizon: int = 21,
+    spec: ForecastSpec = _DEFAULT_FORECAST,
 ) -> tuple[RegimeCell, ...]:
     """Per-regime momentum decile spread and pairwise rho for the residual panel."""
     cells: list[RegimeCell] = []
     aligned = bucket.reindex(resid.index)
     for regime in ("down", "flat", "up"):
         subset = resid[aligned == regime]
-        cells.append(_regime_cell(regime, subset, lookback, horizon))
+        cells.append(_regime_cell(regime, subset, spec))
     return tuple(cells)
 
 
 def _regime_cell(
-    regime: str, subset: pd.DataFrame, lookback: int, horizon: int
+    regime: str,
+    subset: pd.DataFrame,
+    spec: ForecastSpec,
 ) -> RegimeCell:
     if subset.shape[0] < 15 or subset.shape[1] < 2:
         return RegimeCell(regime, None, None, int(subset.shape[0]), None, None)
-    signal = _cum_signal(subset, lookback)
-    target = _cum_forward(subset, horizon)
+    signal = _cum_signal(subset, spec.lookback)
+    target = _cum_forward(subset, spec.horizon)
     _, _, spread, n = _rank_forecast(signal, target)
     # Regime rows pool overlapping 21->21 windows too, so de-overlap the
     # confidence on a stride-21 subsample just like the whole-panel momentum
     # cells (see _effective_rank_forecast).
-    s_eff, t_eff, n_eff, too_small = _effective_rank_forecast(
-        signal, target, lookback, horizon
-    )
+    s_eff, t_eff, n_eff, too_small = _effective_rank_forecast(signal, target, spec)
     stripped = subset.dropna()
     rho: float | None = None
     if stripped.shape[1] > 1 and stripped.shape[0] > 5:

@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -61,28 +62,34 @@ def _proc(cmd: list[str], stdout: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
 
+@dataclass(frozen=True)
+class _GatewayCase:
+    """Faked gateway-process state for one bring-up scenario."""
+
+    ps: str
+    started_at: str | Exception
+    authenticated: bool
+    authenticated_after_restart: bool = False
+
+
 def _wire(
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    ps: str,
-    started_at: str | Exception,
-    authenticated: bool,
-    authenticated_after_restart: bool = False,
+    case: _GatewayCase,
 ) -> tuple[list[str], _FakeGateway]:
     """Fake the process spawn / client / login edges; return (events, gateway)."""
     events: list[str] = []
-    gateway = _FakeGateway(authenticated)
+    gateway = _FakeGateway(case.authenticated)
 
     def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if cmd[:2] == ["podman", "ps"]:
-            return _proc(cmd, ps)
+            return _proc(cmd, case.ps)
         if cmd[:2] == ["podman", "inspect"]:
-            if isinstance(started_at, Exception):
-                raise started_at
-            return _proc(cmd, json.dumps({"StartedAt": started_at}))
+            if isinstance(case.started_at, Exception):
+                raise case.started_at
+            return _proc(cmd, json.dumps({"StartedAt": case.started_at}))
         if cmd[:3] == ["podman", "compose", "--no-ansi"] and cmd[5:6] == ["restart"]:
             events.append("compose_restart")
-            if authenticated_after_restart:
+            if case.authenticated_after_restart:
                 gateway.authenticated = True
             return _proc(cmd)
         if cmd[:3] == ["podman", "compose", "--no-ansi"] and cmd[5:7] == ["up", "-d"]:
@@ -110,9 +117,11 @@ async def test_stale_unauthenticated_container_restarts_before_login(
 ) -> None:
     events, gateway = _wire(
         monkeypatch,
-        ps=HEALTHY_PS,
-        started_at=_started_ago(hours=2),
-        authenticated=False,
+        _GatewayCase(
+            ps=HEALTHY_PS,
+            started_at=_started_ago(hours=2),
+            authenticated=False,
+        ),
     )
 
     action = await ensure_gateway_session()
@@ -128,10 +137,12 @@ async def test_stale_restart_that_authenticates_returns_started(
 ) -> None:
     events, _ = _wire(
         monkeypatch,
-        ps=HEALTHY_PS,
-        started_at=_started_ago(hours=2),
-        authenticated=False,
-        authenticated_after_restart=True,
+        _GatewayCase(
+            ps=HEALTHY_PS,
+            started_at=_started_ago(hours=2),
+            authenticated=False,
+            authenticated_after_restart=True,
+        ),
     )
 
     action = await ensure_gateway_session()
@@ -146,9 +157,11 @@ async def test_fresh_unauthenticated_container_logs_in_without_restart(
 ) -> None:
     events, _ = _wire(
         monkeypatch,
-        ps=HEALTHY_PS,
-        started_at=_started_ago(minutes=10),
-        authenticated=False,
+        _GatewayCase(
+            ps=HEALTHY_PS,
+            started_at=_started_ago(minutes=10),
+            authenticated=False,
+        ),
     )
 
     action = await ensure_gateway_session()
@@ -163,9 +176,11 @@ async def test_authenticated_old_container_is_left_alone(
 ) -> None:
     events, _ = _wire(
         monkeypatch,
-        ps=HEALTHY_PS,
-        started_at=_started_ago(hours=8),
-        authenticated=True,
+        _GatewayCase(
+            ps=HEALTHY_PS,
+            started_at=_started_ago(hours=8),
+            authenticated=True,
+        ),
     )
 
     action = await ensure_gateway_session()
@@ -180,9 +195,11 @@ async def test_healthy_unauthenticated_unknown_age_logs_in_directly(
 ) -> None:
     events, _ = _wire(
         monkeypatch,
-        ps=HEALTHY_PS,
-        started_at=OSError("podman inspect exploded"),
-        authenticated=False,
+        _GatewayCase(
+            ps=HEALTHY_PS,
+            started_at=OSError("podman inspect exploded"),
+            authenticated=False,
+        ),
     )
 
     action = await ensure_gateway_session()
@@ -198,9 +215,11 @@ async def test_stale_unhealthy_container_is_restarted_not_re_upped(
     """``Up 8 days (unhealthy)`` is still *up*: bounce it, never compose up a twin."""
     events, _ = _wire(
         monkeypatch,
-        ps=UNHEALTHY_PS,
-        started_at=_started_ago(hours=8),
-        authenticated=False,
+        _GatewayCase(
+            ps=UNHEALTHY_PS,
+            started_at=_started_ago(hours=8),
+            authenticated=False,
+        ),
     )
 
     action = await ensure_gateway_session()
@@ -215,9 +234,11 @@ async def test_unhealthy_but_authenticated_container_is_left_alone(
 ) -> None:
     events, _ = _wire(
         monkeypatch,
-        ps=UNHEALTHY_PS,
-        started_at=_started_ago(hours=8),
-        authenticated=True,
+        _GatewayCase(
+            ps=UNHEALTHY_PS,
+            started_at=_started_ago(hours=8),
+            authenticated=True,
+        ),
     )
 
     action = await ensure_gateway_session()
@@ -233,9 +254,11 @@ async def test_stopped_container_is_started_not_restarted(
     """Only an *up* container can be stale-bounced; a dead one is started."""
     events, _ = _wire(
         monkeypatch,
-        ps=STOPPED_PS,
-        started_at=_started_ago(hours=8),
-        authenticated=False,
+        _GatewayCase(
+            ps=STOPPED_PS,
+            started_at=_started_ago(hours=8),
+            authenticated=False,
+        ),
     )
 
     action = await ensure_gateway_session()
@@ -250,9 +273,11 @@ async def test_restart_failure_is_a_typed_gateway_error(
 ) -> None:
     events, gateway = _wire(
         monkeypatch,
-        ps=HEALTHY_PS,
-        started_at=_started_ago(hours=2),
-        authenticated=False,
+        _GatewayCase(
+            ps=HEALTHY_PS,
+            started_at=_started_ago(hours=2),
+            authenticated=False,
+        ),
     )
 
     def failing_run(

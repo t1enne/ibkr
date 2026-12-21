@@ -6,53 +6,54 @@ from src.exec.friction import apply_friction, commission_for_fill, resolve_commi
 from src.exec.types import (
     IBKR_FIXED_COMMISSION,
     FixedCommission,
+    FrictionRequest,
+    FrictionResult,
     PerShareCommission,
 )
 
 
-def test_buy_pays_above_the_mid() -> None:
-    result = apply_friction(
-        100.0, is_buy=True, spread_bps=10.0, slippage_bps=4.0, qty=0.0
+def _friction(
+    is_buy: bool, qty: float, adverse_multiplier: float = 1.0
+) -> FrictionResult:
+    """Apply the shared test friction: $100 mid, 10bp spread, 4bp slippage."""
+    return apply_friction(
+        FrictionRequest(
+            base_price=100.0,
+            qty=qty,
+            is_buy=is_buy,
+            spread_bps=10.0,
+            slippage_bps=4.0,
+            adverse_multiplier=adverse_multiplier,
+        )
     )
+
+
+def test_buy_pays_above_the_mid() -> None:
+    result = _friction(is_buy=True, qty=0.0)
     assert result.executed_price > 100.0
 
 
 def test_sell_receives_below_the_mid() -> None:
-    result = apply_friction(
-        100.0, is_buy=False, spread_bps=10.0, slippage_bps=4.0, qty=0.0
-    )
+    result = _friction(is_buy=False, qty=0.0)
     assert result.executed_price < 100.0
 
 
 def test_friction_is_symmetric_around_the_mid() -> None:
-    buy = apply_friction(100.0, is_buy=True, spread_bps=10.0, slippage_bps=4.0, qty=0.0)
-    sell = apply_friction(
-        100.0, is_buy=False, spread_bps=10.0, slippage_bps=4.0, qty=0.0
-    )
+    buy = _friction(is_buy=True, qty=0.0)
+    sell = _friction(is_buy=False, qty=0.0)
     assert buy.executed_price - 100.0 == 100.0 - sell.executed_price
 
 
 def test_costs_scale_with_qty() -> None:
-    one = apply_friction(100.0, is_buy=True, spread_bps=10.0, slippage_bps=4.0, qty=1.0)
-    ten = apply_friction(
-        100.0, is_buy=True, spread_bps=10.0, slippage_bps=4.0, qty=10.0
-    )
+    one = _friction(is_buy=True, qty=1.0)
+    ten = _friction(is_buy=True, qty=10.0)
     assert ten.spread_cost == 10.0 * one.spread_cost
     assert ten.slippage_cost == 10.0 * one.slippage_cost
 
 
 def test_adverse_multiplier_widens_slippage_only() -> None:
-    plain = apply_friction(
-        100.0, is_buy=True, spread_bps=10.0, slippage_bps=4.0, qty=1.0
-    )
-    adverse = apply_friction(
-        100.0,
-        is_buy=True,
-        spread_bps=10.0,
-        slippage_bps=4.0,
-        qty=1.0,
-        adverse_multiplier=1.5,
-    )
+    plain = _friction(is_buy=True, qty=1.0)
+    adverse = _friction(is_buy=True, qty=1.0, adverse_multiplier=1.5)
     assert adverse.spread_cost == plain.spread_cost
     assert adverse.slippage_cost == 1.5 * plain.slippage_cost
 

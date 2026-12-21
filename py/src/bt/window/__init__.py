@@ -16,11 +16,28 @@ and optimization orchestration in `optimize.py`.
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from typing import Any
 
 import pandas as pd
 
 from src.bt.types import PortfolioResult, StrategyConfig
+
+
+@dataclass(frozen=True)
+class WindowRun:
+    """One window evaluation request: a config over a slice of a shared feed.
+
+    ``cfg``/``strat_mod``/``data``/``bm_df`` are the per-run inputs; the
+    ``trading_start``/``trading_end`` pair names the window being evaluated.
+    """
+
+    cfg: StrategyConfig
+    strat_mod: Any
+    data: pd.DataFrame
+    bm_df: pd.DataFrame | None
+    trading_start: pd.Timestamp
+    trading_end: pd.Timestamp
 
 
 def window_df(
@@ -53,14 +70,7 @@ def window_has_data(
     return bool(((data.index >= trading_start) & (data.index <= trading_end)).any())
 
 
-def run_window(
-    cfg: StrategyConfig,
-    strat_mod,
-    data: pd.DataFrame,
-    bm_df: pd.DataFrame | None,
-    trading_start: pd.Timestamp,
-    trading_end: pd.Timestamp,
-) -> PortfolioResult:
+def run_window(request: WindowRun) -> PortfolioResult:
     """Run one IS or OOS window by overriding the config's trading window.
 
     Each window gets **its own warmup + its own bars**: the window's span is
@@ -74,23 +84,35 @@ def run_window(
     Benchmark candles are loaded once and sliced per window too, avoiding a
     DB reload for every IS/OOS window.
     """
-    from src.bt.engine.backtest import Backtest, build_benchmark_curves, run
+    from src.bt.engine.backtest import (
+        Backtest,
+        BacktestInputs,
+        build_benchmark_curves,
+        run,
+    )
 
     window_cfg = replace(
-        cfg,
-        trading_start=trading_start.isoformat(),
-        trading_end=trading_end.isoformat(),
+        request.cfg,
+        trading_start=request.trading_start.isoformat(),
+        trading_end=request.trading_end.isoformat(),
     )
     bt = Backtest(window_cfg)
     bm_curves = (
-        build_benchmark_curves(bm_df, cfg, trading_start, trading_end)
-        if bm_df is not None
+        build_benchmark_curves(request.bm_df, request.cfg, bt.window)
+        if request.bm_df is not None
         else None
     )
     results = run(
         bt,
-        window_df(data, trading_end),
-        strat_mod=strat_mod,
-        benchmark_curves=bm_curves,
+        window_df(request.data, request.trading_end),
+        BacktestInputs(strategy_mod=request.strat_mod, benchmark_curves=bm_curves),
     )
     return results.pf
+
+
+__all__ = [
+    "WindowRun",
+    "run_window",
+    "window_df",
+    "window_has_data",
+]

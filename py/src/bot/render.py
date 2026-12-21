@@ -99,23 +99,46 @@ class BotDefaults:
     sync: bool
 
 
-def render_ls(
-    rows: Sequence[BotRecord],
-    fmt: OutputFormat,
-    styler: Styler = PLAIN,
-    now: pd.Timestamp | None = None,
-) -> str:
+@dataclass(frozen=True)
+class LsRender:
+    """How ``ls`` renders: format, terminal styling and the observation clock."""
+
+    fmt: OutputFormat = "text"
+    styler: Styler = PLAIN
+    now: pd.Timestamp | None = None
+
+
+@dataclass(frozen=True)
+class LogRender:
+    """How log output renders: format, headers and the parsed-line filters."""
+
+    fmt: OutputFormat = "text"
+    header: bool = False
+    since: pd.Timestamp | None = None
+    minimum: str | None = None
+
+
+@dataclass(frozen=True)
+class InfoRender:
+    """What ``info`` reports: the deployment paths, defaults and env overrides."""
+
+    paths: BotPaths
+    defaults: BotDefaults
+    env: Mapping[str, str] | None = None
+
+
+def render_ls(rows: Sequence[BotRecord], view: LsRender) -> str:
     """The registry table: identity, state, timing and the recorded config.
 
     AGE is time since ``started_at``. The pid row carries no per-cycle
     timestamp, so there is no LAST column: a second age column could only
     repeat AGE.
     """
-    if fmt == "json":
+    if view.fmt == "json":
         return _json([_record_dict(row) for row in rows])
     if not rows:
         return "no bots in the registry"
-    stamp = now if now is not None else pd.Timestamp.now(tz="UTC")
+    stamp = view.now if view.now is not None else pd.Timestamp.now(tz="UTC")
     table = Table(
         columns=(
             Col("NAME"),
@@ -128,7 +151,7 @@ def render_ls(
         ),
         rows=tuple(_ls_row(row, stamp) for row in rows),
     )
-    return "\n".join(render(table, sep=SEP, styler=styler))
+    return "\n".join(render(table, sep=SEP, styler=view.styler))
 
 
 def render_quiet(rows: Sequence[BotRecord]) -> str:
@@ -232,19 +255,18 @@ def render_inspect(plan: BotPlan, fmt: OutputFormat) -> str:
     return "\n".join(f"{label.ljust(width)}{SEP}{value}" for label, value in fields)
 
 
-def render_info(
-    paths: BotPaths,
-    defaults: BotDefaults,
-    rows: Sequence[BotRecord],
-    env: Mapping[str, str] | None = None,
-) -> str:
+def render_info(rows: Sequence[BotRecord], view: InfoRender) -> str:
     """Where state lives, which defaults apply, and what the registry holds."""
     counts = _state_counts(rows)
     summary = ", ".join(f"{count} {state}" for state, count in counts.items())
-    overrides = dict(env or {})
+    overrides = dict(view.env or {})
+    defaults = view.defaults
     fields: tuple[tuple[str, str], ...] = (
-        ("DB", str(paths.db_path)),
-        ("RUNTIME", _with_env(str(paths.runtime), "IBKR_BOT_RUNTIME_DIR", overrides)),
+        ("DB", str(view.paths.db_path)),
+        (
+            "RUNTIME",
+            _with_env(str(view.paths.runtime), "IBKR_BOT_RUNTIME_DIR", overrides),
+        ),
         (
             "DEFAULTS",
             (
@@ -259,14 +281,7 @@ def render_info(
     return "\n".join(f"{label.ljust(width)}{SEP}{value}" for label, value in fields)
 
 
-def render_logs(
-    streams: Sequence[LogStream],
-    fmt: OutputFormat,
-    *,
-    header: bool = False,
-    since: pd.Timestamp | None = None,
-    minimum: str | None = None,
-) -> str:
+def render_logs(streams: Sequence[LogStream], view: LogRender) -> str:
     """The log lines of one or more targets, parsed when they are ours.
 
     A legacy line that does not parse is passed through verbatim (so a
@@ -277,16 +292,16 @@ def render_logs(
     blocks: list[str] = []
     for stream in streams:
         if stream.missing:
-            blocks.append(_missing_text(stream, fmt))
+            blocks.append(_missing_text(stream, view.fmt))
             continue
         lines = [
-            _log_line_text(line, fmt)
+            _log_line_text(line, view.fmt)
             for line in stream.lines
-            if _selected(line, since, minimum)
+            if _selected(line, view.since, view.minimum)
         ]
         if not lines:
             continue
-        if header:
+        if view.header:
             lines.insert(0, f"==> {stream.scope} <==")
         blocks.append("\n".join(lines))
     return "\n".join(blocks)
@@ -452,7 +467,10 @@ def _json(payload: object) -> str:
 __all__ = [
     "BotDefaults",
     "BotPaths",
+    "InfoRender",
+    "LogRender",
     "LogStream",
+    "LsRender",
     "RestartOutcome",
     "StartOutcome",
     "StopOutcome",

@@ -34,6 +34,7 @@ import pandas as pd
 
 from src.bt import Backtest, init_strat, load_strategy, run
 from src.bt.data_feed import load_candles
+from src.bt.engine.backtest import BacktestInputs
 from src.bt.output import trade_json
 from src.bt.state import ActionType, BacktestState, TradeExitReason, TradeSignal
 from src.bt.types import StrategyConfig
@@ -83,6 +84,10 @@ class SignalCollector:
     def __init__(self, symbols: tuple[str, ...]) -> None:
         self._feed: dict[str, tuple[TradeSignal, ...]] = {s: () for s in symbols}
 
+    def universe(self) -> tuple[str, ...]:
+        """The declared symbol universe, in declaration order."""
+        return tuple(self._feed)
+
     def on_signal(self, sig: TradeSignal) -> None:
         """Observer target — record one freshly-generated signal."""
         self._feed[sig.symbol] = self._feed.get(sig.symbol, ()) + (sig,)
@@ -128,16 +133,20 @@ class ScreenRun:
     held: tuple[Trade, ...] = ()
 
 
-def run_screen_from_strategy(
-    config_path: str,
-    posture: Posture = Posture(),
-    max_age_days: int | None = None,
-    *,
-    initial_state: BacktestState | None = None,
-    include_trades: bool = False,
-    warmup_days: int | None = None,
-    max_gap: pd.Timedelta | None = None,
-) -> ScreenRun:
+@dataclass(frozen=True)
+class ScreenRequest:
+    """Everything one ``run_screen_from_strategy`` call needs, in one payload."""
+
+    config_path: str
+    posture: Posture = Posture()
+    max_age_days: int | None = None
+    initial_state: BacktestState | None = None
+    include_trades: bool = False
+    warmup_days: int | None = None
+    max_gap: pd.Timedelta | None = None
+
+
+def run_screen_from_strategy(request: ScreenRequest) -> ScreenRun:
     """Score a universe by running its strategy through the real engine.
 
     Runs over a **trailing warm-up window ending at the newest available data**
@@ -164,13 +173,15 @@ def run_screen_from_strategy(
     (see ``ScreenRun``); ``state`` is the engine's post-``_finalize`` state
     (book flattened), and ``config`` is the resolved source config.
     """
-    cfg = load_strategy(config_path)
+    cfg = load_strategy(request.config_path)
     data_end = _data_end(cfg)
     # Calendar span, not bar count: the trailing window is a real date range on
     # the constant ``1d`` grid, so ``parse_warmup``'s ``days`` is the unit for
     # date subtraction (``bars`` would be 5/7 of it and under-load history).
     days = (
-        warmup_days if warmup_days is not None else parse_warmup(cfg.warmup, "1d").days
+        request.warmup_days
+        if request.warmup_days is not None
+        else parse_warmup(cfg.warmup, "1d").days
     )
     warm_start = cast(pd.Timestamp, data_end - pd.Timedelta(days=days))
 
@@ -187,21 +198,24 @@ def run_screen_from_strategy(
         trading_end=_iso(data_end),
     )
     bt = Backtest(config)
-    df = _load_feed(config, max_gap=max_gap)
+    df = _load_feed(config, max_gap=request.max_gap)
     strat_mod = init_strat(config.strategy_type)
 
     collector = SignalCollector(tuple(config.symbols))
     results = run(
         bt,
         df,
-        strat_mod=strat_mod,
-        signal_observer=collector.on_signal,
-        initial_state=initial_state,
-        # A screen's trailing window starts trading exactly at the first loaded
-        # bar, so the tail-symbol clock-coverage assertion (a truncation guard
-        # for full-history backtests) is a false positive here. Generate signals
-        # through the final bar instead of tripping on the leading bar-grid snap.
-        evaluation_clock_check=False,
+        BacktestInputs(
+            strategy_mod=strat_mod,
+            signal_observer=collector.on_signal,
+            initial_state=request.initial_state,
+            # A screen's trailing window starts trading exactly at the first
+            # loaded bar, so the tail-symbol clock-coverage assertion (a
+            # truncation guard for full-history backtests) is a false positive
+            # here. Generate signals through the final bar instead of tripping
+            # on the leading bar-grid snap.
+            evaluation_clock_check=False,
+        ),
     )
     final = results.final_state
     # Freshness bar is each symbol's OWN last loaded bar (stale/delisted names
@@ -209,8 +223,8 @@ def run_screen_from_strategy(
     latest = _last_bar_by_symbol(final, tuple(config.symbols), config.bars[0]) or {
         s: _latest_ts(df) for s in config.symbols
     }
-    rows = _project(collector, tuple(config.symbols), posture, latest)
-    rows = _filter_recent(rows, max_age_days)
+    rows = _project(collector, request.posture, latest)
+    rows = _filter_recent(rows, request.max_age_days)
     # The observer feed is pure intent; the engine's own book is the trade log.
     # Flat after ``_finalize`` (see module docstring) — carried as executed fills
     # only when the caller asked for them. ``held`` is always derived: the
@@ -220,7 +234,7 @@ def run_screen_from_strategy(
         rows=rows,
         state=final,
         config=config,
-        trades=all_trades if include_trades else (),
+        trades=all_trades if request.include_trades else (),
         held=_held_trades(all_trades),
     )
 
@@ -268,15 +282,18 @@ def _load_feed(
 ) -> pd.DataFrame:
     """Load the MultiIndex-column OHLCV frame the engine generator consumes."""
     from src.bt import warmup_load_start
-    from src.bt.data_feed import DEFAULT_MAX_GAP
+    from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy
+    from src.data.types import CandleWindow
 
     bt = Backtest(config)
     return load_candles(
         config.symbols,
-        warmup_load_start(config, bt.window.test_start),
-        bt.window.test_end,
-        config.bars[0],
-        max_gap=DEFAULT_MAX_GAP if max_gap is None else max_gap,
+        CandleWindow(
+            from_datetime=warmup_load_start(config, bt.window.test_start),
+            to_datetime=bt.window.test_end,
+            bar=config.bars[0],
+        ),
+        GapPolicy(max_gap=DEFAULT_MAX_GAP if max_gap is None else max_gap),
     )
 
 
@@ -364,7 +381,6 @@ def _resolve_latest(latest: LatestTs, sym: str) -> pd.Timestamp:
 
 def _project(
     collector: SignalCollector,
-    symbols: tuple[str, ...],
     posture: Posture,
     latest_ts: LatestTs,
 ) -> tuple[ScreenRow, ...]:
@@ -377,7 +393,7 @@ def _project(
     ``symbol`` — recency drives order, never score alone.
     """
     rows: list[ScreenRow] = []
-    for sym in symbols:
+    for sym in collector.universe():
         own = _resolve_latest(latest_ts, sym)
         rp = _resolve_posture(collector._feed.get(sym, ()), posture, own)
         if rp.action == "flat" and not posture.include_flat:

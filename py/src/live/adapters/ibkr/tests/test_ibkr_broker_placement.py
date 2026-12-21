@@ -8,6 +8,7 @@ branch reports its honest outcome — never a silent success.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -16,6 +17,7 @@ import respx
 from src.live.adapters.ibkr.tests.conftest import (
     BASE,
     CONID,
+    DEFAULT_BROKER,
     ORDER_ID,
     SCOPE,
     STATUS,
@@ -191,7 +193,9 @@ async def test_allow_oth_resting_timeout_is_pending_not_unsafe(status: str) -> N
     )
     mock_no_working_orders()
 
-    placed = ok_result(await broker(allow_oth=True).place(open_intent()))
+    placed = ok_result(
+        await broker(replace(DEFAULT_BROKER, allow_oth=True)).place(open_intent())
+    )
 
     assert placed.ok is True
     assert placed.outcome is OrderOutcome.PENDING
@@ -211,7 +215,9 @@ async def test_allow_oth_resting_timeout_is_pending_not_unsafe(status: str) -> N
             },
         )
     )
-    partial = failure(await broker(allow_oth=True).place(open_intent()))
+    partial = failure(
+        await broker(replace(DEFAULT_BROKER, allow_oth=True)).place(open_intent())
+    )
     assert partial.kind == "timeout"
     assert "0.25 of 1 filled" in partial.message
 
@@ -296,7 +302,9 @@ async def test_reject_prompt_aborts_without_confirming() -> None:
 @respx.mock
 @pytest.mark.asyncio
 async def test_dry_run_broker_never_posts() -> None:
-    error = failure(await broker(dry_run=True).place(open_intent()))
+    error = failure(
+        await broker(replace(DEFAULT_BROKER, dry_run=True)).place(open_intent())
+    )
 
     assert error.kind == "auth"
     assert "refuses to place" in error.message
@@ -324,9 +332,9 @@ async def test_a_foreign_order_carries_its_venue() -> None:
     mock_no_working_orders()
 
     placed = ok_result(
-        await broker(exchange="BVME", conid_lookup=_lookup).place(
-            sized_open("ENI.MI", 1.0, 100.0, 1000.0)
-        )
+        await broker(
+            replace(DEFAULT_BROKER, exchange="BVME", conid_lookup=_lookup)
+        ).place(sized_open("ENI.MI", 1.0, 1000.0))
     )
 
     assert placed.ok

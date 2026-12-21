@@ -59,6 +59,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass
 from typing import Any
 
 # Per-worker shared cache. Populated once per worker by ``pool_init``; read by
@@ -95,13 +96,23 @@ def pool_init(state: dict[str, Any]) -> None:
     WORKER_STATE.update(state)
 
 
+@dataclass(frozen=True)
+class ProcessPoolOptions:
+    """Execution options for one ``run_in_processes`` batch.
+
+    ``init_data`` is the shared read-only cache broadcast to every worker;
+    ``on_complete`` is invoked as ``(index, result)`` in input order.
+    """
+
+    workers: int = 1
+    init_data: dict[str, Any] | None = None
+    on_complete: Callable[[int, Any], None] | None = None
+
+
 def run_in_processes(
     fn: Callable[[Any], Any],
     tasks: list[Any],
-    *,
-    workers: int,
-    init_data: dict[str, Any] | None = None,
-    on_complete: Callable[[int, Any], None] | None = None,
+    options: ProcessPoolOptions = ProcessPoolOptions(),
 ) -> list[Any]:
     """Run ``fn(task)`` for each task, returning results in input order.
 
@@ -109,19 +120,18 @@ def run_in_processes(
         fn: module-level, picklable worker that reads shared inputs from
             ``WORKER_STATE`` and returns a picklable result.
         tasks: one payload per unit of work (parallelism granularity).
-        workers: max worker processes, clamped to ``MAX_WORKERS`` and to the
-            task count so no pool is ever started with more workers than units
-            of work (or than the host budget allows). ``<= 1`` runs
-            sequentially (no pool).
-        init_data: shared read-only inputs broadcast to every worker once
-            (feeds, base config, ...). Empty by default.
-        on_complete: optional callback ``(index, result)`` invoked in input
-            order once each unit's result is available (streaming).
+        options: worker count, shared init cache and completion callback.
+            ``workers`` is clamped to ``MAX_WORKERS`` and to the task count so
+            no pool is ever started with more workers than units of work (or
+            than the host budget allows); ``<= 1`` runs sequentially (no pool).
 
     Returns:
         Results in the same order as ``tasks``. On a worker failure the
         exception propagates from the first failing unit.
     """
+    workers = options.workers
+    init_data = options.init_data
+    on_complete = options.on_complete
     n = len(tasks)
     if n == 0:
         return []
@@ -176,6 +186,7 @@ def run_in_processes(
 __all__ = [
     "MAX_WORKERS",
     "WORKER_STATE",
+    "ProcessPoolOptions",
     "effective_worker_count",
     "pool_init",
     "run_in_processes",

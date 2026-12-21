@@ -88,7 +88,6 @@ def _run() -> ScreenRun:
     collector.on_signal(_sig("SIG_NEW", TS_MID))
     rows: tuple[ScreenRow, ...] = _project(
         collector,
-        ("SIG_OLD", "SIG_NEW"),
         Posture(),
         {"SIG_OLD": TS_OLD, "SIG_NEW": TS_NEW},
     )

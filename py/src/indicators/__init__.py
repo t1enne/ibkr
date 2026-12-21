@@ -40,6 +40,7 @@ from src.indicators.ta import (
     volatility,
     vwma,
 )
+from src.indicators.types import MacdParams, OhlcBars, OhlcvBars
 from src.indicators.volume_profile import (
     OnlineVolumeProfile,
     OnlineVP,
@@ -49,6 +50,10 @@ from src.indicators.volume_profile import (
 )
 
 __all__ = [  # noqa: RUF022  # grouped by kind, comments mark sections
+    # Shared indicator value types
+    "OhlcBars",
+    "OhlcvBars",
+    "MacdParams",
     # TA
     "ema",
     "sma",

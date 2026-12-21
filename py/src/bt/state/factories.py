@@ -5,9 +5,9 @@ import pandas as pd
 from src.bt.engine.candle_store import CandleStore
 from src.bt.state.types import (
     BacktestState,
-    CommissionModel,
     EquityPoint,
     ExecutionParams,
+    ExecutionParamsConfig,
     PortfolioState,
     RiskConfig,
 )
@@ -38,7 +38,6 @@ def create_initial_backtest_state(
     symbols: list[str],
     initial_capital: float,
     start_timestamp: pd.Timestamp,
-    rolling_window_size: int | None = None,
 ) -> BacktestState:
     """Create initial backtest state."""
     return BacktestState(
@@ -51,10 +50,7 @@ def create_initial_backtest_state(
 
 
 def create_execution_params(
-    spread_bps: float = 5.0,
-    slippage_bps: float = 2.0,
-    fixed_commission: float | None = None,
-    commission_model: CommissionModel | None = None,
+    config: ExecutionParamsConfig | None = None,
 ) -> ExecutionParams:
     """Create execution parameters.
 
@@ -62,14 +58,16 @@ def create_execution_params(
     ``fixed_commission`` override is honoured, and ``None`` resolves to the
     engine default (IBKR Fixed).
     """
+    if config is None:
+        config = ExecutionParamsConfig()
     model = (
-        commission_model
-        if commission_model is not None
-        else resolve_commission(fixed_commission)
+        config.commission_model
+        if config.commission_model is not None
+        else resolve_commission(config.fixed_commission)
     )
     return ExecutionParams(
-        spread_bps=spread_bps,
-        slippage_bps=slippage_bps,
+        spread_bps=config.spread_bps,
+        slippage_bps=config.slippage_bps,
         commission_model=model,
     )
 

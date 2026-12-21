@@ -11,6 +11,7 @@ a characterisation of documented behaviour.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import cast
 
 import pandas as pd
@@ -26,6 +27,7 @@ from src.bt.state import (
 )
 from src.bt.strategies.dsl import StrategyContext
 from src.bt.strategies.ta_context import TaContext
+from src.bt.strategies.types import DslEnv, OrderSpec, ResizeSpec, TaInit
 
 
 def _ts(value: str) -> pd.Timestamp:
@@ -45,7 +47,7 @@ def _ta(price: float) -> TaContext:
         index=pd.DatetimeIndex([_ts("2024-01-02")]),
     )
     data.columns = pd.MultiIndex.from_product([["AAA"], data.columns])
-    return TaContext.from_data(data, ("AAA",), "1d")
+    return TaContext.from_data(data, TaInit(symbols=("AAA",), base_interval="1d"))
 
 
 def _ctx(
@@ -71,28 +73,40 @@ def _ctx(
         interval="1d",
     )
     return StrategyContext(
-        state=state,
-        candle=candle,
-        params=None,
-        ta=_ta(price),
-        symbols=("AAA",),
-        interval="1d",
+        state,
+        candle,
+        DslEnv(
+            params=None,
+            ta=_ta(price),
+            symbols=("AAA",),
+            interval="1d",
+        ),
     )
 
 
-def _lot(side: ActionType, qty: float, entry: float, last: float) -> PortfolioState:
+@dataclass(frozen=True)
+class _Lot:
+    """One open long/short lot at a known mark: the ``_lot`` builder's payload."""
+
+    side: ActionType
+    qty: float
+    entry: float = 100.0
+    last: float = 100.0
+
+
+def _lot(spec: _Lot) -> PortfolioState:
     portfolio = create_initial_portfolio(
         initial_capital=10_000.0, start_timestamp=_ts("2024-01-01")
     )
     position = Position(
         symbol="AAA",
-        qty=qty,
-        entry_price=entry,
+        qty=spec.qty,
+        entry_price=spec.entry,
         entry_time=_ts("2024-01-01"),
         stop_loss=None,
         take_profit=None,
-        last_price=last,
-        type=side,
+        last_price=spec.last,
+        type=spec.side,
         position_id="AAA_lot_0",
     )
     return PortfolioState(
@@ -112,9 +126,9 @@ def test_resize_refuses_a_short_book():
     shares produced ``delta > 0`` and the emitted ``rebalance`` made the short
     BIGGER while the caller asked for long exposure.
     """
-    ctx = _ctx(_lot(ActionType.short, 100.0, 100.0, 100.0), price=100.0)
+    ctx = _ctx(_lot(_Lot(ActionType.short, 100.0)), price=100.0)
     with pytest.raises(ValueError, match="long-only"):
-        ctx.resize("AAA", 0.5)
+        ctx.resize("AAA", ResizeSpec(0.5))
 
 
 def test_resize_values_a_short_at_the_engine_value():
@@ -126,7 +140,7 @@ def test_resize_values_a_short_at_the_engine_value():
     ``size_mode="equity"`` order -- was too large.
     """
     # 100 shares short at 100, now 120: unrealized -2,000 on a 10,000 book.
-    portfolio = _lot(ActionType.short, 100.0, 100.0, 120.0)
+    portfolio = _lot(_Lot(ActionType.short, 100.0, last=120.0))
     ctx = _ctx(portfolio, price=120.0)
     position_value = ctx.current_equity() - portfolio.cash
     assert position_value == pytest.approx(100.0 * (2 * 100.0 - 120.0))  # +8,000
@@ -142,7 +156,7 @@ def test_resize_flat_book_emits_one_long_of_the_target_weight():
         ),
         price=100.0,
     )
-    ctx.resize("AAA", 0.5)
+    ctx.resize("AAA", ResizeSpec(0.5))
     signals = ctx._signals
     assert len(signals) == 1
     assert signals[0].action == ActionType.long
@@ -151,9 +165,9 @@ def test_resize_flat_book_emits_one_long_of_the_target_weight():
 
 def test_resize_held_book_emits_a_signed_delta():
     """Characterisation: holding -> ONE ``rebalance`` delta, same lot."""
-    ctx = _ctx(_lot(ActionType.long, 10.0, 100.0, 100.0), price=100.0, cash=5_000.0)
+    ctx = _ctx(_lot(_Lot(ActionType.long, 10.0)), price=100.0, cash=5_000.0)
     # equity = 5,000 cash + 1,000 position = 6,000; 50% = 30 shares.
-    ctx.resize("AAA", 0.5)
+    ctx.resize("AAA", ResizeSpec(0.5))
     signals = ctx._signals
     assert len(signals) == 1
     assert signals[0].action == ActionType.rebalance
@@ -163,10 +177,10 @@ def test_resize_held_book_emits_a_signed_delta():
 
 def test_resize_buy_is_capped_by_cash():
     """Characterisation: a buy can never ask for more cash than the book holds."""
-    ctx = _ctx(_lot(ActionType.long, 10.0, 100.0, 100.0), price=100.0, cash=500.0)
+    ctx = _ctx(_lot(_Lot(ActionType.long, 10.0)), price=100.0, cash=500.0)
     # equity = 500 + 1,000 = 1,500; a 99% target wants 14.85 shares (+4.85),
     # which costs 485 <= 500 * (1 - 0.01) = 495, so the cap does not bind here.
-    ctx.resize("AAA", 0.99)
+    ctx.resize("AAA", ResizeSpec(0.99))
     assert ctx._signals[0].qty == pytest.approx(4.85)
     # A 100%-of-equity target on a 50 book: the requested 0.5 shares is trimmed
     # to what the cash reserve allows, and the emitted buy never exceeds it.
@@ -176,7 +190,7 @@ def test_resize_buy_is_capped_by_cash():
         ),
         price=100.0,
     )
-    ctx.resize("AAA", 1.0)
+    ctx.resize("AAA", ResizeSpec(1.0))
     assert len(ctx._signals) == 1
     assert ctx._signals[0].qty < 0.5, "the request was trimmed by the cash cap"
     assert ctx._signals[0].qty * 100.0 <= 50.0 * 0.99 + 1e-9
@@ -197,9 +211,9 @@ def test_resize_does_not_re_emit_a_dust_add_every_bar():
     # Book: 1,000.0 cash -- wait, the stub case is the point, so: a lot worth
     # 826.9787 * 120.25 and 0.0314 of cash (the measured RBAA bar).
     ctx = _ctx(
-        _lot(ActionType.long, 826.9787, 100.0, 120.25), price=120.25, cash=0.0314
+        _lot(_Lot(ActionType.long, 826.9787, last=120.25)), price=120.25, cash=0.0314
     )
-    ctx.resize("AAA", 1.0)
+    ctx.resize("AAA", ResizeSpec(1.0))
     assert ctx._signals == [], "a sub-dollar surplus buys no shares: emit nothing"
 
 
@@ -210,8 +224,8 @@ def test_resize_add_never_exceeds_the_cash_budget():
     was capped to; the emitted qty is truncated to the ``0.0001`` tick instead,
     so ``qty * price <= cash - max(2% * cash, $1)`` always holds.
     """
-    ctx = _ctx(_lot(ActionType.long, 10.0, 100.0, 100.0), price=100.0, cash=1_000.0)
-    ctx.resize("AAA", 1.0)
+    ctx = _ctx(_lot(_Lot(ActionType.long, 10.0)), price=100.0, cash=1_000.0)
+    ctx.resize("AAA", ResizeSpec(1.0))
     qty = ctx._signals[0].qty
     assert qty == pytest.approx(round(qty, 4), abs=0.0)
     assert qty * 100.0 <= 1_000.0 - max(0.02 * 1_000.0, 1.0) + 1e-6
@@ -225,10 +239,10 @@ def test_default_size_mode_is_equity():
     ``"capital"`` and the emitted qty was 0.5 * 10,000 / 120 = 41.6667;
     post-fix it is 0.5 * 22,000 / 120 = 91.6667.
     """
-    portfolio = _lot(ActionType.long, 100.0, 100.0, 120.0)
+    portfolio = _lot(_Lot(ActionType.long, 100.0, last=120.0))
     for emit in ("long", "short"):
         ctx = _ctx(portfolio, price=120.0)
-        getattr(ctx, emit)("AAA", size=0.5)
+        getattr(ctx, emit)("AAA", OrderSpec(size=0.5))
         assert ctx._signals[0].qty == pytest.approx(0.5 * 22_000.0 / 120.0)
 
 
@@ -238,8 +252,8 @@ def test_explicit_capital_size_mode_keeps_the_initial_capital_base():
     The legacy path must keep sizing off initial capital (10,000), not the
     current 22,000 equity.
     """
-    portfolio = _lot(ActionType.long, 100.0, 100.0, 120.0)
+    portfolio = _lot(_Lot(ActionType.long, 100.0, last=120.0))
     for emit in ("long", "short"):
         ctx = _ctx(portfolio, price=120.0)
-        getattr(ctx, emit)("AAA", size=0.5, size_mode="capital")
+        getattr(ctx, emit)("AAA", OrderSpec(size=0.5, size_mode="capital"))
         assert ctx._signals[0].qty == pytest.approx(0.5 * 10_000.0 / 120.0)

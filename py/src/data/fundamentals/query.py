@@ -38,6 +38,7 @@ from src.data.fundamentals.schema import (
     field_names,
     statement_of,
 )
+from src.data.fundamentals.types import FilingIdentity, SnapshotQuery
 from src.data.ticker import normalise
 from src.db.models.fundamentals import refuse_legacy_sparse
 from src.timestamps import parse_timestamp
@@ -192,23 +193,24 @@ def build_series(
 
 def rows_to_snapshot(
     rows: Iterable[FundamentalRow],
-    ticker: str,
-    period: pd.Timestamp,
-    *,
-    statement: Statement | None = None,
-    as_first: bool = True,
+    query: SnapshotQuery,
 ) -> StatementSnapshot | None:
-    """Reconstruct the statement snapshot for ``ticker`` at ``period``.
+    """Reconstruct the statement snapshot described by ``query``.
 
-    ``as_first=True`` (the series view) takes the earliest filing of each field
-    — the value the curve shows for that period. ``as_first=False`` takes the
-    newest filing — the restated view ``Fundamentals.latest`` serves.
+    ``query.as_first=True`` (the series view) takes the earliest filing of each
+    field — the value the curve shows for that period. ``as_first=False`` takes
+    the newest filing — the restated view ``Fundamentals.latest`` serves.
 
-    ``statement`` narrows/validates the reconstruction target; when omitted it
-    is inferred from the rows, and ``None`` is returned if they disagree (a
-    period's income and balance rows are separate reconstructions, never mixed).
-    Returns ``None`` when the period has no stored rows for that statement.
+    ``query.statement`` narrows/validates the reconstruction target; when
+    omitted it is inferred from the rows, and ``None`` is returned if they
+    disagree (a period's income and balance rows are separate reconstructions,
+    never mixed). Returns ``None`` when the period has no stored rows for that
+    statement.
     """
+    ticker = query.ticker
+    period = query.period
+    statement = query.statement
+    as_first = query.as_first
     scoped = [
         r
         for r in rows
@@ -256,11 +258,7 @@ def statement_of_rows(rows: Sequence[FundamentalRow]) -> Statement | None:
 
 def snapshot_to_rows(
     snapshot: StatementSnapshot,
-    ticker: str,
-    period_start: pd.Timestamp | str,
-    period_end: pd.Timestamp | str,
-    filed: pd.Timestamp | str,
-    form: str,
+    identity: FilingIdentity,
 ) -> list[FundamentalRow]:
     """Inverse of :func:`rows_to_snapshot`: one row per non-None field.
 
@@ -269,20 +267,20 @@ def snapshot_to_rows(
     """
     statement = statement_of(snapshot)
     start, end, filed_ts = (
-        parse_timestamp(period_start),
-        parse_timestamp(period_end),
-        parse_timestamp(filed),
+        parse_timestamp(identity.period_start),
+        parse_timestamp(identity.period_end),
+        parse_timestamp(identity.filed),
     )
     return [
         FundamentalRow(
-            ticker=normalise(ticker),
+            ticker=normalise(identity.ticker),
             statement=statement,
             field=name,
             value=float(value),
             period_start=start,
             period_end=end,
             filed=filed_ts,
-            form=cast(Form, form),
+            form=identity.form,
         )
         for name, value in vars(snapshot).items()
         if value is not None

@@ -25,16 +25,17 @@ Mean Reversion.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Literal
 
 import numpy as np
 import pandas as pd
 
 from src.bt.state import ActionType, Position
-from src.bt.strategies._fund_amp import fund_score
+from src.bt.strategies._fund_amp import FundTilt, fund_score
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.types import (
+    CloseSpec,
     Marker,
+    OrderSpec,
     Overlay,
     Panel,
     PlotSpec,
@@ -44,7 +45,10 @@ from src.bt.strategies.types import (
 )
 from src.indicators.volume_profile.online import OnlineVolumeProfile
 from src.indicators.volume_profile.strategy import OnlineVP
-from src.indicators.volume_profile.types import VolumeProfileSnapshot
+from src.indicators.volume_profile.types import (
+    VolumeProfileConfig,
+    VolumeProfileSnapshot,
+)
 
 STRATEGY_TYPE = "vix_poc_dsl"
 # Signal read interval. ``_state_interval`` returns ``None`` (the base feed)
@@ -114,6 +118,35 @@ class _State:
     daily_count: int | None = None
 
 
+@dataclass(frozen=True)
+class _ArmRead:
+    """One symbol's smoothed z-distance and VIX-band flag for the arming step."""
+
+    sym: str
+    z: float | None
+    in_band: bool
+
+
+@dataclass(frozen=True)
+class _Bracket:
+    """Short-side SL/TP multipliers for the entry-time VIX regime."""
+
+    sl: float
+    tp: float
+
+
+@dataclass(frozen=True)
+class _PendingEntry:
+    """A same-bar entry candidate awaiting the cohort cash-budget scale."""
+
+    sym: str
+    state: _State
+    direction: int
+    atr: float
+    vix_rank: float | None
+    close: float
+
+
 def _state_interval(ctx: StrategyContext) -> str | None:
     """Signal read interval; ``None`` is the daily venue's base feed."""
     return None if ctx.interval == _BASE_INTERVAL_1D else _SIGNAL_INTERVAL
@@ -124,23 +157,21 @@ def _is_htf(ctx: StrategyContext) -> bool:
     return _state_interval(ctx) is not None
 
 
-def _new_daily_bucket(
-    ctx: StrategyContext, holder: dict[str, _State], sym: str, n_signal: int
-) -> bool:
+def _bucket_guard(
+    ctx: StrategyContext, state: _State, n_signal: int
+) -> tuple[bool, _State]:
     """True on the first base bar of a newly COMPLETED daily bucket.
 
     Always True on the daily venue; on an intraday base the visible daily
-    count increments by one per closed daily bucket.
+    count increments by one per closed daily bucket. Returns the guard result
+    plus the state carrying the updated bucket baseline.
     """
     if not _is_htf(ctx):
-        return True
-    state = holder.get(sym) or _State()
+        return True, state
     last = state.daily_count
     if last is None:  # first base bar this run processed for ``sym``
-        holder[sym] = replace(state, daily_count=n_signal)
-        return False
-    holder[sym] = replace(state, daily_count=max(last, n_signal))
-    return n_signal > last
+        return False, replace(state, daily_count=n_signal)
+    return n_signal > last, replace(state, daily_count=max(last, n_signal))
 
 
 def _check_params(p: Params) -> None:
@@ -194,8 +225,9 @@ def _smooth_z(zs: tuple[float, ...], window: int) -> float | None:
     return float(sum(tail) / window)
 
 
-def _advance_arm(state: _State, z: float | None, in_band: bool, p: Params) -> _State:
+def _advance_arm(p: Params, state: _State, arm: _ArmRead) -> _State:
     """One bar of the arming state machine on smoothed z (pure)."""
+    z, in_band = arm.z, arm.in_band
     armed, age = state.armed, state.age
     if z is not None and in_band:
         if z <= -p.arm_z and armed <= 0:
@@ -213,18 +245,21 @@ def _advance_arm(state: _State, z: float | None, in_band: bool, p: Params) -> _S
     return replace(state, armed=armed, age=age)
 
 
-def _aligned(ctx: StrategyContext, sym: str, p: Params, si: str | None) -> int:
+def _aligned(ctx: StrategyContext, sym: str) -> int:
     """+1 fast above slow, -1 fast below slow, 0 equal -- EMA confirmation."""
+    p: Params = ctx.params
+    si = _state_interval(ctx)
     fast = ctx.ta.ema(sym, p.ema_fast, interval=si).last()
     slow = ctx.ta.ema(sym, p.ema_slow, interval=si).last()
     assert np.isfinite(fast) and np.isfinite(slow)
     return 1 if fast > slow else (-1 if fast < slow else 0)
 
 
-def _h1_size_mult(ctx: StrategyContext, p: Params, sym: str, atr: float) -> float:
+def _h1_size_mult(ctx: StrategyContext, sym: str, atr: float) -> float:
     """Entry-base-bar size damping; 1.0 when off. Damps by the base bar's
     range over ``atr`` (the signal-interval ATR); applies on either venue.
     """
+    p: Params = ctx.params
     if p.h1_size_k <= 0.0:
         return 1.0
     assert np.isfinite(atr) and atr > 0.0
@@ -235,82 +270,72 @@ def _h1_size_mult(ctx: StrategyContext, p: Params, sym: str, atr: float) -> floa
     return min(1.0, max(_H1_SIZE_FLOOR, 1.0 - raw / p.h1_size_k))
 
 
-def _bracket_mult(
-    p: Params, direction: int, vix_rank: float | None, leg: Literal["sl", "tp"]
-) -> float:
-    """SL/TP multiplier by direction x entry-time VIX regime; 1.0 if neutral.
+def _bracket_mult(p: Params, direction: int, vix_rank: float | None) -> _Bracket:
+    """SL/TP multipliers by direction x entry-time VIX regime; 1.0 if neutral.
 
     Shorts only, split at ``_VIX_HI_SPLIT``; long brackets and a missing rank
     stay at 1.0.
     """
     assert direction in (-1, 1)
     if direction > 0 or vix_rank is None or not np.isfinite(vix_rank):
-        return 1.0
+        return _Bracket(sl=1.0, tp=1.0)
     hi = vix_rank >= _VIX_HI_SPLIT
-    if leg == "tp":
-        return float(p.tp_short_hi_mult if hi else p.tp_short_lo_mult)
-    return float(p.sl_short_hi_mult if hi else 1.0)
+    return _Bracket(
+        sl=float(p.sl_short_hi_mult if hi else 1.0),
+        tp=float(p.tp_short_hi_mult if hi else p.tp_short_lo_mult),
+    )
 
 
-def _base_size(
-    ctx: StrategyContext,
-    p: Params,
-    sym: str,
-    direction: int,
-    atr: float,
-    vix_rank: float | None,
-    px: float,
-) -> float:
+def _base_size(ctx: StrategyContext, entry: _PendingEntry) -> float:
     """Planned equity fraction before the cohort cash-budget scaling.
 
     Fixed ``size`` unless ``risk_pct`` > 0, where the stop distance sets the
     fraction; then the accruals quality tilt multiplier, capped at 1.0.
     """
+    p: Params = ctx.params
+    atr = entry.atr
+    px = float(entry.close)
     if p.risk_pct > 0.0:
-        sl_mult = _bracket_mult(p, direction, vix_rank, "sl")
+        sl_mult = _bracket_mult(p, entry.direction, entry.vix_rank).sl
         assert sl_mult > 0.0 and atr > 0.0 and px > 0.0
         size = min(1.0, p.risk_pct * px / (p.sl_atr * sl_mult * atr))
     else:
         size = p.size
     if p.accruals_tilt != 0.0:
-        size = min(1.0, size * fund_score(ctx, "accruals", p.accruals_tilt, sym))
-    size = min(1.0, size * _h1_size_mult(ctx, p, sym, atr))
+        tilt = FundTilt(kind="accruals", strength=p.accruals_tilt)
+        size = min(1.0, size * fund_score(ctx, entry.sym, tilt))
+    size = min(1.0, size * _h1_size_mult(ctx, entry.sym, atr))
     assert np.isfinite(px) and px > 0.0 and 0.0 < size <= 1.0
     return size
 
 
-def _enter(
-    ctx: StrategyContext,
-    sym: str,
-    p: Params,
-    direction: int,
-    atr: float,
-    vix_rank: float | None,
-    size: float,
-    px: float,
-) -> None:
-    """Open in ``direction`` with ATR-multiple absolute SL/TP legs.
+def _enter(ctx: StrategyContext, entry: _PendingEntry, size: float) -> None:
+    """Open in ``entry.direction`` with ATR-multiple absolute SL/TP legs.
 
-    ``px`` is the signal-bar close the bracket is anchored on; the fill is
-    timed by the engine on the next base bar's open.
+    ``entry.close`` is the signal-bar close the bracket is anchored on; the
+    fill is timed by the engine on the next base bar's open.
     """
-    sl_mult = _bracket_mult(p, direction, vix_rank, "sl")
-    assert sl_mult > 0.0 and px > 0 and atr > 0
+    p: Params = ctx.params
+    px = float(entry.close)
+    atr = entry.atr
+    bracket = _bracket_mult(p, entry.direction, entry.vix_rank)
+    assert bracket.sl > 0.0 and px > 0 and atr > 0
     assert 0.0 < size <= 1.0
-    tp_mult = _bracket_mult(p, direction, vix_rank, "tp")
-    assert tp_mult > 0.0
-    sl_dist = p.sl_atr * sl_mult * atr
-    tp_dist = p.tp_atr * tp_mult * atr
-    open_leg = ctx.long if direction > 0 else ctx.short
-    side = "long" if direction > 0 else "short"
-    sl = px - sl_dist if direction > 0 else px + sl_dist
-    tp = px + tp_dist if direction > 0 else px - tp_dist
+    assert bracket.tp > 0.0
+    sl_dist = p.sl_atr * bracket.sl * atr
+    tp_dist = p.tp_atr * bracket.tp * atr
+    open_leg = ctx.long if entry.direction > 0 else ctx.short
+    side = "long" if entry.direction > 0 else "short"
+    sl = px - sl_dist if entry.direction > 0 else px + sl_dist
+    tp = px + tp_dist if entry.direction > 0 else px - tp_dist
     open_leg(
-        sym,
-        size=size,
-        sl=sl,
-        tp=tp,
-        reason=f"vix_poc {side}: armed + EMA aligned",
+        entry.sym,
+        OrderSpec(
+            size=size,
+            sl=sl,
+            tp=tp,
+            reason=f"vix_poc {side}: armed + EMA aligned",
+        ),
     )
 
 
@@ -319,65 +344,53 @@ def _clear_entry(state: _State) -> _State:
     return replace(state, flip_streak=0, entry_px=0.0, hold_bars=0)
 
 
-def _flip_fallback(
-    ctx: StrategyContext,
-    sym: str,
-    p: Params,
-    state: _State,
-    is_long: bool,
-    si: str | None,
-) -> _State:
+def _flip_fallback(ctx: StrategyContext, state: _State, pos: Position) -> _State:
     """EMA flip exit after ``flip_confirm`` opposing bars, else advance streak."""
-    aligned = _aligned(ctx, sym, p, si)
+    p: Params = ctx.params
+    sym = pos.symbol
+    is_long = pos.type == ActionType.long
+    aligned = _aligned(ctx, sym)
     opposing = (is_long and aligned < 0) or (not is_long and aligned > 0)
     streak = state.flip_streak + 1 if opposing else 0
     if opposing and streak >= p.flip_confirm:
-        ctx.close(sym, reason="vix_poc: EMA alignment flipped")
+        ctx.close(sym, CloseSpec(reason="vix_poc: EMA alignment flipped"))
         return _clear_entry(state)
     return replace(state, flip_streak=streak)
 
 
-def _position_bar(
-    ctx: StrategyContext,
-    p: Params,
-    sym: str,
-    state: _State,
-    close: float,
-    pos: Position,
-    si: str | None,
-) -> _State:
+def _position_bar(ctx: StrategyContext, state: _State, pos: Position) -> _State:
     """One in-position bar: time-stop, then the EMA flip fallback."""
     assert state.armed == 0
+    p: Params = ctx.params
+    sym = pos.symbol
     is_long = pos.type == ActionType.long
     state = replace(state, hold_bars=state.hold_bars + 1)
     if p.time_stop_bars > 0 and state.hold_bars > p.time_stop_bars:
         assert state.entry_px > 0.0
+        # Signal-feed close: the base bar's close on an intraday grid is only a
+        # partly-formed day, so the time-stop reads the signal feed.
+        close = ctx.ohlcv(sym, _state_interval(ctx)).close.last()
         underwater = close < state.entry_px if is_long else close > state.entry_px
         if underwater:
-            ctx.close(sym, reason="vix_poc: time_stop")
+            ctx.close(sym, CloseSpec(reason="vix_poc: time_stop"))
             return _clear_entry(state)
-    return _flip_fallback(ctx, sym, p, state, is_long, si)
+    return _flip_fallback(ctx, state, pos)
 
 
 def _entry_bar(
-    ctx: StrategyContext,
-    p: Params,
-    sym: str,
-    state: _State,
-    z: float | None,
-    in_band: bool,
-    si: str | None,
+    ctx: StrategyContext, state: _State, arm: _ArmRead
 ) -> tuple[_State, tuple[int, float] | None]:
     """Arm update plus gated entry signal; every gate defers, none cancels.
 
     Returns ``(post_arm_state, (direction, atr) | None)``.
     """
-    state = _advance_arm(state, z, in_band, p)
-    aligned = _aligned(ctx, sym, p, si)
-    atr = float(ctx.ta.atr(sym, _ATR_PERIOD, interval=si).last())
+    p: Params = ctx.params
+    state = _advance_arm(p, state, arm)
+    aligned = _aligned(ctx, arm.sym)
+    atr = float(ctx.ta.atr(arm.sym, _ATR_PERIOD, interval=_state_interval(ctx)).last())
     if (
         state.armed == 0
-        or not in_band
+        or not arm.in_band
         or aligned != state.armed
         or not (np.isfinite(atr) and atr > 0.0)
     ):
@@ -385,14 +398,7 @@ def _entry_bar(
     return state, (state.armed, atr)
 
 
-Pending = tuple[str, _State, int, float, float | None, float]
-
-
-def _emit_cohort(
-    ctx: StrategyContext,
-    p: Params,
-    pending: list[Pending],
-) -> None:
+def _emit_cohort(ctx: StrategyContext, pending: list[_PendingEntry]) -> None:
     """Emit every same-bar entry, scaled to the structural cash-budget cap.
 
     One factor scales the whole cohort when its planned notional exceeds
@@ -405,28 +411,28 @@ def _emit_cohort(
     equity = ctx.current_equity()
     if not (np.isfinite(equity) and equity > 0.0):
         return
-    plans: list[tuple[str, _State, int, float, float | None, float, float]] = []
-    for sym, state, direction, atr, vix_rank, close in pending:
+    plans: list[tuple[_PendingEntry, float]] = []
+    for entry in pending:
         # Signal-feed close: the anchor the original brackets off. Never the
         # base bar's close, which on an intraday grid is a partly-formed day.
-        px = float(close)
+        px = float(entry.close)
         if not (np.isfinite(px) and px > 0.0):
             continue
-        size = _base_size(ctx, p, sym, direction, atr, vix_rank, px)
-        plans.append((sym, state, direction, atr, vix_rank, px, size))
+        plans.append((entry, _base_size(ctx, entry)))
     if not plans:
         return
-    total = sum(plan[6] for plan in plans) * equity
+    total = sum(size for _entry, size in plans) * equity
     budget = max(0.0, float(ctx.state.portfolio.cash)) * _CASH_CAP
     scale = budget / total if total > 0.0 and total > budget else 1.0
     if scale <= 0.0:
         return
-    for sym, state, direction, atr, vix_rank, px, size in plans:
+    for entry, size in plans:
         eff = size * scale
+        px = float(entry.close)
         if eff <= 0.0 or round(eff * equity / px, 4) <= 0.0:
             continue
-        _enter(ctx, sym, p, direction, atr, vix_rank, size=eff, px=px)
-        states[sym] = _seed_entry_state(state, px)
+        _enter(ctx, entry, eff)
+        states[entry.sym] = _seed_entry_state(entry.state, px)
 
 
 def _seed_entry_state(state: _State, close: float) -> _State:
@@ -443,17 +449,14 @@ def _seed_entry_state(state: _State, close: float) -> _State:
 
 
 def _process(
-    ctx: StrategyContext,
-    p: Params,
-    sym: str,
-    snap: VolumeProfileSnapshot,
-    pending: list[Pending],
-    si: str | None,
-) -> None:
+    ctx: StrategyContext, sym: str, snap: VolumeProfileSnapshot
+) -> _PendingEntry | None:
     """One symbol, one bar: refresh distance/z, arm, exit-or-enter."""
+    p: Params = ctx.params
+    si = _state_interval(ctx)
     poc = snap.poc
     if poc is None or not np.isfinite(float(poc)) or float(poc) <= 0:
-        return
+        return None
     assert snap.ready
     states: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
     state = states.get(sym) or _State()
@@ -467,20 +470,29 @@ def _process(
     state = replace(state, dists=(state.dists + (dist,))[-p.z_window :], zs=zs)
     if ctx.phase == "warmup":
         states[sym] = state
-        return
+        return None
     vix_rank = _vix_rank(ctx)
     in_band = vix_rank is not None and bool(p.vix_rank_min <= vix_rank < p.vix_rank_max)
     pos = ctx.position(sym)
     if pos is not None:
         # Arm only when flat: an open position suppresses arm triggers so no
         # setup is carried over the hold.
-        states[sym] = _position_bar(ctx, p, sym, state, float(close), pos, si)
-        return
-    next_state, entry = _entry_bar(ctx, p, sym, state, z, in_band, si)
+        states[sym] = _position_bar(ctx, state, pos)
+        return None
+    arm = _ArmRead(sym=sym, z=z, in_band=in_band)
+    next_state, entry = _entry_bar(ctx, state, arm)
     states[sym] = next_state
-    if entry is not None:
-        direction, atr = entry
-        pending.append((sym, next_state, direction, atr, vix_rank, float(close)))
+    if entry is None:
+        return None
+    direction, atr = entry
+    return _PendingEntry(
+        sym=sym,
+        state=next_state,
+        direction=direction,
+        atr=atr,
+        vix_rank=vix_rank,
+        close=float(close),
+    )
 
 
 @strategy(stateful=True)
@@ -497,12 +509,13 @@ def on_candle(ctx: StrategyContext) -> None:
     feed = si or ctx.interval
     profs: dict[str, OnlineVP] = ctx.shared.setdefault(_VP_KEY, {})
     holders: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
-    pending: list[Pending] = []
+    pending: list[_PendingEntry] = []
     for sym in ctx.symbols:
         if sym.startswith("GATE_"):
             continue  # macro gauge series: fed for gates, never traded
         n_sig = len(ctx.ohlcv(sym, si).close)
-        new_bucket = _new_daily_bucket(ctx, holders, sym, n_sig)
+        new_bucket, state = _bucket_guard(ctx, holders.get(sym) or _State(), n_sig)
+        holders[sym] = state
         if _is_htf(ctx) and not new_bucket:
             # Daily rules wait for the closed bucket; between buckets only
             # the engine's absolute SL/TP legs run.
@@ -512,14 +525,18 @@ def on_candle(ctx: StrategyContext) -> None:
         prof = profs.get(sym)
         if prof is None:
             prof = OnlineVP(
-                num_bins=_VP_BINS, window=p.vp_window, warmup_bars=p.vp_window
+                VolumeProfileConfig(num_bins=_VP_BINS),
+                window=p.vp_window,
+                warmup_bars=p.vp_window,
             )
             profs[sym] = prof
         snap = prof.observe(ctx.state, sym, feed)
         if not snap.ready:
             continue
-        _process(ctx, p, sym, snap, pending, si)
-    _emit_cohort(ctx, p, pending)
+        pend = _process(ctx, sym, snap)
+        if pend is not None:
+            pending.append(pend)
+    _emit_cohort(ctx, pending)
 
 
 def _replay_profiles(df: pd.DataFrame, p: Params) -> list[VolumeProfileSnapshot]:
@@ -528,7 +545,9 @@ def _replay_profiles(df: pd.DataFrame, p: Params) -> list[VolumeProfileSnapshot]
     Fed only the prior bar before each snap -- no lookahead.
     """
     prof = OnlineVolumeProfile(
-        num_bins=_VP_BINS, window=p.vp_window, warmup_bars=p.vp_window
+        VolumeProfileConfig(num_bins=_VP_BINS),
+        window=p.vp_window,
+        warmup_bars=p.vp_window,
     )
     lows = df["low"].to_numpy(dtype=float)
     highs = df["high"].to_numpy(dtype=float)
@@ -580,9 +599,10 @@ def _z_series(
 
 
 def _entry_profiles(
-    ctx: StrategyContext, df: pd.DataFrame, snaps: list[VolumeProfileSnapshot], sym: str
+    ctx: StrategyContext, df: pd.DataFrame, snaps: list[VolumeProfileSnapshot]
 ) -> tuple[tuple[Profile, ...], tuple[Marker, ...]]:
-    """Anchored profile + POC marker at each entry bar for ``sym``."""
+    """Anchored profile + POC marker at each entry bar for the plotted symbol."""
+    sym = ctx.candle.symbol
     by_ts = {ms(ts): snap for ts, snap in zip(df.index, snaps)}
     profiles: list[Profile] = []
     markers: list[Marker] = []
@@ -617,7 +637,7 @@ def plot(ctx: StrategyContext, params: Params) -> PlotSpec:
     if df is None or len(df) <= params.vp_window:
         return PlotSpec()
     snaps = _replay_profiles(df, params)
-    profiles, markers = _entry_profiles(ctx, df, snaps, sym)
+    profiles, markers = _entry_profiles(ctx, df, snaps)
     levels: list[Overlay] = []
     for name, attr in (("poc", "poc"), ("vah", "vah"), ("val", "val")):
         vals = [

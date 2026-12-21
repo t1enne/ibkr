@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 from src.bot.sync import sync_cfg, sync_lock_path
+from src.data.dl import DownloadRequest
 from src.live.types import LiveConfig
 
 #: How long the fake download holds the lock. Long enough that two unserialized
@@ -71,8 +72,8 @@ def test_concurrent_syncs_never_overlap(
     state = {"active": 0, "peak": 0}
     spans: list[tuple[float, float]] = []
 
-    async def fake_download(symbols: list[str], *, from_date: date, bar: str) -> None:
-        del symbols, from_date, bar
+    async def fake_download(request: DownloadRequest) -> None:
+        del request
         start = time.monotonic()
         with guard:
             state["active"] += 1
@@ -121,14 +122,12 @@ def test_failed_download_still_releases_the_lock(
     del candle_db
     delivered = False
 
-    async def failing_download(
-        symbols: list[str], *, from_date: date, bar: str
-    ) -> None:
-        del symbols, from_date, bar
+    async def failing_download(request: DownloadRequest) -> None:
+        del request
         raise RuntimeError("gateway down")
 
-    async def noop_download(symbols: list[str], *, from_date: date, bar: str) -> None:
-        del symbols, from_date, bar
+    async def noop_download(request: DownloadRequest) -> None:
+        del request
 
     monkeypatch.setattr("src.bot.sync.download", failing_download)
     with pytest.raises(RuntimeError, match="gateway down"):

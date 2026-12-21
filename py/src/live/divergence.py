@@ -211,7 +211,7 @@ def _fold(row: BookRow | None, record: ExecutionRecord, conid: int) -> BookRow:
     """
     signed = _signed_qty(record)
     if row is None or row.closed_at is not None or row.qty <= _EPS:
-        return _open_row(record, conid, signed, abs(signed))
+        return _open_row(record, conid, signed)
     current = row.qty if row.side == "long" else -row.qty
     if signed * current > 0:
         total = row.qty + abs(signed)
@@ -221,19 +221,20 @@ def _fold(row: BookRow | None, record: ExecutionRecord, conid: int) -> BookRow:
         return replace(row, qty=row.qty - abs(signed))
     if abs(abs(signed) - row.qty) <= _EPS:
         return replace(row, qty=0.0, closed_at=_sort_ts(record.ts))
-    return _open_row(record, conid, signed, abs(signed) - row.qty)
+    # A flip re-opens on the residual, which is the fill netted against the lot
+    # it crosses: ``signed + current`` keeps the residual's sign AND side in one
+    # number, so ``_open_row`` needs no separate magnitude.
+    return _open_row(record, conid, signed + current)
 
 
-def _open_row(
-    record: ExecutionRecord, conid: int, signed: float, qty: float
-) -> BookRow:
-    """A fresh open interval from *record* (``qty`` is the residual for a flip)."""
+def _open_row(record: ExecutionRecord, conid: int, net: float) -> BookRow:
+    """A fresh open interval from *record* on *net* (signed residual qty)."""
     return BookRow(
         scope=record.scope,
         conid=conid,
         symbol=record.symbol,
-        side="long" if signed > 0 else "short",
-        qty=qty,
+        side="long" if net > 0 else "short",
+        qty=abs(net),
         entry_price=record.price,
         opened_at=_sort_ts(record.ts),
         closed_at=None,

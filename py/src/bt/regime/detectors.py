@@ -21,10 +21,18 @@ from src.bt.regime.types import (
     TREND_INT_TO_LABEL,
     TREND_LABEL_TO_INT,
     VOL_INT_TO_LABEL,
+    HmmVolDetectorConfig,
     RegimeDetector,
+    SmaDetectorConfig,
     TrendRegime,
+    VolatilityDetectorConfig,
     VolRegime,
 )
+
+#: Frozen default knob sets — module-level so a call in a default is avoided.
+_DEFAULT_SMA_CONFIG = SmaDetectorConfig()
+_DEFAULT_VOLATILITY_CONFIG = VolatilityDetectorConfig()
+_DEFAULT_HMM_VOL_CONFIG = HmmVolDetectorConfig()
 
 # ============================================================================
 # Trend detectors — classify market direction
@@ -32,10 +40,7 @@ from src.bt.regime.types import (
 
 
 def create_sma_detector(
-    price_col: str = "close",
-    fast_window: int = 50,
-    slow_window: int = 200,
-    range_threshold_pct: float = 0.005,
+    config: SmaDetectorConfig = _DEFAULT_SMA_CONFIG,
 ) -> RegimeDetector:
     """Detect trend via SMA cross + flatness check.
 
@@ -43,6 +48,10 @@ def create_sma_detector(
     - BEAR: fast SMA < slow SMA and spread > threshold
     - RANGE: spread within threshold band (sideways)
     """
+    price_col = config.price_col
+    fast_window = config.fast_window
+    slow_window = config.slow_window
+    range_threshold_pct = config.range_threshold_pct
 
     def detect(prices: pd.DataFrame) -> pd.Series:
         closes = prices[price_col]
@@ -70,11 +79,7 @@ def create_sma_detector(
 
 
 def create_volatility_detector(
-    price_col: str = "close",
-    vol_window: int = 20,
-    low_vol_pctile: float = 0.25,
-    high_vol_pctile: float = 0.75,
-    direction_window: int = 50,
+    config: VolatilityDetectorConfig = _DEFAULT_VOLATILITY_CONFIG,
 ) -> RegimeDetector:
     """Detect trend via rolling volatility percentiles + direction.
 
@@ -82,6 +87,11 @@ def create_volatility_detector(
     - BULL: rising trend (price > SMA) with moderate vol
     - BEAR: falling trend (price < SMA) with high vol
     """
+    price_col = config.price_col
+    vol_window = config.vol_window
+    low_vol_pctile = config.low_vol_pctile
+    high_vol_pctile = config.high_vol_pctile
+    direction_window = config.direction_window
 
     def detect(prices: pd.DataFrame) -> pd.Series:
         closes = prices[price_col]
@@ -123,12 +133,7 @@ def create_volatility_detector(
 
 
 def create_hmm_vol_detector(
-    price_col: str = "close",
-    n_regimes: int = 3,
-    vol_window: int = 20,
-    momentum_window: int = 10,
-    min_train_size: int = 252,
-    retrain_interval: int = 50,
+    config: HmmVolDetectorConfig = _DEFAULT_HMM_VOL_CONFIG,
 ) -> RegimeDetector:
     """Create an HMM-based volatility regime detector.
 
@@ -143,7 +148,14 @@ def create_hmm_vol_detector(
     frames return -1 rather than raising from inside ``fit``.
     """
 
-    from src.indicators.hmm import MarketRegimeHMM
+    from src.indicators.hmm import HmmConfig, MarketRegimeHMM
+
+    price_col = config.price_col
+    n_regimes = config.n_regimes
+    vol_window = config.vol_window
+    momentum_window = config.momentum_window
+    min_train_size = config.min_train_size
+    retrain_interval = config.retrain_interval
 
     _model: MarketRegimeHMM | None = None
     _last_len: int = 0
@@ -164,11 +176,13 @@ def create_hmm_vol_detector(
         n = len(prices)
         if _model is None or n - _last_len >= retrain_interval:
             _model = MarketRegimeHMM(
-                n_regimes=n_regimes,
-                vol_window=vol_window,
-                momentum_window=momentum_window,
-                min_train_size=min_train_size,
-                random_state=42,
+                HmmConfig(
+                    n_regimes=n_regimes,
+                    vol_window=vol_window,
+                    momentum_window=momentum_window,
+                    min_train_size=min_train_size,
+                    random_state=42,
+                )
             )
             _model.fit(prices[price_col])
             _last_len = n

@@ -22,6 +22,15 @@ _POLL_SECONDS = 0.2
 
 
 @dataclass(frozen=True)
+class StopRequest:
+    """One stop request: the scope to request, whether to await, and the bound."""
+
+    scope: str
+    wait: bool = True
+    timeout_s: float = STOP_WAIT_S
+
+
+@dataclass(frozen=True)
 class StopOutcome:
     """One config's stop result.
 
@@ -52,22 +61,17 @@ def wait_for_exit(registry: BotLiveness, scope: str, timeout_s: float) -> bool:
         time.sleep(_POLL_SECONDS)
 
 
-def stop_one(
-    registry: BotLiveness,
-    scope: str,
-    *,
-    wait: bool,
-    timeout_s: float = STOP_WAIT_S,
-) -> StopOutcome:
-    """Write *scope*'s stop flag and await exit when *wait* is set.
+def stop_one(registry: BotLiveness, request: StopRequest) -> StopOutcome:
+    """Write the scope's stop flag and await exit when ``request.wait`` is set.
 
     Takes NO scope lock: the bot holds it for life, and grabbing it here would
     block behind the very process this call is trying to stop. Never signals.
     """
+    scope = request.scope
     registry.stop_flag_path(scope).write_text("")
-    if not wait:
+    if not request.wait:
         return StopOutcome(scope, True, False, "stop requested")
-    if wait_for_exit(registry, scope, timeout_s):
+    if wait_for_exit(registry, scope, request.timeout_s):
         return StopOutcome(scope, True, False, "stopped")
     return StopOutcome(scope, False, True, "stop requested; still live")
 
@@ -75,6 +79,7 @@ def stop_one(
 __all__ = [
     "STOP_WAIT_S",
     "StopOutcome",
+    "StopRequest",
     "stop_one",
     "wait_for_exit",
 ]

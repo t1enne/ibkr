@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
@@ -25,6 +26,8 @@ from src.db.models.broker_symbol import (
     create_broker_symbol_table,
     ensure_broker_symbol_indexes,
 )
+from src.live.adapters.etoro.seed import SeedRow
+from src.live.ledger import SqliteLedger
 from src.live.types import LiveConfig
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -371,17 +374,43 @@ def seed_symbol_row(data_db: Path, ticker: str, conid: int = 1) -> None:
     conn.close()
 
 
-def seed_broker_row(
-    data_db: Path, broker: str, ticker: str, broker_id: str, source: str = "seed"
-) -> None:
+def seed_broker_row(data_db: Path, row: SeedRow) -> None:
     """Insert one broker_symbol row directly (test setup, not the seed tool)."""
     conn = sqlite3.connect(data_db)
     conn.execute(
         "INSERT INTO broker_symbol VALUES (?, ?, ?, 't', ?)",
-        (broker, ticker, broker_id, source),
+        (row.broker, row.ticker, row.broker_id, row.source),
     )
     conn.commit()
     conn.close()
+
+
+@dataclass(frozen=True)
+class EtoroEnv:
+    """The three per-test fixtures every etoro suite needs together.
+
+    Bundled so a parametrized test keeps ≤3 parameters: a case axis plus this
+    one environment, never the three fixtures AND the case axis.
+    """
+
+    tmp_path: Path
+    data_db: Path
+    router: RecordingRouter
+
+
+@pytest.fixture()
+def env(tmp_path: Path, data_db: Path, router: RecordingRouter) -> EtoroEnv:
+    """The temp dir, its data DB and its recording router as one frozen value."""
+    return EtoroEnv(tmp_path=tmp_path, data_db=data_db, router=router)
+
+
+@dataclass(frozen=True)
+class AdapterOpts:
+    """The knobs a test varies when it builds the fixture adapter."""
+
+    dry_run: bool = False
+    allow_oth: bool = False
+    ledger: SqliteLedger | None = None
 
 
 def broker_rows(data_db: Path) -> list[tuple[object, ...]]:

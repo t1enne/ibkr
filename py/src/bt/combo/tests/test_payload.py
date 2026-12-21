@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from src.bt.combo.build import (
+    BuildInputs,
     ComboData,
     build_combo,
     combo_payload,
@@ -84,7 +85,13 @@ def _fixture(make_leg: LegFn, make_bench: BenchFn, clamp: Clamp) -> _Fixture:
     labels = resolve_labels(legs, weights, "SPY")
     frame = leg_frame(legs, labels.legs, clamp)
     data = build_combo(
-        frame, clamp, weights, make_bench("SPY", frame), labels, clipped=False
+        BuildInputs(
+            frame=frame,
+            clamp=clamp,
+            labels=labels,
+            weights=weights,
+            bench=make_bench("SPY", frame),
+        )
     )
     return _Fixture(data=data, weights=weights)
 
@@ -170,7 +177,13 @@ def test_flat_leg_json_serialises_non_finite_cells_as_null(
     labels = resolve_labels(legs, weights, "SPY")
     frame = leg_frame(legs, labels.legs, clamp)
     data = build_combo(
-        frame, clamp, weights, make_bench("SPY", frame), labels, clipped=False
+        BuildInputs(
+            frame=frame,
+            clamp=clamp,
+            labels=labels,
+            weights=weights,
+            bench=make_bench("SPY", frame),
+        )
     )
     document = _strict_loads(json.dumps(combo_payload(data, weights), allow_nan=False))
     assert isinstance(document, dict)
@@ -233,7 +246,13 @@ def test_single_leg_payload_omits_blends_and_blend_columns(
     labels = resolve_labels(legs, weights, "SPY")
     frame = leg_frame(legs, labels.legs, clamp)
     data = build_combo(
-        frame, clamp, weights, make_bench("SPY", frame), labels, clipped=False
+        BuildInputs(
+            frame=frame,
+            clamp=clamp,
+            labels=labels,
+            weights=weights,
+            bench=make_bench("SPY", frame),
+        )
     )
     payload = combo_payload(data, weights)
     assert list(payload["inputs"]) == [

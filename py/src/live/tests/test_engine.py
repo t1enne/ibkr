@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -13,7 +14,7 @@ import respx
 
 from src.bt.state import ActionType, FillEvent, PortfolioState, Position
 from src.data.db import get_connection
-from src.data.ibkr.client import IbkrClient
+from src.data.ibkr.client import IbkrClient, IbkrClientConfig
 from src.exec.refs import scope_tag
 from src.live.adapters.ibkr.adapter import build_ibkr_adapter
 from src.live.adapters.sim.adapter import SimAdapter, build_sim_adapter
@@ -23,14 +24,13 @@ from src.live.cycle import exit_code_of
 from src.live.divergence import book_from_executions, guard_divergence
 from src.live.lease import CycleInProgressError
 from src.live.ledger import SqliteLedger
-from src.live.pipeline import (
-    run_cycle,
-)
+from src.live.pipeline import CycleInputs, run_cycle
 from src.live.pure import OrderResult, intent_to_signal
 from src.live.result import Err, Ok, Result
 from src.live.run_once import render_report
 from src.live.tests.ledgers import live_ledger
 from src.live.types import (
+    AdapterBuildRequest,
     FeedError,
     LiveConfig,
     LiveSignal,
@@ -121,6 +121,19 @@ def _open_result(pid: str) -> OrderResult:
     )
 
 
+@dataclass(frozen=True)
+class _FakeAdapterOptions:
+    """The FakeAdapter knob set (defaults are the fold replay double)."""
+
+    ownership: BookOwnership = _FOLD_OWNERSHIP
+    reject: bool = False
+    open_pid: str | None = "L1"
+    scope: str = "S1"
+
+
+_FAKE_OPTIONS = _FakeAdapterOptions()
+
+
 class FakeAdapter:
     """A ``LiveAdapter`` double: scripted book, recorded placements, no real edge.
 
@@ -133,22 +146,18 @@ class FakeAdapter:
     def __init__(
         self,
         book: PortfolioState,
-        *,
-        ownership: BookOwnership = _FOLD_OWNERSHIP,
-        reject: bool = False,
-        open_pid: str | None = "L1",
-        scope: str = "S1",
+        options: _FakeAdapterOptions = _FAKE_OPTIONS,
     ) -> None:
         self._book = book
-        self.ownership = ownership
-        self.scope = scope
+        self.ownership = options.ownership
+        self.scope = options.scope
         self.seeded: PortfolioState | None = None
         self.placed: list[OrderIntent] = []
         self.resynced = 0
         self.attested = 0
         self.events: list[str] = []
-        self._reject = reject
-        self._open_pid = open_pid
+        self._reject = options.reject
+        self._open_pid = options.open_pid
 
     async def read_book(self) -> FetchResult:
         return Ok(PortfolioSnapshot(self._book, TS))
@@ -267,15 +276,20 @@ async def test_sim_ownership_survives_a_config_hash_change(tmp_path: Path) -> No
     ledger.record_results("momentum", (_open_result("L1"),), TS)
 
     report = await run_cycle(
-        CFG,
-        adapter=FakeAdapter(book(lot("L1")), ownership=ownership_table("sim")),
-        ledger=ledger,
-        strategy_id="hash-after-edit",
-        scope="momentum",
-        config_path="x.json",
-        now=TS,
-        db_path=db,
-        signal_source=_source_fn(CLOSE),
+        CycleInputs(
+            config=CFG,
+            adapter=FakeAdapter(
+                book(lot("L1")),
+                replace(_FAKE_OPTIONS, ownership=ownership_table("sim")),
+            ),
+            ledger=ledger,
+            strategy_id="hash-after-edit",
+            scope="momentum",
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            signal_source=_source_fn(CLOSE),
+        )
     )
 
     assert [i.position_id for i in report.intents] == ["L1"]
@@ -290,15 +304,17 @@ async def test_run_cycle_refuses_when_a_cycle_lease_is_held(tmp_path: Path) -> N
 
     with ledger.cycle_lease("S1"), pytest.raises(CycleInProgressError):
         await run_cycle(
-            CFG,
-            adapter=FakeAdapter(book()),
-            ledger=ledger,
-            strategy_id="S1",
-            scope="S1",
-            config_path="x.json",
-            now=TS,
-            db_path=db,
-            signal_source=_source_fn(LONG_10),
+            CycleInputs(
+                config=CFG,
+                adapter=FakeAdapter(book()),
+                ledger=ledger,
+                strategy_id="S1",
+                scope="S1",
+                config_path="x.json",
+                now=TS,
+                db_path=db,
+                signal_source=_source_fn(LONG_10),
+            )
         )
 
 
@@ -311,16 +327,18 @@ async def test_dry_run_takes_no_lease(tmp_path: Path) -> None:
 
     with ledger.cycle_lease("S1"):
         report = await run_cycle(
-            CFG,
-            adapter=FakeAdapter(book()),
-            ledger=ledger,
-            strategy_id="S1",
-            scope="S1",
-            config_path="x.json",
-            now=TS,
-            db_path=db,
-            dry_run=True,
-            signal_source=_source_fn(LONG_10),
+            CycleInputs(
+                config=CFG,
+                adapter=FakeAdapter(book()),
+                ledger=ledger,
+                strategy_id="S1",
+                scope="S1",
+                config_path="x.json",
+                now=TS,
+                db_path=db,
+                dry_run=True,
+                signal_source=_source_fn(LONG_10),
+            )
         )
 
     assert [i.action for i in report.intents] == [ActionType.long]
@@ -349,16 +367,18 @@ async def test_pre_place_runs_inside_lease_before_placement(
 
     with pytest.raises(BotLiveRefusal, match="bot appeared"):
         await run_cycle(
-            CFG,
-            adapter=adapter,
-            ledger=ledger,
-            strategy_id="S1",
-            scope="S1",
-            config_path="x.json",
-            now=TS,
-            db_path=db,
-            signal_source=_source_fn(LONG_10),
-            pre_place=guard,
+            CycleInputs(
+                config=CFG,
+                adapter=adapter,
+                ledger=ledger,
+                strategy_id="S1",
+                scope="S1",
+                config_path="x.json",
+                now=TS,
+                db_path=db,
+                signal_source=_source_fn(LONG_10),
+                pre_place=guard,
+            )
         )
     assert held == [True]
     assert adapter.placed == []
@@ -372,15 +392,20 @@ async def test_sim_unnamed_open_records_nothing(tmp_path: Path) -> None:
     ledger = live_ledger(tmp_path / "l.sqlite")
 
     report = await run_cycle(
-        CFG,
-        adapter=FakeAdapter(book(), ownership=ownership_table("sim"), open_pid=None),
-        ledger=ledger,
-        strategy_id="S1",
-        scope="S1",
-        config_path="x.json",
-        now=TS,
-        db_path=db,
-        signal_source=_source_fn(LONG_10),
+        CycleInputs(
+            config=CFG,
+            adapter=FakeAdapter(
+                book(),
+                replace(_FAKE_OPTIONS, ownership=ownership_table("sim"), open_pid=None),
+            ),
+            ledger=ledger,
+            strategy_id="S1",
+            scope="S1",
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            signal_source=_source_fn(LONG_10),
+        )
     )
 
     assert report.results[0].ok
@@ -458,8 +483,17 @@ async def test_ibkr_cycle_book_is_fold_derived_not_the_account_book(
         )
     )
     ledger = live_ledger(tmp_path / "l.sqlite")
-    client = IbkrClient(base_url=base, account="DU1")
-    adapter = build_ibkr_adapter(CFG, scope, ledger, client, False, lambda _m: None)
+    client = IbkrClient(IbkrClientConfig(base_url=base, account="DU1"))
+    adapter = build_ibkr_adapter(
+        AdapterBuildRequest(
+            cfg=CFG,
+            scope=scope,
+            ledger=ledger,
+            dry_run=False,
+            log=lambda _m: None,
+        ),
+        client,
+    )
     try:
         fetched = await adapter.read_book()
     finally:
@@ -484,17 +518,20 @@ async def test_sim_rejected_close_records_nothing(tmp_path: Path) -> None:
     ledger.record_results("S1", (_open_result("L1"),), TS)
 
     await run_cycle(
-        CFG,
-        adapter=FakeAdapter(
-            book(lot("L1")), ownership=ownership_table("sim"), reject=True
-        ),
-        ledger=ledger,
-        strategy_id="S1",
-        scope="S1",
-        config_path="x.json",
-        now=TS,
-        db_path=db,
-        signal_source=_source_fn(CLOSE),
+        CycleInputs(
+            config=CFG,
+            adapter=FakeAdapter(
+                book(lot("L1")),
+                replace(_FAKE_OPTIONS, ownership=ownership_table("sim"), reject=True),
+            ),
+            ledger=ledger,
+            strategy_id="S1",
+            scope="S1",
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            signal_source=_source_fn(CLOSE),
+        )
     )
 
     assert ledger.ownership_of("S1").lot_ids == frozenset({"L1"})
@@ -515,16 +552,18 @@ async def test_dry_run_writes_nothing(tmp_path: Path) -> None:
     adapter = FakeAdapter(book())
 
     report = await run_cycle(
-        CFG,
-        adapter=adapter,
-        ledger=ledger,
-        strategy_id="S1",
-        scope="S1",
-        config_path="x.json",
-        now=TS,
-        db_path=db,
-        dry_run=True,
-        signal_source=_source_fn(LONG_10),
+        CycleInputs(
+            config=CFG,
+            adapter=adapter,
+            ledger=ledger,
+            strategy_id="S1",
+            scope="S1",
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            dry_run=True,
+            signal_source=_source_fn(LONG_10),
+        )
     )
 
     assert [i.action for i in report.intents] == [ActionType.long]
@@ -548,15 +587,17 @@ async def test_run_cycle_cohort_error_is_surfaced_not_silently_empty(
     ledger = live_ledger(tmp_path / "l.sqlite")
 
     report = await run_cycle(
-        CFG,
-        adapter=ErrCohortAdapter(book()),
-        ledger=ledger,
-        strategy_id="S1",
-        scope="S1",
-        config_path="x.json",
-        now=TS,
-        db_path=db,
-        signal_source=_source_fn(LONG_10),
+        CycleInputs(
+            config=CFG,
+            adapter=ErrCohortAdapter(book()),
+            ledger=ledger,
+            strategy_id="S1",
+            scope="S1",
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            signal_source=_source_fn(LONG_10),
+        )
     )
 
     assert report.results == ()
@@ -574,16 +615,18 @@ async def test_dry_run_never_resyncs(tmp_path: Path) -> None:
     adapter = FakeAdapter(book())
 
     await run_cycle(
-        CFG,
-        adapter=adapter,
-        ledger=ledger,
-        strategy_id="S1",
-        scope="S1",
-        config_path="x.json",
-        now=TS,
-        db_path=db,
-        dry_run=True,
-        signal_source=_source_fn(LONG_10),
+        CycleInputs(
+            config=CFG,
+            adapter=adapter,
+            ledger=ledger,
+            strategy_id="S1",
+            scope="S1",
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            dry_run=True,
+            signal_source=_source_fn(LONG_10),
+        )
     )
 
     assert adapter.resynced == 0
@@ -596,10 +639,17 @@ def _sim_adapter(
     ledger: SqliteLedger,
     scope: str,
     store: SimBookStore,
-    *,
-    dry_run: bool = False,
 ) -> SimAdapter:
-    return build_sim_adapter(CFG, scope, ledger, dry_run, lambda _m: None, store=store)
+    return build_sim_adapter(
+        AdapterBuildRequest(
+            cfg=CFG,
+            scope=scope,
+            ledger=ledger,
+            dry_run=False,
+            log=lambda _m: None,
+        ),
+        store=store,
+    )
 
 
 @pytest.mark.asyncio
@@ -612,28 +662,32 @@ async def test_a_sim_close_settles_and_leaves_the_book_flat(tmp_path: Path) -> N
     store = SimBookStore(tmp_path / "sim.json")
 
     await run_cycle(
-        CFG,
-        _sim_adapter(ledger, scope, store),
-        ledger=ledger,
-        strategy_id="S1",
-        scope=scope,
-        config_path="x.json",
-        now=TS,
-        db_path=db,
-        signal_source=_source_fn(LONG_10),
+        CycleInputs(
+            config=CFG,
+            adapter=_sim_adapter(ledger, scope, store),
+            ledger=ledger,
+            strategy_id="S1",
+            scope=scope,
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            signal_source=_source_fn(LONG_10),
+        )
     )
     assert ledger.ownership_of(scope).lot_ids != frozenset()
 
     closed = await run_cycle(
-        CFG,
-        _sim_adapter(ledger, scope, store),
-        ledger=ledger,
-        strategy_id="S1",
-        scope=scope,
-        config_path="x.json",
-        now=TS,
-        db_path=db,
-        signal_source=_source_fn(CLOSE),
+        CycleInputs(
+            config=CFG,
+            adapter=_sim_adapter(ledger, scope, store),
+            ledger=ledger,
+            strategy_id="S1",
+            scope=scope,
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            signal_source=_source_fn(CLOSE),
+        )
     )
 
     assert [i.action for i in closed.intents] == [ActionType.close]
@@ -650,15 +704,19 @@ async def test_a_second_cycle_on_the_same_scope_is_refused(tmp_path: Path) -> No
 
     with ledger.cycle_lease("sim_a_1"), pytest.raises(CycleInProgressError):
         await run_cycle(
-            CFG,
-            _sim_adapter(ledger, "sim_a_1", SimBookStore(tmp_path / "s.json")),
-            ledger=ledger,
-            strategy_id="S1",
-            scope="sim_a_1",
-            config_path="x.json",
-            now=TS,
-            db_path=db,
-            signal_source=_source_fn(LONG_10),
+            CycleInputs(
+                config=CFG,
+                adapter=_sim_adapter(
+                    ledger, "sim_a_1", SimBookStore(tmp_path / "s.json")
+                ),
+                ledger=ledger,
+                strategy_id="S1",
+                scope="sim_a_1",
+                config_path="x.json",
+                now=TS,
+                db_path=db,
+                signal_source=_source_fn(LONG_10),
+            )
         )
 
 
@@ -697,15 +755,17 @@ async def test_a_hand_edited_account_lot_is_a_divergence_and_unsafe(
     )
 
     report = await run_cycle(
-        CFG,
-        _sim_adapter(ledger, scope, store),
-        ledger=ledger,
-        strategy_id="S1",
-        scope=scope,
-        config_path="x.json",
-        now=TS,
-        db_path=db,
-        signal_source=_source_fn(CLOSE),
+        CycleInputs(
+            config=CFG,
+            adapter=_sim_adapter(ledger, scope, store),
+            ledger=ledger,
+            strategy_id="S1",
+            scope=scope,
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            signal_source=_source_fn(CLOSE),
+        )
     )
 
     assert [d.position_id for d in report.divergences] == ["HAND_1"]
@@ -723,26 +783,30 @@ async def test_agreeing_books_report_no_divergence(tmp_path: Path) -> None:
     store = SimBookStore(tmp_path / "sim.json")
 
     first = await run_cycle(
-        CFG,
-        _sim_adapter(ledger, scope, store),
-        ledger=ledger,
-        strategy_id="S1",
-        scope=scope,
-        config_path="x.json",
-        now=TS,
-        db_path=db,
-        signal_source=_source_fn(LONG_10),
+        CycleInputs(
+            config=CFG,
+            adapter=_sim_adapter(ledger, scope, store),
+            ledger=ledger,
+            strategy_id="S1",
+            scope=scope,
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            signal_source=_source_fn(LONG_10),
+        )
     )
     second = await run_cycle(
-        CFG,
-        _sim_adapter(ledger, scope, store),
-        ledger=ledger,
-        strategy_id="S1",
-        scope=scope,
-        config_path="x.json",
-        now=TS,
-        db_path=db,
-        signal_source=_source_fn(LONG_10),
+        CycleInputs(
+            config=CFG,
+            adapter=_sim_adapter(ledger, scope, store),
+            ledger=ledger,
+            strategy_id="S1",
+            scope=scope,
+            config_path="x.json",
+            now=TS,
+            db_path=db,
+            signal_source=_source_fn(LONG_10),
+        )
     )
 
     assert first.divergences == ()
@@ -761,15 +825,17 @@ async def test_closed_venue_skips_placement_and_exits_clean(tmp_path: Path) -> N
     adapter = FakeAdapter(book())
 
     report = await run_cycle(
-        CFG,
-        adapter,
-        ledger=ledger,
-        strategy_id="S1",
-        scope="S1",
-        config_path="x.json",
-        now=CLOSED,
-        db_path=db,
-        signal_source=_source_fn(LONG_10),
+        CycleInputs(
+            config=CFG,
+            adapter=adapter,
+            ledger=ledger,
+            strategy_id="S1",
+            scope="S1",
+            config_path="x.json",
+            now=CLOSED,
+            db_path=db,
+            signal_source=_source_fn(LONG_10),
+        )
     )
 
     assert [i.symbol for i in report.intents] == ["AAPL"]
@@ -795,16 +861,18 @@ async def test_allow_oth_bypasses_closed_venue_precheck(tmp_path: Path) -> None:
     adapter = FakeAdapter(book())
 
     report = await run_cycle(
-        CFG,
-        adapter,
-        ledger=ledger,
-        strategy_id="S1",
-        scope="S1",
-        config_path="x.json",
-        now=CLOSED,
-        db_path=db,
-        signal_source=_source_fn(LONG_10),
-        allow_oth=True,
+        CycleInputs(
+            config=CFG,
+            adapter=adapter,
+            ledger=ledger,
+            strategy_id="S1",
+            scope="S1",
+            config_path="x.json",
+            now=CLOSED,
+            db_path=db,
+            signal_source=_source_fn(LONG_10),
+            allow_oth=True,
+        )
     )
 
     assert [p.symbol for p in adapter.placed] == ["AAPL"]
@@ -860,15 +928,17 @@ async def test_venue_precheck_is_per_symbol_not_one_global_flag(
     ledger = live_ledger(tmp_path / "l.sqlite")
     adapter = FakeAdapter(book())
     report = await run_cycle(
-        cfg,
-        adapter,
-        ledger=ledger,
-        strategy_id="S1",
-        scope="S1",
-        config_path="x.json",
-        now=ts,
-        db_path=db,
-        signal_source=source,
+        CycleInputs(
+            config=cfg,
+            adapter=adapter,
+            ledger=ledger,
+            strategy_id="S1",
+            scope="S1",
+            config_path="x.json",
+            now=ts,
+            db_path=db,
+            signal_source=source,
+        )
     )
 
     assert [p.symbol for p in adapter.placed] == ["AAPL"]

@@ -14,6 +14,7 @@ process is interrupted; ``ibkr gw stop`` tears the stack down.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from pathlib import Path
 
 from src.data.ibkr.client import IbkrClient
@@ -35,20 +36,36 @@ RESTART_SECONDS = 24 * 60 * 60
 RETRY_SECONDS = 60
 
 
-async def _tickle_window(client: IbkrClient, *, interval: int, window: int) -> bool:
-    """Tickle every *interval* until *window* elapses.
+@dataclass(frozen=True)
+class SuperviseConfig:
+    """Cadence and loop bounds for one :func:`supervise_gateway` run.
+
+    One frozen bundle instead of five loose knobs: the supervisor and its
+    tickle window read the same values, and the defaults are the production
+    cadence (a CLI invocation only ever passes ``mode``).
+    """
+
+    env_path: Path | str = ENV_PATH
+    tickle_seconds: int = TICKLE_SECONDS
+    restart_seconds: int = RESTART_SECONDS
+    cycles: int | None = None
+    retry_seconds: int = RETRY_SECONDS
+
+
+async def _tickle_window(client: IbkrClient, config: SuperviseConfig) -> bool:
+    """Tickle every *tickle_seconds* until *restart_seconds* elapses.
 
     Returns True when the whole window elapsed (time for the daily bounce),
     False when /tickle stopped reporting an authenticated session mid-window
     (the supervising loop re-brings the gateway up instead of bouncing it).
-    ``window <= 0`` falls through to True immediately.
+    ``restart_seconds <= 0`` falls through to True immediately.
     """
     waited = 0
-    while waited < window:
-        if interval <= 0:
+    while waited < config.restart_seconds:
+        if config.tickle_seconds <= 0:
             break
-        await asyncio.sleep(interval)
-        waited += interval
+        await asyncio.sleep(config.tickle_seconds)
+        waited += config.tickle_seconds
         if not await tickle_auth(client):
             return False
     return True
@@ -56,38 +73,34 @@ async def _tickle_window(client: IbkrClient, *, interval: int, window: int) -> b
 
 async def supervise_gateway(
     mode: TradingMode | None = None,
-    *,
-    env_path: Path | str = ENV_PATH,
-    tickle_seconds: int = TICKLE_SECONDS,
-    restart_seconds: int = RESTART_SECONDS,
-    cycles: int | None = None,
-    retry_seconds: int = RETRY_SECONDS,
+    config: SuperviseConfig = SuperviseConfig(),
 ) -> None:
     """Supervise the gateway: bring up + login, then tickle / bounce to stay fresh.
 
-    Each cycle logs the session in, tickles on *tickle_seconds* for
-    *restart_seconds*, then bounces the container for the fresh daily session.
-    A /tickle that stops authenticating mid-window returns early so the next
-    cycle re-establishes the session without a bounce. A bring-up that fails
+    Each cycle logs the session in, tickles on *config.tickle_seconds* for
+    *config.restart_seconds*, then bounces the container for the fresh daily
+    session. A /tickle that stops authenticating mid-window returns early so the
+    next cycle re-establishes the session without a bounce. A bring-up that fails
     (:class:`~src.data.ibkr.sync.GatewayStartError`) is logged, backed off
-    *retry_seconds*, and retried — a gateway that stays down must not kill the
-    supervisor; only a successful cycle counts toward ``cycles``. ``cycles``
-    caps the loop (tests); ``None`` runs forever. ``KeyboardInterrupt`` and
-    ``CancelledError`` still propagate.
+    *config.retry_seconds*, and retried — a gateway that stays down must not kill
+    the supervisor; only a successful cycle counts toward ``config.cycles``.
+    ``config.cycles`` caps the loop (tests); ``None`` runs forever.
+    ``KeyboardInterrupt`` and ``CancelledError`` still propagate.
     """
     client = IbkrClient()
     done = 0
     try:
-        while cycles is None or done < cycles:
+        while config.cycles is None or done < config.cycles:
             try:
-                await ensure_gateway_session(mode, env_path=env_path)
+                await ensure_gateway_session(mode, env_path=config.env_path)
             except GatewayStartError as exc:
-                log(f"gateway bring-up failed: {exc} — retrying in {retry_seconds}s.")
-                await asyncio.sleep(retry_seconds)
+                log(
+                    f"gateway bring-up failed: {exc} — "
+                    f"retrying in {config.retry_seconds}s."
+                )
+                await asyncio.sleep(config.retry_seconds)
                 continue
-            if await _tickle_window(
-                client, interval=tickle_seconds, window=restart_seconds
-            ):
+            if await _tickle_window(client, config):
                 log("24h window elapsed — bouncing the gateway for a fresh session.")
                 compose_restart()
             done += 1

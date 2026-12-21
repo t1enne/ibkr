@@ -6,6 +6,48 @@ from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
+class DateBounds:
+    """Optional inclusive date-range narrowing for a research panel/scan."""
+
+    from_date: str | None = None
+    to_date: str | None = None
+
+
+@dataclass(frozen=True)
+class ScanRequest:
+    """One cross-sectional scan request: universe file, benchmark, date bounds."""
+
+    universe_path: str
+    bench: str
+    bounds: DateBounds = DateBounds()
+
+
+@dataclass(frozen=True)
+class ForecastSpec:
+    """Lookback/horizon pair of one cross-sectional forward-return probe."""
+
+    lookback: int = 21
+    horizon: int = 21
+
+
+@dataclass(frozen=True)
+class MomentumSpec:
+    """Lookback and horizon grids swept by :func:`momentum_sweep`."""
+
+    lookbacks: tuple[int, ...] = (5, 21)
+    horizons: tuple[int, ...] = (5, 21)
+
+
+@dataclass(frozen=True)
+class VolClusterSpec:
+    """Vol-clustering autocorrelation lags and spike-detector settings."""
+
+    lags: tuple[int, ...] = (1, 5, 20)
+    vol_window: int = 20
+    spike_mult: float = 1.5
+
+
+@dataclass(frozen=True)
 class PanelInfo:
     """The rectangular daily panel produced for a scan."""
 

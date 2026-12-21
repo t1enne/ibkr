@@ -12,7 +12,7 @@ import json
 import sqlite3
 import tempfile
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -34,14 +34,20 @@ from src.live.cli import (
 from src.live.cycle import exit_code_of
 from src.live.divergence import Divergence
 from src.live.identity import OrderOutcome
-from src.live.ledger import SqliteLedger
-from src.live.options import LiveOptions, effective_max_age, merge_live_options
-from src.live.pipeline import _targets_of
+from src.live.ledger import SqliteLedger, StrategySeed
+from src.live.options import (
+    LiveOptionOverrides,
+    LiveOptions,
+    effective_max_age,
+    merge_live_options,
+)
+from src.live.pipeline import CycleInputs, _targets_of, run_cycle
 from src.live.pure import OrderResult, intent_to_signal
 from src.live.report import CycleReport, unsafe_outcomes
 from src.live.tests.ledgers import live_ledger
 from src.live.tests.test_engine import make_candle_db
 from src.live.types import (
+    AdapterBuildRequest,
     FeedError,
     LiveConfig,
     LiveSignal,
@@ -49,6 +55,15 @@ from src.live.types import (
 )
 
 TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03 15:00"))
+
+
+@dataclass(frozen=True)
+class _CliEnv:
+    """Temp-dir + monkeypatch pair the CLI helpers drive."""
+
+    tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch
+
 
 BASE_CONFIG = {
     "name": "cli_test",
@@ -315,11 +330,18 @@ async def test_run_cycle_dry_run_places_nothing(
 ) -> None:
     from src.live.adapters.sim.adapter import build_sim_adapter
     from src.live.adapters.sim.store import resolve_sim_book_path
-    from src.live.pipeline import run_cycle
 
     monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
     ledger = live_ledger(tmp_path / "live.db")
-    adapter = build_sim_adapter(_dry_cfg(), "S1", ledger, True, lambda _m: None)
+    adapter = build_sim_adapter(
+        AdapterBuildRequest(
+            cfg=_dry_cfg(),
+            scope="S1",
+            ledger=ledger,
+            dry_run=True,
+            log=lambda _m: None,
+        )
+    )
 
     def source_fn(
         config_path: str,
@@ -330,16 +352,18 @@ async def test_run_cycle_dry_run_places_nothing(
         return (_signal(),)
 
     report = await run_cycle(
-        _dry_cfg(),
-        adapter,
-        ledger=ledger,
-        strategy_id="S1",
-        scope="S1",
-        config_path="x.json",
-        max_age_days=0,
-        dry_run=True,
-        now=TS,
-        signal_source=source_fn,
+        CycleInputs(
+            config=_dry_cfg(),
+            adapter=adapter,
+            ledger=ledger,
+            strategy_id="S1",
+            scope="S1",
+            config_path="x.json",
+            max_age_days=0,
+            dry_run=True,
+            now=TS,
+            signal_source=source_fn,
+        )
     )
 
     assert [i.action for i in report.intents] == [ActionType.long]  # decided
@@ -393,7 +417,12 @@ def test_dry_run_leaves_every_row_count_unchanged(
     _settings(tmp_path, monkeypatch)
     ledger = live_ledger(db)
     ledger.ensure_strategy(
-        "h", "sim_cli_test_1a2b3c4d", "n", 50000.0
+        StrategySeed(
+            strategy_id="h",
+            scope="sim_cli_test_1a2b3c4d",
+            name="n",
+            initial_capital=50000.0,
+        )
     )  # pre-existing row
     before = _row_counts(db)
     path = write_config(tmp_path)
@@ -412,17 +441,19 @@ def test_ibkr_dry_run_adapter_still_refuses_to_place(tmp_path: Path) -> None:
     """Defence in depth: the dry-run adapter refuses even if the CLI guard is skipped."""
     import asyncio
 
-    from src.data.ibkr.client import IbkrClient
+    from src.data.ibkr.client import IbkrClient, IbkrClientConfig
     from src.live.adapters.ibkr.adapter import build_ibkr_adapter
     from src.live.result import Err
 
     adapter = build_ibkr_adapter(
-        _dry_cfg(),
-        scope="s",
-        ledger=live_ledger(tmp_path / "l.sqlite"),
-        client=IbkrClient(base_url="https://localhost:5000/v1/api/"),
-        dry_run=True,
-        log=lambda _m: None,
+        AdapterBuildRequest(
+            cfg=_dry_cfg(),
+            scope="s",
+            ledger=live_ledger(tmp_path / "l.sqlite"),
+            dry_run=True,
+            log=lambda _m: None,
+        ),
+        IbkrClient(IbkrClientConfig(base_url="https://localhost:5000/v1/api/")),
     )
     flat = PortfolioState(
         cash=50000.0, positions={}, trades=(), equity_curve=(), initial_capital=50000.0
@@ -441,11 +472,13 @@ def test_sim_adapter_refuses_to_place_on_a_dry_run() -> None:
     from src.live.result import Err
 
     adapter = build_sim_adapter(
-        _dry_cfg(),
-        "sim_x_1",
-        live_ledger(tempfile.mkdtemp() + "/l.sqlite"),
-        True,
-        lambda _m: None,
+        AdapterBuildRequest(
+            cfg=_dry_cfg(),
+            scope="sim_x_1",
+            ledger=live_ledger(tempfile.mkdtemp() + "/l.sqlite"),
+            dry_run=True,
+            log=lambda _m: None,
+        )
     )
     flat = PortfolioState(
         cash=50000.0, positions={}, trades=(), equity_curve=(), initial_capital=50000.0
@@ -525,18 +558,17 @@ def test_cli_maps_an_unsafe_cycle_to_exit_three(
 
 
 def _cycle_dry_run(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    env: _CliEnv,
     settings: str,
     *,
     tape_age_days: float,
 ) -> CliResult:
     """Run ``live run --dry-run --adapter sim`` over a temp ledger + candle db."""
-    live_db = tmp_path / "live.db"
-    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", live_db)
+    live_db = env.tmp_path / "live.db"
+    env.monkeypatch.setattr("src.db.path.LIVE_DB_PATH", live_db)
     live_ledger(live_db)
-    _settings(tmp_path, monkeypatch, settings)
-    candle_db = tmp_path / "ibkr.db"
+    _settings(env.tmp_path, env.monkeypatch, settings)
+    candle_db = env.tmp_path / "ibkr.db"
     make_candle_db(
         candle_db,
         "AAPL",
@@ -545,8 +577,8 @@ def _cycle_dry_run(
             pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=tape_age_days),
         ),
     )
-    monkeypatch.setattr("src.db.path.DEFAULT_DB_PATH", candle_db)
-    path = write_config(tmp_path)
+    env.monkeypatch.setattr("src.db.path.DEFAULT_DB_PATH", candle_db)
+    path = write_config(env.tmp_path)
     return CliRunner().invoke(
         live_group, ["run", path, "--dry-run", "--adapter", "sim"]
     )
@@ -563,7 +595,14 @@ def test_live_dry_run_comes_from_the_file(
     live_db = tmp_path / "live.db"
     monkeypatch.setattr("src.db.path.LIVE_DB_PATH", live_db)
     ledger = live_ledger(live_db)
-    ledger.ensure_strategy("h", "sim_other_1a2b3c4d", "n", 50000.0)
+    ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id="h",
+            scope="sim_other_1a2b3c4d",
+            name="n",
+            initial_capital=50000.0,
+        )
+    )
     before = _row_counts(live_db)
     _settings(tmp_path, monkeypatch, "[live]\ndry_run = true\n")
     path = write_config(tmp_path)
@@ -585,8 +624,7 @@ def test_live_max_age_comes_from_the_file(
     ``> 2d`` and ``[bot] max_age = 40`` would let it through.
     """
     out = _cycle_dry_run(
-        tmp_path,
-        monkeypatch,
+        _CliEnv(tmp_path, monkeypatch),
         "[live]\nmax_age = 3\n[bot]\nmax_age = 40\n",
         tape_age_days=5.0,
     )
@@ -598,8 +636,7 @@ def test_live_max_age_comes_from_the_file(
 
 
 def _manual_close_gate(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    env: _CliEnv,
     settings: str,
     *extra: str,
     tape_age_days: float = 3.0,
@@ -609,11 +646,11 @@ def _manual_close_gate(
     Real CLI over a temp ledger + candle book: exit 0-vs-1 is decided by the
     command's own gate resolution, not by a fake.
     """
-    live_db = tmp_path / "live.db"
-    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", live_db)
+    live_db = env.tmp_path / "live.db"
+    env.monkeypatch.setattr("src.db.path.LIVE_DB_PATH", live_db)
     live_ledger(live_db)
-    _settings(tmp_path, monkeypatch, settings)
-    candle_db = tmp_path / "ibkr.db"
+    _settings(env.tmp_path, env.monkeypatch, settings)
+    candle_db = env.tmp_path / "ibkr.db"
     make_candle_db(
         candle_db,
         "AAPL",
@@ -622,8 +659,8 @@ def _manual_close_gate(
             pd.Timestamp.now(tz="UTC") - pd.Timedelta(days=tape_age_days),
         ),
     )
-    monkeypatch.setattr("src.db.path.DEFAULT_DB_PATH", candle_db)
-    path = write_config(tmp_path)
+    env.monkeypatch.setattr("src.db.path.DEFAULT_DB_PATH", candle_db)
+    path = write_config(env.tmp_path)
     return CliRunner().invoke(
         live_group,
         ["flatten", path, "--scope", _flat_scope(path), "--dry-run", *extra],
@@ -641,7 +678,7 @@ def test_live_flatten_reads_the_staleness_gate_from_the_file(
     3-day-old tape refused every close. A book that cannot be closed is the one
     state an operator must never be locked into.
     """
-    out = _manual_close_gate(tmp_path, monkeypatch, "[live]\nmax_age = 7\n")
+    out = _manual_close_gate(_CliEnv(tmp_path, monkeypatch), "[live]\nmax_age = 7\n")
 
     assert out.exit_code == 0, out.output
 
@@ -652,7 +689,7 @@ def test_live_flatten_refuses_a_tape_staler_than_its_gate(
 ) -> None:
     """The same path still REFUSES when the configured gate is tighter than the
     tape: honouring the file must not degrade into ignoring the gate."""
-    out = _manual_close_gate(tmp_path, monkeypatch, "[live]\nmax_age = 2\n")
+    out = _manual_close_gate(_CliEnv(tmp_path, monkeypatch), "[live]\nmax_age = 2\n")
 
     assert out.exit_code == 1, out.output
     assert "old (> 2d)" in out.output
@@ -664,7 +701,7 @@ def test_a_max_age_flag_beats_the_file_for_a_manual_close(
 ) -> None:
     """Precedence is one level, the same as ``live run``: flag > file > derived."""
     out = _manual_close_gate(
-        tmp_path, monkeypatch, "[live]\nmax_age = 2\n", "--max-age", "7"
+        _CliEnv(tmp_path, monkeypatch), "[live]\nmax_age = 2\n", "--max-age", "7"
     )
 
     assert out.exit_code == 0, out.output
@@ -684,10 +721,12 @@ def test_a_manual_close_and_a_cycle_resolve_the_same_gate(
     settings = "[live]\nmax_age = 7\n"
     _settings(tmp_path, monkeypatch, settings)
     cfg = load_strat_config(write_config(tmp_path))
-    cycle_options = merge_live_options(None, None, read_live_config(), LiveOptions())
+    cycle_options = merge_live_options(
+        LiveOptionOverrides(), read_live_config(), LiveOptions()
+    )
     assert effective_max_age(cfg, cycle_options) == 7
 
-    out = _manual_close_gate(tmp_path, monkeypatch, settings)
+    out = _manual_close_gate(_CliEnv(tmp_path, monkeypatch), settings)
     assert out.exit_code == 0, out.output
 
 

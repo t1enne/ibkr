@@ -31,12 +31,14 @@ def _describe(name: str, value: object) -> str:
     return f"{name}={value!r}"
 
 
-def require_finite_bar(close: float, high: float, low: float, *, bar: int) -> None:
+def require_finite_bar(prices: tuple[float, float, float], bar: int) -> None:
     """Raise :class:`NonFiniteBarError` unless all three prices are finite.
 
-    ``bar`` is the caller's positional bar index, so the message points at the
-    offending row rather than at the whole feed.
+    ``prices`` is ``(close, high, low)`` and ``bar`` is the caller's positional
+    bar index, so the message points at the offending row rather than at the
+    whole feed.
     """
+    close, high, low = prices
     bad = [
         _describe(name, value)
         for name, value in (("close", close), ("high", high), ("low", low))

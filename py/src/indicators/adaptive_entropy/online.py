@@ -113,7 +113,7 @@ class OnlineAdaptiveEntropy:
         close = float(close)
         high = float(high)
         low = float(low)
-        require_finite_bar(close, high, low, bar=self._n)
+        require_finite_bar((close, high, low), self._n)
 
         # ---- seed (first bar) ----
         if self._n == 0:
@@ -182,9 +182,7 @@ class OnlineAdaptiveEntropy:
         # else: hold previous trend (bar inside the bands)
 
         self._n += 1
-        return self._emit(
-            close=close, entropy=entropy, strength=trend_strength, atr=atr
-        )
+        return self._emit(close=close, entropy=entropy, strength=trend_strength)
 
     # ------------------------------------------------------------------
     # internals
@@ -195,11 +193,10 @@ class OnlineAdaptiveEntropy:
         close: float,
         entropy: float,
         strength: float,
-        atr: float | None = None,
     ) -> AdaptiveEntropyResult:
         """Package the current running state into a snapshot."""
         ema = self._ema if self._ema is not None else 0.0
-        atr_value = atr if atr is not None else (self._atr or 0.0)
+        atr_value = self._atr if self._atr is not None else 0.0
         fast_width = atr_value * self._cfg.fast_multiplier * (0.5 + strength)
         slow_width = atr_value * self._cfg.slow_multiplier * (0.5 + strength)
         return AdaptiveEntropyResult(

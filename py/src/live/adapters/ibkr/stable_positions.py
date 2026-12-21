@@ -96,6 +96,33 @@ class UnstableSnapshot:
     unverified: tuple[ExpectedLot, ...]
 
 
+@dataclass(frozen=True)
+class StableReadOptions:
+    """The stable-read knobs: seams, our claimed book, and the retry bound.
+
+    ``invalidate`` is the gateway cache-drop; ``expected`` our open book in the
+    store's spelling; ``wait``/``now`` are the pause and read-instant seams a
+    test drives without sleeping; ``max_attempts``/``interval_s`` bound the
+    agreement search.
+    """
+
+    invalidate: InvalidateFn | None = None
+    expected: tuple[ExpectedLot, ...] = ()
+    wait: WaitFn | None = None
+    now: NowFn | None = None
+    max_attempts: int = STABLE_MAX_ATTEMPTS
+    interval_s: float = STABLE_INTERVAL_S
+
+
+@dataclass(frozen=True)
+class _ReadMeta:
+    """One read attempt's agreement context: count, notes and read instant."""
+
+    attempts: int
+    notes: tuple[str, ...]
+    read_at: pd.Timestamp
+
+
 def signed_qty_map(positions: Iterable[IbkrPosition]) -> dict[str, float]:
     """``symbol -> signed qty``, summed over lots: the map stability is judged on."""
     out: dict[str, float] = {}
@@ -107,20 +134,15 @@ def signed_qty_map(positions: Iterable[IbkrPosition]) -> dict[str, float]:
 
 async def read_stable_positions(
     read: ReadFn,
-    *,
-    invalidate: InvalidateFn | None = None,
-    expected: tuple[ExpectedLot, ...] = (),
-    wait: WaitFn | None = None,
-    now: NowFn | None = None,
-    max_attempts: int = STABLE_MAX_ATTEMPTS,
-    interval_s: float = STABLE_INTERVAL_S,
+    options: StableReadOptions = StableReadOptions(),
 ) -> Result[StableSnapshot, UnstableSnapshot]:
     """Read until two consecutive reads agree on the symbol->qty map (see module).
 
-    *invalidate* is called ONCE before the first read (the gateway's cache drop);
-    its failure is a warning, never a blank result. *expected* is our own book, in
-    the store's symbol spelling. Both *wait* and *now* are seams: a test injects a
-    recorded pause and a fixed instant, so no test sleeps.
+    ``options.invalidate`` is called ONCE before the first read (the gateway's
+    cache drop); its failure is a warning, never a blank result.
+    ``options.expected`` is our own book, in the store's symbol spelling. Both
+    ``options.wait`` and ``options.now`` are seams: a test injects a recorded
+    pause and a fixed instant, so no test sleeps.
 
     Returns ``Ok`` only for a snapshot that may become a plan or a verdict, and
     ``Err`` for a refusal that names what it could not verify.
@@ -129,6 +151,7 @@ async def read_stable_positions(
         ValueError: ``max_attempts`` below two — agreement is then impossible,
             which is a programmer error rather than a broker reading.
     """
+    max_attempts = options.max_attempts
     if max_attempts < _STABLE_AGREEMENT:
         raise ValueError(
             f"max_attempts must be at least {_STABLE_AGREEMENT}: agreement needs "
@@ -137,9 +160,9 @@ async def read_stable_positions(
     # Clamped, not honoured: an absurd bound would spend minutes pausing at the
     # gateway for a verdict the agreement rule reaches (or refuses) long before.
     max_attempts = min(max_attempts, STABLE_ATTEMPTS_CEILING)
-    pause = wait if wait is not None else _sleep
-    clock = now if now is not None else _utc_now
-    notes = await _invalidated(invalidate)
+    pause = options.wait if options.wait is not None else _sleep
+    clock = options.now if options.now is not None else _utc_now
+    notes = await _invalidated(options.invalidate)
     previous: dict[str, float] | None = None
     counts: list[int] = []
     for attempt in range(1, max_attempts + 1):
@@ -148,42 +171,47 @@ async def read_stable_positions(
         seen = signed_qty_map(positions)
         counts.append(len(positions))
         if previous is not None and seen == previous:
-            return _agreed(positions, attempt, expected, notes, clock())
+            return _agreed(
+                positions,
+                options.expected,
+                _ReadMeta(attempts=attempt, notes=notes, read_at=clock()),
+            )
         previous = seen
         if attempt < max_attempts:
-            await pause(interval_s)
-    return Err(_unstable(max_attempts, counts, expected))
+            await pause(options.interval_s)
+    return Err(_unstable(max_attempts, counts, options.expected))
 
 
 def _agreed(
     positions: tuple[IbkrPosition, ...],
-    attempts: int,
     expected: tuple[ExpectedLot, ...],
-    notes: tuple[str, ...],
-    read_at: pd.Timestamp,
+    meta: _ReadMeta,
 ) -> Result[StableSnapshot, UnstableSnapshot]:
     """Judge a two-read agreement: empty against our book, or a trusted snapshot."""
     if not positions:
         if expected:
             return Err(
                 UnstableSnapshot(
-                    attempts=attempts,
-                    message=_empty_message(attempts, expected),
+                    attempts=meta.attempts,
+                    message=_empty_message(meta.attempts, expected),
                     unverified=expected,
                 )
             )
         # Nothing at the broker and nothing claimed of it: a genuine flat book.
         return Ok(
             StableSnapshot(
-                positions=(), attempts=attempts, read_at=read_at, warnings=notes
+                positions=(),
+                attempts=meta.attempts,
+                read_at=meta.read_at,
+                warnings=meta.notes,
             )
         )
     return Ok(
         StableSnapshot(
             positions=positions,
-            attempts=attempts,
-            read_at=read_at,
-            warnings=_merged(notes, _omitted_warnings(positions, expected)),
+            attempts=meta.attempts,
+            read_at=meta.read_at,
+            warnings=_merged(meta.notes, _omitted_warnings(positions, expected)),
         )
     )
 
@@ -281,6 +309,7 @@ __all__ = [
     "ExpectedLot",
     "InvalidateFn",
     "ReadFn",
+    "StableReadOptions",
     "StableSnapshot",
     "UnstableSnapshot",
     "read_stable_positions",

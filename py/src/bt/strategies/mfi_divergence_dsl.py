@@ -43,15 +43,14 @@ Do not re-add them without new evidence.
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import numpy as np
 
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.ta_context import OhlcvView
-from src.bt.strategies.types import StrategyParams
-from src.bt.strategies.utils import gross_gate
+from src.bt.strategies.types import CloseSpec, OrderSpec, StopSpec, StrategyParams
+from src.bt.strategies.utils import ExposureBase, gross_gate
 
 STRATEGY_TYPE = "mfi_divergence_dsl"
 _STATE_KEY = "mfi_divergence_state"
@@ -61,9 +60,6 @@ _STATE_KEY = "mfi_divergence_state"
 #: base bar only to time the fill.
 _SIGNAL_INTERVAL = "1d"
 _BASE_INTERVAL_1D = "1d"
-
-#: Per-symbol state writer: replaces the call-scoped state with ``**kw`` applied.
-_Put = Callable[..., None]
 
 
 @dataclass(frozen=True)
@@ -84,6 +80,19 @@ class _State:
     #: Visible signal-feed length at the last base bar -- the once-per-bucket
     #: guard's baseline. Only consulted when the read is an HTF feed.
     daily_count: int | None = None
+
+
+@dataclass(frozen=True)
+class _Bar:
+    """One symbol's cursor-truncated bar, shared by the manage/entry helpers."""
+
+    sym: str
+    n: int  # bars visible (bar index of "now")
+    close: float
+    atr: float
+    o: OhlcvView
+    mfi: np.ndarray
+    qty: float  # signed open quantity (0 when flat)
 
 
 @dataclass(frozen=True)
@@ -155,27 +164,22 @@ def _is_htf(ctx: StrategyContext) -> bool:
     return _state_interval(ctx) is not None
 
 
-def _new_daily_bucket(
-    ctx: StrategyContext,
-    holder: dict[str, _State],
-    sym: str,
-    n_daily: int,
-) -> bool:
+def _bucket_guard(
+    ctx: StrategyContext, state: _State, n_daily: int
+) -> tuple[bool, _State]:
     """True on the FIRST base bar of a newly completed daily bucket.
 
     A daily rule stays true for the rest of its session, so without this guard
     an intraday base would re-emit the same daily entry on every hourly bar.
-    Always True on the daily venue, where each bar is its own bucket.
+    Always True on the daily venue, where each bar is its own bucket. Returns
+    the guard result plus the state carrying the updated bucket baseline.
     """
     if not _is_htf(ctx):
-        return True
-    state = holder.get(sym) or _State()
+        return True, state
     last = state.daily_count
     if last is None:  # first base bar this run processed for ``sym``
-        holder[sym] = replace(state, daily_count=n_daily)
-        return False
-    holder[sym] = replace(state, daily_count=max(last, n_daily))
-    return n_daily > last
+        return False, replace(state, daily_count=n_daily)
+    return n_daily > last, replace(state, daily_count=max(last, n_daily))
 
 
 @strategy(stateful=True)
@@ -185,32 +189,26 @@ def on_candle(ctx: StrategyContext) -> None:
     # still receive warmup bars because the engine feeds the store regardless.
     if ctx.phase == "warmup":
         return
-    p: Params = ctx.params
     for sym in ctx.symbols:
-        _process_symbol(ctx, p, sym)
+        _process_symbol(ctx, sym)
 
 
-def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> None:
+def _process_symbol(ctx: StrategyContext, sym: str) -> None:
     """Advance one symbol on this bar: manage an open lot or seek an entry."""
+    p: Params = ctx.params
     holder: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
-    state = holder.get(sym)
-    if state is None:
-        state = _State()
-        holder[sym] = state
-
-    def put(**kw: object) -> None:
-        holder[sym] = replace(state, **kw)
-
+    state = holder.get(sym) or _State()
     si = _state_interval(ctx)
     o = ctx.ohlcv(sym, si)
     if o is None or len(o.close) <= p.warmup_bars:
+        holder[sym] = state
         return
 
     # The once-per-bucket guard is evaluated on the SIGNAL feed length, and it
     # is consumed for every symbol on every base bar so the baseline is adopted
     # on the first bar of the run and never re-baselines later.
-    new_bucket = _new_daily_bucket(ctx, holder, sym, len(o.close))
-    state = holder[sym]
+    new_bucket, state = _bucket_guard(ctx, state, len(o.close))
+    holder[sym] = state
     if not new_bucket:
         # Between daily reads the base bar owns NO action: the entry stop and
         # the trail level armed on the previous bucket already cover the
@@ -233,58 +231,63 @@ def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> None:
         atr = 0.0
 
     qty = ctx.quantity(sym)
+    bar = _Bar(sym=sym, n=n, close=close, atr=atr, o=o, mfi=mfi_vals, qty=qty)
     if qty != 0:
-        _manage_open(ctx, p, sym, state, put, close, atr, qty > 0)
+        holder[sym] = _manage_open(ctx, state, bar)
         return
-    _maybe_enter(ctx, p, sym, state, put, o, mfi_vals, n, si, close, atr)
+    holder[sym] = _maybe_enter(ctx, state, bar)
 
 
-def _manage_open(
-    ctx: StrategyContext,
-    p: Params,
-    sym: str,
-    state: _State,
-    put: _Put,
-    close: float,
-    atr: float,
-    is_long: bool,
-) -> None:
+def _manage_open(ctx: StrategyContext, state: _State, bar: _Bar) -> _State:
     """Trail an open lot on its active side; emit the exit once breached."""
-    put(was_in_position=True)
-    level = _trail_level(p, state, put, close, atr, is_long)
+    updated, level = _trail_level(ctx, state, bar)
+    if updated is state:
+        # No trail write happened: persist only the in-position flag.
+        updated = replace(state, was_in_position=True)
     if level is not None:
-        _fire_trail(ctx, sym, level, is_long)
+        _fire_trail(ctx, bar, level)
+    return updated
 
 
 def _trail_level(
-    p: Params,
-    state: _State,
-    put: _Put,
-    close: float,
-    atr: float,
-    is_long: bool,
-) -> float | None:
+    ctx: StrategyContext, state: _State, bar: _Bar
+) -> tuple[_State, float | None]:
     """Advance the high-water mark; return the trail level once it is breached.
 
     ``None`` means no exit: the mark moved further in the trade's favour, or ATR
     is unusable. The caller decides HOW that level becomes an exit (see
-    ``_fire_trail``), because the two venues emit it differently.
+    ``_fire_trail``), because the two venues emit it differently. The first
+    element is the state carrying the updated mark.
     """
+    p: Params = ctx.params
+    is_long = bar.qty > 0
     best = state.best_long if is_long else state.best_short
     if best is None or not (best > 0):
-        put(best_long=close) if is_long else put(best_short=close)
-        return None
+        marked = (
+            replace(state, best_long=bar.close)
+            if is_long
+            else replace(state, best_short=bar.close)
+        )
+        return marked, None
     sign = 1.0 if is_long else -1.0
-    if (close - best) * sign > 1e-9:  # a new extreme in the trade's favour
-        put(best_long=close) if is_long else put(best_short=close)
-        return None
-    if atr > 0 and (best - close) * sign >= p.trail_atr_mult * atr:
-        put(best_long=None) if is_long else put(best_short=None)
-        return best - sign * p.trail_atr_mult * atr
-    return None
+    if (bar.close - best) * sign > 1e-9:  # a new extreme in the trade's favour
+        marked = (
+            replace(state, best_long=bar.close)
+            if is_long
+            else replace(state, best_short=bar.close)
+        )
+        return marked, None
+    if bar.atr > 0 and (best - bar.close) * sign >= p.trail_atr_mult * bar.atr:
+        cleared = (
+            replace(state, best_long=None)
+            if is_long
+            else replace(state, best_short=None)
+        )
+        return cleared, best - sign * p.trail_atr_mult * bar.atr
+    return state, None
 
 
-def _fire_trail(ctx: StrategyContext, sym: str, level: float, is_long: bool) -> None:
+def _fire_trail(ctx: StrategyContext, bar: _Bar, level: float) -> None:
     """Emit the trail exit on the venue in use.
 
     Daily venue: the trail decision and the fill are the same bar, so a close
@@ -294,73 +297,76 @@ def _fire_trail(ctx: StrategyContext, sym: str, level: float, is_long: bool) -> 
     the hourly grid. That also gets gap-through pricing from the risk path
     instead of a plain next-open close.
     """
+    is_long = bar.qty > 0
     if _is_htf(ctx):
         if is_long:
-            ctx.set_stops(sym, sl=level)
+            ctx.set_stops(bar.sym, StopSpec(sl=level))
         else:
-            ctx.set_stops(sym, tp=level)
+            ctx.set_stops(bar.sym, StopSpec(tp=level))
         return
     side = "long" if is_long else "short"
     ctx.close(
-        sym,
-        reason=(
-            f"[mfi_div] trail tp {side} {sym}: close crossed the trail level "
-            f"{level:.2f}"
+        bar.sym,
+        CloseSpec(
+            reason=(
+                f"[mfi_div] trail tp {side} {bar.sym}: close crossed the trail level "
+                f"{level:.2f}"
+            )
         ),
     )
 
 
-def _maybe_enter(
-    ctx: StrategyContext,
-    p: Params,
-    sym: str,
-    state: _State,
-    put: _Put,
-    o: OhlcvView,
-    mfi_vals: np.ndarray,
-    n: int,
-    si: str | None,
-    close: float,
-    atr: float,
-) -> None:
+def _maybe_enter(ctx: StrategyContext, state: _State, bar: _Bar) -> _State:
     """Emit an entry when an admissible side's divergence trigger fires."""
-    if state.was_in_position:
+    persisted = (
         # The close happened since the last bar (trail, stop, or end): stamp
         # this bar so the cooldown window starts here.
-        put(was_in_position=False, last_exit_bar=n)
-    long_ok, short_ok = _admissible_sides(ctx, p, sym, si)
-    if _cooling(n, state.last_exit_bar, p.cooldown_bars):
-        return
-    if long_ok and _divergence(o, p, mfi_vals, n, is_long=True):
-        _enter(ctx, p, sym, close, atr, is_long=True)
-        return
-    if short_ok and _divergence(o, p, mfi_vals, n, is_long=False):
-        _enter(ctx, p, sym, close, atr, is_long=False)
+        replace(state, was_in_position=False, last_exit_bar=bar.n)
+        if state.was_in_position
+        else state
+    )
+    p: Params = ctx.params
+    long_ok, short_ok = _admissible_sides(ctx, bar.sym)
+    if _cooling(bar.n, state.last_exit_bar, p.cooldown_bars):
+        return persisted
+    if long_ok and _divergence(p, bar, is_long=True):
+        _enter(ctx, bar, is_long=True)
+        return persisted
+    if short_ok and _divergence(p, bar, is_long=False):
+        _enter(ctx, bar, is_long=False)
+    return persisted
 
 
-def _admissible_sides(
-    ctx: StrategyContext, p: Params, sym: str, si: str | None
-) -> tuple[bool, bool]:
-    """``(long_ok, short_ok)`` after the trend-sign and MA-regime gates."""
-    sym_roc = _roc(ctx, sym, p.sym_roc_look, si) if p.sym_roc_look > 0 else 0.0
+def _admissible_sides(ctx: StrategyContext, sym: str) -> tuple[bool, bool]:
+    """``(long_ok, short_ok)`` after the trend-sign and MA-regime gates.
+
+    ``spy_up`` / ``sym_up`` are the ``_above_ma`` results (``None`` = unknown,
+    fails closed). ``need_ma_alignment`` overrides both individual flags and
+    requires benchmark and symbol to trend with the side.
+    """
+    p: Params = ctx.params
+    sym_roc = _roc(ctx, sym, p.sym_roc_look) if p.sym_roc_look > 0 else 0.0
     if p.sym_roc_look > 0 and not np.isfinite(sym_roc):
         return False, False
     long_ok = p.allow_longs and ((p.sym_roc_look == 0) or (sym_roc >= p.sym_roc_min))
     short_ok = p.allow_shorts and ((p.sym_roc_look == 0) or (sym_roc <= -p.sym_roc_min))
-    spy_up = _above_ma(ctx, p.benchmark, p.spy_ma_period, si)
-    sym_up = _above_ma(ctx, sym, p.symbol_ma_period, si)
-    return _ma_side_ok(
-        long_ok,
-        short_ok,
-        spy_up,
-        sym_up,
-        p.spy_ma_gate,
-        p.symbol_ma_gate,
-        p.need_ma_alignment,
-    )
+    spy_up = _above_ma(ctx, p.benchmark, p.spy_ma_period)
+    sym_up = _above_ma(ctx, sym, p.symbol_ma_period)
+    if p.need_ma_alignment:
+        return (
+            long_ok and spy_up is True and sym_up is True,
+            short_ok and spy_up is False and sym_up is False,
+        )
+    if p.spy_ma_gate:
+        long_ok = long_ok and spy_up is True
+        short_ok = short_ok and spy_up is False
+    if p.symbol_ma_gate:
+        long_ok = long_ok and sym_up is True
+        short_ok = short_ok and sym_up is False
+    return long_ok, short_ok
 
 
-def _roc(ctx: StrategyContext, sym: str, look: int, interval: str | None) -> float:
+def _roc(ctx: StrategyContext, sym: str, look: int) -> float:
     """Trailing ``look``-bar rate of change of ``sym``'s close (fraction).
 
     Cursor-truncated. NaN when history is short or the reference close is
@@ -368,7 +374,7 @@ def _roc(ctx: StrategyContext, sym: str, look: int, interval: str | None) -> flo
     """
     if look <= 0:
         return float("nan")
-    o = ctx.ohlcv(sym, interval)
+    o = ctx.ohlcv(sym, _state_interval(ctx))
     if o is None or len(o.close) <= look:
         return float("nan")
     arr = o.close.to_array()
@@ -392,9 +398,7 @@ def _cooling(now: int, last_exit_bar: int, cooldown_bars: int) -> bool:
     return now - last_exit_bar < cooldown_bars
 
 
-def _above_ma(
-    ctx: StrategyContext, sym: str, period: int, interval: str | None
-) -> bool | None:
+def _above_ma(ctx: StrategyContext, sym: str, period: int) -> bool | None:
     """True when ``sym``'s latest close is above its ``period``-bar SMA.
 
     Returns ``None`` when history is too short or either value is non-finite,
@@ -402,6 +406,7 @@ def _above_ma(
     """
     if period <= 0:
         return None
+    interval = _state_interval(ctx)
     o = ctx.ohlcv(sym, interval)
     if o is None or len(o.close) < period:
         return None
@@ -412,38 +417,7 @@ def _above_ma(
     return cur > ma
 
 
-def _ma_side_ok(
-    long_ok: bool,
-    short_ok: bool,
-    spy_up: bool | None,
-    sym_up: bool | None,
-    spy_ma_gate: bool,
-    symbol_ma_gate: bool,
-    need_ma_alignment: bool,
-) -> tuple[bool, bool]:
-    """Apply the MA regime gates to the admissible sides (pure).
-
-    ``spy_up`` / ``sym_up`` are the ``_above_ma`` results (``None`` = unknown,
-    fails closed). ``need_ma_alignment`` overrides both individual flags and
-    requires benchmark and symbol to trend with the side.
-    """
-    if need_ma_alignment:
-        return (
-            long_ok and spy_up is True and sym_up is True,
-            short_ok and spy_up is False and sym_up is False,
-        )
-    if spy_ma_gate:
-        long_ok = long_ok and spy_up is True
-        short_ok = short_ok and spy_up is False
-    if symbol_ma_gate:
-        long_ok = long_ok and sym_up is True
-        short_ok = short_ok and sym_up is False
-    return long_ok, short_ok
-
-
-def _divergence(
-    o: OhlcvView, p: Params, mfi_vals: np.ndarray, n: int, is_long: bool
-) -> bool:
+def _divergence(p: Params, bar: _Bar, is_long: bool) -> bool:
     """Price/flow divergence trigger for one side (pure).
 
     Long: over the last ``div_look`` bars the recent half's price low is *below*
@@ -452,7 +426,7 @@ def _divergence(
     ``div_min_price_ext`` makes the price itself thrust past the prior extreme,
     so a divergence against an essentially flat one does not fire.
     """
-    halves = _divergence_halves(o, p, mfi_vals, n, is_long)
+    halves = _divergence_halves(p, bar, is_long)
     if halves is None:
         return False
     thrust, flow_lead, prior_ext = halves
@@ -466,7 +440,7 @@ def _divergence(
 
 
 def _divergence_halves(
-    o: OhlcvView, p: Params, mfi_vals: np.ndarray, n: int, is_long: bool
+    p: Params, bar: _Bar, is_long: bool
 ) -> tuple[float, float, float] | None:
     """``(thrust, flow_lead, prior price extreme)``, or None when unmeasurable.
 
@@ -477,9 +451,11 @@ def _divergence_halves(
     caller fails closed rather than trading an unmeasurable window.
     """
     look = p.div_look
+    n = bar.n
     if n < p.warmup_bars + 2 or look < 2:
         return None
-    closes = o.close.to_array()
+    closes = bar.o.close.to_array()
+    mfi_vals = bar.mfi
     if len(closes) != n or len(mfi_vals) != n:
         return None
     half = look // 2
@@ -505,22 +481,16 @@ def _divergence_halves(
     return rec_ext - prior_ext, prior_flow - rec_flow, prior_ext
 
 
-def _enter(
-    ctx: StrategyContext,
-    p: Params,
-    sym: str,
-    close: float,
-    atr: float,
-    is_long: bool,
-) -> None:
+def _enter(ctx: StrategyContext, bar: _Bar, is_long: bool) -> None:
     """Size and emit the entry, with its structural stop."""
+    p: Params = ctx.params
+    close, atr = bar.close, bar.atr
     if not (atr > 0 and close > 0 and ctx.state.portfolio.cash > 0):
         return
     # -- drawdown control: aggregate gross-notional cap vs live equity --
     # The candidate lot is ``risk_pct`` of live equity, already equity-relative.
     if gross_gate(
-        ctx.current_equity(),
-        ctx.state.portfolio.positions,
+        ExposureBase(ctx.current_equity(), ctx.state.portfolio.positions),
         p.max_gross_exposure,
         p.risk_pct,
     ):
@@ -528,23 +498,27 @@ def _enter(
     stop_dist = p.entry_stop_atr * atr
     if is_long:
         ctx.long(
-            sym,
-            size=p.risk_pct,
-            size_mode="equity",
-            sl=close - stop_dist,
-            reason=(
-                f"[mfi_div] long {sym}: bullish MFI divergence {close:.2f} "
-                f"(gap={p.div_min_gap:.1f})"
+            bar.sym,
+            OrderSpec(
+                size=p.risk_pct,
+                size_mode="equity",
+                sl=close - stop_dist,
+                reason=(
+                    f"[mfi_div] long {bar.sym}: bullish MFI divergence {close:.2f} "
+                    f"(gap={p.div_min_gap:.1f})"
+                ),
             ),
         )
     else:
         ctx.short(
-            sym,
-            size=p.risk_pct,
-            size_mode="equity",
-            sl=close + stop_dist,
-            reason=(
-                f"[mfi_div] short {sym}: bearish MFI divergence {close:.2f} "
-                f"(gap={p.div_min_gap:.1f})"
+            bar.sym,
+            OrderSpec(
+                size=p.risk_pct,
+                size_mode="equity",
+                sl=close + stop_dist,
+                reason=(
+                    f"[mfi_div] short {bar.sym}: bearish MFI divergence {close:.2f} "
+                    f"(gap={p.div_min_gap:.1f})"
+                ),
             ),
         )

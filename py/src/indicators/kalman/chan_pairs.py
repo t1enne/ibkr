@@ -87,6 +87,14 @@ class ChanPairsConfig:
 
 
 @dataclass(frozen=True)
+class ChanPrices:
+    """One bar's raw leg prices ``(x, y)``."""
+
+    x: float
+    y: float
+
+
+@dataclass(frozen=True)
 class ChanPairsState:
     """Filter state: ``theta = [beta, alpha]`` and the symmetric 2x2 ``P``.
 
@@ -134,23 +142,23 @@ class ChanPairsStep:
 
 
 def _working_values(
-    config: ChanPairsConfig, x_price: float, y_price: float
+    config: ChanPairsConfig, prices: ChanPrices
 ) -> tuple[float, float, float]:
     """Map a raw price pair to the recursion's ``(x, y)`` and the effective ``Ve``."""
-    if not (math.isfinite(x_price) and math.isfinite(y_price)):
-        raise ValueError(f"prices must be finite, got x={x_price!r} y={y_price!r}")
-    if x_price <= 0.0 or y_price <= 0.0:
-        raise ValueError(f"prices must be positive, got x={x_price!r} y={y_price!r}")
+    if not (math.isfinite(prices.x) and math.isfinite(prices.y)):
+        raise ValueError(f"prices must be finite, got x={prices.x!r} y={prices.y!r}")
+    if prices.x <= 0.0 or prices.y <= 0.0:
+        raise ValueError(f"prices must be positive, got x={prices.x!r} y={prices.y!r}")
 
     if config.price_domain == "log":
-        x, y = math.log(x_price), math.log(y_price)
+        x, y = math.log(prices.x), math.log(prices.y)
     else:
-        x, y = x_price, y_price
+        x, y = prices.x, prices.y
 
     # Item 4: Ve is absolute price^2 by default.  'relative' reproduces the
     # repaired defect: the same number scaled by the observed leg's level^2.
     ve_eff = (
-        config.ve * y_price * y_price if config.ve_mode == "relative" else config.ve
+        config.ve * prices.y * prices.y if config.ve_mode == "relative" else config.ve
     )
     return x, y, ve_eff
 
@@ -158,11 +166,10 @@ def _working_values(
 def step(
     state: ChanPairsState,
     config: ChanPairsConfig,
-    x_price: float,
-    y_price: float,
+    prices: ChanPrices,
 ) -> tuple[ChanPairsState, ChanPairsStep]:
     """Advance the reference recursion by one bar.  Pure: state in, state out."""
-    x, y, ve_eff = _working_values(config, x_price, y_price)
+    x, y, ve_eff = _working_values(config, prices)
     vw = config.delta / (1.0 - config.delta)
 
     # Item 5: R = 0 on the first bar, R = P + Vw thereafter.
@@ -231,5 +238,7 @@ class ChanPairsFilter:
         return self._state
 
     def update(self, x_price: float, y_price: float) -> ChanPairsStep:
-        self._state, out = step(self._state, self._config, x_price, y_price)
+        self._state, out = step(
+            self._state, self._config, ChanPrices(x=x_price, y=y_price)
+        )
         return out

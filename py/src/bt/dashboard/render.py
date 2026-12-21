@@ -5,6 +5,7 @@ Kept free of Streamlit so the chart/table builders stay testable in isolation.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import pandas as pd
@@ -113,12 +114,12 @@ def build_chart(
     """
     panels = (plot or {}).get("panels") or []
     if panels:
-        return _build_with_panels(price, trades, plot, panels)
+        return _build_with_panels(price, trades, plot)
     fig = go.Figure()
     _add_candles(fig, price)
     _add_open_markers(fig, trades)
     _add_close_markers(fig, trades)
-    _add_plot_artifacts(fig, price, plot)
+    _add_plot_artifacts(fig, _PricePane(price=price), plot)
     fig.update_layout(
         xaxis_rangeslider_visible=False,
         hovermode="x unified",
@@ -135,16 +136,24 @@ def build_chart(
     return fig
 
 
+@dataclass(frozen=True)
+class _PricePane:
+    """Price frame plus the subplot row it lives in (``None`` = bare figure)."""
+
+    price: pd.DataFrame
+    row: int | None = None
+
+
 def _build_with_panels(
     price: pd.DataFrame,
     trades: pd.DataFrame,
     plot: dict[str, Any] | None,
-    panels: list[dict[str, Any]],
 ) -> go.Figure:
     """Price row + one sub-row per oscillator panel (shared x-axis)."""
     from plotly.subplots import make_subplots
 
     spec = plot or {}
+    panels = spec.get("panels") or []
     # Price row weighs 3x each sub-panel; total height keeps panels ~112px so
     # the price pane gets a readable ~336px on a 2-panel layout.
     fig = make_subplots(
@@ -157,7 +166,7 @@ def _build_with_panels(
     _add_candles(fig, price, row=1)
     _add_open_markers(fig, trades, row=1)
     _add_close_markers(fig, trades, row=1)
-    _add_plot_artifacts(fig, price, spec, row=1)
+    _add_plot_artifacts(fig, _PricePane(price=price, row=1), spec)
     for i, panel in enumerate(panels, start=2):
         xs, ys = _series_xy(panel.get("series", []))
         fig.add_trace(
@@ -214,17 +223,16 @@ def _series_xy(
 
 def _add_plot_artifacts(
     fig: go.Figure,
-    price: pd.DataFrame,
+    pane: _PricePane,
     plot: dict[str, Any] | None,
-    row: int | None = None,
 ) -> None:
     """Overlays + pivot/divergence markers + legs from a serialized plot spec."""
     if not plot:
         return
-    _add_overlays(fig, plot.get("overlays", []), price, row=row)
-    _add_markers(fig, plot.get("markers", []), row=row)
-    _add_legs(fig, plot.get("legs", []), row=row)
-    _add_profiles(fig, plot.get("profiles", []), price, row=row)
+    _add_overlays(fig, plot.get("overlays", []), pane)
+    _add_markers(fig, plot.get("markers", []), row=pane.row)
+    _add_legs(fig, plot.get("legs", []), row=pane.row)
+    _add_profiles(fig, plot.get("profiles", []), pane)
 
 
 def _add_trace(
@@ -254,14 +262,13 @@ def _overlay_range_ok(ys: list[float], price: pd.DataFrame, style: str) -> bool:
 def _add_overlays(
     fig: go.Figure,
     overlays: list[dict[str, Any]],
-    price: pd.DataFrame,
-    row: int | None = None,
+    pane: _PricePane,
 ) -> None:
     """Render price-pane overlays: lines/dots as scatter, band/hist as bars."""
     for ov in overlays:
         style = ov.get("style", "line")
         xs, ys = _series_xy(ov.get("series", []))
-        if not _overlay_range_ok(ys, price, style):
+        if not _overlay_range_ok(ys, pane.price, style):
             continue
         name = ov.get("name", "overlay")
         if style in ("band", "histogram"):
@@ -274,7 +281,7 @@ def _add_overlays(
                 marker={"size": 3} if style == "dots" else None,
                 name=name,
             )
-        _add_trace(fig, trace, row=row)
+        _add_trace(fig, trace, row=pane.row)
 
 
 def _add_markers(
@@ -328,8 +335,7 @@ def _add_legs(
 def _add_profiles(
     fig: go.Figure,
     profiles: list[dict[str, Any]],
-    price: pd.DataFrame,
-    row: int | None = None,
+    pane: _PricePane,
 ) -> None:
     """Anchored volume profiles: a horizontal segment per price bin.
 
@@ -338,6 +344,8 @@ def _add_profiles(
     median bar spacings so widths stay comparable across profiles. The POC
     bin is drawn bolder than the rest.
     """
+    price = pane.price
+    row = pane.row
     if not profiles or len(price) < 2:
         return
     spacing = price.index.to_series().diff().median()

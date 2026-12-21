@@ -1,13 +1,13 @@
 """Tests for execution handler — critical path: long entry pays spread."""
 
 from src.bt.execution import create_execution_params, execute_signal
-from src.bt.state import ActionType, Candle, TradeSignal
+from src.bt.state import ActionType, Candle, ExecutionParamsConfig, TradeSignal
 from src.utils import get_ts
 
 
 def test_long_entry_pays_spread():
     params = create_execution_params(
-        spread_bps=10.0, slippage_bps=2.0, fixed_commission=0.5
+        ExecutionParamsConfig(spread_bps=10.0, slippage_bps=2.0, fixed_commission=0.5)
     )
     signal = TradeSignal(
         action=ActionType.long,
@@ -65,7 +65,9 @@ def _candle(open_: float) -> Candle:
 
 
 def test_guarded_long_stop_close_fills_worse_of_stop_and_open():
-    params = create_execution_params(spread_bps=0.0, slippage_bps=0.0)
+    params = create_execution_params(
+        ExecutionParamsConfig(spread_bps=0.0, slippage_bps=0.0)
+    )
     # Long stop 185.0; next open 186.0 (higher). The stop fired intra-bar at
     # 185.0, so the fill must be the stop level, NOT the higher next open — the
     # delay must not improve the exit.
@@ -83,7 +85,9 @@ def test_guarded_long_stop_close_fills_worse_of_stop_and_open():
 
 
 def test_guarded_short_stop_close_fills_worse_of_stop_and_open():
-    params = create_execution_params(spread_bps=0.0, slippage_bps=0.0)
+    params = create_execution_params(
+        ExecutionParamsConfig(spread_bps=0.0, slippage_bps=0.0)
+    )
     # Short stop 120.0; next open 119.0 (lower). Short covers by buying; filling
     # at 119.0 would improve on the 120.0 stop touch — must fill at the stop.
     fill = execute_signal(
@@ -100,14 +104,18 @@ def test_guarded_short_stop_close_fills_worse_of_stop_and_open():
 
 
 def test_un_guarded_close_still_fills_at_next_open():
-    params = create_execution_params(spread_bps=0.0, slippage_bps=0.0)
+    params = create_execution_params(
+        ExecutionParamsConfig(spread_bps=0.0, slippage_bps=0.0)
+    )
     fill = execute_signal(_close_signal(guard=None), _candle(188.0), params)
     assert fill.executed_price == 188.0
 
 
 def test_guarded_same_bar_close_ignores_guard():
     # Guard only applies to next-open fills; a same-bar close uses signal.price.
-    params = create_execution_params(spread_bps=0.0, slippage_bps=0.0)
+    params = create_execution_params(
+        ExecutionParamsConfig(spread_bps=0.0, slippage_bps=0.0)
+    )
     sig = TradeSignal(
         action=ActionType.close,
         symbol="GLD",

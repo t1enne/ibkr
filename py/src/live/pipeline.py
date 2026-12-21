@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol, cast
 
@@ -36,13 +37,14 @@ from src.live.protect import (
     unprotected_results,
 )
 from src.live.pure import OrderResult
-from src.live.reconcile import PricingFn, reconcile
+from src.live.reconcile import PricingFn, ReconcileInputs, reconcile
 from src.live.report import CycleReport, VenueSkip
 from src.live.result import Err, Ok, Result
 from src.live.signals import live_signals
 from src.live.types import (
     FLAT_QTY_EPS,
     FeedError,
+    FreshnessCheck,
     LiveConfig,
     LiveSignal,
     OrderIntent,
@@ -100,23 +102,27 @@ class CycleLedger(Protocol):
     ) -> None: ...
 
 
-async def run_cycle(
-    config: LiveConfig,
-    adapter: LiveAdapter,
-    *,
-    ledger: CycleLedger,
-    strategy_id: str,
-    scope: str,
-    config_path: str | None = None,
-    max_age_days: int = 5,
-    dry_run: bool = False,
-    db_path: str | Path | None = None,
-    now: pd.Timestamp | None = None,
-    signal_source: SignalSource = live_signals,
-    pre_place: Callable[[], None] | None = None,
-    allow_oth: bool = False,
-    pricing: PricingFn = execute_signal,
-) -> CycleReport:
+@dataclass(frozen=True)
+class CycleInputs:
+    """Everything one cycle pass needs, stated once (shared with run_once)."""
+
+    config: LiveConfig
+    adapter: LiveAdapter
+    ledger: CycleLedger
+    strategy_id: str
+    scope: str
+    config_path: str | None = None
+    max_age_days: int = 5
+    dry_run: bool = False
+    db_path: str | Path | None = None
+    now: pd.Timestamp | None = None
+    signal_source: SignalSource = live_signals
+    pre_place: Callable[[], None] | None = None
+    allow_oth: bool = False
+    pricing: PricingFn = execute_signal
+
+
+async def run_cycle(inputs: CycleInputs) -> CycleReport:
     """One full batch pass. Not a loop; the caller drives cadence.
 
     A non-dry run holds the SCOPE's exclusive cycle lease for the whole pass, so
@@ -137,15 +143,39 @@ async def run_cycle(
     queued order is accepted pending, no fill claimed); sim ignores it. Default
     (false) rejects them.
     """
+    config = inputs.config
+    adapter = inputs.adapter
+    ledger = inputs.ledger
+    strategy_id = inputs.strategy_id
+    scope = inputs.scope
+    config_path = inputs.config_path
+    max_age_days = inputs.max_age_days
+    dry_run = inputs.dry_run
+    db_path = inputs.db_path
+    now = inputs.now
+    signal_source = inputs.signal_source
+    pre_place = inputs.pre_place
+    allow_oth = inputs.allow_oth
+    pricing = inputs.pricing
     now_ts = now if now is not None else pd.Timestamp.now(tz="UTC")
     with _lease(ledger, scope, dry_run):
         if not dry_run and pre_place is not None:
             pre_place()
         # Cheapest gate first: refuse a stale universe before paying for the
         # broker read (pure DB check, no I/O on the adapter).
-        assert_data_fresh(config.symbols, max_age_days, now_ts, db_path)
+        assert_data_fresh(
+            FreshnessCheck(
+                symbols=tuple(config.symbols),
+                max_age_days=max_age_days,
+                now=now_ts,
+                db_path=db_path,
+            )
+        )
         pf = await read_portfolio(adapter)
-        signals = screen_signals(config_path, max_age_days, signal_source, pf.portfolio)
+        assert config_path is not None, (
+            "run_cycle requires config_path for the screen bridge"
+        )
+        signals = signal_source(config_path, max_age_days, book=pf.portfolio)
         # The backstop attests the state as READ: it runs BEFORE the resync, whose
         # own protective action (a sim stop firing) legitimately retires a lot
         # within this cycle and would otherwise look like a lot left naked.
@@ -157,12 +187,36 @@ async def run_cycle(
             if closes_scoped_by_owned(adapter.ownership)
             else None
         )
-        intents = diff_intents(signals, pf.portfolio, config, owned, pricing)
-        placed_intents, skipped = _venue_precheck(intents, config, now_ts, allow_oth)
-        placed = await execute_cohort(adapter, pf.portfolio, placed_intents, dry_run)
+        intents = diff_intents(
+            ReconcileInputs(
+                signals=signals,
+                portfolio=pf.portfolio,
+                config=config,
+                owned=owned,
+                pricing=pricing,
+            )
+        )
+        if allow_oth:
+            placed_intents, skipped = intents, ()
+        else:
+            placed_intents, skipped = _venue_precheck(intents, config, now_ts)
+        placed: Result[tuple[OrderResult, ...], FeedError]
+        if dry_run:
+            placed = Ok(())
+        else:
+            placed = await execute_cohort(adapter, pf.portfolio, placed_intents)
         results, placement_error = _merge(resync_results + attested, placed)
         if not dry_run:
-            _persist(ledger, adapter, scope, results, strategy_id, now_ts)
+            _persist(
+                _PersistRequest(
+                    ledger=ledger,
+                    adapter=adapter,
+                    scope=scope,
+                    results=results,
+                    strategy_id=strategy_id,
+                    now_ts=now_ts,
+                )
+            )
         await adapter.close()
     return CycleReport(
         as_of=now_ts,
@@ -186,33 +240,9 @@ async def read_portfolio(adapter: LiveAdapter) -> PortfolioSnapshot:
     return fetched.value
 
 
-def screen_signals(
-    config_path: str | None,
-    max_age_days: int,
-    source: SignalSource,
-    book: PortfolioState,
-) -> tuple[LiveSignal, ...]:
-    """The screen's actionable signals for *config_path* (the config path is required).
-
-    *book* is the book the cycle just read — the screen seeds the strategy run
-    with it (never a re-derivation), so the strategy's exit rules see the lots
-    live actually holds.
-    """
-    assert config_path is not None, (
-        "run_cycle requires config_path for the screen bridge"
-    )
-    return source(config_path, max_age_days, book=book)
-
-
-def diff_intents(
-    signals: tuple[LiveSignal, ...],
-    book: PortfolioState,
-    config: LiveConfig,
-    owned: frozenset[str] | None,
-    pricing: PricingFn = execute_signal,
-) -> tuple[OrderIntent, ...]:
+def diff_intents(request: ReconcileInputs) -> tuple[OrderIntent, ...]:
     """Reconcile the signals against the pre-order book into intents (pure)."""
-    return reconcile(signals, book, config, owned, pricing)
+    return reconcile(request)
 
 
 def _market_for(symbol: str, config: LiveConfig) -> str | None:
@@ -228,10 +258,9 @@ def _venue_precheck(
     intents: tuple[OrderIntent, ...],
     config: LiveConfig,
     now_ts: pd.Timestamp,
-    allow_oth: bool,
 ) -> tuple[tuple[OrderIntent, ...], tuple[VenueSkip, ...]]:
     """Split intents into placeable vs venue-closed skips (no I/O, no placement)."""
-    if allow_oth or not intents:
+    if not intents:
         return intents, ()
     placed: list[OrderIntent] = []
     skipped: list[VenueSkip] = []
@@ -261,22 +290,24 @@ async def execute_cohort(
     adapter: LiveAdapter,
     book: PortfolioState,
     intents: tuple[OrderIntent, ...],
-    dry_run: bool,
 ) -> Result[tuple[OrderResult, ...], FeedError]:
-    """Place *intents* as ONE cohort; a dry run or an empty cohort places nothing."""
-    if dry_run or not intents:
+    """Place *intents* as ONE cohort; an empty cohort places nothing."""
+    if not intents:
         return Ok(())
     return await adapter.place_cohort(book, intents)
 
 
-def _persist(
-    ledger: CycleLedger,
-    adapter: LiveAdapter,
-    scope: str,
-    results: tuple[OrderResult, ...],
-    strategy_id: str,
-    now_ts: pd.Timestamp,
-) -> None:
+@dataclass(frozen=True)
+class _PersistRequest:
+    ledger: CycleLedger
+    adapter: LiveAdapter
+    scope: str
+    results: tuple[OrderResult, ...]
+    strategy_id: str
+    now_ts: pd.Timestamp
+
+
+def _persist(request: _PersistRequest) -> None:
     """The cycle's durable writes, in order: results, audit stamp.
 
     ``results`` is the CYCLE's full result set (resync-fired fills first, then
@@ -287,8 +318,8 @@ def _persist(
     here), so a read-only cycle leaves the store byte-identical. No open-order
     housekeeping: the broker's reads are the only open-state owner.
     """
-    _record(ledger, adapter, scope, results, now_ts)
-    ledger.touch_cycle(scope, now_ts)
+    _record(request)
+    request.ledger.touch_cycle(request.scope, request.now_ts)
 
 
 async def _attest(
@@ -397,13 +428,7 @@ def _divergences(
     return guard_divergence(book_from_executions(ledger.executions_of(scope)), account)
 
 
-def _record(
-    ledger: CycleLedger,
-    adapter: LiveAdapter,
-    scope: str,
-    results: tuple[OrderResult, ...],
-    now_ts: pd.Timestamp,
-) -> None:
+def _record(request: _PersistRequest) -> None:
     """Record the cycle's result set — only when the adapter records results.
 
     An IBKR scope's book advances from the broker's own execution stream (the
@@ -414,9 +439,9 @@ def _record(
     only the resync-fired fills (each a known fill), never an unknown placement
     row.
     """
-    if not records_results(adapter.ownership):
+    if not records_results(request.adapter.ownership):
         return
-    ledger.record_results(scope, results, now_ts)
+    request.ledger.record_results(request.scope, request.results, request.now_ts)
 
 
 def _merge(
@@ -444,5 +469,4 @@ __all__ = [
     "execute_cohort",
     "read_portfolio",
     "run_cycle",
-    "screen_signals",
 ]

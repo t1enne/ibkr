@@ -8,11 +8,17 @@ instead of ``os.getcwd()``-dependent.
 
 from __future__ import annotations
 
+from typing import cast
+
 import pandas as pd
 
+from src.data.resample import ResampleOptions, resample_ohlcv
 from src.data.ticker import normalise
+from src.data.types import CandleWindow
 from src.db.connection import get_connection
 from src.db.path import DEFAULT_DB_PATH
+
+_DEFAULT_QUERY_WINDOW = CandleWindow()
 
 #: Kept for back-compat with callers that read the private name from here.
 _DB_PATH_ENV = "IBKR_DB_PATH"
@@ -23,9 +29,7 @@ __all__ = ["get_connection", "query_candles"]
 
 def query_candles(
     symbol: str,
-    start_ts: pd.Timestamp | None = None,
-    end_ts: pd.Timestamp | None = None,
-    bar: str = "1h",
+    window: CandleWindow = _DEFAULT_QUERY_WINDOW,
     db_path: str | None = None,
 ) -> pd.DataFrame:
     """Load OHLCV candles for a symbol from the local database.
@@ -33,13 +37,17 @@ def query_candles(
     Returns DataFrame with columns: symbol, open, high, low, close, volume,
     indexed by timestamp (DatetimeIndex).
 
-    When ``bar`` is resampled, ``end_ts`` is the forming clock: a bucket still
-    open at ``end_ts`` is dropped so it is not passed off as a completed bar.
-    When ``end_ts`` is ``None`` the query is open-ended and no clock is known,
-    so every returned bucket is kept (the historical no-clock behavior).
+    When ``window.bar`` is resampled, the window end is the forming clock: a
+    bucket still open at that instant is dropped so it is not passed off as a
+    completed bar. When ``window.to_datetime`` is ``None`` the query is
+    open-ended and no clock is known, so every returned bucket is kept (the
+    historical no-clock behavior).
     """
     con = get_connection(db_path)
     cur = con.cursor()
+    start_ts = window.from_datetime
+    end_ts = window.to_datetime
+    bar = window.bar
 
     # The stored spelling comes from the grammar, never from SQL ``UPPER``: that
     # would fold a broker qualifier too (``BTC@ibkr`` -> ``BTC@IBKR``) and miss
@@ -76,8 +84,11 @@ def query_candles(
     df = df.set_index("Date").drop(columns=["timestamp"])
 
     if bar != "1h":
-        from src.data.resample import resample_ohlcv
-
-        return resample_ohlcv(df, bar, completed_only=True, current_ts=end_ts)
+        current_ts = (
+            cast(pd.Timestamp, pd.Timestamp(end_ts)) if end_ts is not None else None
+        )
+        return resample_ohlcv(
+            df, bar, ResampleOptions(completed_only=True, current_ts=current_ts)
+        )
 
     return df

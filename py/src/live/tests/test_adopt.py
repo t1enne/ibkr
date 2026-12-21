@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
@@ -41,11 +42,19 @@ from src.bot.liveness import bot_lock_path
 from src.bot.registry import BotRegistry, write_pid_row
 from src.db.models.broker_symbol import BROKER_SYMBOL_DDL
 from src.live import cli as live_cli
-from src.live.adopt import AdoptRow, BookPosition, LotOwner, Side, plan_adoption
+from src.live.adopt import (
+    AdoptionRequest,
+    AdoptRow,
+    BookPosition,
+    LotOwner,
+    Side,
+    plan_adoption,
+)
 from src.live.book import ExpectedLot, adapter_ownership, net_by_lot
 from src.live.cli import _config_scope
 from src.live.lease import CycleInProgressError
-from src.live.ledger import AdoptConflictError, SqliteLedger
+from src.live.ledger import AdoptConflictError, SqliteLedger, StrategySeed
+from src.live.ports import LifeStamp
 from src.live.position_book import BookRefusal, PositionBook
 from src.live.result import Ok
 from src.live.result import Result as Outcome
@@ -74,11 +83,18 @@ _CONFIG = {
 _UNIVERSE = frozenset({"MPWR", "MU", "SNAP"})
 
 
-def _pos(symbol: str, conid: int, qty: float, avg_cost: float = 100.0) -> BookPosition:
+def _pos(symbol: str, conid: int, qty: float) -> BookPosition:
     """One broker position as the planner sees it (qty SIGNED; key = ``str(conid)``)."""
-    return BookPosition(
-        key=str(conid), symbol=symbol, signed_qty=qty, avg_cost=avg_cost
-    )
+    return BookPosition(key=str(conid), symbol=symbol, signed_qty=qty, avg_cost=100.0)
+
+
+@dataclass(frozen=True)
+class _EtoroAdoptSpec:
+    """The eToro adoption fixture's symbol/mapping rows."""
+
+    symbols: tuple[str, ...]
+    mappings: tuple[tuple[str, str], ...]
+    data_symbols: tuple[str, ...] = ()
 
 
 def _rows(*specs: tuple[str, int, Side, float, float]) -> tuple[AdoptRow, ...]:
@@ -103,12 +119,14 @@ def _rows(*specs: tuple[str, int, Side, float, float]) -> tuple[AdoptRow, ...]:
 def test_partial_residual_adopts_only_the_difference() -> None:
     """``broker - owned`` on the SAME lot key: a partial short adopts the rest."""
     plan = plan_adoption(
-        scope=_SCOPE,
-        universe=_UNIVERSE,
-        positions=(_pos("MPWR", 11, -3.0, 500.0),),
-        owned_by_key={"11": -1.0},
-        owned_lots={"11": (LotOwner(scope=_SCOPE, qty=-1.0),)},
-        cash=48554.5,
+        AdoptionRequest(
+            scope=_SCOPE,
+            universe=_UNIVERSE,
+            positions=(replace(_pos("MPWR", 11, -3.0), avg_cost=500.0),),
+            owned_by_key={"11": -1.0},
+            owned_lots={"11": (LotOwner(scope=_SCOPE, qty=-1.0),)},
+            cash=48554.5,
+        )
     )
     assert plan.skipped == ()
     assert len(plan.rows) == 1
@@ -129,12 +147,14 @@ def test_partial_residual_adopts_only_the_difference() -> None:
 def test_a_symbol_already_owned_is_skipped() -> None:
     """An exactly-owned symbol is a no-op, never a second lot."""
     plan = plan_adoption(
-        scope=_SCOPE,
-        universe=_UNIVERSE,
-        positions=(_pos("SNAP", 21, -606.0),),
-        owned_by_key={"21": -606.0},
-        owned_lots={"21": (LotOwner(scope=_SCOPE, qty=-606.0),)},
-        cash=1000.0,
+        AdoptionRequest(
+            scope=_SCOPE,
+            universe=_UNIVERSE,
+            positions=(_pos("SNAP", 21, -606.0),),
+            owned_by_key={"21": -606.0},
+            owned_lots={"21": (LotOwner(scope=_SCOPE, qty=-606.0),)},
+            cash=1000.0,
+        )
     )
     assert plan.rows == ()
     assert plan.skipped == ("SNAP already owned",)
@@ -144,12 +164,14 @@ def test_a_symbol_already_owned_is_skipped() -> None:
 def test_a_symbol_outside_the_universe_is_skipped() -> None:
     """A foreign instrument (another strategy's lot) is never adopted."""
     plan = plan_adoption(
-        scope=_SCOPE,
-        universe=_UNIVERSE,
-        positions=(_pos("TSLA", 31, 4.0),),
-        owned_by_key={},
-        owned_lots={},
-        cash=0.0,
+        AdoptionRequest(
+            scope=_SCOPE,
+            universe=_UNIVERSE,
+            positions=(_pos("TSLA", 31, 4.0),),
+            owned_by_key={},
+            owned_lots={},
+            cash=0.0,
+        )
     )
     assert plan.rows == ()
     assert plan.skipped == ("TSLA not in universe",)
@@ -158,12 +180,14 @@ def test_a_symbol_outside_the_universe_is_skipped() -> None:
 def test_a_buy_residual_debits_cash() -> None:
     """The side follows the residual's sign and the cash delta follows the side."""
     plan = plan_adoption(
-        scope=_SCOPE,
-        universe=_UNIVERSE,
-        positions=(_pos("MU", 41, 2.0, 250.0),),
-        owned_by_key={},
-        owned_lots={},
-        cash=5000.0,
+        AdoptionRequest(
+            scope=_SCOPE,
+            universe=_UNIVERSE,
+            positions=(replace(_pos("MU", 41, 2.0), avg_cost=250.0),),
+            owned_by_key={},
+            owned_lots={},
+            cash=5000.0,
+        )
     )
     row = plan.rows[0]
     assert (row.side, row.qty, row.cash_delta) == ("BUY", 2.0, -500.0)
@@ -179,12 +203,14 @@ def test_an_opposing_residual_is_skipped_never_booked() -> None:
     ``reconcile`` would later close with a real order. Skip it, name both numbers.
     """
     plan = plan_adoption(
-        scope=_SCOPE,
-        universe=_UNIVERSE,
-        positions=(_pos("MU", 41, 3.0),),
-        owned_by_key={"41": 10.0},
-        owned_lots={"41": (LotOwner(scope=_SCOPE, qty=10.0),)},
-        cash=1000.0,
+        AdoptionRequest(
+            scope=_SCOPE,
+            universe=_UNIVERSE,
+            positions=(_pos("MU", 41, 3.0),),
+            owned_by_key={"41": 10.0},
+            owned_lots={"41": (LotOwner(scope=_SCOPE, qty=10.0),)},
+            cash=1000.0,
+        )
     )
     assert plan.rows == ()
     assert plan.cash_after == 1000.0  # nothing written, nothing moved
@@ -196,12 +222,14 @@ def test_an_opposing_residual_is_skipped_never_booked() -> None:
 def test_a_same_sign_residual_still_adopts() -> None:
     """The guard must not block a legitimate repair: broker LONG 3, ours LONG 1."""
     plan = plan_adoption(
-        scope=_SCOPE,
-        universe=_UNIVERSE,
-        positions=(_pos("MU", 41, 3.0, 250.0),),
-        owned_by_key={"41": 1.0},
-        owned_lots={"41": (LotOwner(scope=_SCOPE, qty=1.0),)},
-        cash=1000.0,
+        AdoptionRequest(
+            scope=_SCOPE,
+            universe=_UNIVERSE,
+            positions=(replace(_pos("MU", 41, 3.0), avg_cost=250.0),),
+            owned_by_key={"41": 1.0},
+            owned_lots={"41": (LotOwner(scope=_SCOPE, qty=1.0),)},
+            cash=1000.0,
+        )
     )
     assert plan.skipped == ()
     assert [(row.side, row.qty) for row in plan.rows] == [("BUY", 2.0)]
@@ -211,12 +239,14 @@ def test_a_same_sign_residual_still_adopts() -> None:
 def test_two_positions_of_one_symbol_are_refused() -> None:
     """One conid cannot carry two lots' residual: skip rather than double-book."""
     plan = plan_adoption(
-        scope=_SCOPE,
-        universe=_UNIVERSE,
-        positions=(_pos("MU", 41, 2.0), _pos("MU", 42, 3.0)),
-        owned_by_key={},
-        owned_lots={},
-        cash=0.0,
+        AdoptionRequest(
+            scope=_SCOPE,
+            universe=_UNIVERSE,
+            positions=(_pos("MU", 41, 2.0), _pos("MU", 42, 3.0)),
+            owned_by_key={},
+            owned_lots={},
+            cash=0.0,
+        )
     )
     assert plan.rows == ()
     assert plan.skipped == (
@@ -232,12 +262,14 @@ def test_a_conid_open_in_another_scope_at_another_size_is_skipped() -> None:
     of a long-only strategy's lot, which ``reconcile`` would then close for real.
     """
     plan = plan_adoption(
-        scope=_SCOPE,
-        universe=_UNIVERSE,
-        positions=(_pos("MPWR", 11, -46.0, 267.83),),
-        owned_by_key={"11": -51.0},
-        owned_lots={"11": (LotOwner(scope="ibkr_entropy_85e504ae", qty=-51.0),)},
-        cash=0.0,
+        AdoptionRequest(
+            scope=_SCOPE,
+            universe=_UNIVERSE,
+            positions=(replace(_pos("MPWR", 11, -46.0), avg_cost=267.83),),
+            owned_by_key={"11": -51.0},
+            owned_lots={"11": (LotOwner(scope="ibkr_entropy_85e504ae", qty=-51.0),)},
+            cash=0.0,
+        )
     )
     assert plan.rows == ()
     assert plan.skipped == ("MPWR held by ibkr_entropy_85e504ae (-51)",)
@@ -247,12 +279,14 @@ def test_a_conid_open_in_another_scope_at_another_size_is_skipped() -> None:
 def test_a_conid_equally_owned_by_another_scope_is_still_already_owned() -> None:
     """An exact cross-scope match stays a no-op: the fix must not refuse it."""
     plan = plan_adoption(
-        scope=_SCOPE,
-        universe=_UNIVERSE,
-        positions=(_pos("SNAP", 21, -606.0),),
-        owned_by_key={"21": -606.0},
-        owned_lots={"21": (LotOwner(scope="ibkr_other_bbbb2222", qty=-606.0),)},
-        cash=1000.0,
+        AdoptionRequest(
+            scope=_SCOPE,
+            universe=_UNIVERSE,
+            positions=(_pos("SNAP", 21, -606.0),),
+            owned_by_key={"21": -606.0},
+            owned_lots={"21": (LotOwner(scope="ibkr_other_bbbb2222", qty=-606.0),)},
+            cash=1000.0,
+        )
     )
     assert plan.rows == ()
     assert plan.skipped == ("SNAP already owned",)
@@ -261,12 +295,14 @@ def test_a_conid_equally_owned_by_another_scope_is_still_already_owned() -> None
 def test_a_conid_open_in_this_same_scope_is_still_adoptable() -> None:
     """A shortfall INSIDE our own fold is the legitimate repair adoption exists for."""
     plan = plan_adoption(
-        scope=_SCOPE,
-        universe=_UNIVERSE,
-        positions=(_pos("SNAP", 21, 4.0),),
-        owned_by_key={"21": 1.0},
-        owned_lots={"21": (LotOwner(scope=_SCOPE, qty=1.0),)},
-        cash=0.0,
+        AdoptionRequest(
+            scope=_SCOPE,
+            universe=_UNIVERSE,
+            positions=(_pos("SNAP", 21, 4.0),),
+            owned_by_key={"21": 1.0},
+            owned_lots={"21": (LotOwner(scope=_SCOPE, qty=1.0),)},
+            cash=0.0,
+        )
     )
     assert [(row.side, row.qty) for row in plan.rows] == [("BUY", 3.0)]
     assert plan.skipped == ()
@@ -279,19 +315,21 @@ def test_an_unbooked_lot_key_is_not_netted_away_by_a_sibling_key() -> None:
     owned" even though B is precisely the lot adoption exists to repair.
     """
     plan = plan_adoption(
-        scope="etoro_cfg",
-        universe=frozenset({"BTC@etoro"}),
-        positions=(
-            BookPosition(
-                key="etoro:222",
-                symbol="BTC@etoro",
-                signed_qty=2.0,
-                avg_cost=100.0,
+        AdoptionRequest(
+            scope="etoro_cfg",
+            universe=frozenset({"BTC@etoro"}),
+            positions=(
+                BookPosition(
+                    key="etoro:222",
+                    symbol="BTC@etoro",
+                    signed_qty=2.0,
+                    avg_cost=100.0,
+                ),
             ),
-        ),
-        owned_by_key={"etoro:111": 2.0},
-        owned_lots={"etoro:111": (LotOwner(scope="etoro_cfg", qty=2.0),)},
-        cash=1000.0,
+            owned_by_key={"etoro:111": 2.0},
+            owned_lots={"etoro:111": (LotOwner(scope="etoro_cfg", qty=2.0),)},
+            cash=1000.0,
+        )
     )
     assert plan.skipped == ()
     (row,) = plan.rows
@@ -306,19 +344,21 @@ def test_an_unbooked_lot_key_is_not_netted_away_by_a_sibling_key() -> None:
 def test_a_genuinely_booked_lot_key_is_still_skipped_as_already_owned() -> None:
     """Same key at the same size stays a no-op: the B1 fix must not double-book."""
     plan = plan_adoption(
-        scope="etoro_cfg",
-        universe=frozenset({"BTC@etoro"}),
-        positions=(
-            BookPosition(
-                key="etoro:222",
-                symbol="BTC@etoro",
-                signed_qty=2.0,
-                avg_cost=100.0,
+        AdoptionRequest(
+            scope="etoro_cfg",
+            universe=frozenset({"BTC@etoro"}),
+            positions=(
+                BookPosition(
+                    key="etoro:222",
+                    symbol="BTC@etoro",
+                    signed_qty=2.0,
+                    avg_cost=100.0,
+                ),
             ),
-        ),
-        owned_by_key={"etoro:222": 2.0},
-        owned_lots={"etoro:222": (LotOwner(scope="etoro_cfg", qty=2.0),)},
-        cash=1000.0,
+            owned_by_key={"etoro:222": 2.0},
+            owned_lots={"etoro:222": (LotOwner(scope="etoro_cfg", qty=2.0),)},
+            cash=1000.0,
+        )
     )
     assert plan.rows == ()
     assert plan.skipped == ("BTC@etoro already owned",)
@@ -331,7 +371,14 @@ def test_a_genuinely_booked_lot_key_is_still_skipped_as_already_owned() -> None:
 def book(tmp_path: Path) -> SqliteLedger:
     """A migrated live book on a temp file, with the scope's cash seed written."""
     ledger = live_ledger(tmp_path / "live.db")
-    ledger.ensure_strategy("audit", _SCOPE, "adopt_strat", 50000.0)
+    ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id="audit",
+            scope=_SCOPE,
+            name="adopt_strat",
+            initial_capital=50000.0,
+        )
+    )
     return ledger
 
 
@@ -415,12 +462,17 @@ def test_the_ownership_scan_covers_every_scope_with_the_right_sign(
         ("ibkr_beta_bbbb2222", "SNAP"),
     ]
     plan = plan_adoption(
-        scope=_SCOPE,
-        universe=_UNIVERSE,
-        positions=(_pos("MU", 41, 5.0, 100.0), _pos("SNAP", 51, -6.0, 50.0)),
-        owned_by_key=owned_by_key,
-        owned_lots=conids,
-        cash=0.0,
+        AdoptionRequest(
+            scope=_SCOPE,
+            universe=_UNIVERSE,
+            positions=(
+                _pos("MU", 41, 5.0),
+                replace(_pos("SNAP", 51, -6.0), avg_cost=50.0),
+            ),
+            owned_by_key=owned_by_key,
+            owned_lots=conids,
+            cash=0.0,
+        )
     )
     assert plan.rows == ()
     assert plan.skipped == ("MU already owned", "SNAP already owned")
@@ -496,7 +548,7 @@ def test_an_unreadable_scope_is_warned_about_not_silently_dropped(
 
 # --- (d) the CLI posture: dry by default, refuse a live bot -------------------
 
-_POSITIONS = (_pos("MU", 11, 2.0, 100.0), _pos("SNAP", 12, -606.0, 20.0))
+_POSITIONS = (_pos("MU", 11, 2.0), replace(_pos("SNAP", 12, -606.0), avg_cost=20.0))
 
 #: What the fake snapshot's two rows move: MU BUY 2@100 (-200) + SNAP SELL
 #: 606@20 (+12120) = +11920.
@@ -582,7 +634,7 @@ def test_a_live_bot_refuses_the_adoption(
     db = tmp_path / "live.db"
     # ``probe_live`` opens the lock file WITHOUT ``O_CREAT``, so it must exist.
     Path(bot_lock_path(db, scope)).touch()
-    write_pid_row(db, scope, pid=4242, started_at=_TS, config_path=config_path)
+    write_pid_row(db, LifeStamp(scope, 4242, _TS), config_path)
     registry = BotRegistry(db, flock=_LiveFlock())
     monkeypatch.setattr(live_cli, "BotRegistry", lambda _path: registry)
     result = _adopt(config_path, "--yes")
@@ -684,7 +736,14 @@ def test_yes_keeps_an_existing_scope_seed_and_never_re_seeds(
     """An existing book's seed WINS over the config's: never silently re-based."""
     ledger, config_path = wired
     scope = _scope(config_path)
-    ledger.ensure_strategy("audit", scope, "adopt_strat", 40000.0)
+    ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id="audit",
+            scope=scope,
+            name="adopt_strat",
+            initial_capital=40000.0,
+        )
+    )
 
     result = _adopt(config_path, "--yes")
 
@@ -740,10 +799,7 @@ def _etoro_fixture(name: str) -> tuple[int, object]:
 def _etoro_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    symbols: tuple[str, ...],
-    mappings: tuple[tuple[str, str], ...],
-    data_symbols: tuple[str, ...] = (),
+    spec: _EtoroAdoptSpec,
 ) -> tuple[SqliteLedger, str]:
     """Temp live/data DBs, eToro credentials and a config whose symbols are *symbols*."""
     live_path = tmp_path / "live.db"
@@ -764,12 +820,12 @@ def _etoro_env(
     conn.executemany(
         "INSERT INTO symbol (conid, ticker, name, market, currency)"
         " VALUES (?, ?, NULL, 'SMART', 'USD')",
-        [(i, ticker) for i, ticker in enumerate(data_symbols, start=1)],
+        [(i, ticker) for i, ticker in enumerate(spec.data_symbols, start=1)],
     )
     conn.executemany(
         "INSERT INTO broker_symbol (broker, ticker, broker_id, updated_at, source)"
         " VALUES ('etoro', ?, ?, 't', 'capture:2026-01-01')",
-        mappings,
+        spec.mappings,
     )
     conn.commit()
     conn.close()
@@ -780,7 +836,7 @@ def _etoro_env(
     settings.write_text("")
     monkeypatch.setattr("src.config.CONFIG_PATH", settings)
     config = tmp_path / "cfg.json"
-    config.write_text(json.dumps({**_CONFIG, "symbols": list(symbols)}))
+    config.write_text(json.dumps({**_CONFIG, "symbols": list(spec.symbols)}))
     return ledger, str(config)
 
 
@@ -791,8 +847,10 @@ def test_etoro_adopt_dry_plan_uses_pid_keys_and_writes_nothing(
     ledger, config_path = _etoro_env(
         tmp_path,
         monkeypatch,
-        symbols=("AAPL", "TSLA"),
-        mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+        _EtoroAdoptSpec(
+            symbols=("AAPL", "TSLA"),
+            mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+        ),
     )
     status, body = _etoro_fixture("portfolio_with_positions.json")
     with respx.mock(assert_all_called=False) as router:
@@ -822,8 +880,10 @@ def test_etoro_adopt_yes_writes_the_fold_and_pf_reports_the_lots_as_owned(
     ledger, config_path = _etoro_env(
         tmp_path,
         monkeypatch,
-        symbols=("AAPL", "TSLA"),
-        mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+        _EtoroAdoptSpec(
+            symbols=("AAPL", "TSLA"),
+            mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+        ),
     )
     scope = _config_scope(config_path, "etoro")
     p_status, p_body = _etoro_fixture("portfolio_with_positions.json")
@@ -876,8 +936,10 @@ def test_etoro_adopt_books_an_unbooked_pid_not_netted_by_a_sibling_pid(
     ledger, config_path = _etoro_env(
         tmp_path,
         monkeypatch,
-        symbols=("AAPL",),
-        mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+        _EtoroAdoptSpec(
+            symbols=("AAPL",),
+            mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+        ),
     )
     scope = _config_scope(config_path, "etoro")
     ledger.adopt_executions(
@@ -915,8 +977,10 @@ def test_etoro_two_pids_on_one_symbol_are_skipped_never_netted(
     ledger, config_path = _etoro_env(
         tmp_path,
         monkeypatch,
-        symbols=("BTC@etoro",),
-        mappings=(("BTC@etoro", "100000"),),
+        _EtoroAdoptSpec(
+            symbols=("BTC@etoro",),
+            mappings=(("BTC@etoro", "100000"),),
+        ),
     )
     status, body = _etoro_fixture("portfolio_executed_positions.json")
     with respx.mock(assert_all_called=False) as router:
@@ -941,8 +1005,10 @@ def test_etoro_adopt_rerun_on_the_same_scope_is_idempotent(
     ledger, config_path = _etoro_env(
         tmp_path,
         monkeypatch,
-        symbols=("AAPL", "TSLA"),
-        mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+        _EtoroAdoptSpec(
+            symbols=("AAPL", "TSLA"),
+            mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+        ),
     )
     scope = _config_scope(config_path, "etoro")
     status, body = _etoro_fixture("portfolio_with_positions.json")
@@ -971,8 +1037,10 @@ def test_etoro_adopt_resized_replan_collides_and_never_double_books(
     ledger, config_path = _etoro_env(
         tmp_path,
         monkeypatch,
-        symbols=("AAPL", "TSLA"),
-        mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+        _EtoroAdoptSpec(
+            symbols=("AAPL", "TSLA"),
+            mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+        ),
     )
     scope = _config_scope(config_path, "etoro")
     first_status, first_body = _etoro_fixture("portfolio_equity_executed.json")
@@ -1007,8 +1075,10 @@ def test_etoro_adopt_holds_the_lease_across_the_broker_read(
     ledger, config_path = _etoro_env(
         tmp_path,
         monkeypatch,
-        symbols=("AAPL", "TSLA"),
-        mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+        _EtoroAdoptSpec(
+            symbols=("AAPL", "TSLA"),
+            mappings=(("AAPL", "3000"), ("TSLA", "3006")),
+        ),
     )
     scope = _config_scope(config_path, "etoro")
     status, body = _etoro_fixture("portfolio_with_positions.json")
@@ -1041,9 +1111,11 @@ def test_etoro_adopt_plan_only_resolves_an_unmapped_id_without_writing_a_mapping
     ledger, config_path = _etoro_env(
         tmp_path,
         monkeypatch,
-        symbols=("SPY",),
-        mappings=(),
-        data_symbols=("SPY",),
+        _EtoroAdoptSpec(
+            symbols=("SPY",),
+            mappings=(),
+            data_symbols=("SPY",),
+        ),
     )
     p_status, p_body = _etoro_fixture("portfolio_equity_executed.json")
     i_status, i_body = _etoro_fixture("instruments.json")
@@ -1075,12 +1147,14 @@ def test_ibkr_adoption_still_mints_adopt_conid_and_writes_conid_position_id(
 ) -> None:
     """Regression: IBKR's execution_id and position_id stay ``adopt-<conid>`` / ``<conid>``."""
     plan = plan_adoption(
-        scope=_SCOPE,
-        universe=_UNIVERSE,
-        positions=(_pos("MU", 9939, 2.0, 100.0),),
-        owned_by_key={},
-        owned_lots={},
-        cash=0.0,
+        AdoptionRequest(
+            scope=_SCOPE,
+            universe=_UNIVERSE,
+            positions=(_pos("MU", 9939, 2.0),),
+            owned_by_key={},
+            owned_lots={},
+            cash=0.0,
+        )
     )
     (row,) = plan.rows
     assert (row.execution_id, row.lot_key) == ("adopt-9939", "9939")

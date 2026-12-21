@@ -49,6 +49,41 @@ class Pivot:
 
 
 @dataclass(frozen=True)
+class PivotPair:
+    """One side's pivot pair: its own fractals, the opposite ones, and the side.
+
+    ``pivots`` is the side's own fractal type (lows for ``"long"``, highs for
+    ``"short"``); ``opposite`` supplies the intervening wave each accepted leg
+    must contain.
+    """
+
+    pivots: list[Pivot]
+    opposite: list[Pivot]
+    side: Side
+
+
+@dataclass(frozen=True)
+class DivergenceInputs:
+    """One bar's cursor-truncated inputs for the geometry gates.
+
+    ``prices`` and ``osc`` are aligned series whose last element is "now";
+    ``atr`` is optional and only consulted by the ``min_intervening_atr`` gate.
+    """
+
+    prices: np.ndarray
+    osc: np.ndarray
+    atr: float = 0.0
+
+
+@dataclass(frozen=True)
+class FractalSpec:
+    """Fractal width (``pivot_bars``) and which extreme (``high``) to find."""
+
+    pivot_bars: int
+    high: bool
+
+
+@dataclass(frozen=True)
 class DivergenceParams:
     """Geometry knobs. Defaults are conservative; every gate can be disabled.
 
@@ -73,22 +108,20 @@ class DivergenceParams:
 
 
 def find_pivots(
-    prices: np.ndarray,
-    osc: np.ndarray,
-    *,
-    pivot_bars: int,
-    high: bool,
+    inputs: DivergenceInputs,
+    spec: FractalSpec,
 ) -> list[Pivot]:
-    """Fractal pivots of ``prices``, tagged with the ``osc`` value there.
+    """Fractal pivots of ``inputs.prices``, tagged with the ``osc`` value there.
 
-    ``high=True`` finds swing highs (``prices[i]`` strictly greater than the
-    ``pivot_bars`` bars either side); ``high=False`` finds swing lows. Only
+    ``spec.high=True`` finds swing highs (``prices[i]`` strictly greater than the
+    ``spec.pivot_bars`` bars either side); ``False`` finds swing lows. Only
     pivots whose right window is fully inside the array are returned, so a
     caller at bar ``n`` never sees a pivot confirmed by future data.
 
     Non-finite prices or oscillator values anywhere in a candidate's window
     disqualify it (fails closed).
     """
+    prices, osc, pivot_bars = inputs.prices, inputs.osc, spec.pivot_bars
     if pivot_bars < 1:
         return []
     m = prices.size
@@ -96,14 +129,14 @@ def find_pivots(
         return []
 
     out: list[Pivot] = []
-    for pv in _pivot_indices(prices, pivot_bars, high=high):
+    for pv in _pivot_indices(prices, spec):
         if not np.isfinite(osc[pv]):
             continue
         out.append(Pivot(idx=pv, price=float(prices[pv]), osc=float(osc[pv])))
     return out
 
 
-def _pivot_indices(prices: np.ndarray, pivot_bars: int, *, high: bool) -> list[int]:
+def _pivot_indices(prices: np.ndarray, spec: FractalSpec) -> list[int]:
     """Vectorised fractal indices: bar strictly extreme over ``±pivot_bars``.
 
     ``O(n)`` numpy, not a Python loop over bars -- this is the hot path when
@@ -111,6 +144,7 @@ def _pivot_indices(prices: np.ndarray, pivot_bars: int, *, high: bool) -> list[i
     cannot confirm a pivot (comparisons against NaN are False, so ``np.all``
     fails closed for free).
     """
+    pivot_bars, high = spec.pivot_bars, spec.high
     m = prices.size
     if pivot_bars < 1 or m < 2 * pivot_bars + 1:
         return []
@@ -151,11 +185,10 @@ class PivotScanner:
     so the cache resets itself.
     """
 
-    __slots__ = ("_high", "_pivot_bars", "_pivots", "_prices", "_seen")
+    __slots__ = ("_pivots", "_prices", "_seen", "_spec")
 
-    def __init__(self, pivot_bars: int, high: bool) -> None:
-        self._pivot_bars = pivot_bars
-        self._high = high
+    def __init__(self, spec: FractalSpec) -> None:
+        self._spec = spec
         self._seen = 0  # bars already evaluated for confirmation
         self._prices: list[float] = []  # every price seen, in order
         self._pivots: list[Pivot] = []
@@ -166,16 +199,16 @@ class PivotScanner:
 
     @property
     def pivot_bars(self) -> int:
-        return self._pivot_bars
+        return self._spec.pivot_bars
 
     @property
     def high(self) -> bool:
-        return self._high
+        return self._spec.high
 
     def extend(self, prices: np.ndarray, osc: np.ndarray) -> None:
         """Scan any newly-completable bars and cache confirmed pivots."""
         m = prices.size
-        if osc.size != m or self._pivot_bars < 1:
+        if osc.size != m or self._spec.pivot_bars < 1:
             return
         if m < self._seen or m < len(self._prices):
             self._seen = 0
@@ -188,14 +221,14 @@ class PivotScanner:
         elif m > len(self._prices):
             self._prices.extend(float(v) for v in prices[len(self._prices) :])
 
-        k = self._pivot_bars
+        k = self._spec.pivot_bars
         last = m - k  # bars strictly before this can be confirmed
         if last <= self._seen:
             self._seen = max(self._seen, last)
             return
         lo = max(self._seen, k)
         seg = np.asarray(self._prices[lo - k : last + k + 1], dtype=float)
-        for rel in _pivot_indices(seg, k, high=self._high):
+        for rel in _pivot_indices(seg, self._spec):
             i = lo + rel - k
             if np.isfinite(osc[i]):
                 self._pivots.append(Pivot(i, float(self._prices[i]), float(osc[i])))
@@ -216,12 +249,9 @@ def _penetration(p1: float, p2: float, side: Side) -> float:
 
 
 def detect_divergence(
-    prices: np.ndarray,
-    osc: np.ndarray,
+    inputs: DivergenceInputs,
     side: Side,
     params: DivergenceParams,
-    *,
-    atr: float = 0.0,
 ) -> Pivot | None:
     """Return the confirming newer pivot ``P2`` when a divergence is present.
 
@@ -230,45 +260,44 @@ def detect_divergence(
     symbol) should drive :class:`PivotScanner` instead and call
     :func:`evaluate_from_pivots`.
 
-    ``prices`` and ``osc`` must already be cursor-truncated to the current bar
-    (the last element is "now"). ``atr`` is optional and only consulted by the
-    ``min_intervening_atr`` gate. Returns ``None`` when geometry does not hold.
+    ``inputs.prices`` and ``inputs.osc`` must already be cursor-truncated to the
+    current bar (the last element is "now"). ``inputs.atr`` is optional and only
+    consulted by the ``min_intervening_atr`` gate. Returns ``None`` when
+    geometry does not hold.
     """
     p = params
-    m = prices.size
-    if p.pivot_bars < 1 or p.min_gap_bars < 1 or osc.size != m:
+    m = inputs.prices.size
+    if p.pivot_bars < 1 or p.min_gap_bars < 1 or inputs.osc.size != m:
         return None
     if m < 2 * p.pivot_bars + 1:
         return None
 
     want_high = side == "short"
     return evaluate_from_pivots(
-        find_pivots(prices, osc, pivot_bars=p.pivot_bars, high=want_high),
-        find_pivots(prices, osc, pivot_bars=p.pivot_bars, high=not want_high),
-        prices,
-        osc,
-        side,
+        PivotPair(
+            pivots=find_pivots(inputs, FractalSpec(p.pivot_bars, high=want_high)),
+            opposite=find_pivots(inputs, FractalSpec(p.pivot_bars, high=not want_high)),
+            side=side,
+        ),
+        inputs,
         p,
-        atr=atr,
     )
 
 
 def evaluate_from_pivots(
-    pivots: list[Pivot],
-    opposite: list[Pivot],
-    prices: np.ndarray,
-    osc: np.ndarray,
-    side: Side,
+    pair: PivotPair,
+    inputs: DivergenceInputs,
     p: DivergenceParams,
-    *,
-    atr: float = 0.0,
 ) -> Pivot | None:
     """Apply every divergence gate to pre-computed pivot lists.
 
     Pure and ``O(1)`` in the series length, so a strategy can maintain
-    :class:`PivotScanner` pair and call this per bar without rescanning. The
-    ``opposite`` list (the other pivot type) supplies the wave requirement.
+    :class:`PivotScanner` pair and call this per bar without rescanning.
+    ``pair.opposite`` (the other pivot type) supplies the wave requirement.
     """
+    pivots, opposite = pair.pivots, pair.opposite
+    prices, osc, atr = inputs.prices, inputs.osc, inputs.atr
+    side = pair.side
     if len(pivots) < 2:
         return None
     m = prices.size

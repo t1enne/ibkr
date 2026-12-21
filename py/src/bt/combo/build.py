@@ -154,12 +154,25 @@ def leg_frame(
     return frame
 
 
-def returns_frame(
-    frame: pd.DataFrame,
-    labels: Labels,
-    weights: Sequence[WeightVector],
-    bench: Benchmark,
-) -> pd.DataFrame:
+@dataclass(frozen=True)
+class BuildInputs:
+    """The aligned leg frame plus everything built from it, in one payload.
+
+    ``frame``/``labels``/``weights``/``bench`` drive the returns frame and every
+    table; ``clamp`` and ``clipped`` only travel to the inputs metadata. Both
+    ``returns_frame`` and ``build_combo`` read this payload so the group crosses
+    the call boundary once.
+    """
+
+    frame: pd.DataFrame
+    clamp: Clamp
+    labels: Labels
+    weights: tuple[WeightVector, ...]
+    bench: Benchmark
+    clipped: bool = False
+
+
+def returns_frame(inputs: BuildInputs) -> pd.DataFrame:
     """ONE normalised returns frame: legs, then blends, then the benchmark.
 
     Each blend is computed here, once, from the per-leg returns. The index is
@@ -167,6 +180,12 @@ def returns_frame(
     frame's first date survives (the legs have none there); every column is
     dropped per column later, never cross-column.
     """
+    frame, labels, weights, bench = (
+        inputs.frame,
+        inputs.labels,
+        inputs.weights,
+        inputs.bench,
+    )
     assert len(weights) == len(labels.blends)
     assert not frame.empty
     legs_returns = frame.pct_change().dropna()
@@ -346,34 +365,26 @@ def inputs_meta(frame: pd.DataFrame, clamp: Clamp, clipped: bool) -> Inputs:
     )
 
 
-def build_combo(
-    frame: pd.DataFrame,
-    clamp: Clamp,
-    weights: Sequence[WeightVector],
-    bench: Benchmark,
-    labels: Labels,
-    *,
-    clipped: bool,
-) -> ComboData:
+def build_combo(inputs: BuildInputs) -> ComboData:
     """Every table the report renders, from the aligned leg frame and benchmark."""
-    assert len(weights) == len(labels.blends)
-    assert len(frame) >= 2
-    returns = returns_frame(frame, labels, weights, bench)
-    members = period_members(labels)
+    assert len(inputs.weights) == len(inputs.labels.blends)
+    assert len(inputs.frame) >= 2
+    returns = returns_frame(inputs)
+    members = period_members(inputs.labels)
     # The legs trade every frame bar, so their return dates are frame.index[1:].
-    leg_index = frame.index[1:]
-    performance = performance_table(returns, labels, bench)
-    kinds = row_kinds(labels)
+    leg_index = inputs.frame.index[1:]
+    performance = performance_table(returns, inputs.labels, inputs.bench)
+    kinds = row_kinds(inputs.labels)
     assert len(kinds) == len(performance)
     return ComboData(
         returns=returns,
         performance=performance,
         row_kinds=kinds,
-        corr=corr_table(returns, labels),
+        corr=corr_table(returns, inputs.labels),
         per_year=per_year_table(returns, members, leg_index),
         monthly=monthly_table(returns, members),
-        inputs=inputs_meta(frame, clamp, clipped),
-        labels=labels,
+        inputs=inputs_meta(inputs.frame, inputs.clamp, inputs.clipped),
+        labels=inputs.labels,
     )
 
 

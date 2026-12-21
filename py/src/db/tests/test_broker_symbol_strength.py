@@ -25,6 +25,7 @@ from src.db.models.broker_symbol import (
     record_broker_id,
     source_rank,
 )
+from src.db.types import MappingClaim
 
 pytestmark = pytest.mark.db
 
@@ -59,7 +60,7 @@ def test_the_matrix_of_sources_and_ids(database) -> None:
             for same_id in (True, False):
                 database.execute_sql("DELETE FROM broker_symbol")
                 with database.bind_ctx((BrokerSymbolSchema,)):
-                    record_broker_id("ENI.MI", _STORED_ID, source=stored_source)
+                    record_broker_id("ENI.MI", MappingClaim(_STORED_ID, stored_source))
                     new_id = _STORED_ID if same_id else _OTHER_ID
                     stronger = source_rank(new_source) > source_rank(stored_source)
                     stored = database.execute_sql("SELECT 1").fetchone()
@@ -67,15 +68,15 @@ def test_the_matrix_of_sources_and_ids(database) -> None:
 
                     if same_id:
                         # Provenance may be upgraded, never downgraded or churned.
-                        record_broker_id("ENI.MI", new_id, source=new_source)
+                        record_broker_id("ENI.MI", MappingClaim(new_id, new_source))
                         expected = new_source if stronger else stored_source
                         assert _stored(database) == (_STORED_ID, expected)
                     elif stronger:
-                        record_broker_id("ENI.MI", new_id, source=new_source)
+                        record_broker_id("ENI.MI", MappingClaim(new_id, new_source))
                         assert _stored(database) == (_OTHER_ID, new_source)
                     else:
                         with pytest.raises(SourceConflict) as refused:
-                            record_broker_id("ENI.MI", new_id, source=new_source)
+                            record_broker_id("ENI.MI", MappingClaim(new_id, new_source))
                         assert _STORED_ID in str(refused.value)
                         assert _OTHER_ID in str(refused.value)
                         assert _stored(database) == (_STORED_ID, stored_source), (
@@ -86,10 +87,10 @@ def test_the_matrix_of_sources_and_ids(database) -> None:
 def test_the_live_search_cannot_re_point_a_seeded_id(database) -> None:
     """The exact real-file poisoning: this is the write that must never land."""
     with database.bind_ctx((BrokerSymbolSchema,)):
-        record_broker_id("ENI.MI", _STORED_ID, source="seed")
+        record_broker_id("ENI.MI", MappingClaim(_STORED_ID, "seed"))
 
         with pytest.raises(SourceConflict, match="refusing to re-point ENI.MI"):
-            record_broker_id("ENI.MI", _OTHER_ID, source="search:2026-12-14")
+            record_broker_id("ENI.MI", MappingClaim(_OTHER_ID, "search:2026-12-14"))
 
     assert _stored(database) == (_STORED_ID, "seed")
 
@@ -99,17 +100,17 @@ def test_an_equal_strength_disagreement_refuses_instead_of_picking_one(
 ) -> None:
     """Two ``seed`` rows naming different contracts is an operator decision."""
     with database.bind_ctx((BrokerSymbolSchema,)):
-        record_broker_id("ENI.MI", _STORED_ID, source="seed")
+        record_broker_id("ENI.MI", MappingClaim(_STORED_ID, "seed"))
 
         with pytest.raises(SourceConflict):
-            record_broker_id("ENI.MI", _OTHER_ID, source="seed")
+            record_broker_id("ENI.MI", MappingClaim(_OTHER_ID, "seed"))
 
 
 def test_an_unmapped_ticker_is_inserted(database) -> None:
     with database.bind_ctx((BrokerSymbolSchema,)):
-        assert record_broker_id("ENI.MI", _STORED_ID, source="search:2026-12-14") == (
-            _STORED_ID
-        )
+        assert record_broker_id(
+            "ENI.MI", MappingClaim(_STORED_ID, "search:2026-12-14")
+        ) == (_STORED_ID)
 
     assert _stored(database) == (_STORED_ID, "search:2026-12-14")
 
@@ -132,14 +133,15 @@ def test_one_ddl_text_is_the_only_place_the_shape_is_written(database) -> None:
 
 def test_decide_mapping_write_is_pure() -> None:
     assert decide_mapping_write(
-        ticker="ENI.MI", existing=None, broker_id="1", source="search:2026-12-14"
-    ) == ("1", "search:2026-12-14")
+        "ENI.MI",
+        None,
+        MappingClaim("1", "search:2026-12-14"),
+    ) == MappingClaim("1", "search:2026-12-14")
     assert (
         decide_mapping_write(
-            ticker="ENI.MI",
-            existing=("1", "seed"),
-            broker_id="1",
-            source="search:2026-12-14",
+            "ENI.MI",
+            MappingClaim("1", "seed"),
+            MappingClaim("1", "search:2026-12-14"),
         )
         is None
     ), "a weaker source never relabels a stronger row"

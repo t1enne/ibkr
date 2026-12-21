@@ -18,6 +18,7 @@ import pandas as pd
 import pytest
 
 from src.indicators.hmm import MarketRegimeHMM
+from src.indicators.hmm.types import HmmConfig
 
 VOL_WINDOW = 20
 MOMENTUM_WINDOW = 10
@@ -33,21 +34,16 @@ def _prices(n: int) -> pd.Series:
 def test_fit_needs_min_train_size_plus_feature_warmup():
     boundary = MIN_TRAIN_SIZE + max(VOL_WINDOW, MOMENTUM_WINDOW)
     prices = _prices(boundary)
-
-    model = MarketRegimeHMM(
+    cfg = HmmConfig(
         n_regimes=3,
         vol_window=VOL_WINDOW,
         momentum_window=MOMENTUM_WINDOW,
         min_train_size=MIN_TRAIN_SIZE,
         random_state=42,
-    ).fit(prices)
+    )
+
+    model = MarketRegimeHMM(cfg).fit(prices)
     assert model.fitted
 
     with pytest.raises(ValueError):
-        MarketRegimeHMM(
-            n_regimes=3,
-            vol_window=VOL_WINDOW,
-            momentum_window=MOMENTUM_WINDOW,
-            min_train_size=MIN_TRAIN_SIZE,
-            random_state=42,
-        ).fit(prices.iloc[:-1])
+        MarketRegimeHMM(cfg).fit(prices.iloc[:-1])

@@ -36,6 +36,7 @@ import os
 import re
 import subprocess
 import zlib
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
@@ -87,6 +88,32 @@ class Action(Enum):
     RESTART = "restart"
     ALERT_UNSAFE = "alert_unsafe"
     ALERT_UNKNOWN = "alert_unknown"
+
+
+@dataclass(frozen=True)
+class _ScopeTarget:
+    """The repo root and bot identity for one supervised scope."""
+
+    repo_root: Path
+    adapter: str
+    stem: str
+    scope: str
+
+
+@dataclass(frozen=True)
+class _SupervisorRun:
+    """Mutable supervisor state and per-tick caches shared across scopes."""
+
+    state: dict[str, Any]
+    now: datetime
+    pf_cache: dict[str, tuple[bool, str]]
+
+
+def _target(repo_root: Path, adapter: str, stem: str) -> _ScopeTarget:
+    """Build the identity of one expected ``adapter_stem`` scope."""
+    return _ScopeTarget(
+        repo_root=repo_root, adapter=adapter, stem=stem, scope=f"{adapter}_{stem}"
+    )
 
 
 def _alert(message: str) -> None:
@@ -236,6 +263,17 @@ def _new_entry() -> dict[str, Any]:
         "self_heal_at": None,
         "quarantined": False,
     }
+
+
+def _ensure_entry(state: dict[str, Any], scope: str) -> dict[str, Any]:
+    """The existing state entry for *scope*, creating it when absent."""
+    scopes: dict[str, Any] = state.setdefault("scopes", {})
+    entry = scopes.get(scope)
+    if not isinstance(entry, dict):
+        entry = _new_entry()
+    scopes[scope] = entry
+    assert entry is not None, scope
+    return entry
 
 
 def _load_state(path: Path) -> dict[str, Any]:
@@ -411,17 +449,17 @@ def _probe_book_clean(repo_root: Path, adapter: str) -> tuple[bool, str]:
 # ---------------------------------------------------------------------------
 
 
-def _restart(
-    repo_root: Path,
-    adapter: str,
-    stem: str,
-    scope: str,
-    exit_code: int | None,
-) -> tuple[bool, str]:
+def _restart(target: _ScopeTarget) -> tuple[bool, str]:
     """Run ``bot start``; return (ok, detail). The caller prints the outcome."""
     proc = subprocess.run(
-        [*BOT_CMD, "start", "--adapter", adapter, f"strats/pass/{stem}.json"],
-        cwd=repo_root,
+        [
+            *BOT_CMD,
+            "start",
+            "--adapter",
+            target.adapter,
+            f"strats/pass/{target.stem}.json",
+        ],
+        cwd=target.repo_root,
         capture_output=True,
         text=True,
         check=False,
@@ -434,14 +472,14 @@ def _restart(
 
 
 def _handle_restart(
-    repo_root: Path,
-    adapter: str,
-    stem: str,
-    scope: str,
+    target: _ScopeTarget,
     row: BotRow | None,
-    entry: dict[str, Any],
-    now: datetime,
+    run: _SupervisorRun,
 ) -> bool:
+    scope = target.scope
+    adapter = target.adapter
+    stem = target.stem
+    entry = _ensure_entry(run.state, scope)
     if entry.get("quarantined"):
         _alert_once(
             entry,
@@ -451,11 +489,11 @@ def _handle_restart(
             f" --adapter {adapter})",
         )
         return True
-    restarts = _recent_restarts(entry, now)
+    restarts = _recent_restarts(entry, run.now)
     if len(restarts) >= MAX_RESTARTS:
         entry["quarantined"] = True
         entry["restarts"] = [_iso(ts) for ts in restarts]
-        log_glob = repo_root / "runtime" / f"{scope.replace('_', '-')}-*.log"
+        log_glob = target.repo_root / "runtime" / f"{scope.replace('_', '-')}-*.log"
         _alert_once(
             entry,
             "crash-loop",
@@ -465,28 +503,23 @@ def _handle_restart(
         )
         return True
     code = None if row is None else row["exit_code"]
-    ok, detail = _restart(repo_root, adapter, stem, scope, code)
+    ok, detail = _restart(target)
     if not ok:
         _alert_once(entry, "restart-failed", f"{scope} restart failed {detail}")
         return False
     print(f"RESTARTED {scope} exit={_fmt_code(code)} -> {detail}")
-    restarts.append(now)
+    restarts.append(run.now)
     entry["restarts"] = [_iso(ts) for ts in restarts]
     entry["alert"] = None
     return True
 
 
-def _handle_unsafe(
-    repo_root: Path,
-    adapter: str,
-    stem: str,
-    scope: str,
-    entry: dict[str, Any],
-    now: datetime,
-    pf_cache: dict[str, tuple[bool, str]],
-) -> bool:
-    log_glob = repo_root / "runtime" / f"{scope.replace('_', '-')}-*.log"
-    tail = _log_tail(repo_root, scope)
+def _handle_unsafe(target: _ScopeTarget, run: _SupervisorRun) -> bool:
+    scope = target.scope
+    adapter = target.adapter
+    entry = _ensure_entry(run.state, scope)
+    log_glob = target.repo_root / "runtime" / f"{scope.replace('_', '-')}-*.log"
+    tail = _log_tail(target.repo_root, scope)
     marker = _structural_refusal(tail)
     if marker is not None:
         _alert_once(
@@ -496,12 +529,13 @@ def _handle_unsafe(
             f" (structural refusal: {marker}) log={log_glob}",
         )
         return True
+    pf_cache = run.pf_cache
     if adapter not in pf_cache:
-        pf_cache[adapter] = _probe_book_clean(repo_root, adapter)
+        pf_cache[adapter] = _probe_book_clean(target.repo_root, adapter)
     clean, reason = pf_cache[adapter]
     healed_at = _parse_ts(entry.get("self_heal_at"))
     if clean and healed_at is None:
-        ok, detail = _restart(repo_root, adapter, stem, scope, UNSAFE_EXIT_CODE)
+        ok, detail = _restart(target)
         if not ok:
             _alert_once(
                 entry,
@@ -509,7 +543,7 @@ def _handle_unsafe(
                 f"{scope} self-heal restart failed {detail}",
             )
             return False
-        entry["self_heal_at"] = _iso(now)
+        entry["self_heal_at"] = _iso(run.now)
         entry["alert"] = None
         print(f"SELF-HEALED {scope} exit={UNSAFE_EXIT_CODE} book=clean -> {detail}")
         return True
@@ -532,41 +566,29 @@ def _handle_unsafe(
 
 
 def _handle(
-    repo_root: Path,
-    adapter: str,
-    stem: str,
+    target: _ScopeTarget,
     row: BotRow | None,
-    state: dict[str, Any],
-    now: datetime,
-    pf_cache: dict[str, tuple[bool, str]] | None = None,
+    run: _SupervisorRun,
 ) -> bool:
-    scope = f"{adapter}_{stem}"
-    scopes: dict[str, Any] = state.setdefault("scopes", {})
-    if _stop_flag_path(repo_root, scope).exists():
+    scope = target.scope
+    if _stop_flag_path(target.repo_root, scope).exists():
         # Operator stopped this scope on purpose (``bot stop``): leave it alone
         # — no alert, no restart — until ``bot start`` clears the flag.
+        state = run.state
+        scopes: dict[str, Any] = state.setdefault("scopes", {})
         scopes.pop(scope, None)
         return True
     action = _decide(row)
     if action is Action.OK:
+        state = run.state
+        scopes: dict[str, Any] = state.setdefault("scopes", {})
         scopes.pop(scope, None)
         return True
-    entry = scopes.get(scope)
-    if not isinstance(entry, dict):
-        entry = _new_entry()
-    scopes[scope] = entry
+    entry = _ensure_entry(run.state, scope)
     if action is Action.RESTART:
-        return _handle_restart(repo_root, adapter, stem, scope, row, entry, now)
+        return _handle_restart(target, row, run)
     if action is Action.ALERT_UNSAFE:
-        return _handle_unsafe(
-            repo_root,
-            adapter,
-            stem,
-            scope,
-            entry,
-            now,
-            pf_cache if pf_cache is not None else {},
-        )
+        return _handle_unsafe(target, run)
     code = None if row is None else row["exit_code"]
     _alert_once(
         entry,
@@ -602,19 +624,11 @@ def main() -> int:
         _alert(str(exc))
         return 1
     failed = False
-    pf_cache: dict[str, tuple[bool, str]] = {}
+    run = _SupervisorRun(state=state, now=now, pf_cache={})
     for adapter in ADAPTERS:
         for stem in stems:
-            scope = f"{adapter}_{stem}"
-            if not _handle(
-                repo_root,
-                adapter,
-                stem,
-                rows.get(scope),
-                state,
-                now,
-                pf_cache,
-            ):
+            target = _target(repo_root, adapter, stem)
+            if not _handle(target, rows.get(target.scope), run):
                 failed = True
     _save_state(repo_root / STATE_FILE, state)
     return 1 if failed else 0

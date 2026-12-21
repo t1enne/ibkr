@@ -106,7 +106,12 @@ import pandas as pd
 
 from src.bt.state import ActionType
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import (
+    CloseSpec,
+    OrderSpec,
+    PartialCloseSpec,
+    StrategyParams,
+)
 
 STRATEGY_TYPE = "spy_swing_chandelier"
 
@@ -290,10 +295,10 @@ def _turn(ctx: StrategyContext, sym: str) -> Side | None:
     return None
 
 
-def _signal(
-    ctx: StrategyContext, p: Params, sym: str, ts: pd.Timestamp
-) -> _Signal | None:
+def _signal(ctx: StrategyContext, sym: str) -> _Signal | None:
     """This bar's entry candidate, or ``None`` when any gate fails closed."""
+    p: Params = ctx.params
+    ts = ctx.timestamp
     vix_snapshot = _vix_snapshot(ctx, ts)
     if vix_snapshot is None:
         return None
@@ -476,14 +481,10 @@ def _entry_size(ctx: StrategyContext, sym: str, price: float) -> float:
     return qty * price / equity
 
 
-def _emit_entry(
-    ctx: StrategyContext,
-    p: Params,
-    sym: str,
-    sig: _Signal,
-    trail_store: dict[str, _Trail],
-) -> None:
+def _emit_entry(ctx: StrategyContext, sym: str, sig: _Signal) -> None:
     """Seed the trail and emit one lot funded at worst-case fill cost."""
+    p: Params = ctx.params
+    trail_store: dict[str, _Trail] = ctx.shared[_TRAIL_KEY]
     trail = _seed(sig, p)
     if not _entry_allowed(trail, sig.close):
         return
@@ -495,36 +496,27 @@ def _emit_entry(
     emit = ctx.long if sig.side == "long" else ctx.short
     emit(
         sym,
-        size=size,
-        sl=None,
-        tp=None,
-        size_mode="equity",
-        tag=f"spy-swing-{sig.side}",
-        reason=(f"spy_swing_chandelier {sig.side}: turn + vix/vol gate"),
+        OrderSpec(
+            size=size,
+            sl=None,
+            tp=None,
+            size_mode="equity",
+            tag=f"spy-swing-{sig.side}",
+            reason=(f"spy_swing_chandelier {sig.side}: turn + vix/vol gate"),
+        ),
     )
 
 
-def _flip(
-    ctx: StrategyContext,
-    p: Params,
-    sym: str,
-    sig: _Signal,
-    trail_store: dict[str, _Trail],
-) -> None:
+def _flip(ctx: StrategyContext, sym: str, sig: _Signal) -> None:
     """Close the open lot and open the reverse at the same next open."""
-    ctx.close(sym, reason="spy_swing_chandelier: opposite signal flip")
-    _emit_entry(ctx, p, sym, sig, trail_store)
+    ctx.close(sym, CloseSpec(reason="spy_swing_chandelier: opposite signal flip"))
+    _emit_entry(ctx, sym, sig)
 
 
-def _manage_open(
-    ctx: StrategyContext,
-    p: Params,
-    sym: str,
-    sig: _Signal | None,
-    trail_store: dict[str, _Trail],
-    qty: float,
-) -> None:
+def _manage_open(ctx: StrategyContext, sym: str, sig: _Signal | None) -> None:
     """Trail, flip, or exit a held lot on this completed bar."""
+    trail_store: dict[str, _Trail] = ctx.shared[_TRAIL_KEY]
+    qty = ctx.quantity(sym)
     trail = trail_store.get(sym)
     assert trail is not None, "a held lot must carry its trail state"
     side: Side = "long" if qty > 0.0 else "short"
@@ -533,7 +525,7 @@ def _manage_open(
     # this bar (one flip at the same close, not a close plus a separate open).
     if sig is not None and sig.side != trail.side:
         trail_store.pop(sym, None)
-        _flip(ctx, p, sym, sig, trail_store)
+        _flip(ctx, sym, sig)
         return
     bars = ctx.ohlcv(sym)
     close = float(bars.close[-1])
@@ -555,8 +547,10 @@ def _manage_open(
         trail = _Trail(trail.side, trail.extreme, trail.width, trail.armed, scaled=True)
         ctx.partial_close(
             sym,
-            _SCALE_OUT_FRACTION,
-            reason="spy_swing_chandelier: scale-out at 1.45 trail widths",
+            PartialCloseSpec(
+                _SCALE_OUT_FRACTION,
+                reason="spy_swing_chandelier: scale-out at 1.45 trail widths",
+            ),
         )
     trail_store[sym] = trail
     if (
@@ -566,7 +560,7 @@ def _manage_open(
         and close - entry >= _SURVIVOR_TARGET_WIDTHS * trail.width
     ):
         trail_store.pop(sym, None)
-        ctx.close(sym, reason="spy_swing_chandelier: survivor profit target")
+        ctx.close(sym, CloseSpec(reason="spy_swing_chandelier: survivor profit target"))
         return
     if _breached(trail, close, entry):
         trail_store.pop(sym, None)
@@ -575,27 +569,23 @@ def _manage_open(
         if close < entry:
             cooldowns = ctx.shared.setdefault(_LOSS_COOLDOWN_KEY, {})
             cooldowns[sym] = _LOSS_COOLDOWN_BARS
-        ctx.close(sym, reason="spy_swing_chandelier: chandelier trail")
+        ctx.close(sym, CloseSpec(reason="spy_swing_chandelier: chandelier trail"))
 
 
-def _step_symbol(
-    ctx: StrategyContext,
-    p: Params,
-    sym: str,
-    trail_store: dict[str, _Trail],
-    cooldowns: dict[str, int],
-) -> None:
+def _step_symbol(ctx: StrategyContext, sym: str) -> None:
     """Manage one symbol's lot, or enter it when flat and un-cooldowned."""
-    sig = _signal(ctx, p, sym, ctx.timestamp)
+    trail_store: dict[str, _Trail] = ctx.shared[_TRAIL_KEY]
+    cooldowns: dict[str, int] = ctx.shared[_LOSS_COOLDOWN_KEY]
+    sig = _signal(ctx, sym)
     qty = ctx.quantity(sym)
     if qty == 0.0:
         # Also the cleanup hook for a lot the ENGINE ended (stop-out, final
         # bar): a stale trail must never seed the next position.
         trail_store.pop(sym, None)
         if sig is not None and int(cooldowns.get(sym, 0)) == 0:
-            _emit_entry(ctx, p, sym, sig, trail_store)
+            _emit_entry(ctx, sym, sig)
         return
-    _manage_open(ctx, p, sym, sig, trail_store, qty)
+    _manage_open(ctx, sym, sig)
 
 
 @strategy(stateful=True)
@@ -625,7 +615,7 @@ def on_candle(ctx: StrategyContext) -> None:
     held = [sym for sym in symbols if ctx.quantity(sym) != 0.0]
     assert len(held) <= 1, f"single-slot rule holds at most one lot, got {held!r}"
     if held:
-        _step_symbol(ctx, p, held[0], trail_store, cooldowns)
+        _step_symbol(ctx, held[0])
         return
     # Flat: drop any stale trail (engine-ended lot), then take the first
     # confirmed signal in config symbol order.
@@ -634,8 +624,8 @@ def on_candle(ctx: StrategyContext) -> None:
     for sym in symbols:
         if int(cooldowns.get(sym, 0)) > 0:
             continue
-        sig = _signal(ctx, p, sym, ctx.timestamp)
+        sig = _signal(ctx, sym)
         if sig is None:
             continue
-        _emit_entry(ctx, p, sym, sig, trail_store)
+        _emit_entry(ctx, sym, sig)
         return

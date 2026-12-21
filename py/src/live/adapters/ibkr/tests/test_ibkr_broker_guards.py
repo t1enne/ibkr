@@ -13,6 +13,8 @@ regression test for new behaviour.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import httpx
 import pytest
 import respx
@@ -22,6 +24,7 @@ from src.exec.types import OrderType
 from src.live.adapters.ibkr.tests.conftest import (
     BASE,
     CONID,
+    DEFAULT_BROKER,
     ORDER_ID,
     STATUS,
     SUBMIT,
@@ -272,7 +275,7 @@ async def test_open_refused_when_our_book_is_ahead_of_the_account() -> None:
     submit = respx.post(SUBMIT).mock(
         return_value=httpx.Response(200, json=[{"order_id": ORDER_ID}])
     )
-    wired = broker(exposure=FakeExposure(5.0))  # book long 5
+    wired = broker(replace(DEFAULT_BROKER, exposure=FakeExposure(5.0)))  # book long 5
 
     error = failure(await wired.place(open_intent()))  # account flat
 

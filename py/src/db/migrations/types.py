@@ -31,6 +31,17 @@ class IrreversibleMigrationError(MigrationRefused):
 
 
 @dataclass(frozen=True)
+class ColumnSpec:
+    """One additive ``ALTER TABLE ... ADD COLUMN`` request."""
+
+    table: str
+    column: str
+    ddl_type: str
+    default: object | None = None
+    not_null: bool = False
+
+
+@dataclass(frozen=True)
 class Migration:
     """One forward migration and (where meaningful) its inverse.
 
@@ -61,4 +72,10 @@ class Migration:
 #: An ordered registry. Order is the contract — see ``versions/__init__``.
 type Registry = tuple[Migration, ...]
 
-__all__ = ["IrreversibleMigrationError", "Migration", "MigrationRefused", "Registry"]
+__all__ = [
+    "ColumnSpec",
+    "IrreversibleMigrationError",
+    "Migration",
+    "MigrationRefused",
+    "Registry",
+]

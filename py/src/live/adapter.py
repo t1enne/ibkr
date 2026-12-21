@@ -24,7 +24,6 @@ Two honest qualifications, both load-bearing:
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Protocol
 
 from src.bt.state import PortfolioState
@@ -33,11 +32,20 @@ from src.live.adapters.etoro.adapter import EtoroClient, build_etoro_adapter
 from src.live.adapters.ibkr.adapter import build_ibkr_adapter
 from src.live.adapters.sim.adapter import build_sim_adapter
 from src.live.book import BookOwnership
-from src.live.ledger import SqliteLedger
 from src.live.pure import OrderResult
 from src.live.result import Result
 from src.live.scope import AdapterName
-from src.live.types import FeedError, LiveConfig, OrderIntent, PortfolioSnapshot
+from src.live.types import (
+    AdapterBuildRequest,
+    FeedError,
+    OrderIntent,
+    PortfolioSnapshot,
+)
+
+#: The ONE backend client a resolution may inject: IBKR's gateway client or
+#: eToro's HTTP client. Which one is legal is decided by the ADAPTER NAME, so a
+#: mismatch is a ``TypeError`` at the seam rather than a silently ignored client.
+BackendClient = IbkrClient | EtoroClient
 
 
 class LiveAdapter(Protocol):
@@ -105,45 +113,37 @@ class LiveAdapter(Protocol):
 
 
 def resolve_adapter(
-    cfg: LiveConfig,
     adapter_name: AdapterName,
-    scope: str,
-    ledger: SqliteLedger,
-    dry_run: bool,
-    log: Callable[[str], None],
-    *,
-    client: IbkrClient | None = None,
-    etoro_client: EtoroClient | None = None,
-    allow_oth: bool = False,
+    request: AdapterBuildRequest,
+    client: BackendClient | None = None,
 ) -> LiveAdapter:
     """Build the adapter *adapter_name* names. No mutation, no shared state.
 
-    ``dry_run`` is threaded into BOTH factories as defence in depth: an adapter
-    built for a read-only cycle places nothing, so a missing CLI guard cannot
-    become a real order. ``client`` is the ibkr gateway client, unused by sim.
-    ``etoro_client`` is the injected eToro HTTP client (``None`` builds one
-    from the environment). ``allow_oth`` when true, the broker may place an
-    order outside trading hours: IBKR auto-confirms the off-hours prompt, eToro
-    sends the request (a queued order is accepted pending, no fill claimed);
-    sim ignores it.
+    ``request`` carries everything every backend shares (config, scope, ledger,
+    dry_run, log, allow_oth); ``client`` is the ONE backend-specific
+    collaborator a caller may inject — the IBKR gateway client or the eToro HTTP
+    client, and a mismatch raises. ``dry_run`` is threaded into EVERY factory as
+    defence in depth: an adapter built for a read-only cycle places nothing, so a
+    missing CLI guard cannot become a real order.
     """
     if adapter_name == "sim":
-        return build_sim_adapter(cfg, scope, ledger, dry_run, log)
+        return build_sim_adapter(request)
     if adapter_name == "etoro":
-        return build_etoro_adapter(
-            cfg,
-            scope,
-            ledger,
-            dry_run,
-            log,
-            client=etoro_client,
-            allow_oth=allow_oth,
-        )
+        return build_etoro_adapter(request, _as(client, EtoroClient))
     if adapter_name == "ibkr":
-        return build_ibkr_adapter(
-            cfg, scope, ledger, client, dry_run, log, allow_oth=allow_oth
-        )
+        return build_ibkr_adapter(request, _as(client, IbkrClient))
     raise ValueError(f"unknown adapter {adapter_name!r}: refusing to fall through")
 
 
-__all__ = ["LiveAdapter", "resolve_adapter"]
+def _as[T](client: object, kind: type[T]) -> T | None:
+    """*client* narrowed to *kind*; ``None`` when absent, ``TypeError`` if wrong."""
+    if client is None:
+        return None
+    if not isinstance(client, kind):
+        raise TypeError(
+            f"adapter client must be {kind.__name__}, got {type(client).__name__}"
+        )
+    return client
+
+
+__all__ = ["BackendClient", "LiveAdapter", "resolve_adapter"]

@@ -36,10 +36,11 @@ from src.bt.state import ActionType
 from src.data.ibkr.client import IbkrClient, IbkrError
 from src.exec.refs import scope_tag
 from src.exec.types import OrderSide, OrderType
-from src.live.adapters.ibkr.orders import build_ticket, classify_reply
+from src.live.adapters.ibkr.orders import TicketSpec, build_ticket, classify_reply
 from src.live.identity import OrderOutcome, WorkingOrder
 from src.live.protect import (
     ProtectionTarget,
+    RefAnchor,
     bracket_children,
     child_ref,
     is_resting_status,
@@ -71,6 +72,14 @@ class TicketLite:
     order_ref: str
     side: OrderSide
     body: dict[str, object]
+
+
+@dataclass(frozen=True)
+class BracketAnchor:
+    """One conid's bracket anchor: the contract and the lot-anchored timestamp."""
+
+    conid: int
+    anchor: pd.Timestamp
 
 
 class _BracketHost(Protocol):
@@ -111,10 +120,8 @@ class BracketProtectionMixin(_BracketHost):
     async def _place_bracket(
         self,
         entry: OrderIntent,
-        *,
         filled_qty: float,
-        conid: int,
-        fill_ts: pd.Timestamp,
+        target: BracketAnchor,
     ) -> Result[tuple[OrderResult, ...], FeedError]:
         """Place and CONFIRM the OCA pair for a confirmed entry fill (§4.4).
 
@@ -122,24 +129,18 @@ class BracketProtectionMixin(_BracketHost):
         each), run the o354 confirm loop, then RE-READ the working orders until
         both legs are ``Submitted``. Exhaustion ⇒ ``UNPROTECTED``. A pair that
         already rests (read by our refs) is re-reported, never re-sent. Refs are
-        anchored on the lot's OWN fill time (``fill_ts``), never the clock.
+        anchored on the lot's OWN fill time (``target.anchor``), never the clock.
         """
-        children = bracket_children(
-            entry, conid=conid, filled_qty=filled_qty, tif="GTC"
-        )
+        children = bracket_children(entry, conid=target.conid, filled_qty=filled_qty)
         if not children:
             return Ok(())
-        return await self._submit_children(
-            entry.symbol, children, conid, anchor=fill_ts
-        )
+        return await self._submit_children(entry.symbol, children, target)
 
     async def _submit_children(
         self,
         symbol: str,
         children: tuple[OrderIntent, ...],
-        conid: int,
-        *,
-        anchor: pd.Timestamp,
+        target: BracketAnchor,
     ) -> Result[tuple[OrderResult, ...], FeedError]:
         """Submit + CONFIRM an already-minted OCA pair and prove it rests (§4.4).
 
@@ -150,7 +151,7 @@ class BracketProtectionMixin(_BracketHost):
         ``Submitted``. Exhaustion ⇒ ``UNPROTECTED``. A conid that already rests
         our legs for EVERY child kind is re-reported, never re-sent; a conid
         resting only SOME is refused (never a duplicate POST on top of a live
-        leg). Refs anchor on ``anchor`` — the lot's OWN open/fill time, never
+        leg). Refs anchor on ``target.anchor`` — the lot's OWN open/fill time, never
         the clock.
         """
         working = await self._working_index()
@@ -164,7 +165,7 @@ class BracketProtectionMixin(_BracketHost):
         resting = resting_legs(
             tuple(working.value.values()),
             scope_tag=scope_tag(self._scope),
-            conid=conid,
+            conid=target.conid,
         )
         if resting:
             covered = {kind_of(leg) for leg in resting}
@@ -178,16 +179,16 @@ class BracketProtectionMixin(_BracketHost):
             return Err(
                 self._unprotected(
                     f"protect {symbol}: {len(resting)} protective leg(s) already "
-                    f"rest on conid {conid} but do not cover every leg to place; "
+                    f"rest on conid {target.conid} but do not cover every leg to place; "
                     f"refusing to duplicate on top of a live leg"
                 )
             )
-        tickets = self._pair_tickets(symbol, children, conid, anchor)
+        tickets = self._pair_tickets(symbol, children, target)
         submitted = await self._submit_pair_confirmed(symbol, tickets)
         if isinstance(submitted, Err):
             return Err(cast("FeedError", submitted.error))
         verify = await self._re_read_resting(
-            symbol, conid, tuple(t.order_ref for t in tickets)
+            symbol, target.conid, tuple(t.order_ref for t in tickets)
         )
         if verify is None:
             return Err(
@@ -230,16 +231,16 @@ class BracketProtectionMixin(_BracketHost):
         # The children are ALREADY minted (a tightened or re-armed level's pair) —
         # submit them directly, never re-mint through ``bracket_children``: that
         # asserts an ENTRY action and would crash on a reduce child.
-        anchor = _lot_anchor(children[0])
+        target = BracketAnchor(conid=conid, anchor=_lot_anchor(children[0]))
         if not resting:
             # Nothing rests: this is an ARM, not a replace (the ratchet diff
             # already refused a widening; an unlevelled lot takes the pair).
-            return await self._submit_children(symbol, children, conid, anchor=anchor)
+            return await self._submit_children(symbol, children, target)
         cancelled = await self._cancel_legs(symbol, resting)
         if isinstance(cancelled, Err):
             return Err(cast("FeedError", cancelled.error))
         # The old legs are confirmed absent; only now is the new pair submitted.
-        return await self._submit_children(symbol, children, conid, anchor=anchor)
+        return await self._submit_children(symbol, children, target)
 
     async def _cancel_legs(
         self, symbol: str, legs: Sequence[WorkingOrder]
@@ -337,8 +338,7 @@ class BracketProtectionMixin(_BracketHost):
         self,
         symbol: str,
         children: tuple[OrderIntent, ...],
-        conid: int,
-        fill_ts: pd.Timestamp,
+        target: BracketAnchor,
     ) -> tuple[TicketLite, ...]:
         """The submission tickets, each carrying ``isSingleGroup`` and its own
         ``(lot, level)`` ref (anchored on the lot's own time).
@@ -351,13 +351,19 @@ class BracketProtectionMixin(_BracketHost):
         tickets: list[TicketLite] = []
         for child in children:
             side = _wire_side(child)
-            ref = child_ref(scope_tag(self._scope), child, conid=conid, anchor=fill_ts)
+            ref = child_ref(
+                scope_tag(self._scope),
+                child,
+                RefAnchor(conid=target.conid, anchor=target.anchor),
+            )
             ticket = build_ticket(
                 child,
-                conid=conid,
-                side=side,
-                order_ref=ref,
-                exchange=self._venue_of(child.symbol),
+                TicketSpec(
+                    conid=target.conid,
+                    side=side,
+                    order_ref=ref,
+                    exchange=self._venue_of(child.symbol),
+                ),
             )
             body = dict(ticket.body)
             body["isSingleGroup"] = True
@@ -532,6 +538,7 @@ def _lot_anchor(child: OrderIntent) -> pd.Timestamp:
 
 
 __all__ = [
+    "BracketAnchor",
     "BracketProtectionMixin",
     "TicketLite",
     "child_kind",

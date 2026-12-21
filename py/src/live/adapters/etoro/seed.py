@@ -46,6 +46,7 @@ from src.db.models.broker_symbol import (
     canonical_broker_id,
     decide_mapping_write,
 )
+from src.db.types import MappingClaim
 from src.live.scope import BrokerName
 
 # Public: adapter resolver reuses this exact shape (no second copy).
@@ -161,10 +162,9 @@ def validate_rows(
         ).fetchone()
         try:
             decide_mapping_write(
-                ticker=ticker,
-                existing=None if stored is None else (stored[0], stored[1]),
-                broker_id=canon,
-                source=source,
+                ticker,
+                None if stored is None else MappingClaim(stored[0], stored[1]),
+                MappingClaim(canon, source),
             )
         except SourceConflict as exc:
             raise SeedRejected(str(exc)) from None
@@ -198,10 +198,9 @@ def plan_rows(conn: sqlite3.Connection, rows: Sequence[SeedRow]) -> tuple[str, .
             (row.broker, row.ticker),
         ).fetchone()
         decided = decide_mapping_write(
-            ticker=row.ticker,
-            existing=None if found is None else (found[0], found[1]),
-            broker_id=row.broker_id,
-            source=row.source,
+            row.ticker,
+            None if found is None else MappingClaim(found[0], found[1]),
+            MappingClaim(row.broker_id, row.source),
         )
         verb = "insert" if found is None else ("no-op" if decided is None else "update")
         lines.append(

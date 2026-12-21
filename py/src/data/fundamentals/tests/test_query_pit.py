@@ -8,6 +8,8 @@ implementation.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import pandas as pd
 
 from src.bt.strategies.fundamentals_context import Fundamentals
@@ -21,6 +23,7 @@ from src.data.fundamentals.schema import (
     Income,
     Statement,
 )
+from src.data.fundamentals.types import SnapshotQuery
 from src.utils import parse_timestamp
 
 
@@ -30,35 +33,46 @@ def ts(value: str) -> pd.Timestamp:
 
 
 # --- fixtures --------------------------------------------------------------
-def _row(
-    field: str,
-    value: float,
-    period_start: str,
-    period_end: str,
-    filed: str,
-    *,
-    statement: Statement = "income",
-    ticker: str = "DEMO",
-    form: Form = "10-Q",
-) -> FundamentalRow:
+@dataclass(frozen=True)
+class _RowSpec:
+    """One fiscal-row fixture: field, value, span, filed date (+ identity knobs)."""
+
+    field: str
+    value: float
+    period_start: str
+    period_end: str
+    filed: str
+    statement: Statement = "income"
+    ticker: str = "DEMO"
+    form: Form = "10-Q"
+
+
+def _row(spec: _RowSpec) -> FundamentalRow:
     return FundamentalRow(
-        ticker=ticker,
-        statement=statement,
-        field=field,
-        value=value,
-        period_start=parse_timestamp(period_start),
-        period_end=parse_timestamp(period_end),
-        filed=parse_timestamp(filed),
-        form=form,
+        ticker=spec.ticker,
+        statement=spec.statement,
+        field=spec.field,
+        value=spec.value,
+        period_start=parse_timestamp(spec.period_start),
+        period_end=parse_timestamp(spec.period_end),
+        filed=parse_timestamp(spec.filed),
+        form=spec.form,
     )
 
 
-Q1 = _row("net_income", 10.0, "2023-01-01", "2023-03-31", "2023-05-01")
-Q2 = _row("net_income", 20.0, "2023-04-01", "2023-06-30", "2023-08-01")
+Q1 = _row(_RowSpec("net_income", 10.0, "2023-01-01", "2023-03-31", "2023-05-01"))
+Q2 = _row(_RowSpec("net_income", 20.0, "2023-04-01", "2023-06-30", "2023-08-01"))
 # A 10-K filed after Q3 states its own Q3 quarter and restates Q1.
-Q3 = _row("net_income", 30.0, "2023-07-01", "2023-09-30", "2023-11-06")
+Q3 = _row(_RowSpec("net_income", 30.0, "2023-07-01", "2023-09-30", "2023-11-06"))
 Q1_RESTATED = _row(
-    "net_income", 99.0, "2023-01-01", "2023-03-31", "2024-02-01", form="10-K"
+    _RowSpec(
+        "net_income",
+        99.0,
+        "2023-01-01",
+        "2023-03-31",
+        "2024-02-01",
+        form="10-K",
+    )
 )
 
 
@@ -73,7 +87,12 @@ def test_as_first_stated_drops_the_restatement() -> None:
 
 
 def test_as_first_stated_keeps_distinct_periods_and_fields() -> None:
-    rows = [Q1, Q2, Q3, _row("revenue", 1.0, "2023-01-01", "2023-03-31", "2023-05-01")]
+    rows = [
+        Q1,
+        Q2,
+        Q3,
+        _row(_RowSpec("revenue", 1.0, "2023-01-01", "2023-03-31", "2023-05-01")),
+    ]
     kept = as_first_stated(rows)
     assert {r.period_end for r in kept} == {r.period_end for r in rows}
     assert len(kept) == 4  # revenue shares Q1's span but is a different field
@@ -82,7 +101,14 @@ def test_as_first_stated_keeps_distinct_periods_and_fields() -> None:
 def test_as_first_stated_keeps_distinct_statements_for_one_span() -> None:
     """Same span on two statements (income vs balance) are independent facts."""
     balance = _row(
-        "assets", 5.0, "2023-01-01", "2023-03-31", "2023-05-01", statement="balance"
+        _RowSpec(
+            "assets",
+            5.0,
+            "2023-01-01",
+            "2023-03-31",
+            "2023-05-01",
+            statement="balance",
+        )
     )
     assert len(as_first_stated([Q1, balance])) == 2
 
@@ -200,24 +226,35 @@ def test_unknown_symbol_and_field_are_loud() -> None:
 def test_snapshot_uses_the_as_first_stated_value_by_default() -> None:
     """The default (series) view reads the earliest filing of each field."""
     period = ts("2023-03-31")
-    first = rows_to_snapshot([Q1, Q1_RESTATED], "DEMO", period)
-    restated = rows_to_snapshot([Q1, Q1_RESTATED], "DEMO", period, as_first=False)
+    first = rows_to_snapshot([Q1, Q1_RESTATED], SnapshotQuery("DEMO", period))
+    restated = rows_to_snapshot(
+        [Q1, Q1_RESTATED], SnapshotQuery("DEMO", period, as_first=False)
+    )
     assert isinstance(first, Income) and first.net_income == 10.0
     assert isinstance(restated, Income) and restated.net_income == 99.0
 
 
 def test_snapshot_is_none_for_an_unknown_period() -> None:
-    assert rows_to_snapshot([Q1], "DEMO", ts("1999-12-31")) is None
+    assert rows_to_snapshot([Q1], SnapshotQuery("DEMO", ts("1999-12-31"))) is None
 
 
 def test_snapshot_of_mixed_statements_needs_an_explicit_statement() -> None:
     """A period with income and balance rows is two reconstructions, not one."""
     balance = _row(
-        "assets", 5.0, "2023-01-01", "2023-03-31", "2023-05-01", statement="balance"
+        _RowSpec(
+            "assets",
+            5.0,
+            "2023-01-01",
+            "2023-03-31",
+            "2023-05-01",
+            statement="balance",
+        )
     )
     period = ts("2023-03-31")
-    assert rows_to_snapshot([Q1, balance], "DEMO", period) is None
-    income = rows_to_snapshot([Q1, balance], "DEMO", period, statement="income")
+    assert rows_to_snapshot([Q1, balance], SnapshotQuery("DEMO", period)) is None
+    income = rows_to_snapshot(
+        [Q1, balance], SnapshotQuery("DEMO", period, statement="income")
+    )
     assert isinstance(income, Income) and income.net_income == 10.0
 
 
@@ -288,11 +325,18 @@ def test_visibility_is_per_row_when_filed_disagrees_with_period_order() -> None:
     legitimate period and expose a filing-future one.
     """
     old_year = _row(
-        "net_income", 1.0, "2022-01-01", "2022-12-31", "2025-03-01", form="10-K"
+        _RowSpec(
+            "net_income",
+            1.0,
+            "2022-01-01",
+            "2022-12-31",
+            "2025-03-01",
+            form="10-K",
+        )
     )
     newer_quarters = [
-        _row("net_income", 2.0, "2023-01-01", "2023-03-31", "2023-05-01"),
-        _row("net_income", 3.0, "2023-04-01", "2023-06-30", "2023-08-01"),
+        _row(_RowSpec("net_income", 2.0, "2023-01-01", "2023-03-31", "2023-05-01")),
+        _row(_RowSpec("net_income", 3.0, "2023-04-01", "2023-06-30", "2023-08-01")),
     ]
     cursor: list[pd.Timestamp | None] = [ts("2024-01-01")]
     fund = Fundamentals.build(

@@ -30,6 +30,7 @@ import pytest
 
 from src.indicators.hmm.hmm import rank_states_by_vol
 from src.indicators.hmm.online import MarketRegimeHMMOnline
+from src.indicators.hmm.types import HmmOnlineConfig
 
 #: hmmlearn fits are the "no HMM computation in `make check`" rule (AGENTS §2
 #: Performance): ~0.2s of Baum-Welch fits. Still run by `make test`/`pytest -q`.
@@ -66,15 +67,17 @@ def _features(prices: np.ndarray) -> np.ndarray:
 
 def _model() -> MarketRegimeHMMOnline:
     return MarketRegimeHMMOnline(
-        n_regimes=2,
-        window_size=WINDOW_SIZE,
-        vol_window=VOL_WINDOW,
-        momentum_window=MOMENTUM_WINDOW,
-        # A huge retrain_interval would never fire on a rolling path; fit_once
-        # is what makes the single frozen fit happen.
-        retrain_interval=10**9,
-        random_state=42,
-        fit_once=True,
+        HmmOnlineConfig(
+            n_regimes=2,
+            window_size=WINDOW_SIZE,
+            vol_window=VOL_WINDOW,
+            momentum_window=MOMENTUM_WINDOW,
+            # A huge retrain_interval would never fire on a rolling path; fit_once
+            # is what makes the single frozen fit happen.
+            retrain_interval=10**9,
+            random_state=42,
+            fit_once=True,
+        )
     )
 
 
@@ -130,12 +133,14 @@ def test_fit_once_freezes_the_model() -> None:
     # Default path unchanged: the counter coincidence still refits every
     # retrain_interval bars (two fits over 300 bars at interval == window).
     rolling = MarketRegimeHMMOnline(
-        n_regimes=2,
-        window_size=WINDOW_SIZE,
-        vol_window=VOL_WINDOW,
-        momentum_window=MOMENTUM_WINDOW,
-        retrain_interval=WINDOW_SIZE,
-        random_state=42,
+        HmmOnlineConfig(
+            n_regimes=2,
+            window_size=WINDOW_SIZE,
+            vol_window=VOL_WINDOW,
+            momentum_window=MOMENTUM_WINDOW,
+            retrain_interval=WINDOW_SIZE,
+            random_state=42,
+        )
     )
     for price in prices:
         rolling.update(float(price))
@@ -144,12 +149,14 @@ def test_fit_once_freezes_the_model() -> None:
     # ...and the pre-existing trap survives for the default path: a huge
     # retrain_interval never fires, so the model is never fitted at all.
     never = MarketRegimeHMMOnline(
-        n_regimes=2,
-        window_size=WINDOW_SIZE,
-        vol_window=VOL_WINDOW,
-        momentum_window=MOMENTUM_WINDOW,
-        retrain_interval=10**9,
-        random_state=42,
+        HmmOnlineConfig(
+            n_regimes=2,
+            window_size=WINDOW_SIZE,
+            vol_window=VOL_WINDOW,
+            momentum_window=MOMENTUM_WINDOW,
+            retrain_interval=10**9,
+            random_state=42,
+        )
     )
     for price in prices:
         never.update(float(price))

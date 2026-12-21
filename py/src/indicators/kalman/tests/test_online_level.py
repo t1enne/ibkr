@@ -23,16 +23,18 @@ from src.indicators.kalman.strategy import (
     OnlineLevel,
     OnlineLevelResult,
 )
-from src.indicators.kalman.types import KalmanConfig
+from src.indicators.kalman.types import KalmanConfig, OnlineLevelConfig
 
 # The shipped strategy settings (kalman_mr_regime_dsl's strategy_params).
 Q, R = 1e-4, 1e-3
 WARMUP = 150
 
 
-def _replay(prices: list[float], *, warmup: int = WARMUP, **kw) -> list[float]:
+def _replay(
+    prices: list[float], config: OnlineLevelConfig | None = None
+) -> list[float]:
     """Feed prices bar-by-bar to an OnlineLevel; return per-bar z_stat (0 pre-warm)."""
-    f = OnlineLevel(warmup_bars=warmup, **kw)
+    f = OnlineLevel(config=config)
     out: list[float] = []
     for p in prices:
         r = f.observe(p)
@@ -45,9 +47,11 @@ def _random_walk(n: int = 1500, vol: float = 0.01, seed: int = 11) -> np.ndarray
     return np.exp(np.cumsum(rng.standard_normal(n) * vol))
 
 
-def _replay_results(prices: list[float], **kw) -> list[OnlineLevelResult]:
+def _replay_results(
+    prices: list[float], config: OnlineLevelConfig | None = None
+) -> list[OnlineLevelResult]:
     """Feed prices bar-by-bar to an OnlineLevel; return per-bar results."""
-    f = OnlineLevel(warmup_bars=WARMUP, **kw)
+    f = OnlineLevel(config=config)
     return [f.observe(p) for p in prices]
 
 
@@ -72,7 +76,9 @@ def test_matches_batch_run_filter():
         s, KalmanConfig(process_noise=Q, measurement_noise=R, adaptive=False)
     )
 
-    f = OnlineLevel(process_noise=Q, measurement_noise=R, warmup_bars=WARMUP)
+    f = OnlineLevel(
+        OnlineLevelConfig(process_noise=Q, measurement_noise=R, warmup_bars=WARMUP)
+    )
     online_resid = []
     for p in price:
         r = f.observe(float(p))
@@ -117,7 +123,10 @@ def test_fires_on_sustained_overshoot():
     # filter (low q) cannot immediately absorb.
     for i in range(max(0, n - 30), n):
         price[i] = price[i - 1] * 1.015
-    z = _replay(price, process_noise=1e-5, measurement_noise=1e-2)
+    z = _replay(
+        price,
+        OnlineLevelConfig(process_noise=1e-5, measurement_noise=1e-2),
+    )
     # The ramp is the last 30 bars; z spikes at its first bar then decays as the
     # self-standardising scale catches up.
     assert max(z[-35:]) > 3.0, f"no positive overshoot z: {z[-35:]}"
@@ -137,7 +146,9 @@ def test_quiet_on_a_pure_random_walk():
 
 def test_deterministic():
     price = list(_random_walk(300, vol=0.01, seed=99))
-    assert _replay(price, process_noise=Q) == _replay(price, process_noise=Q)
+    assert _replay(price, OnlineLevelConfig(process_noise=Q)) == _replay(
+        price, OnlineLevelConfig(process_noise=Q)
+    )
 
 
 def test_drift_free_stays_flat_on_a_ramp():
@@ -147,8 +158,8 @@ def test_drift_free_stays_flat_on_a_ramp():
     the drift-free random-walk level lags and keeps a persistent residual/z.
     """
     ramp = [100.0 * float(np.exp(0.01 * i)) for i in range(300)]
-    drift = _replay_results(ramp, drift=True)
-    free = _replay_results(ramp, drift=False)
+    drift = _replay_results(ramp, OnlineLevelConfig(drift=True))
+    free = _replay_results(ramp, OnlineLevelConfig(drift=False))
 
     assert all(r.velocity == 0.0 for r in free)
     assert drift[-1].velocity is not None and drift[-1].velocity > 0.005
@@ -160,7 +171,7 @@ def test_drift_free_stays_flat_on_a_ramp():
 
 def test_drift_free_quiet_on_flat_price():
     """``drift=False`` on a constant price stays at z == 0 with zero velocity."""
-    results = _replay_results([100.0] * 200, drift=False)
+    results = _replay_results([100.0] * 200, OnlineLevelConfig(drift=False))
     assert all(r.velocity == 0.0 for r in results)
     assert _mean_abs([r.z_stat for r in results[WARMUP:]]) < 1e-9
 
@@ -172,9 +183,13 @@ def test_sigma_alpha_sets_residual_scale_ewma():
     ``sigma``/``z_stat`` (they standardise by that mean).
     """
     price = list(_random_walk(400, vol=0.01, seed=7))
-    default = _replay_results(price, drift=False)
-    explicit = _replay_results(price, drift=False, sigma_alpha=_Z_VAR_ALPHA)
-    slow = _replay_results(price, drift=False, sigma_alpha=_Z_VAR_ALPHA / 10.0)
+    default = _replay_results(price, OnlineLevelConfig(drift=False))
+    explicit = _replay_results(
+        price, OnlineLevelConfig(drift=False, sigma_alpha=_Z_VAR_ALPHA)
+    )
+    slow = _replay_results(
+        price, OnlineLevelConfig(drift=False, sigma_alpha=_Z_VAR_ALPHA / 10.0)
+    )
 
     assert [r.z_stat for r in default] == [r.z_stat for r in explicit]
     assert [r.z_stat for r in default] != [r.z_stat for r in slow]

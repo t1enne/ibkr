@@ -22,6 +22,7 @@ from src.live.options import LiveOptions
 from src.live.pipeline import SignalSource
 from src.live.ports import RegistryPort, SyncPort
 from src.live.report import CycleReport, unsafe_outcomes
+from src.live.types import IntentGuardRequest
 
 #: The unsafe-class refusal exit (``--allow-unsafe`` semantics unchanged).
 UNSAFE_EXIT_CODE = 3
@@ -99,13 +100,7 @@ def exit_code_of(report: CycleReport, allow_unsafe: bool) -> int:
     return 0
 
 
-def intent_guard(
-    existing_hash: str | None,
-    new_hash: str,
-    exposed: bool,
-    removed_symbols: tuple[str, ...],
-    accept: bool,
-) -> Refusal | None:
+def intent_guard(request: IntentGuardRequest) -> Refusal | None:
     """The exposed-intent guard as a pure decision (``None`` = proceed).
 
     Compares the cycle's audit hash against the one already stored on the
@@ -113,14 +108,15 @@ def intent_guard(
     DB. Refusals, in order:
 
     * symbols removed from the config while their lots are open —
-      unconditional; ``accept`` cannot override (reconcile could never
+      unconditional; ``request.accept`` cannot override (reconcile could never
       close them);
-    * audit hash changed while the book is exposed, without ``accept``.
+    * audit hash changed while the book is exposed, without ``request.accept``.
 
     Flat books proceed freely; ``ensure_strategy`` then advances the stored
-    audit hash to ``new_hash``.
+    audit hash to ``request.new_hash``.
     """
-    if removed_symbols:
+    existing_hash, new_hash = request.existing_hash, request.new_hash
+    if request.removed_symbols:
         return Refusal(
             reason=(
                 "symbols removed from the config while their lots are open; "
@@ -128,13 +124,13 @@ def intent_guard(
             ),
             old_hash=existing_hash or "",
             new_hash=new_hash,
-            stranded_symbols=removed_symbols,
+            stranded_symbols=request.removed_symbols,
         )
     if (
         existing_hash is not None
         and existing_hash != new_hash
-        and exposed
-        and not accept
+        and request.exposed
+        and not request.accept
     ):
         return Refusal(
             reason=(

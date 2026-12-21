@@ -57,7 +57,7 @@ import numpy as np
 
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.series import SeriesView
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 
 STRATEGY_TYPE = "chandelier_rebound_dsl"
 
@@ -175,7 +175,7 @@ def on_candle(ctx: StrategyContext) -> None:
     """Arm/disarm, trail, and emit this bar's entries."""
     params: Params = ctx.params
     armed: set[str] = ctx.shared.setdefault(_ARMED, set())
-    trail: dict[str, float] = ctx.shared.setdefault(_TRAIL, {})
+    ctx.shared.setdefault(_TRAIL, {})
     # The level store is resolved CONDITIONALLY: ``setdefault`` writes
     # ``ctx.shared``, so creating it unconditionally would put a key in the run
     # state for a knob that is off. ``None`` therefore means OFF everywhere
@@ -194,13 +194,10 @@ def on_candle(ctx: StrategyContext) -> None:
     # A NaN/non-finite floor level admits nothing this bar, which is the
     # fail-closed behaviour; `None` means the gate is off.
     vix_min_ok = _vix_min_admits(vix_close, params)
-    long_allowed = params.allow_longs
     for sym in ctx.symbols:
         if sym.startswith(_GATE_PREFIX):
             continue
-        trigger = _process_symbol(
-            ctx, params, sym, armed, trail, trail_level, long_allowed, vix_min_ok
-        )
+        trigger = _process_symbol(ctx, sym, vix_min_ok)
         if trigger is None:
             continue
         # Arm spending, in Pine's order-independent sense: a trigger spends the
@@ -209,7 +206,7 @@ def on_candle(ctx: StrategyContext) -> None:
         if trigger.spend_arm:
             armed.discard(trigger.sym)
         if trigger.order is not None:
-            _enter(ctx, params, trigger.order, trail)
+            _enter(ctx, trigger.order)
 
 
 def _bar_vix_close(ctx: StrategyContext, params: Params) -> float | None:
@@ -251,12 +248,7 @@ def _gate_symbol(ctx: StrategyContext) -> str | None:
 
 def _process_symbol(
     ctx: StrategyContext,
-    params: Params,
     sym: str,
-    armed: set[str],
-    trail: dict[str, float],
-    trail_level: dict[str, float] | None,
-    long_allowed: bool,
     vix_min_ok: bool,
 ) -> _Trigger | None:
     """Advance one symbol on this bar; return its fired trigger or ``None``.
@@ -265,6 +257,8 @@ def _process_symbol(
     re-arm on compression, then trigger. Each step sees the previous one's
     result, which is why this is not a single-pass rewrite.
     """
+    params: Params = ctx.params
+    armed: set[str] = ctx.shared[_ARMED]
     closes = ctx.ta.close(sym)
     # A cross needs the previous bar's MAs, so ``ma_slow`` bars are not enough:
     # ``ma_slow + 1`` visible closes guarantee both ``[-1]`` and ``[-2]`` reads
@@ -279,7 +273,7 @@ def _process_symbol(
     # 0. Chandelier trail runs BEFORE every MA guard: the exit is driven by the
     # trail and this bar's close alone, so an unreadable MA must never be able
     # to swallow an exit that the channel already triggered.
-    _chandelier_exit(ctx, params, sym, closes[-1], atr_cur, trail, trail_level)
+    _chandelier_exit(ctx, sym)
     close_cur = closes[-1]
     # SMA is NaN until its window fills; a NaN comparison is always False in
     # Pine too, so bail (fail closed) rather than compare against NaN.
@@ -290,11 +284,11 @@ def _process_symbol(
     if not np.isfinite(ma_slow[-2]):
         return None
 
-    trend_ok = _trend_admits(ctx, params, sym, close_cur)
+    trend_ok = _trend_admits(ctx, sym, close_cur)
     if trend_ok is None:
         return None
     # 1 and 2: disarm, then re-arm.
-    _update_arm(armed, params, sym, closes, ma_fast, ma_slow)
+    _update_arm(ctx, armed, sym)
 
     # A non-positive or NaN ATR cannot produce a sane exit level; fail closed
     # rather than emit a level nobody can trust.
@@ -308,26 +302,25 @@ def _process_symbol(
     # 3. Trigger: the arm is consumed whether or not an order is emitted (the
     # caller spends it from this trigger record).
     if _cross_over(closes, ma_slow) and sym in armed:
-        return _admitted_trigger(
-            ctx,
-            sym,
-            close_cur,
-            atr_cur,
-            can_enter and long_allowed and trend_ok,
-            vix_min_ok,
-        )
+        price_gates_open = can_enter and params.allow_longs and trend_ok
+        if not price_gates_open:
+            return _Trigger(sym, None)
+        if not vix_min_ok:
+            return _Trigger(sym, None, spend_arm=False)
+        bars = ctx.ohlcv(sym)
+        entry = _Entry(sym, "long", close_cur, atr_cur, bars.high[-1], bars.low[-1])
+        return _Trigger(sym, entry)
     return None
 
 
-def _trend_admits(
-    ctx: StrategyContext, params: Params, sym: str, close_cur: float
-) -> bool | None:
+def _trend_admits(ctx: StrategyContext, sym: str, close_cur: float) -> bool | None:
     """Slow-MA trend gate on this (the entry) bar.
 
     ``None`` means "cannot be judged on this bar" (history shorter than
     ``trend_ma``, or a NaN trend SMA) and the caller fails closed: no arm
     update, no entry — a regime that cannot be read admits nothing.
     """
+    params: Params = ctx.params
     if params.trend_ma <= 0:
         return True
     closes = ctx.ta.close(sym)
@@ -339,14 +332,7 @@ def _trend_admits(
     return close_cur > trend_cur
 
 
-def _update_arm(
-    armed: set[str],
-    params: Params,
-    sym: str,
-    closes: SeriesView,
-    ma_fast: SeriesView,
-    ma_slow: SeriesView,
-) -> None:
+def _update_arm(ctx: StrategyContext, armed: set[str], sym: str) -> None:
     """Disarm on either fast/slow cross, then re-arm on compression.
 
     The arm condition asserts ``ma_fast > ma_slow``, so EITHER cross falsifies
@@ -354,6 +340,10 @@ def _update_arm(
     disarm must be visible to the re-arm on the same bar, or the bar where a
     cross under immediately re-arms would be lost.
     """
+    params: Params = ctx.params
+    closes = ctx.ta.close(sym)
+    ma_fast = ctx.ta.sma(sym, params.ma_fast)
+    ma_slow = ctx.ta.sma(sym, params.ma_slow)
     if _cross_over(ma_fast, ma_slow) or _cross_under(ma_fast, ma_slow):
         armed.discard(sym)
     close_cur = closes[-1]
@@ -363,29 +353,6 @@ def _update_arm(
         and _z_score(closes, params.z_len, close_cur) < params.z_threshold
     ):
         armed.add(sym)
-
-
-def _admitted_trigger(
-    ctx: StrategyContext,
-    sym: str,
-    close_cur: float,
-    atr_cur: float,
-    price_gates_open: bool,
-    vix_min_ok: bool,
-) -> _Trigger:
-    """Build this bar's trigger record, running the regime floor last.
-
-    The floor is read ONLY where an order would otherwise have been emitted: a
-    bar suppressed by the price-side gates spends its arm exactly as before, so
-    enabling the gate cannot change the arm bookkeeping of a bar it never
-    adjudicated. A bar the floor itself refuses KEEPS the arm
-    (``spend_arm=False``).
-    """
-    if not price_gates_open:
-        return _Trigger(sym, None)
-    if not vix_min_ok:
-        return _Trigger(sym, None, spend_arm=False)
-    return _Trigger(sym, _signal_bar_entry(ctx, sym, close_cur, atr_cur))
 
 
 def _vix_min_admits(vix_close: float | None, params: Params) -> bool:
@@ -411,26 +378,7 @@ def _vix_min_admits(vix_close: float | None, params: Params) -> bool:
     return vix_close >= params.vix_min
 
 
-def _signal_bar_entry(
-    ctx: StrategyContext,
-    sym: str,
-    close_cur: float,
-    atr_cur: float,
-) -> _Entry:
-    """Pack this bar's candidate record (the bar is the signal bar)."""
-    bars = ctx.ohlcv(sym)
-    return _Entry(sym, "long", close_cur, atr_cur, bars.high[-1], bars.low[-1])
-
-
-def _chandelier_exit(
-    ctx: StrategyContext,
-    params: Params,
-    sym: str,
-    close_cur: float,
-    atr_cur: float,
-    trail: dict[str, float],
-    trail_level: dict[str, float] | None,
-) -> None:
+def _chandelier_exit(ctx: StrategyContext, sym: str) -> None:
     """Extend the trailing channel, then close the lot if this bar broke it.
 
     LOOKAHEAD INVARIANT (the reason this is a close-triggered exit and not a
@@ -454,6 +402,14 @@ def _chandelier_exit(
     arrives as ``None``, is never created and is never read, and the emitted
     level is the plain ``extreme - chandelier_atr * ATR``.
     """
+    params: Params = ctx.params
+    trail: dict[str, float] = ctx.shared[_TRAIL]
+    trail_level: dict[str, float] | None = (
+        ctx.shared.get(_TRAIL_LEVEL) if params.trail_ratchet else None
+    )
+    closes = ctx.ta.close(sym)
+    close_cur = closes[-1]
+    atr_cur = ctx.ta.atr(sym, params.atr_len)[-1]
     assert params.chandelier_atr > 0.0, (
         f"chandelier_atr must be positive, got {params.chandelier_atr}"
     )
@@ -502,7 +458,7 @@ def _chandelier_exit(
     # daily resolution, while a close through it is the trend actually turning.
     if close_cur <= level:
         _clear_trail_state(trail, trail_level, sym)
-        ctx.close(sym, reason=_CHANDELIER_EXIT_REASON)
+        ctx.close(sym, CloseSpec(reason=_CHANDELIER_EXIT_REASON))
 
 
 def _clear_trail_state(
@@ -526,13 +482,10 @@ def _clear_trail_state(
         trail_level.pop(sym, None)
 
 
-def _enter(
-    ctx: StrategyContext,
-    params: Params,
-    entry: _Entry,
-    trail: dict[str, float],
-) -> None:
+def _enter(ctx: StrategyContext, entry: _Entry) -> None:
     """Emit the order for one candidate, or refuse it."""
+    params: Params = ctx.params
+    trail: dict[str, float] = ctx.shared[_TRAIL]
     assert entry.side == "long", "only the long leg is emitted"
     size = _entry_size(ctx, params, entry.sym)
     # The entry-time channel level is the ONLY stop: it is anchored to the
@@ -548,11 +501,13 @@ def _enter(
     trail[entry.sym] = entry.high
     ctx.long(
         entry.sym,
-        size=size,
-        size_mode="equity",
-        sl=level,
-        tp=None,
-        reason="[rebound] armed + close reclaimed slow MA",
+        OrderSpec(
+            size=size,
+            size_mode="equity",
+            sl=level,
+            tp=None,
+            reason="[rebound] armed + close reclaimed slow MA",
+        ),
     )
 
 

@@ -19,7 +19,7 @@ import httpx
 import pytest
 import respx
 
-from src.data.ibkr.client import IbkrClient
+from src.data.ibkr.client import IbkrClient, IbkrClientConfig
 from src.live.adapters.ibkr.orders import (
     classify_reply,
     parse_working_order,
@@ -95,7 +95,7 @@ async def test_client_confirm_posts_the_reply_confirmation() -> None:
     endpoint = respx.post(f"{BASE}iserver/reply/dlm_abc").mock(
         return_value=httpx.Response(200, json={"order_id": "463681097"})
     )
-    client = IbkrClient(base_url=BASE, account=ACCOUNT)
+    client = IbkrClient(IbkrClientConfig(base_url=BASE, account=ACCOUNT))
     body = await client.confirm("dlm_abc")
     sent = json.loads(endpoint.calls[0].request.content.decode())
     assert sent == {"confirmed": True}
@@ -109,7 +109,7 @@ async def test_client_cancel_order_deletes_the_order_endpoint() -> None:
     endpoint = respx.delete(f"{BASE}iserver/account/{ACCOUNT}/order/463681097").mock(
         return_value=httpx.Response(200, json={"orderCancelSuccess": True})
     )
-    client = IbkrClient(base_url=BASE, account=ACCOUNT)
+    client = IbkrClient(IbkrClientConfig(base_url=BASE, account=ACCOUNT))
     body = await client.cancel_order(ACCOUNT, "463681097")
     assert body["orderCancelSuccess"] is True
     assert endpoint.calls.call_count == 1

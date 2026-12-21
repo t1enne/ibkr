@@ -15,9 +15,9 @@ import pandas as pd
 import pytest
 import respx
 
-from src.data.ibkr.client import IbkrClient
+from src.data.ibkr.client import IbkrClient, IbkrClientConfig
 from src.exec.refs import scope_tag
-from src.live.adapters.ibkr.account import read_ibkr_account
+from src.live.adapters.ibkr.account import AccountQuery, read_ibkr_account
 from src.live.adapters.ibkr.mapping import series_symbols
 from src.live.adapters.ibkr.portfolio_source import IbkrPortfolioSource
 from src.live.book import scope_lots
@@ -100,7 +100,7 @@ async def test_read_book_and_read_account_scope_lots_agree(tmp_path: Path) -> No
     )
     ledger = live_ledger(tmp_path / "l.sqlite")
     symbols = series_symbols(["ENI.MI"])
-    client = IbkrClient(base_url=BASE, account="DU1")
+    client = IbkrClient(IbkrClientConfig(base_url=BASE, account="DU1"))
     try:
         source = IbkrPortfolioSource(
             client,
@@ -111,7 +111,9 @@ async def test_read_book_and_read_account_scope_lots_agree(tmp_path: Path) -> No
             symbols=symbols,
         )
         book = await source.fetch()
-        account = await read_ibkr_account(client, "DU1", symbols=symbols)
+        account = await read_ibkr_account(
+            client, AccountQuery(account="DU1", symbols=symbols)
+        )
     finally:
         await client.aclose()
 
@@ -161,7 +163,7 @@ async def test_cycle_fetch_never_reads_the_working_orders_endpoint(
             return_value=httpx.Response(200, json={"orders": []})
         )
         source = IbkrPortfolioSource(
-            IbkrClient(base_url=BASE, account="DU1"),
+            IbkrClient(IbkrClientConfig(base_url=BASE, account="DU1")),
             scope=SCOPE,
             ledger=live_ledger(tmp_path / "l.sqlite"),
             initial_capital=51000.0,

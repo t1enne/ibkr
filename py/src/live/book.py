@@ -422,13 +422,22 @@ def unexplained(
     return found
 
 
-def book_to_state(
-    lots: Iterable[AccountLot],
-    *,
-    cash: float,
-    initial_capital: float,
-    as_of: pd.Timestamp,
-) -> PortfolioState:
+@dataclass(frozen=True)
+class BookSeed:
+    """The account-level scalars an account read projects into a ``PortfolioState``.
+
+    ``cash`` is the account's cash balance (or the scope's ledger cash when the
+    venue reports none); ``initial_capital`` is the capital the cycle sizes
+    against; ``as_of`` stamps every projected lot's ``entry_time`` — the read
+    instant, never a guess.
+    """
+
+    cash: float
+    initial_capital: float
+    as_of: pd.Timestamp
+
+
+def book_to_state(lots: Iterable[AccountLot], seed: BookSeed) -> PortfolioState:
     """Account lots -> the cycle's PortfolioState, grouped per lot by symbol.
 
     A lot with no mark (``last_price is None``) falls back to its ``avg_cost``;
@@ -443,7 +452,7 @@ def book_to_state(
                 symbol=lot.symbol,
                 qty=lot.qty,
                 entry_price=lot.avg_cost,
-                entry_time=as_of,
+                entry_time=seed.as_of,
                 stop_loss=lot.stop_loss,
                 take_profit=lot.take_profit,
                 last_price=lot.last_price
@@ -454,11 +463,11 @@ def book_to_state(
             )
         )
     return PortfolioState(
-        cash=cash,
+        cash=seed.cash,
         positions={symbol: tuple(items) for symbol, items in grouped.items()},
         trades=(),
         equity_curve=(),
-        initial_capital=initial_capital,
+        initial_capital=seed.initial_capital,
     )
 
 
@@ -505,6 +514,7 @@ __all__ = [
     "AccountLot",
     "AdapterOwnership",
     "BookOwnership",
+    "BookSeed",
     "ExecutionSource",
     "ExpectedLot",
     "LotId",

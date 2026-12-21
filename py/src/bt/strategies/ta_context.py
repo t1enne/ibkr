@@ -23,7 +23,7 @@ Example from a DSL strategy::
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -31,6 +31,8 @@ import numpy as np
 import pandas as pd
 
 from src.bt.strategies.series import SeriesView
+from src.bt.strategies.types import RollingSpan, TaInit
+from src.indicators.types import OhlcBars, OhlcvBars
 
 if TYPE_CHECKING:
     from src.bt.engine.candle_store import CandleStore
@@ -51,6 +53,10 @@ FeedKey = tuple[str, str]
 # Guard for the volume-weighted denominator: a window whose volume sums to
 # (near) zero has no meaningful VWATR and must yield NaN, not inf.
 _EPS = 1e-12
+
+#: Frozen default span for :meth:`TaContext.vwatr_baseline` (immutable, so one
+#: shared instance is equivalent to constructing one per call; B008).
+_DEFAULT_SPAN = RollingSpan()
 
 
 @dataclass(frozen=True)
@@ -94,13 +100,12 @@ class TaContext:
     def __init__(
         self,
         complete: dict[FeedKey, dict[str, np.ndarray]],
-        symbols: tuple[str, ...],
-        base_interval: str,
+        init: TaInit,
         timestamps: dict[FeedKey, np.ndarray] | None = None,
     ) -> None:
         self._complete = complete
-        self._symbols = symbols
-        self._base_interval = base_interval
+        self._symbols = tuple(init.symbols)
+        self._base_interval = init.base_interval
         self._cache: dict[CacheKey, np.ndarray] = {}
         self._store: CandleStore | None = None
         self._compute_count = 0  # number of full-series indicator computes
@@ -117,24 +122,20 @@ class TaContext:
     # -- construction ---------------------------------------------------------
 
     @classmethod
-    def from_data(
-        cls,
-        data: pd.DataFrame,
-        symbols: Iterable[str],
-        base_interval: str,
-        htf_feeds: Mapping[str, pd.DataFrame] | None = None,
-    ) -> TaContext:
+    def from_data(cls, data: pd.DataFrame, init: TaInit) -> TaContext:
         """Build a TaContext from a MultiIndex-column OHLCV DataFrame.
 
         Extracts per-symbol numpy arrays once (a cheap copy of the base arrays,
-        shared by every indicator via cached compute). ``htf_feeds`` (from
+        shared by every indicator via cached compute). ``init.htf_feeds`` (from
         :func:`src.bt.engine.utils.build_htf_feeds`) adds one feed per
         ``(symbol, freq)``, keyed by ``freq``; it must be the SAME mapping
         instance handed to ``candle_generator`` so HTF feed rows equal the HTF
-        rows the engine accumulates.
+        rows the engine accumulates. ``init.fundamentals``, when given, is bound
+        for the ``ctx.fundamentals`` metric accessors.
         """
         cols = data.columns if isinstance(data.columns, pd.MultiIndex) else None
-        syms = tuple(symbols)
+        syms = tuple(init.symbols)
+        base_interval = init.base_interval
 
         complete: dict[FeedKey, dict[str, np.ndarray]] = {}
         timestamps: dict[FeedKey, np.ndarray] = {}
@@ -142,7 +143,7 @@ class TaContext:
             arrays, stamps = _extract_symbol_arrays(data, cols, sym)
             complete[(sym, base_interval)] = arrays
             timestamps[(sym, base_interval)] = stamps
-        for freq, feed in (htf_feeds or {}).items():
+        for freq, feed in (init.htf_feeds or {}).items():
             if freq == base_interval:
                 raise ValueError(
                     f"HTF feed interval {freq!r} collides with the base interval"
@@ -151,7 +152,10 @@ class TaContext:
                 arrays, stamps = _extract_htf_arrays(feed, sym)
                 complete[(sym, freq)] = arrays
                 timestamps[(sym, freq)] = stamps
-        return cls(complete, syms, base_interval, timestamps)
+        ta = cls(complete, init, timestamps)
+        if init.fundamentals is not None:
+            ta.bind_fundamentals(init.fundamentals)
+        return ta
 
     def bind(self, store: CandleStore) -> None:
         """Bind the engine's CandleStore to share its cursor."""
@@ -318,9 +322,7 @@ class TaContext:
         a = self._series(sym, interval)
 
         def _calc() -> np.ndarray:
-            return _atr(
-                _ser(a["high"]), _ser(a["low"]), _ser(a["close"]), period
-            ).to_numpy()
+            return _atr(_ohlc_bars(a), period).to_numpy()
 
         return self._view(sym, self._compute(key, _calc), interval)
 
@@ -334,9 +336,7 @@ class TaContext:
         a = self._series(sym, interval)
 
         def _calc() -> np.ndarray:
-            return _adx(
-                _ser(a["high"]), _ser(a["low"]), _ser(a["close"]), period
-            ).to_numpy()
+            return _adx(_ohlc_bars(a), period).to_numpy()
 
         return self._view(sym, self._compute(key, _calc), interval)
 
@@ -362,13 +362,7 @@ class TaContext:
         a = self._series(sym, interval)
 
         def _calc() -> np.ndarray:
-            return _mfi(
-                _ser(a["high"]),
-                _ser(a["low"]),
-                _ser(a["close"]),
-                _ser(a["volume"]),
-                period,
-            ).to_numpy()
+            return _mfi(_ohlcv_bars(a), period).to_numpy()
 
         return self._view(sym, self._compute(key, _calc), interval)
 
@@ -402,7 +396,7 @@ class TaContext:
         a = self._series(sym, interval)
 
         def _calc() -> np.ndarray:
-            return _vwatr_np(a["high"], a["low"], a["close"], a["volume"], period)
+            return _vwatr_np(a, period)
 
         return self._view(sym, self._compute(key, _calc), interval)
 
@@ -440,55 +434,58 @@ class TaContext:
         return self._view(sym, arr, interval)
 
     def vwatr_baseline(
-        self, sym: str, period: int = 14, window: int = 60, interval: str | None = None
+        self,
+        sym: str,
+        span: RollingSpan = _DEFAULT_SPAN,
+        interval: str | None = None,
     ) -> SeriesView:
-        """Plain trailing rolling mean of :meth:`vwatr` over ``window`` bars.
+        """Plain trailing rolling mean of :meth:`vwatr` over ``span.window`` bars.
 
         The strategy's ``vwatr_base_win`` baseline: an expansion reference, not
         a signal. Computed from the VWATR series itself, so the head is NaN
-        until both the VWATR warm-up (``period`` bars) and the baseline window
-        are satisfied (``period + window - 1`` bars).
+        until both the VWATR warm-up (``span.period`` bars) and the baseline
+        window are satisfied (``period + window - 1`` bars).
         """
-        key = self._ck("vwatr_baseline", sym, interval, period, window)
+        key = self._ck("vwatr_baseline", sym, interval, span.period, span.window)
+        arr = self._compute(
+            key, lambda: self._vwatr_baseline_array(sym, span, interval)
+        )
+        return self._view(sym, arr, interval)
+
+    def _vwatr_baseline_array(
+        self, sym: str, span: RollingSpan, interval: str | None
+    ) -> np.ndarray:
+        """``vwatr(span.period)`` rolled by the plain mean over ``span.window``."""
         a = self._series(sym, interval)
-
-        def _calc() -> np.ndarray:
-            return _rolling_mean_np(
-                _vwatr_np(a["high"], a["low"], a["close"], a["volume"], period),
-                window,
-            )
-
-        return self._view(sym, self._compute(key, _calc), interval)
+        return _rolling_mean_np(_vwatr_np(a, span.period), span.window)
 
     def highest(self, sym: str, period: int, interval: str | None = None) -> SeriesView:
         """Pine ``highest`` — rolling maximum over ``period`` bars (incl. current)."""
-        return self._rolling_extreme(sym, "highest", period, interval)
+        key = self._ck("highest", sym, interval, period)
+        arr = self._compute(
+            key,
+            lambda: _rolling_extreme_np(
+                self._series(sym, interval)["close"], "highest", period
+            ),
+        )
+        return self._view(sym, arr, interval)
 
     def lowest(self, sym: str, period: int, interval: str | None = None) -> SeriesView:
         """Pine ``lowest`` — rolling minimum over ``period`` bars (incl. current)."""
-        return self._rolling_extreme(sym, "lowest", period, interval)
+        key = self._ck("lowest", sym, interval, period)
+        arr = self._compute(
+            key,
+            lambda: _rolling_extreme_np(
+                self._series(sym, interval)["close"], "lowest", period
+            ),
+        )
+        return self._view(sym, arr, interval)
 
     def sum(self, sym: str, period: int, interval: str | None = None) -> SeriesView:
         """Pine ``sum`` — rolling sum (e.g. volume) over ``period`` bars."""
         key = self._ck("sum", sym, interval, period)
         values = self._series(sym, interval)["close"]
         arr = self._compute(key, lambda: _rolling_sum_np(values, period))
-        return self._view(sym, arr, interval)
-
-    def _rolling_extreme(
-        self,
-        sym: str,
-        kind: str,
-        period: int,
-        interval: str | None,
-    ) -> SeriesView:
-        key = self._ck(kind, sym, interval, period)
-        arr = self._compute(
-            key,
-            lambda: _rolling_extreme_np(
-                self._series(sym, interval)["close"], kind, period
-            ),
-        )
         return self._view(sym, arr, interval)
 
     def close(self, sym: str, interval: str | None = None) -> SeriesView:
@@ -659,6 +656,21 @@ def _ser(arr: np.ndarray) -> pd.Series:
     return pd.Series(arr, dtype=np.float64)
 
 
+def _ohlc_bars(a: Mapping[str, np.ndarray]) -> OhlcBars:
+    """``high``/``low``/``close`` as the shared :class:`OhlcBars` bundle."""
+    return OhlcBars(high=_ser(a["high"]), low=_ser(a["low"]), close=_ser(a["close"]))
+
+
+def _ohlcv_bars(a: Mapping[str, np.ndarray]) -> OhlcvBars:
+    """``high``/``low``/``close``/``volume`` as the shared :class:`OhlcvBars` bundle."""
+    return OhlcvBars(
+        high=_ser(a["high"]),
+        low=_ser(a["low"]),
+        close=_ser(a["close"]),
+        volume=_ser(a["volume"]),
+    )
+
+
 def _pnl(values: np.ndarray, period: int, fn) -> np.ndarray:
     """Run a pandas indicator over one series, returning the numpy result."""
     return fn(_ser(values), period).to_numpy()
@@ -715,23 +727,18 @@ def _true_range_np(high: np.ndarray, low: np.ndarray, close: np.ndarray) -> np.n
     return tr
 
 
-def _vwatr_np(
-    high: np.ndarray,
-    low: np.ndarray,
-    close: np.ndarray,
-    volume: np.ndarray,
-    period: int,
-) -> np.ndarray:
+def _vwatr_np(a: Mapping[str, np.ndarray], period: int) -> np.ndarray:
     """Volume-weighted ATR: ``smooth(TR * volume) / smooth(volume)``.
 
+    ``a`` is one feed's field arrays (``high``/``low``/``close``/``volume``).
     ``smooth`` is a plain trailing rolling mean, and true range is itself NaN on
     bar 0, so the first ``period`` bars are NaN (NOT ``period - 1``: the NaN
     propagates through the window rather than being skip-filled). A window whose
     volume sum is ~0 yields NaN rather than inf.
     """
-    tr = _true_range_np(high, low, close)
-    num = _rolling_mean_np(tr * volume, period)
-    den = _rolling_mean_np(volume, period)
+    tr = _true_range_np(a["high"], a["low"], a["close"])
+    num = _rolling_mean_np(tr * a["volume"], period)
+    den = _rolling_mean_np(a["volume"], period)
     return _safe_div_np(num, den)
 
 
@@ -746,23 +753,15 @@ def _safe_div_np(num: np.ndarray, den: np.ndarray) -> np.ndarray:
 __all__ = ["OhlcvView", "TaContext", "init_ta"]
 
 
-def init_ta(
-    data: pd.DataFrame,
-    symbols: Iterable[str],
-    base_interval: str,
-    htf_feeds: Mapping[str, pd.DataFrame] | None = None,
-    fundamentals: Fundamentals | None = None,
-) -> TaContext:
+def init_ta(data: pd.DataFrame, init: TaInit) -> TaContext:
     """Convenience factory: build a TaContext from the base OHLCV feed.
 
     ``data`` must be the same MultiIndex-column DataFrame underlying the candle
     generator so indicator arrays line up 1:1 with the engine's cursor.
-    ``htf_feeds`` (from ``build_htf_feeds``) must be the SAME mapping instance
-    handed to ``candle_generator``, so HTF feed rows equal the accumulated rows.
-    ``fundamentals``, when given, is bound for the ``ctx.fundamentals``
-    metric accessors (raw per-metric SeriesViews, no scoring).
+    ``init.htf_feeds`` (from ``build_htf_feeds``) must be the SAME mapping
+    instance handed to ``candle_generator``, so HTF feed rows equal the
+    accumulated rows. ``init.fundamentals``, when given, is bound for the
+    ``ctx.fundamentals`` metric accessors (raw per-metric SeriesViews, no
+    scoring).
     """
-    ta = TaContext.from_data(data, symbols, base_interval, htf_feeds)
-    if fundamentals is not None:
-        ta.bind_fundamentals(fundamentals)
-    return ta
+    return TaContext.from_data(data, init)

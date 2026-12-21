@@ -17,8 +17,9 @@ import pandas as pd
 import pytest
 
 from src.bt import load_strategy
-from src.bt.engine.backtest import Backtest, run
+from src.bt.engine.backtest import Backtest, BacktestInputs, run
 from src.bt.strategies.dsl import StrategyContext, WarmupTradeError, strategy
+from src.bt.strategies.types import OrderSpec
 from src.bt.types import StrategyConfig
 from src.utils import parse_timestamp
 
@@ -80,7 +81,7 @@ def _count_phases(ctx: StrategyContext):
     seen = ctx.shared.setdefault("seen", [])
     seen.append((ctx.phase, ctx.candle.timestamp))
     ctx.shared["n"] = ctx.shared.get("n", 0) + 1
-    ctx.long(ctx.candle.symbol, size=0.05, reason="always")
+    ctx.long(ctx.candle.symbol, OrderSpec(size=0.05, reason="always"))
 
 
 @strategy(stateful=True)
@@ -101,8 +102,7 @@ def _warm_then_trade(ctx: StrategyContext):
     ctx.shared["entered"] = True
     ctx.long(
         ctx.candle.symbol,
-        size=0.5,
-        reason=f"{ctx.shared['bars']} warm bars",
+        OrderSpec(size=0.5, reason=f"{ctx.shared['bars']} warm bars"),
     )
 
 
@@ -112,7 +112,11 @@ def test_warmup_bars_feed_state_but_produce_no_trades() -> None:
     bt = Backtest(cfg)
     # 60 daily bars from Jan 1; trading starts Feb 15 (bar ~46).
     data = _daily_df(["AAPL"], 60)
-    results = run(bt, data, _FixtureMod(_warm_then_trade))
+    results = run(
+        bt,
+        data,
+        BacktestInputs(strategy_mod=_FixtureMod(_warm_then_trade)),
+    )
     trades = results.pf.trades
     assert len(trades) >= 1
     # Every trade is inside the trading window — none leaked from warmup.
@@ -127,7 +131,11 @@ def test_warmup_zero_is_a_pure_noop() -> None:
     bt = Backtest(cfg)
     assert bt.window.warmup_bars == 0
     data = _daily_df(["AAPL"], 5)
-    results = run(bt, data, _FixtureMod(_warm_then_trade))
+    results = run(
+        bt,
+        data,
+        BacktestInputs(strategy_mod=_FixtureMod(_warm_then_trade)),
+    )
     # First bar trades immediately.
     assert len(results.pf.trades) >= 1
     assert results.pf.trades[0].entry_time == pd.Timestamp("2024-01-01")
@@ -139,7 +147,11 @@ def test_state_persists_from_warmup_into_trading_window() -> None:
     cfg = _cfg(warmup="20d", trading_start="2024-01-21")
     bt = Backtest(cfg)
     data = _daily_df(["AAPL"], 40)
-    results = run(bt, data, _FixtureMod(_warm_then_trade))
+    results = run(
+        bt,
+        data,
+        BacktestInputs(strategy_mod=_FixtureMod(_warm_then_trade)),
+    )
     assert results.pf.trades, "expected a trade on the first trading bar"
     assert "warm bars" in str(results.pf.trades[0].reason)
     warm_bars = int(str(results.pf.trades[0].reason).split()[0])
@@ -151,7 +163,11 @@ def test_equity_curve_excludes_warmup_bars() -> None:
     cfg = _cfg(warmup="30d", trading_start="2024-02-15")
     bt = Backtest(cfg)
     data = _daily_df(["AAPL"], 60)
-    results = run(bt, data, _FixtureMod(_warm_then_trade))
+    results = run(
+        bt,
+        data,
+        BacktestInputs(strategy_mod=_FixtureMod(_warm_then_trade)),
+    )
     equity = results.pf.equity_curve
     assert len(equity) > 0, "expected equity points inside the trading window"
     # Warmup bars never contributed a mark.
@@ -165,7 +181,11 @@ def test_emitting_during_warmup_raises() -> None:
     bt = Backtest(cfg)
     data = _daily_df(["AAPL"], 40)
     with pytest.raises(WarmupTradeError) as exc:
-        run(bt, data, _FixtureMod(_count_phases))
+        run(
+            bt,
+            data,
+            BacktestInputs(strategy_mod=_FixtureMod(_count_phases)),
+        )
     msg = str(exc.value)
     assert "AAPL" in msg
     assert "2024-01" in msg
@@ -187,7 +207,7 @@ def test_wide_warmup_report_records_every_phase() -> None:
     def _record(ctx: StrategyContext):
         phases.append((ctx.phase, ctx.candle.timestamp))
 
-    run(bt, data, _FixtureMod(_record))
+    run(bt, data, BacktestInputs(strategy_mod=_FixtureMod(_record)))
     warm = [ts for ph, ts in phases if ph == "warmup"]
     trade = [ts for ph, ts in phases if ph == "trade"]
     assert warm, "expected warmup dispatches"
@@ -257,7 +277,7 @@ def test_each_fold_window_gets_its_own_warmup() -> None:
     are strictly before its own trading_start — i.e. the warmup is re-derived
     per window, not shared from the first.
     """
-    from src.bt.window import run_window
+    from src.bt.window import WindowRun, run_window
 
     warmups: dict[pd.Timestamp, int] = {}
 
@@ -271,7 +291,9 @@ def test_each_fold_window_gets_its_own_warmup() -> None:
 
     for start_iso in ("2024-01-11", "2024-02-11"):
         start = parse_timestamp(start_iso)
-        run_window(cfg, mod, data, None, start, parse_timestamp("2024-03-01"))
+        run_window(
+            WindowRun(cfg, mod, data, None, start, parse_timestamp("2024-03-01"))
+        )
         before = [ts for ts, w in warmups.items() if w == 1]
         assert before, f"no warmup dispatches before {start}"
         assert max(before) < start, "warmup dispatch landed inside the trading window"

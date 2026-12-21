@@ -5,7 +5,11 @@ from __future__ import annotations
 import pandas as pd
 
 from src.exec.refs import assign_seqs, order_ref, slug
-from src.utils import parse_timestamp
+
+# Not ``src.utils``: that module imports ``src.data`` at import time, and its
+# re-export of this leaf sits below that import, so importing ``src.utils``
+# first trips the ``src.data`` -> ``src.bt`` -> ``src.utils`` cycle.
+from src.timestamps import parse_timestamp
 
 
 def ts(value: str) -> pd.Timestamp:

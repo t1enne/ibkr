@@ -10,6 +10,7 @@ divergence.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 type TrendLabel = str | None  # "BULL" / "BEAR" / "RANGE" / None (unresolved)
 
@@ -41,12 +42,18 @@ def is_lowest_tf(iv: str, all_ivs: Sequence[str]) -> bool:
     return resolvable[iv] == min(resolvable.values())
 
 
+@dataclass(frozen=True)
+class AlignSpec:
+    """Knobs for ``weighted_align``: execution-TF weight and unresolved handling."""
+
+    lower_tf_weight: float = 1.0
+    drop_unresolved: bool = True
+
+
 def weighted_align(
     labels: Sequence[TrendLabel],
     ivs: Sequence[str],
-    lower_tf_weight: float,
-    *,
-    drop_unresolved: bool = True,
+    spec: AlignSpec = AlignSpec(),
 ) -> tuple[float, float, bool]:
     """Weighted long/short alignment over per-TF labels.
 
@@ -62,10 +69,10 @@ def weighted_align(
     another resolved label is ``BEAR``.
     """
     pairs = [
-        (lab, lower_tf_weight if is_lowest_tf(iv, ivs) else 1.0)
+        (lab, spec.lower_tf_weight if is_lowest_tf(iv, ivs) else 1.0)
         for lab, iv in zip(labels, ivs)
     ]
-    if drop_unresolved:
+    if spec.drop_unresolved:
         pairs = [(lab, w) for lab, w in pairs if lab is not None]
     total = sum(w for _, w in pairs)
     if total <= 0:

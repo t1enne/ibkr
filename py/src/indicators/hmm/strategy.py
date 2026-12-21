@@ -28,6 +28,7 @@ from dataclasses import dataclass
 
 from src.bt.state import BacktestState
 from src.indicators.hmm.online import MarketRegimeHMMOnline
+from src.indicators.hmm.types import HmmOnlineConfig
 
 
 @dataclass(frozen=True)
@@ -53,28 +54,9 @@ class OnlineRegime:
     which should be set to ~3780 for 1h bars and 252 for daily bars).
     """
 
-    def __init__(
-        self,
-        n_regimes: int = 3,
-        window_size: int = 500,
-        vol_window: int = 20,
-        momentum_window: int = 10,
-        retrain_interval: int = 50,
-        random_state: int = 42,
-        bars_per_year: int = 252,
-        fit_once: bool = False,
-    ) -> None:
+    def __init__(self, config: HmmOnlineConfig | None = None) -> None:
+        self._config = config if config is not None else HmmOnlineConfig()
         self._models: dict[str, MarketRegimeHMMOnline] = {}
-        self._n_regimes = n_regimes
-        self._window_size = window_size
-        self._vol_window = vol_window
-        self._momentum_window = momentum_window
-        self._retrain_interval = retrain_interval
-        self._random_state = random_state
-        self._bars_per_year = bars_per_year
-        #: Fit each symbol's model once and freeze it (see
-        #: ``MarketRegimeHMMOnline(fit_once=...)``).
-        self._fit_once = fit_once
 
     def observe(
         self,
@@ -95,16 +77,7 @@ class OnlineRegime:
 
         model = self._models.get(symbol)
         if model is None:
-            model = MarketRegimeHMMOnline(
-                n_regimes=self._n_regimes,
-                window_size=self._window_size,
-                vol_window=self._vol_window,
-                momentum_window=self._momentum_window,
-                retrain_interval=self._retrain_interval,
-                random_state=self._random_state,
-                bars_per_year=self._bars_per_year,
-                fit_once=self._fit_once,
-            )
+            model = MarketRegimeHMMOnline(self._config)
             self._models[symbol] = model
 
         value = model.update(float(close))

@@ -12,6 +12,7 @@ from src.bt.regime.gates import (
     sma_trend,
     weekly_above_sma,
 )
+from src.bt.regime.types import AboveSmaSpec, SmaTrendSpec, WeeklySmaSpec
 from src.bt.state import create_initial_backtest_state
 
 
@@ -65,17 +66,17 @@ def test_hostile_to():
 
 def test_sma_trend_bull():
     st = _state(["A"], {"A": _rising()})
-    assert sma_trend(st, "A", fast=50, slow=200, bar="1d").bull
+    assert sma_trend(st, "A", SmaTrendSpec(fast=50, slow=200, bar="1d")).bull
 
 
 def test_sma_trend_bear():
     st = _state(["A"], {"A": _rising(factor=0.999)})
-    assert sma_trend(st, "A", fast=50, slow=200, bar="1d").bear
+    assert sma_trend(st, "A", SmaTrendSpec(fast=50, slow=200, bar="1d")).bear
 
 
 def test_sma_trend_unknown_during_warmup():
     st = _state(["A"], {"A": _rising(n=50)})
-    gate = sma_trend(st, "A", fast=20, slow=200, bar="1d")
+    gate = sma_trend(st, "A", SmaTrendSpec(fast=20, slow=200, bar="1d"))
     assert gate.label is None
 
 
@@ -84,12 +85,12 @@ def test_sma_trend_unknown_during_warmup():
 
 def test_above_sma_rising():
     st = _state(["A"], {"A": _rising(n=300)})
-    assert above_sma(st, "A", window=50, bar="1d") is True
+    assert above_sma(st, "A", AboveSmaSpec(window=50, bar="1d")) is True
 
 
 def test_above_sma_missing_symbol_false():
     st = _state(["A"], {"A": _rising(n=300)})
-    assert above_sma(st, "NOPE", window=50, bar="1d") is False
+    assert above_sma(st, "NOPE", AboveSmaSpec(window=50, bar="1d")) is False
 
 
 def test_series_above_sma_nan_guard():
@@ -107,18 +108,24 @@ def test_series_above_sma_short_series():
 def test_weekly_above_sma_rising():
     st = _state(["A"], {"A": _rising(n=400)})
     cache: dict = {}
-    assert weekly_above_sma(st, "A", window=50, bar="1d", cache=cache) is True
-    assert weekly_above_sma(st, "A", window=50, bar="1d", cache=cache) is True  # cached
+    assert (
+        weekly_above_sma(st, "A", WeeklySmaSpec(window=50, bar="1d", cache=cache))
+        is True
+    )
+    assert (
+        weekly_above_sma(st, "A", WeeklySmaSpec(window=50, bar="1d", cache=cache))
+        is True
+    )  # cached
 
 
 def test_weekly_above_sma_falling():
     st = _state(["A"], {"A": _rising(n=400, factor=0.999)})
-    assert weekly_above_sma(st, "A", window=50, bar="1d") is False
+    assert weekly_above_sma(st, "A", WeeklySmaSpec(window=50, bar="1d")) is False
 
 
 def test_weekly_above_sma_short_history():
     st = _state(["A"], {"A": _rising(n=100)})
-    assert weekly_above_sma(st, "A", window=50, bar="1d") is False
+    assert weekly_above_sma(st, "A", WeeklySmaSpec(window=50, bar="1d")) is False
 
 
 # ------------------------------------------------ gates read state.candles ----

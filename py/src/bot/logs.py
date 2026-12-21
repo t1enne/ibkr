@@ -35,6 +35,15 @@ TickFn = Callable[[], "str | None"]
 
 
 @dataclass(frozen=True)
+class FollowStart:
+    """Where one following reader resumes: the file, byte offset and partial line."""
+
+    path: Path
+    offset: int
+    first: str = ""
+
+
+@dataclass(frozen=True)
 class LogTail:
     """What one target's log held at read time, plus the offset a follow resumes.
 
@@ -82,13 +91,14 @@ def read_tail(scope: str, path: Path, limit: int | None) -> LogTail:
     return LogTail(scope, path, tuple(lines), offset, False)
 
 
-def follow(path: Path, offset: int, tick: TickFn, first: str = "") -> Iterator[str]:
-    """Yield appended lines past *offset*, one bounded poll per *tick*.
+def follow(start: FollowStart, tick: TickFn) -> Iterator[str]:
+    """Yield appended lines past ``start.offset``, one bounded poll per *tick*.
 
     ``tick`` is the whole wait: production sleeps :data:`FOLLOW_POLL_S` and
     returns ``""``; a test returns ``""`` at once and ``None`` to end the
-    stream. *first* is a partial line the previous read already consumed, which
-    is carried so no bytes are lost across the seam and none is printed twice.
+    stream. ``start.first`` is a partial line the previous read already
+    consumed, which is carried so no bytes are lost across the seam and none is
+    printed twice.
 
     Rotation and truncation look alike — the file is shorter than our position,
     or gone — and both reopen from zero, which is where a rotated file's
@@ -96,11 +106,11 @@ def follow(path: Path, offset: int, tick: TickFn, first: str = "") -> Iterator[s
     LONGER than our position is caught by the inode check in :func:`_reopen`,
     so our own rename-based rotation cannot leave a follower on the old file.
     """
-    assert offset >= 0, "an offset is a byte count"
-    handle = path.open("rb") if path.is_file() else None
+    assert start.offset >= 0, "an offset is a byte count"
+    handle = start.path.open("rb") if start.path.is_file() else None
     if handle is not None:
-        handle.seek(min(offset, _size(path)))
-    pending = first
+        handle.seek(min(start.offset, _size(start.path)))
+    pending = start.first
     try:
         while True:
             if handle is not None:
@@ -108,7 +118,7 @@ def follow(path: Path, offset: int, tick: TickFn, first: str = "") -> Iterator[s
                 yield from text.splitlines()
             if tick() is None:
                 return
-            handle, pending = _reopen(handle, path, pending)
+            handle, pending = _reopen(handle, start.path, pending)
     finally:
         if handle is not None:
             handle.close()
@@ -184,6 +194,7 @@ def sleep_tick() -> str:
 __all__ = [
     "DEFAULT_TAIL",
     "FOLLOW_POLL_S",
+    "FollowStart",
     "LogTail",
     "follow",
     "read_tail",

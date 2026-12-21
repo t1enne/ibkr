@@ -35,16 +35,13 @@ def _loader(closes: dict[str, float]) -> Callable[..., pd.DataFrame]:
     # MultiIndex columns (symbol, field), like the real loader.
     full = pd.concat({"SPY": fields}, axis=1)
 
-    def fake(
-        symbols: list[str],
-        start: pd.Timestamp,
-        end: pd.Timestamp,
-        bar: str,
-        max_gap: pd.Timedelta | None = None,
-    ) -> pd.DataFrame:
+    def fake(symbols: list[str], window, policy) -> pd.DataFrame:
         assert symbols == ["SPY"]
-        assert bar == "1d"
-        return full.loc[(full.index >= start) & (full.index <= end)]
+        assert window.bar == "1d"
+        assert policy.max_gap == pd.Timedelta.max
+        return full.loc[
+            (full.index >= window.from_datetime) & (full.index <= window.to_datetime)
+        ]
 
     return fake
 

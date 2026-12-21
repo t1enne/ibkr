@@ -48,8 +48,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import StrategyParams
+from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 from src.indicators.hmm.strategy import OnlineRegime, OnlineRegimeResult
+from src.indicators.hmm.types import HmmOnlineConfig
 
 STRATEGY_TYPE = "hmm_regime_filter"
 
@@ -100,14 +101,16 @@ def _observe(ctx: StrategyContext, params: Params) -> OnlineRegimeResult:
     model: OnlineRegime = ctx.shared.setdefault(
         _REGIME,
         OnlineRegime(
-            n_regimes=_N_REGIMES,
-            window_size=params.window_size,
-            vol_window=_VOL_WINDOW,
-            momentum_window=_MOMENTUM_WINDOW,
-            retrain_interval=10**9,  # irrelevant with fit_once, kept explicit
-            random_state=42,
-            bars_per_year=_BARS_PER_YEAR,
-            fit_once=True,
+            HmmOnlineConfig(
+                n_regimes=_N_REGIMES,
+                window_size=params.window_size,
+                vol_window=_VOL_WINDOW,
+                momentum_window=_MOMENTUM_WINDOW,
+                retrain_interval=10**9,  # irrelevant with fit_once, kept explicit
+                random_state=42,
+                bars_per_year=_BARS_PER_YEAR,
+                fit_once=True,
+            )
         ),
     )
     return model.observe(ctx.state, ctx.candle.symbol, interval)
@@ -148,12 +151,14 @@ def on_candle(ctx: StrategyContext) -> None:
             # invested" — 99% of what the book is worth at entry.
             ctx.long(
                 symbol,
-                size=params.size,
-                size_mode="equity",
-                reason="regime_trend_entry",
+                OrderSpec(
+                    size=params.size,
+                    size_mode="equity",
+                    reason="regime_trend_entry",
+                ),
             )
         return
 
     # Exits are never gated by the regime (rule 2).
     if trend_down:
-        ctx.close(symbol, reason="sma_exit")
+        ctx.close(symbol, CloseSpec(reason="sma_exit"))

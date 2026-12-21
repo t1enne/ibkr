@@ -13,19 +13,18 @@ from src.indicators.adaptive_entropy.types import (
     AdaptiveEntropyResult,
 )
 from src.indicators.adaptive_entropy.validate import NonFiniteBarError
+from src.indicators.types import OhlcBars
 
 
-def _frame(closes: pd.Series) -> tuple[pd.Series, pd.Series, pd.Series]:
-    """Build high/low from closes (1% range) for the batch API."""
-    high = closes * 1.01
-    low = closes * 0.99
-    return closes, high, low
+def _bars(closes: pd.Series, high: pd.Series, low: pd.Series) -> OhlcBars:
+    """Bundle OHLC series for the batch API."""
+    return OhlcBars(high=high, low=low, close=closes)
 
 
 def test_batch_empty_input():
     closes = pd.Series([], dtype=float)
     high, low = closes.copy(), closes.copy()
-    df = adaptive_entropy(closes, high, low)
+    df = adaptive_entropy(_bars(closes, high, low))
     assert df.empty
 
 
@@ -34,7 +33,7 @@ def test_batch_constant_series_no_nan_blowup():
     indicator stays well-formed (no NaN explosion, no division-by-zero)."""
     closes = pd.Series([100.0] * 60)
     high, low = closes.copy(), closes.copy()
-    df = adaptive_entropy(closes, high, low, AdaptiveEntropyConfig(lookback=25))
+    df = adaptive_entropy(_bars(closes, high, low), AdaptiveEntropyConfig(lookback=25))
     assert len(df) == 60
     assert set(df.columns) == {
         "close",
@@ -63,7 +62,7 @@ def test_batch_warmup_nan_then_defined():
     closes = pd.Series(100.0 * np.exp(np.cumsum(rng.normal(0, 0.01, 120))))
     high, low = closes * 1.01, closes * 0.99
     cfg = AdaptiveEntropyConfig(lookback=25)
-    df = adaptive_entropy(closes, high, low, cfg)
+    df = adaptive_entropy(_bars(closes, high, low), cfg)
 
     # First bar: entropy is NaN (no returns yet). By row ~30 the window is warm.
     assert pd.isna(df["entropy"].iloc[0])
@@ -85,7 +84,7 @@ def test_batch_clear_uptrend_is_bullish():
     closes = pd.Series([110.0 * 1.005**i for i in range(80)])
     high, low = closes * 1.01, closes * 0.99
     cfg = AdaptiveEntropyConfig(lookback=25)
-    df = adaptive_entropy(closes, high, low, cfg)
+    df = adaptive_entropy(_bars(closes, high, low), cfg)
     warm = df[df["entropy"].notna()]
     assert warm["trend"].iloc[-1] == 1
 
@@ -95,7 +94,7 @@ def test_batch_clear_downtrend_is_bearish():
     closes = pd.Series([110.0 * 0.995**i for i in range(80)])
     high, low = closes * 1.01, closes * 0.99
     cfg = AdaptiveEntropyConfig(lookback=25)
-    df = adaptive_entropy(closes, high, low, cfg)
+    df = adaptive_entropy(_bars(closes, high, low), cfg)
     warm = df[df["entropy"].notna()]
     assert warm["trend"].iloc[-1] == -1
 
@@ -108,7 +107,7 @@ def test_batch_entropy_warmup_starts_exactly_at_lookback():
     closes = pd.Series(100.0 * np.exp(np.cumsum(rng.normal(0, 0.01, 80))))
     high, low = closes * 1.01, closes * 0.99
     cfg = AdaptiveEntropyConfig(lookback=25)
-    df = adaptive_entropy(closes, high, low, cfg)
+    df = adaptive_entropy(_bars(closes, high, low), cfg)
 
     entropy = df["entropy"]
     # Defined exactly from bar `lookback` onward (0-indexed).
@@ -125,7 +124,7 @@ def test_online_matches_batch():
     low = closes * 0.99
     cfg = AdaptiveEntropyConfig(lookback=25)
 
-    df = adaptive_entropy(closes, high, low, cfg)
+    df = adaptive_entropy(_bars(closes, high, low), cfg)
     batch = df[df["entropy"].notna()].iloc[-1]
 
     online = OnlineAdaptiveEntropy(cfg)
@@ -150,7 +149,7 @@ def test_online_full_bar_for_bar_parity():
     low = closes * 0.98
     cfg = AdaptiveEntropyConfig(lookback=25)
 
-    df = adaptive_entropy(closes, high, low, cfg)
+    df = adaptive_entropy(_bars(closes, high, low), cfg)
     online = OnlineAdaptiveEntropy(cfg)
 
     rets: list[tuple[int, AdaptiveEntropyResult]] = []
@@ -228,7 +227,7 @@ def test_batch_rejects_non_finite_series():
     low = closes * 0.99
     high.iloc[7] = float("nan")
     with pytest.raises(NonFiniteBarError) as err:
-        adaptive_entropy(closes, high, low, AdaptiveEntropyConfig(lookback=5))
+        adaptive_entropy(_bars(closes, high, low), AdaptiveEntropyConfig(lookback=5))
     assert "high" in str(err.value)
     assert "index 7" in str(err.value)
 
@@ -243,7 +242,9 @@ def test_online_and_batch_agree_on_rejection():
     closes_bad.iloc[bad_bar] = float("nan")
 
     with pytest.raises(NonFiniteBarError):
-        adaptive_entropy(closes_bad, high, low, AdaptiveEntropyConfig(lookback=5))
+        adaptive_entropy(
+            _bars(closes_bad, high, low), AdaptiveEntropyConfig(lookback=5)
+        )
 
     model = OnlineAdaptiveEntropy(AdaptiveEntropyConfig(lookback=5))
     with pytest.raises(NonFiniteBarError):

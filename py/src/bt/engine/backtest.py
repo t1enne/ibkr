@@ -53,9 +53,10 @@ import pandas as pd
 from src.bt.engine.candle_store import CandleRows, CandleStore
 from src.bt.engine.utils import build_htf_feeds, candle_generator, merge_bt_state
 from src.bt.metrics import calculate_portfolio_result
-from src.bt.options import BtOptions, merge_bt_options
+from src.bt.options import BtOptionOverrides, BtOptions, merge_bt_options
 from src.bt.strategies import resolve_params
 from src.bt.strategies.ta_context import TaContext
+from src.bt.strategies.types import TaInit
 from src.bt.warmup import parse_warmup_bars
 from src.config import read_bt_config
 
@@ -66,16 +67,18 @@ from src.bt.exchange.ports import FillSurface
 from src.bt.portfolio.pure import (
     FillRejection,
     ScaleRecord,
+    SettlementOptions,
     apply_stop_updates,
 )
 from src.bt.risk.handlers import RiskHandler
-from src.bt.size.pure import SizingParams, equity_of, sized_signal
+from src.bt.size.pure import SizingInputs, SizingParams, equity_of, sized_signal
 from src.bt.state import (
     ActionType,
     BacktestState,
     Candle,
     EquityPoint,
     ExecutionParams,
+    ExecutionParamsConfig,
     FillEvent,
     PortfolioState,
     RiskConfig,
@@ -88,6 +91,7 @@ from src.bt.state import (
 from src.bt.types import (
     BacktestResults,
     EngineWindow,
+    PortfolioResultInputs,
     StrategyConfig,
 )
 from src.utils import parse_timestamp
@@ -120,9 +124,11 @@ class Backtest:
             test_end=parse_timestamp(self.config.trading_end),
         )
         self.execution_params = create_execution_params(
-            spread_bps=self.config.spread_bps,
-            slippage_bps=self.config.slippage_bps,
-            fixed_commission=self.config.commission,
+            ExecutionParamsConfig(
+                spread_bps=self.config.spread_bps,
+                slippage_bps=self.config.slippage_bps,
+                fixed_commission=self.config.commission,
+            )
         )
         # SL/TP is strategy-owned (set per-trade on TradeSignal from
         # strategy_params). No config-level fallback: zero pct means the risk
@@ -136,27 +142,76 @@ class Backtest:
         # No CLI flag here: the bulkhead is the config's own field, then the
         # operator file, then the code default (see ``merge_bt_options``).
         self.fill_next_bar = merge_bt_options(
-            None,
+            BtOptionOverrides(strategy_field=self.config.fill_next_bar),
             read_bt_config(),
             BtOptions(),
-            strategy_field=self.config.fill_next_bar,
         ).fill_next_bar
+
+
+@dataclass(frozen=True)
+class BacktestInputs:
+    """One backtest's inputs — the shared payload of ``run`` and ``run_backtest``.
+
+    ``run`` requires ``strategy_mod`` and derives the transport fields
+    (``candle_gen``, ``exchange``, ``risk_handler``, ``ta``, ``strategy_state``,
+    ``htf_intervals``) from ``data``. ``run_backtest`` requires those transport
+    fields and runs the caller's wiring verbatim. ``evaluation_clock_check`` is
+    read by ``run`` only.
+    """
+
+    strategy_mod: Any = None
+    benchmark_curves: Mapping[str, pd.Series] | None = None
+    ta: TaContext | None = None
+    strategy_state: dict | None = None
+    fundamentals: Any = None
+    macro: Any = None
+    signal_observer: Callable | None = None
+    htf_intervals: frozenset[str] | None = None
+    initial_state: BacktestState | None = None
+    candle_gen: Generator[Candle] | None = None
+    exchange: FillSurface | None = None
+    risk_handler: RiskHandler | None = None
+    evaluation_clock_check: bool = True
+
+
+@dataclass(frozen=True)
+class _CohortBatch:
+    """One phase's cohort to settle: pre-phase state, pairs and phase switch."""
+
+    state: BacktestState
+    cohort: list[tuple[TradeSignal, Candle]]
+    skip_next_open: bool
+
+
+@dataclass(frozen=True)
+class _SignalInput:
+    """The per-call state/candle/phase inputs of ``_generate_signals``."""
+
+    state: BacktestState
+    candle: Candle
+    can_trade: bool
+
+
+@dataclass(frozen=True)
+class _EngineRuntime:
+    """One run's wiring and engine-owned sinks, shared by the run helpers."""
+
+    bt: Backtest
+    exchange: FillSurface
+    risk_handler: RiskHandler
+    resolved_params: object
+    strategy_fn: Callable | None
+    last_symbol: str | None
+    rows: CandleRows
+    eq_buffer: list[EquityPoint]
+    rejections: list[FillRejection]
+    scales: list[ScaleRecord]
+    signal_observer: Callable | None
 
 
 def run_backtest(
     bt: Backtest,
-    candle_gen: Generator[Candle],
-    exchange: FillSurface,
-    risk_handler: RiskHandler,
-    initial_state: BacktestState | None = None,
-    strategy_mod: Any = None,
-    benchmark_curves: Mapping[str, pd.Series] | None = None,
-    ta: TaContext | None = None,
-    strategy_state: dict | None = None,
-    fundamentals: Any = None,
-    macro: Any = None,
-    signal_observer: Callable | None = None,
-    htf_intervals: frozenset[str] | None = None,
+    inputs: BacktestInputs,
 ) -> tuple[BacktestResults, BacktestState]:
     """Run backtest with the given candle generator and handlers.
 
@@ -200,6 +255,22 @@ def run_backtest(
         Tuple of (BacktestResults, final BacktestState)
     """
     config = bt.config
+    candle_gen = inputs.candle_gen
+    assert candle_gen is not None, "BacktestInputs.candle_gen is required"
+    exchange = inputs.exchange
+    assert exchange is not None, "BacktestInputs.exchange is required"
+    risk_handler = inputs.risk_handler
+    assert risk_handler is not None, "BacktestInputs.risk_handler is required"
+    strategy_mod = inputs.strategy_mod
+    benchmark_curves = inputs.benchmark_curves
+    ta = inputs.ta
+    strategy_state = inputs.strategy_state
+    fundamentals = inputs.fundamentals
+    macro = inputs.macro
+    signal_observer = inputs.signal_observer
+    htf_intervals = inputs.htf_intervals
+    initial_state = inputs.initial_state
+
     _assert_dsl_strategy(strategy_mod, allow_none=True)
     _assert_benchmark_symbols_last(config)
     symbols = config.symbols
@@ -219,7 +290,6 @@ def run_backtest(
             symbols=symbols,
             initial_capital=config.initial_capital,
             start_timestamp=start_date,
-            rolling_window_size=config.rolling_window_size,
         )
 
     state = initial_state or get_initial_state()
@@ -258,6 +328,20 @@ def run_backtest(
         store.attach_macro(macro, config.bars[0])
     state = merge_bt_state(state, {"candles": store})
 
+    runtime = _EngineRuntime(
+        bt=bt,
+        exchange=exchange,
+        risk_handler=risk_handler,
+        resolved_params=resolved_params,
+        strategy_fn=strategy_fn,
+        last_symbol=last_symbol,
+        rows=rows,
+        eq_buffer=eq_buffer,
+        rejections=rejections,
+        scales=scales,
+        signal_observer=signal_observer,
+    )
+
     # Timestamp-grouped drain: candles are buffered by timestamp and the whole
     # bar is flushed through Stages 4-8 together, so Stage 4/6 settle as ONE
     # atomic cohort (see ``_flush_bar`` / ``apply_fills``). Buffering is what
@@ -275,22 +359,7 @@ def run_backtest(
         # cursor and shift fill timing. The base bar waits for its own next base
         # bar.
         if is_base and bar_ts is not None and candle.timestamp != bar_ts:
-            state = _flush_bar(
-                bar,
-                state,
-                exchange,
-                risk_handler,
-                config,
-                bt,
-                resolved_params,
-                strategy_fn,
-                last_symbol,
-                rows,
-                eq_buffer,
-                rejections,
-                scales,
-                signal_observer,
-            )
+            state = _flush_bar(bar, state, runtime)
             bar = []
         if is_base:
             bar_ts = candle.timestamp
@@ -304,30 +373,15 @@ def run_backtest(
             "warmup" if candle.timestamp < bt.window.test_start else "trade"
         )
         # Stage 1: stash EVERY candle (base + HTF) into the same accumulator
-        rows, state = _append_candle(rows, state, candle, config.bars[0])
+        _append_candle(candle, runtime)
         if is_base:
             bar.append(candle)
 
     if bar:
-        state = _flush_bar(
-            bar,
-            state,
-            exchange,
-            risk_handler,
-            config,
-            bt,
-            resolved_params,
-            strategy_fn,
-            last_symbol,
-            rows,
-            eq_buffer,
-            rejections,
-            scales,
-            signal_observer,
-        )
+        state = _flush_bar(bar, state, runtime)
 
     # Finalize: close positions, build results
-    state = _finalize(state, exchange, bt.execution_params, equity_points=eq_buffer)
+    state = _finalize(state, runtime)
 
     # Build equity series, deduplicating by timestamp (equity curve
     # accumulates one point per candle = N points per timestamp).
@@ -351,13 +405,15 @@ def run_backtest(
     # If no benchmark symbols configured, alpha/beta will be 0.0/1.0.
     first_bm = next(iter(bm_curves.values()), None) if bm_curves else None
     pf_result = calculate_portfolio_result(
-        equity_series,
-        state.portfolio.trades,
-        state.portfolio.initial_capital,
-        benchmark_curve=first_bm,
-        equity_points=state.portfolio.equity_curve,
-        scaled_trades=sum(len(record.members) for record in scales),
-        rejected_trades=len(rejections),
+        PortfolioResultInputs(
+            equity_curve=equity_series,
+            trades=state.portfolio.trades,
+            initial_capital=state.portfolio.initial_capital,
+            benchmark_curve=first_bm,
+            equity_points=state.portfolio.equity_curve,
+            scaled_trades=sum(len(record.members) for record in scales),
+            rejected_trades=len(rejections),
+        )
     )
 
     return (
@@ -375,14 +431,15 @@ def run_backtest(
 def build_benchmark_curves(
     bm_df: pd.DataFrame,
     config: StrategyConfig,
-    test_start: pd.Timestamp,
-    test_end: pd.Timestamp,
+    window: EngineWindow,
 ) -> dict[str, pd.Series]:
     """Build benchmark curves from an already-loaded benchmark DataFrame.
 
     Pure and window-parameterised so a caller can load benchmark candles once
     and slice per window (avoids a DB reload every window).
     """
+    test_start = window.test_start
+    test_end = window.test_end
     bm_curves: dict[str, pd.Series] = {}
     closes: dict[str, pd.Series] = {}
     for bm_sym in config.benchmark_symbols:
@@ -426,6 +483,7 @@ def build_benchmark_curves(
 def _get_bench_curves(config: StrategyConfig, bt: Backtest):
     from src.bt.data_feed import load_candles
     from src.bt.warmup import warmup_start
+    from src.data.types import CandleWindow
 
     if not config.benchmark_symbols:
         return {}
@@ -433,13 +491,13 @@ def _get_bench_curves(config: StrategyConfig, bt: Backtest):
     try:
         bm_df = load_candles(
             config.benchmark_symbols,
-            warmup_start(bt.window.test_start, config.warmup),
-            bt.window.test_end,
-            config.bars[0],
+            CandleWindow(
+                from_datetime=warmup_start(bt.window.test_start, config.warmup),
+                to_datetime=bt.window.test_end,
+                bar=config.bars[0],
+            ),
         )
-        return build_benchmark_curves(
-            bm_df, config, bt.window.test_start, bt.window.test_end
-        )
+        return build_benchmark_curves(bm_df, config, bt.window)
     except Exception:  # noqa: BLE001  # benchmark curves degrade to empty
         return {}
 
@@ -470,13 +528,8 @@ def _close_fill_qty(signal: TradeSignal, portfolio: PortfolioState) -> float:
 
 
 def _execute_cohort(
-    state: BacktestState,
-    cohort: list[tuple[TradeSignal, Candle]],
-    exchange: FillSurface,
-    exec_params: ExecutionParams,
-    sizing: SizingParams,
-    skip_next_open: bool,
-    scale_cohorts: bool = True,
+    batch: _CohortBatch,
+    runtime: _EngineRuntime,
 ) -> tuple[BacktestState, tuple[FillRejection, ...], tuple[ScaleRecord, ...]]:
     """Build one phase's fills and settle them atomically in ONE pure call.
 
@@ -493,6 +546,9 @@ def _execute_cohort(
     other symbol keeps its pending signals (a symbol with no bar this timestamp
     fills at its next one). Returns the new state and the drained symbols.
     """
+    state = batch.state
+    cohort = batch.cohort
+    bt = runtime.bt
     if not cohort:
         return state, (), ()
     equity = equity_of(state.portfolio)
@@ -503,19 +559,31 @@ def _execute_cohort(
             # Lifecycle/level action, never a fill: defensive skip — the bar
             # drain in ``_flush_bar`` already keeps these out of a cohort.
             continue
-        if skip_next_open and signal.fill_at_next_open:
+        if batch.skip_next_open and signal.fill_at_next_open:
             continue
         if signal.action in (ActionType.long, ActionType.short):
-            signal = sized_signal(signal, equity, state.portfolio.cash, candle, sizing)
+            signal = sized_signal(
+                signal,
+                SizingInputs(
+                    equity=equity,
+                    cash=state.portfolio.cash,
+                    price=candle.close,
+                ),
+                bt.sizing,
+            )
         elif signal.action == ActionType.close and signal.qty <= 0:
             signal = replace(signal, qty=_close_fill_qty(signal, state.portfolio))
-        fills.append(exchange.execute_signal(signal, candle, exec_params))
+        fills.append(
+            runtime.exchange.execute_signal(signal, candle, bt.execution_params)
+        )
         drained.append(signal.symbol)
-    portfolio, rejections, scales = exchange.settle_cohort(
+    portfolio, rejections, scales = runtime.exchange.settle_cohort(
         state.portfolio,
         tuple(fills),
-        scale_cohorts=scale_cohorts,
-        commission_model=exec_params.commission_model,
+        SettlementOptions(
+            scale_cohorts=bt.config.cohort_scaling,
+            commission_model=bt.execution_params.commission_model,
+        ),
     )
     pending = dict(state.pending_signals)
     for sym in drained:
@@ -551,18 +619,7 @@ def _mark_bar(state: BacktestState, bar: list[Candle]) -> BacktestState:
 def _flush_bar(
     bar: list[Candle],
     state: BacktestState,
-    exchange: FillSurface,
-    risk_handler: RiskHandler,
-    config: StrategyConfig,
-    bt: Backtest,
-    resolved_params: object,
-    strategy_fn: Callable | None,
-    last_symbol: str | None,
-    rows: CandleRows,
-    eq_buffer: list,
-    rejections: list,
-    scales: list,
-    signal_observer: Callable | None,
+    runtime: _EngineRuntime,
 ) -> BacktestState:
     """Run one timestamp's base candles through Stages 3-8, cohort-atomic.
 
@@ -578,22 +635,14 @@ def _flush_bar(
     only (state warms, no fills, no risk, no marking).
     """
     ts = bar[0].timestamp
+    bt = runtime.bt
     in_warmup = ts < bt.window.test_start
     can_trade = bt.window.test_start <= ts <= bt.window.test_end
 
     if in_warmup:
         last = bar[-1]
-        if last.symbol == last_symbol:
-            state = _generate_signals(
-                state,
-                last,
-                resolved_params,
-                strategy_fn,
-                last_symbol,
-                True,
-                rows,
-                bt.fill_next_bar,
-            )
+        if last.symbol == runtime.last_symbol:
+            state = _generate_signals(_SignalInput(state, last, True), runtime)
         return state
 
     cohort4 = [
@@ -602,16 +651,10 @@ def _flush_bar(
         for sig in state.pending_signals.get(candle.symbol, ())
     ]
     state, rejected, scaled = _execute_cohort(
-        state,
-        cohort4,
-        exchange,
-        bt.execution_params,
-        bt.sizing,
-        False,
-        bt.config.cohort_scaling,
+        _CohortBatch(state, cohort4, False), runtime
     )
-    rejections.extend(rejected)
-    scales.extend(scaled)
+    runtime.rejections.extend(rejected)
+    runtime.scales.extend(scaled)
 
     # Mark EVERY symbol of the bar at THIS bar before the strategy runs. Stage 8
     # marks positions only AFTER Stage 5, so at evaluation time the symbols the
@@ -623,17 +666,7 @@ def _flush_bar(
     # Stage 8's later mark is idempotent (same close) and still appends the point.
     state = _mark_bar(state, bar)
 
-    state = _generate_signals(
-        state,
-        bar[-1],
-        resolved_params,
-        strategy_fn,
-        last_symbol,
-        can_trade,
-        rows,
-        bt.fill_next_bar,
-        signal_observer=signal_observer,
-    )
+    state = _generate_signals(_SignalInput(state, bar[-1], can_trade), runtime)
 
     # Drain every stop_update signal out of the pending buckets IMMEDIATELY:
     # a level arming order must never reach ``execute_signal`` (no fill, ever).
@@ -650,27 +683,14 @@ def _flush_bar(
     ]
     if cohort6:
         state, rejected, scaled = _execute_cohort(
-            state,
-            cohort6,
-            exchange,
-            bt.execution_params,
-            bt.sizing,
-            True,
-            bt.config.cohort_scaling,
+            _CohortBatch(state, cohort6, True), runtime
         )
-        rejections.extend(rejected)
-        scales.extend(scaled)
+        runtime.rejections.extend(rejected)
+        runtime.scales.extend(scaled)
 
     for candle in bar:
-        state = _check_risk(
-            state,
-            candle,
-            exchange,
-            risk_handler,
-            bt.execution_params,
-            bt.risk_config,
-        )
-        state = _mark_to_market(state, candle, eq_buffer)
+        state = _check_risk(state, candle, runtime)
+        state = _mark_to_market(state, candle, runtime.eq_buffer)
     if stop_updates:
         state = merge_bt_state(
             state,
@@ -723,15 +743,8 @@ def _drain_stop_updates(
 
 
 def _generate_signals(
-    state: BacktestState,
-    candle: Candle,
-    resolved_params: object,
-    strategy_fn: Callable | None,
-    last_symbol: str | None,
-    can_trade: bool,
-    rows: CandleRows,
-    fill_next_bar: bool,
-    signal_observer: Callable | None = None,
+    request: _SignalInput,
+    runtime: _EngineRuntime,
 ) -> BacktestState:
     """Run strategy on last symbol per timestamp, bucket signals by symbol.
 
@@ -741,7 +754,10 @@ def _generate_signals(
     would otherwise discard. ``None`` (default) keeps behavior byte-for-byte
     identical to earlier builds.
     """
-    if not (can_trade and strategy_fn and candle.symbol == last_symbol):
+    state = request.state
+    candle = request.candle
+    strategy_fn = runtime.strategy_fn
+    if not (request.can_trade and strategy_fn and candle.symbol == runtime.last_symbol):
         return state
 
     # Advance cursor so CandleStore only sees data up to this timestamp
@@ -766,14 +782,15 @@ def _generate_signals(
         )
 
     new_signals = _apply_fill_timing(
-        tuple(strategy_fn(state, candle, resolved_params)), fill_next_bar
+        tuple(strategy_fn(state, candle, runtime.resolved_params)),
+        runtime.bt.fill_next_bar,
     )
     if not new_signals:
         return state
 
-    if signal_observer is not None:
+    if runtime.signal_observer is not None:
         for sig in new_signals:
-            signal_observer(sig)
+            runtime.signal_observer(sig)
 
     # Bucket by symbol. Allocation is NOT stamped here: it needs the cohort's
     # fills (priced at the next bar) and the pre-execution book, which only exist
@@ -791,10 +808,7 @@ def _generate_signals(
 def _check_risk(
     state: BacktestState,
     candle: Candle,
-    exchange: FillSurface,
-    risk_handler: RiskHandler,
-    exec_params: ExecutionParams,
-    risk_config: RiskConfig,
+    runtime: _EngineRuntime,
 ) -> BacktestState:
     """Stage 8: Check stop-loss / take-profit and execute risk closes.
 
@@ -802,13 +816,15 @@ def _check_risk(
     portfolio carries persisted SL/TP levels (initialised or trailed) even
     when no risk event fires.
     """
-    risk_events, portfolio = risk_handler.check_risk(
-        state.portfolio, candle, risk_config
+    risk_events, portfolio = runtime.risk_handler.check_risk(
+        state.portfolio, candle, runtime.bt.risk_config
     )
 
     for event in risk_events:
-        fill = exchange.execute_risk_event(event, candle, exec_params)
-        portfolio = exchange.apply_fill(portfolio, fill)
+        fill = runtime.exchange.execute_risk_event(
+            event, candle, runtime.bt.execution_params
+        )
+        portfolio = runtime.exchange.apply_fill(portfolio, fill)
 
     return merge_bt_state(state, {"portfolio": portfolio, "risk_events": risk_events})
 
@@ -832,15 +848,15 @@ def _mark_to_market(
 
 
 def _append_candle(
-    rows: CandleRows,
-    state: BacktestState,
     candle: Candle,
-    base_interval: str,
-) -> tuple[CandleRows, BacktestState]:
+    runtime: _EngineRuntime,
+) -> None:
     """Stash candle row into numpy column arrays keyed by (symbol, interval).
 
     All candles — base and HTF — land in the same accumulator.
     """
+    rows = runtime.rows
+    base_interval = runtime.bt.config.bars[0]
     key = (candle.symbol, candle.interval or base_interval)
     if key not in rows:
         rows[key] = {
@@ -871,14 +887,10 @@ def _append_candle(
     cols["volume"][n] = candle.volume
     cols["_len"][0] = n + 1
 
-    return rows, state
-
 
 def _finalize(
     state: BacktestState,
-    exchange: FillSurface,
-    exec_params: ExecutionParams,
-    equity_points: list | tuple | None = None,
+    runtime: _EngineRuntime,
 ) -> BacktestState:
     """Close all positions at end of backtest.
 
@@ -887,6 +899,9 @@ def _finalize(
     the full, frozen tuple.
     """
     portfolio = state.portfolio
+    exchange = runtime.exchange
+    exec_params = runtime.bt.execution_params
+    equity_points = runtime.eq_buffer
 
     for symbol, positions_tuple in list(portfolio.positions.items()):
         for position in positions_tuple:
@@ -1085,14 +1100,7 @@ def _assert_evaluation_clock_covers_window(
 def run(
     bt: Backtest,
     data: pd.DataFrame,
-    strat_mod,
-    benchmark_curves: Mapping[str, pd.Series] | None = None,
-    signal_observer: Callable | None = None,
-    fundamentals: Any = None,
-    macro: Any = None,
-    *,
-    initial_state: BacktestState | None = None,
-    evaluation_clock_check: bool = True,
+    inputs: BacktestInputs,
 ) -> BacktestResults:
     """Convenience function for running backtest with defaults.
 
@@ -1123,7 +1131,7 @@ def run(
 
     # Enforce the DSL-only contract: ``strat_mod`` must be a ``@strategy``
     # adapter (required positional — every live caller passes ``init_strat``).
-    _assert_dsl_strategy(strat_mod, allow_none=False)
+    _assert_dsl_strategy(inputs.strategy_mod, allow_none=False)
     # Reject a config whose symbols[-1] (the evaluation clock) starts inside the
     # trading window — the engine fires only on it, so the run would be silently
     # truncated to the tail symbol's calendar (see the assertion's docstring).
@@ -1131,7 +1139,7 @@ def run(
     # The screen opts out: its trailing window starts trading exactly at the
     # first loaded bar, so the check is a false positive (bar-grid snap), not a
     # truncation guard.
-    if evaluation_clock_check:
+    if inputs.evaluation_clock_check:
         _assert_evaluation_clock_covers_window(data, bt.config)
 
     # Resample every HTF once and share the SAME mapping with both consumers:
@@ -1152,11 +1160,19 @@ def run(
     # per-access DataFrame rebuild. A stateful adapter additionally gets a
     # fresh cross-candle state holder for every run/window so concurrent
     # split/sweep/optimize workers can't share or race on strategy state.
-    on_candle = strat_mod.on_candle
+    on_candle = inputs.strategy_mod.on_candle
     from src.bt.strategies.ta_context import init_ta
 
-    ta = init_ta(data, bt.config.symbols, bt.config.bars[0], htf_feeds=htf_feeds)
+    ta = init_ta(
+        data,
+        TaInit(
+            symbols=tuple(bt.config.symbols),
+            base_interval=bt.config.bars[0],
+            htf_feeds=htf_feeds,
+        ),
+    )
     strategy_state = {} if getattr(on_candle, "stateful", False) else None
+    fundamentals = inputs.fundamentals
     if fundamentals is None:
         # Load the symbol set's as-first-stated fiscal series once per run. A
         # missing table / uncovered symbol yields empty series rather than
@@ -1164,6 +1180,7 @@ def run(
         from src.bt.strategies.fundamentals_context import load_fundamentals
 
         fundamentals = load_fundamentals(bt.config.symbols)
+    macro = inputs.macro
     if macro is None:
         # Load the FRED print series once per run. Macro is global (no symbol
         # axis) and lazy: nothing is read until a strategy asks for a stem, so a
@@ -1174,17 +1191,16 @@ def run(
 
     results, _ = run_backtest(
         bt,
-        gen,
-        exchange,
-        risk_handler,
-        strategy_mod=strat_mod,
-        benchmark_curves=benchmark_curves,
-        ta=ta,
-        strategy_state=strategy_state,
-        fundamentals=fundamentals,
-        macro=macro,
-        signal_observer=signal_observer,
-        initial_state=initial_state,
-        htf_intervals=frozenset(htf_intervals),
+        replace(
+            inputs,
+            candle_gen=gen,
+            exchange=exchange,
+            risk_handler=risk_handler,
+            ta=ta,
+            strategy_state=strategy_state,
+            fundamentals=fundamentals,
+            macro=macro,
+            htf_intervals=frozenset(htf_intervals),
+        ),
     )
     return results
