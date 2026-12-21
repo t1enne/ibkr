@@ -23,7 +23,7 @@ Four rules are load-bearing, each with its reason at the code:
 from __future__ import annotations
 
 import bisect
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Literal, NamedTuple, cast, get_args
@@ -57,6 +57,7 @@ _YEAR_SHIFT_DAYS: int = 365
 _FUND_MULT_LO: float = 0.05
 _FUND_MULT_HI: float = 4.0
 _FUND_SERIES_KEY = "_fund_amp_series"
+_FUND_CURVE_KEY = "_fund_amp_curve"
 _FUND_READ_KEY = "_fund_amp_read"
 _FUND_XS_KEY = "_fund_amp_xs"
 
@@ -242,6 +243,49 @@ class _Curve:
         return matches[-1] if matches else None
 
 
+class _CachedCurve(NamedTuple):
+    """A parsed curve and the visible-row count it was parsed at."""
+
+    count: int
+    curve: _Curve
+
+
+class _CurveView(Mapping[SeriesName, _Curve]):
+    """Lazy per-cursor view of one symbol's curves.
+
+    A series is parsed on first lookup and reused while its visible-row count is
+    unchanged, so a curve is built once per filing and shared across every metric
+    and read: a rule touches only the two or three series it names.
+    """
+
+    __slots__ = ("_cache", "_series", "_sym")
+
+    def __init__(
+        self,
+        cache: dict[tuple[str, SeriesName], _CachedCurve],
+        sym: str,
+        series: Mapping[SeriesName, SeriesPIT],
+    ) -> None:
+        self._cache = cache
+        self._sym = sym
+        self._series = series
+
+    def __getitem__(self, name: SeriesName) -> _Curve:
+        series = self._series[name]
+        count = series.visible
+        hit = self._cache.get((self._sym, name))
+        if hit is None or hit.count != count:
+            hit = _CachedCurve(count=count, curve=_Curve(series))
+            self._cache[(self._sym, name)] = hit
+        return hit.curve
+
+    def __iter__(self) -> Iterator[SeriesName]:
+        return iter(self._series)
+
+    def __len__(self) -> int:
+        return len(self._series)
+
+
 _Curves = Mapping[SeriesName, _Curve]
 _Rule = Callable[[_Curves, float | None], float | None]
 
@@ -417,6 +461,21 @@ _METRIC_RULES: dict[FundMetric, _Rule] = {
 assert set(_METRIC_RULES) == set(get_args(FundMetric)), "FundMetric drift"
 #: Every selectable metric, in ``_METRIC_RULES`` order.
 FUND_METRICS: tuple[FundMetric, ...] = tuple(_METRIC_RULES)
+#: Metrics that HAVE a value without a price, i.e. on the filing-step series
+#: path (``fund_series_at`` / ``ctx.fundamentals.<metric>``): ``FUND_METRICS``
+#: minus the price-dependent ones, which only the cursor path can read.
+FUND_SERIES_METRICS: tuple[FundMetric, ...] = tuple(
+    kind for kind in FUND_METRICS if kind not in _PRICE_METRICS
+)
+
+
+def _require_series_metric(kind: FundMetric) -> None:
+    """Raise unless ``kind`` has a value without a cursor close."""
+    if kind in _PRICE_METRICS:
+        raise ValueError(
+            f"{kind!r} is price-dependent: it is read per cursor bar via "
+            "fund_score/_metric_value, never on the filing-step series path"
+        )
 
 
 def _series_map(store: Fundamentals, sym: str) -> dict[SeriesName, SeriesPIT]:
@@ -450,16 +509,19 @@ def _series_for(ctx: StrategyContext, sym: str) -> dict[SeriesName, SeriesPIT]:
     return held
 
 
-def _curves(series: Mapping[SeriesName, SeriesPIT]) -> dict[SeriesName, _Curve]:
-    """Parse every series into a ``_Curve`` (per read, never cached)."""
-    return {name: _Curve(s) for name, s in series.items()}
+def _curves(ctx: StrategyContext, sym: str) -> _Curves:
+    """Lazy curve view for ``sym``, cached per (symbol, series) in ``ctx.shared``."""
+    cache: dict[tuple[str, SeriesName], _CachedCurve] = ctx.shared.setdefault(
+        _FUND_CURVE_KEY, {}
+    )
+    return _CurveView(cache, sym, _series_for(ctx, sym))
 
 
 def fund_ttm(
     ctx: StrategyContext, sym: str, series: SeriesName, lag: int = 0
 ) -> float | None:
     """``sym``'s TTM flow value for ``series`` ``lag`` years back, or None."""
-    window = _curves(_series_for(ctx, sym))[series].ttm(lag)
+    window = _curves(ctx, sym)[series].ttm(lag)
     return None if window is None else window.value
 
 
@@ -473,8 +535,10 @@ def fund_series_at(
 
     A metric can only change when a filing becomes visible, so the rule runs once
     per distinct ``filed`` stamp and a bar reads the last step at or before it.
-    Price-dependent kinds have no price here, so they are all NaN by design.
+    Raises ``ValueError`` for a price-dependent kind (``_PRICE_METRICS``): it has
+    no value without a cursor close, so it never belongs on this axis.
     """
+    _require_series_metric(kind)
     series = _series_map(store, sym)
     steps = tuple(sorted({s for pit in series.values() for s in pit.filed}))
     out = np.full(len(stamps), np.nan, dtype=np.float64)
@@ -488,7 +552,7 @@ def fund_series_at(
     values: list[float | None] = []
     for step in steps:
         probe[0] = step
-        value = rule(_curves(bound), None)
+        value = rule({name: _Curve(pit) for name, pit in bound.items()}, None)
         values.append(value if value is not None and np.isfinite(value) else None)
     for i, stamp in enumerate(stamps):
         idx = bisect.bisect_right(steps, stamp)
@@ -528,7 +592,7 @@ def _metric_value(ctx: StrategyContext, sym: str, kind: FundMetric) -> float | N
     hit = cache.get(key)
     if hit is not None and hit.count == count and hit.price == price:
         return hit.value
-    value = _METRIC_RULES[kind](_curves(series), price)
+    value = _METRIC_RULES[kind](_curves(ctx, sym), price)
     cache[key] = _FundRead(count=count, price=price, value=value)
     return value
 

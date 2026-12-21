@@ -25,6 +25,7 @@ from src.bt.strategies._fund_amp import (
     fund_cross_section,
     fund_score,
     fund_series_at,
+    fund_ttm,
 )
 from src.bt.strategies.dsl import StrategyContext
 from src.bt.strategies.fundamentals_context import Fundamentals
@@ -374,6 +375,42 @@ def test_visibility_follows_store_cursor() -> None:
     after = _ctx(rows, closes, cursor=lambda: parse_timestamp("2025-02-20"))
     assert fund_score(after, "AAA", tilt) > fund_score(after, "BBB", tilt)
     assert fund_score(after, "AAA", tilt) != pytest.approx(1.0)
+
+
+def test_curve_cache_follows_the_cursor() -> None:
+    """A cached curve must not outlive a cursor move that reveals a filing."""
+    probe: list[pd.Timestamp | None] = [parse_timestamp("2024-06-01")]
+    rows = {
+        "AAA": [
+            _row("income", "revenue", 100.0, "2023-12-31", filed="2024-02-15"),
+            _row("income", "revenue", 130.0, "2024-12-31", filed="2025-02-15"),
+        ]
+    }
+    ctx = _ctx(rows, {"AAA": 10.0}, cursor=lambda: probe[0])
+    assert fund_ttm(ctx, "AAA", "revenue") == pytest.approx(100.0)
+    # Repeat read at the same cursor is the cached curve, not a reparse.
+    assert fund_ttm(ctx, "AAA", "revenue") == pytest.approx(100.0)
+    probe[0] = parse_timestamp("2025-06-01")
+    assert fund_ttm(ctx, "AAA", "revenue") == pytest.approx(130.0)
+
+
+def test_price_metric_is_rejected_on_the_series_path() -> None:
+    """``fcfyield`` needs a cursor close, so both series gates refuse it."""
+    rows = {
+        "AAA": [
+            _row("cashflow", "free_cash_flow", 50.0, "2024-12-31"),
+            _row("balance", "shares_outstanding", 100.0, "2024-12-31"),
+        ]
+    }
+    store = Fundamentals.build(rows)
+    with pytest.raises(ValueError, match="price-dependent"):
+        fund_series_at(store, "AAA", "fcfyield", [parse_timestamp("2025-01-02")])
+    ctx = _ctx(rows, {"AAA": 10.0})
+    # The name gate refuses it up front, before any filing is even placed.
+    with pytest.raises(ValueError, match="unknown or price-dependent"):
+        ctx.ta._fundamental_series("fcfyield", "AAA", "1d")
+    # The per-bar path still serves it: that is where a close is bound.
+    assert _metric_value(ctx, "AAA", "fcfyield") == pytest.approx(0.05)
 
 
 def test_price_metric_recomputes_on_close_move() -> None:

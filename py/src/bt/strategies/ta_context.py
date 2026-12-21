@@ -494,15 +494,16 @@ class TaContext:
         value at a bar is the metric of the filings *filed at or before* that
         bar's timestamp (as-first-stated, cursor-truncated exactly like
         ``ctx.ta`` indicators). Unreadable windows are NaN, mirroring an
-        indicator's warm-up head. Raises when no store is bound, never serves
-        an empty one.
+        indicator's warm-up head. Raises when no store is bound, never serves an
+        empty one, and refuses price-dependent metrics (``fcfyield``): those need
+        the cursor close and live on the per-bar path only.
         """
-        from src.bt.strategies._fund_amp import FUND_METRICS
+        from src.bt.strategies._fund_amp import FUND_SERIES_METRICS
 
-        if metric not in FUND_METRICS:
+        if metric not in FUND_SERIES_METRICS:
             raise ValueError(
-                f"unknown fundamental metric {metric!r}; "
-                f"choose from {sorted(FUND_METRICS)}"
+                f"unknown or price-dependent fundamental metric {metric!r}; "
+                f"choose from {sorted(FUND_SERIES_METRICS)}"
             )
         self._require_fundamentals()
         key = self._ck("fundamental", sym, interval, metric)
