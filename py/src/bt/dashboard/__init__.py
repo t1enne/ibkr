@@ -37,6 +37,7 @@ def launch_dashboard(payload: dict[str, Any]) -> None:
     with tmp as fh:
         json.dump(payload, fh, default=_json_default)
     sys.stderr.write(f"dashboard payload: {tmp.name}\n")
+    env = {**os.environ, "STREAMLIT_BROWSER_GATHER_USAGE_STATS": "false"}
     subprocess.run(
         [
             sys.executable,
@@ -50,4 +51,5 @@ def launch_dashboard(payload: dict[str, Any]) -> None:
             tmp.name,
         ],
         check=False,
+        env=env,
     )
