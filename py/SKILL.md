@@ -30,10 +30,36 @@ Full backtesting agent for the IBKR PY quantitative trading toolkit. Design, imp
 The **strategy development lifecycle** below is mandatory. Do not skip stages,
 and do not grow scope before the current stage is signed off.
 
-### Stage 0 — Minimum parameters
+### Stage 0 — Prove the edge with IC, then minimum parameters
 
-Use **as few params as possible**. Before adding any param, stop and ask:
-_can the signal generation be rewritten so this param is unnecessary?_
+**Quantify the edge before writing anything.** A theory is a claim about
+predictive edge; until that claim is measured it is an assertion. Before a
+strategy config or module exists, write a research script (fine to write and
+run — leave no output files on disk, report the numbers) that computes the
+theory's information coefficient (IC):
+
+- **IC against forward returns, at the holding horizon the theory implies.**
+  Cross-sectional theories: rank (Spearman) correlation of the signal against
+  forward returns, per bar, across the dev universe — then aggregate the series
+  of per-bar ICs. Time-series (single-instrument) theories: the same
+  correlation on the signal's own forward-return series, reported the same way.
+- **Report the numbers, do not assert them:** mean IC; its t-stat / IC
+  information ratio over time; sign stability across sub-periods of the window;
+  IC decay across forward horizons (does the edge exist at the horizon the
+  strategy would hold?); and turnover / tail character (how often the signal
+  flips, how much of the edge sits in a few extreme bars).
+- **Gate — no proven IC, no config.** A theory that cannot show a clearly
+  positive mean IC, with significance that clears noise and a stable sign
+  across sub-periods, has NO EDGE TO CHASE: stop there, kill the idea, do not
+  write a config. The significance bar is a user-set gate, written as-is — not
+  a measured stat to re-derive (same convention as the Sharpe > 1.5 gate).
+
+Precedent: `scripts/analysis/fundamental_ic.py` — a cross-sectional, PIT
+fundamental IC study (per-bar rank IC, horizon decay).
+
+**Then minimum parameters.** Use **as few params as possible**. Before adding
+any param, stop and ask: _can the signal generation be rewritten so this param
+is unnecessary?_
 
 A param is a fitted degree of freedom. Every one you add trades robustness for
 `sweep` surface and invites curve-fit. Prefer:
@@ -71,10 +97,14 @@ map uses the regime and degrades gracefully — one score map replaces many
 static thresholds, so justify each score input (minimum-params payoff).
 Structural caps (max size, cash) still bind.
 
-### Stage 1 — Develop on 1 symbol, ≤1 year
+### Stage 1 — Develop on 10 symbols, 2 years
 
-Develop and iterate with **`symbols` = one instrument** and a trading window of
-**at most 1 year**. Fast iteration, and a small sample hides less.
+Write the strategy config with **`symbols` = 10 instruments** and a trading
+window of **2 years**. That is the development sample. Stage 0 already proved
+the raw signal; the config now has to show the edge survives fills, costs and
+portfolio constraints on a sample wide enough for signal-to-noise to be
+readable — a 1-symbol, 1-year run reports mostly noise, so its Sharpe barely
+answers anything.
 
 When the run completes, **spawn a specialized subagent to trade-review the run
 (`quant`, `trader`, or `reviewer`)**. The review stress-tests the **idea**, not the
@@ -120,20 +150,21 @@ this loop in order; do not expand (Stage 2) from a losing or unapproved run.
    No hypothesis, no change. This extends the Stage 1 trade-review body.
 2. **Sign-flip diagnostic — only if step 1 suggests the signal is
    systematically backwards.** Invert direction/score/threshold and run
-   `bt run` as a diagnostic only: same params, same window, 1 symbol, ≤1y.
+   `bt run` as a diagnostic only: same params, same window, 10 symbols, 2y.
    If the inverted signal wins and clears the Sharpe > 1.5 validation gate
    above, validate IS/OOS with `bt split` before believing it — a sign error
    found by flipping is a hypothesis, not an edge. Do not flip (record this
    in the fail note) when losses are at
    noise level, when costs/fills dominate either direction, or when the
-   apparent gain is a plausible one-symbol artifact.
+   apparent gain is a plausible artifact of this dev window.
 3. **Signal research pivot — if diagnosis and flip test do not explain or
    rescue it.** Return to Stage 0: redeclare Mean Reversion / Trend /
    Arbitrage; VIX is the only leading indicator, price-derived indicators
    only confirm/time/exit. Try a different signal family, trigger, or exit
    thesis — minimum new params, prefer dynamic score→size over binary
-   filters. Each pivot is a new hypothesis: test on 1 symbol, ≤1y, then
-   Stage 1 trade-review and user approval before any Stage 2 expansion.
+   filters. Each pivot is a new hypothesis: test on the 10-symbol / 2-year
+   dev window, then Stage 1 trade-review and user approval before any Stage 2
+   expansion.
 4. **Anti-overfit / kill.** Hard rules: no `bt sweep` to save a loser; no
    new params or filters to patch a broken thesis; no re-running the same
    hypothesis with tweaks. Kill criteria: after diagnosis, a justified
@@ -149,13 +180,14 @@ this loop in order; do not expand (Stage 2) from a losing or unapproved run.
 ### Stage 2 — Expand only after approval
 
 On explicit user approval of the entries/exits, begin expanding. Grow **one
-axis at a time, exponentially** — do not jump to the final universe/window:
+axis at a time, exponentially** from the 10-symbol / 2-year dev sample — do not
+jump to the final universe/window:
 
-1. **Universe:** 1 → 2 → 4 → 8 → … symbols. Re-check `bt run` after each step.
-2. **Window:** 1y → 2y → 4y → full available history. Re-check after each step.
+1. **Universe:** 10 → 20 → 40 → … symbols. Re-check `bt run` after each step.
+2. **Window:** 2y → 4y → full available history. Re-check after each step.
 
 Exponential growth means the doubling step where the edge breaks is the answer
-you were looking for — a metric that collapses at 4 symbols or 2 years is
+you were looking for — a metric that collapses at 20 symbols or 4 years is
 evidence, not a setback. Post-gate, use `bt split --folds` to separate IS from
 OOS as the window grows; never tune on the expanded window without an OOS check.
 

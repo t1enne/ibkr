@@ -19,34 +19,59 @@ Hard rules (full text at the top of `SKILL.md`):
 - **Never filter or re-derive a run's output.** No `grep`/`head`/`tail` over the
   report, no recomputing metrics. The risk story (kurtosis, skewness, stability,
   per-symbol draws, worst-DD) is in the tail. Name any trim.
+- **Write no research artifacts unless explicitly asked.** No scratch result
+  dumps (`*.md`/`*.csv`/`*.json` reports) and no `strats/**/*.json` experiment
+  configs left on disk. Put the grid in ONE `bt sweep`/`optimize` invocation and
+  report the numbers in the reply. Create or edit a strategy config only when
+  the user asks for that file — never park experiments in `strats/wip/`; a
+  config is saved only once a run survives. Research **scripts** are fine to
+  write and run — just don't leave their output files behind (and a script is
+  still no substitute for `bt sweep`/`optimize`, see above).
 
 ### Strategy development lifecycle (mandatory)
 
 Full text in `SKILL.md` § Workflow. In order:
 
-1. **Minimum parameters.** Use as few params as possible. Before adding one, ask
+1. **Prove the edge with IC first.** Before any config or module exists,
+   quantify the theory's raw predictive edge: rank (Spearman) IC of the signal
+   against forward returns, per bar, at the holding horizon the theory implies
+   — across the dev universe if the signal is cross-sectional, on the signal's
+   own forward-return series if it is time-series — then aggregate the per-bar
+   ICs. Report mean IC, its t-stat / IC information ratio, sign stability
+   across sub-periods, IC decay across forward horizons, and turnover/tail
+   character. No clearly positive mean IC with noise-clearing significance and
+   a stable sign → no edge to chase: kill the idea, write no config. The
+   significance bar is a user-set gate (like Sharpe > 1.5). A research script
+   is fine — leave no output files behind. Precedent:
+   `scripts/analysis/fundamental_ic.py`.
+2. **Minimum parameters.** Use as few params as possible. Before adding one, ask
    whether the signal generation can be rewritten so the param is unnecessary.
    Every param is a fitted degree of freedom. Doctrine (full text SKILL.md
    Stage 0): declare Mean Reversion / Trend / Arbitrage; VIX is the only
    leading indicator (price-derived indicators only confirm/time/exit);
    prefer dynamic score→size (damp/amplify size via bands/distances/
    fundamentals/macros) over binary filters + fixed size.
-2. **Develop on 1 symbol, ≤1 year.** Keep the trading window to max 1 year and a
-   single symbol. Then spawn a specialized subagent to **trade-review the run**:
-   mechanical correctness is a one-line gate (rules faithful? lookahead? entries/
-   exits as stated?); the body stress-tests the idea — hold vs the episode the
-   entry presupposes (flag too-short/too-tight/whipsawed-out trades), MFE/MAE
+3. **Develop on 10 symbols, 2 years.** Write the config with **10 symbols** and
+   a **2-year window** — the development sample, wide enough for
+   signal-to-noise to be readable (1 symbol / ≤1y reports mostly noise). Then
+   spawn a specialized subagent to **trade-review the run**: mechanical
+   correctness is a one-line gate (rules faithful? lookahead? entries/exits as
+   stated?); the body stress-tests the idea — hold vs the episode the entry
+   presupposes (flag too-short/too-tight/whipsawed-out trades), MFE/MAE
    capture vs giveback, DD concentration, regime fragility, trigger noise — and
    ends with ranked improvement proposals (max ~5, minimal-param first). Report
    gate + findings + proposals; do not proceed until the **user approves the
    entries and exits**.
-3. **Expand exponentially after approval.** Grow one axis at a time — symbols
-   1 → 2 → 4 → 8 → …, window 1y → 2y → 4y → full. Re-run `bt run` after each
-   doubling step and use `bt split --folds` to separate IS from OOS — only
-   after Sharpe > 1.5 clears the SKILL.md validation gate; below that, search
-   on. The step where the edge breaks is the finding. Classify into
-   `strats/<pass|wip|fail>/`
-   only after the expanded run survives.
+4. **Validation gate — find edge before splitting.** Search on the dev window
+   (`bt run`/`sweep`) until canonical-report Sharpe > 1.5; only then spend
+   `bt split --folds` / OOS. Below 1.5 keep searching or kill/refine — a loser
+   goes through the SKILL.md recovery loop (diagnose → sign-flip test → pivot →
+   kill), never a sweep to rescue it.
+5. **Expand exponentially after approval.** Grow one axis at a time — symbols
+   10 → 20 → 40 → …, window 2y → 4y → full. Re-run `bt run` after each
+   doubling step and use `bt split --folds` to separate IS from OOS. The step
+   where the edge breaks is the finding. Classify into
+   `strats/<pass|wip|fail>/` only after the expanded run survives.
 
 ## Development Workflow
 
