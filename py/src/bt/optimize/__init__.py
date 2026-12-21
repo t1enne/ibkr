@@ -37,6 +37,7 @@ from src.bt.split import TestFold
 from src.bt.sweep import _flat_overrides, build_config, grid_combos
 from src.bt.types import PortfolioResult, StrategyConfig
 from src.bt.window import WindowRun, run_window, window_has_data
+from src.data.types import CandleWindow
 
 
 @dataclass(frozen=True)
@@ -206,7 +207,6 @@ def run_optimize(
     from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy, load_candles
     from src.bt.engine.backtest import Backtest
     from src.bt.parallel import ProcessPoolOptions, run_in_processes
-    from src.data.types import CandleWindow
 
     effective_max_gap = DEFAULT_MAX_GAP if request.max_gap is None else request.max_gap
     if not folds:

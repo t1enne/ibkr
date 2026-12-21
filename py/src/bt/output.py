@@ -199,8 +199,11 @@ def render_plot_json(
 class _PlotSource:
     """Resolved plot callable + params for one results object."""
 
+    # Any: the strategy module's own plot callable, resolved by name.
     fn: Callable[..., Any]
+    # Any: BacktestResults lives in the engine layer; output stays decoupled.
     results: Any
+    # Any: resolved strategy Params instance or raw strategy_params dict.
     params: Any
 
 

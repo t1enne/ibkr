@@ -1672,6 +1672,18 @@ class EtoroAdapter:
                 "unresolved",
             )
         pre_pids = frozenset(lot.key for lot in guard.account.lots)
+        return await self._submit_open(
+            _SettleRequest(
+                intent=intent,
+                instrument_id=instrument_id,
+                pre_pids=pre_pids,
+            )
+        )
+
+    async def _submit_open(self, request: _SettleRequest) -> OrderResult:
+        """POST one validated open; route ambiguous/success replies to settle."""
+        intent = request.intent
+        instrument_id = request.instrument_id
         try:
             iid_int = int(instrument_id)
         except ValueError:
@@ -1682,24 +1694,10 @@ class EtoroAdapter:
             )
         except EtoroError as exc:
             if exc.kind in _AMBIGUOUS_KINDS:
-                return await self._settle_open(
-                    _SettleRequest(
-                        intent=intent,
-                        instrument_id=instrument_id,
-                        pre_pids=pre_pids,
-                    )
-                )
+                return await self._settle_open(request)
             return _failed(intent, exc.message, exc.kind)
         order_id, costs = _parse_open_response(body)
-        return await self._settle_open(
-            _SettleRequest(
-                intent=intent,
-                instrument_id=instrument_id,
-                pre_pids=pre_pids,
-                order_id=order_id,
-                costs=costs,
-            )
-        )
+        return await self._settle_open(replace(request, order_id=order_id, costs=costs))
 
     async def _poll_until(
         self, done: Callable[[AccountBook], bool]

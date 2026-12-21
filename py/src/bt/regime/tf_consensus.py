@@ -10,7 +10,6 @@ divergence.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 
 type TrendLabel = str | None  # "BULL" / "BEAR" / "RANGE" / None (unresolved)
 
@@ -40,45 +39,3 @@ def is_lowest_tf(iv: str, all_ivs: Sequence[str]) -> bool:
     if not resolvable or iv not in resolvable:
         return False
     return resolvable[iv] == min(resolvable.values())
-
-
-@dataclass(frozen=True)
-class AlignSpec:
-    """Knobs for ``weighted_align``: execution-TF weight and unresolved handling."""
-
-    lower_tf_weight: float = 1.0
-    drop_unresolved: bool = True
-
-
-def weighted_align(
-    labels: Sequence[TrendLabel],
-    ivs: Sequence[str],
-    spec: AlignSpec = AlignSpec(),
-) -> tuple[float, float, bool]:
-    """Weighted long/short alignment over per-TF labels.
-
-    Returns ``(long_align, short_align, divergent)`` where each align is the
-    share of applied weight that resolves ``BULL``/``BEAR`` (0..1).
-
-    When ``drop_unresolved`` (default True), ``None`` labels are excluded from
-    the weight denominator: a timeframe that hasn't resolved (e.g. higher-TF
-    warmup) neither dilutes nor vetoes a confirmed signal on the resolved
-    timeframes. Set False to treat unresolved as a neutral third vote.
-
-    ``divergent`` is True when at least one resolved label is ``BULL`` and
-    another resolved label is ``BEAR``.
-    """
-    pairs = [
-        (lab, spec.lower_tf_weight if is_lowest_tf(iv, ivs) else 1.0)
-        for lab, iv in zip(labels, ivs)
-    ]
-    if spec.drop_unresolved:
-        pairs = [(lab, w) for lab, w in pairs if lab is not None]
-    total = sum(w for _, w in pairs)
-    if total <= 0:
-        return (0.0, 0.0, False)
-    long_w = sum(w for lab, w in pairs if lab == "BULL")
-    short_w = sum(w for lab, w in pairs if lab == "BEAR")
-    has_bull = any(lab == "BULL" for lab, _ in pairs)
-    has_bear = any(lab == "BEAR" for lab, _ in pairs)
-    return (round(long_w / total, 6), round(short_w / total, 6), has_bull and has_bear)

@@ -59,6 +59,7 @@ from src.bt.strategies.ta_context import TaContext
 from src.bt.strategies.types import TaInit
 from src.bt.warmup import parse_warmup_bars
 from src.config import read_bt_config
+from src.data.types import CandleWindow
 
 if TYPE_CHECKING:
     from src.bt.types import StrategyConfig
@@ -159,11 +160,15 @@ class BacktestInputs:
     read by ``run`` only.
     """
 
+    # Any: module/namespace resolved at runtime; validated by _assert_dsl_strategy.
     strategy_mod: Any = None
     benchmark_curves: Mapping[str, pd.Series] | None = None
     ta: TaContext | None = None
-    strategy_state: dict | None = None
+    # Any: stateful DSL strategy's opaque cross-candle store (passed through).
+    strategy_state: dict[str, Any] | None = None
+    # Any: engine decoupled from strategy-layer Fundamentals; DSL narrows by isinstance.
     fundamentals: Any = None
+    # Any: engine decoupled from strategy-layer Macro; DSL narrows by isinstance.
     macro: Any = None
     signal_observer: Callable | None = None
     htf_intervals: frozenset[str] | None = None
@@ -483,7 +488,6 @@ def build_benchmark_curves(
 def _get_bench_curves(config: StrategyConfig, bt: Backtest):
     from src.bt.data_feed import load_candles
     from src.bt.warmup import warmup_start
-    from src.data.types import CandleWindow
 
     if not config.benchmark_symbols:
         return {}

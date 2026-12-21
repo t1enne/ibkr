@@ -17,7 +17,6 @@ from src.data.fundamentals.query import (
     build_series,
     load_stated,
     rows_to_snapshot,
-    snapshot_to_rows,
 )
 from src.data.fundamentals.schema import (
     BalanceSheet,
@@ -38,7 +37,6 @@ from src.data.fundamentals.sec_client import (
     fetch_companyfacts,
 )
 from src.data.fundamentals.types import (
-    FilingIdentity,
     FilingWindow,
     FundamentalsDownloadRequest,
     SecFetchConfig,
@@ -49,7 +47,6 @@ __all__ = [
     "TAG_MAP",
     "BalanceSheet",
     "CashFlow",
-    "FilingIdentity",
     "FilingWindow",
     "Form",
     "FundamentalRow",
@@ -70,6 +67,5 @@ __all__ = [
     "load_stated",
     "rows_to_snapshot",
     "sec_payload_to_rows",
-    "snapshot_to_rows",
     "statement_of",
 ]

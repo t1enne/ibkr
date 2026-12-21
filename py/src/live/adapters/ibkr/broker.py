@@ -84,7 +84,7 @@ from src.live.adapters.ibkr.orders import (
     validate_order,
     whole_quantity,
 )
-from src.live.adapters.ibkr.protect import BracketAnchor, BracketProtectionMixin
+from src.live.adapters.ibkr.protect import BracketProtectionMixin
 from src.live.adapters.ibkr.trades import Execution
 from src.live.book import AccountBook, unexplained
 from src.live.identity import (
@@ -98,7 +98,12 @@ from src.live.identity import (
 )
 from src.live.ledger_base import LedgerReadError
 from src.live.ports import BookExposure
-from src.live.protect import ProtectionTarget, is_resting_status, resting_legs
+from src.live.protect import (
+    ProtectionTarget,
+    RefAnchor,
+    is_resting_status,
+    resting_legs,
+)
 from src.live.pure import OrderResult, position_side_of, trade_signal
 from src.live.result import Err, Ok, Result
 from src.live.types import (
@@ -655,7 +660,7 @@ class IbkrBroker(BracketProtectionMixin):
         placed = await self._place_bracket(
             intent,
             result.filled_qty if result.filled_qty is not None else fill.filled_qty,
-            BracketAnchor(conid=conid, anchor=fill.timestamp),
+            RefAnchor(conid=conid, anchor=fill.timestamp),
         )
         if isinstance(placed, Err):
             error = cast("FeedError", placed.error)

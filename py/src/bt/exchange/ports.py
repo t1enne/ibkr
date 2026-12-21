@@ -48,5 +48,5 @@ class FillSurface(Protocol):
         self,
         portfolio: PortfolioState,
         fills: tuple[FillEvent, ...],
-        options: SettlementOptions | None = None,
+        options: SettlementOptions,
     ) -> tuple[PortfolioState, tuple[FillRejection, ...], tuple[ScaleRecord, ...]]: ...

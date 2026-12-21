@@ -18,6 +18,7 @@ import pandas as pd
 
 from src.bt.types import PortfolioResult, StrategyConfig
 from src.bt.window import WindowRun, run_window, window_has_data
+from src.data.types import CandleWindow
 from src.utils import parse_timestamp
 
 DAY = pd.offsets.BDay(1)
@@ -289,7 +290,6 @@ def run_split(request: SplitRequest) -> SplitReport:
     from src.bt import warmup_load_start
     from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy, load_candles
     from src.bt.parallel import ProcessPoolOptions, run_in_processes
-    from src.data.types import CandleWindow
 
     effective_max_gap = DEFAULT_MAX_GAP if request.max_gap is None else request.max_gap
     # Every fold is fed ``warmup + fold bars``: the load reaches back far enough

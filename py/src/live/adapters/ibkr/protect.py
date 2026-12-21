@@ -74,14 +74,6 @@ class TicketLite:
     body: dict[str, object]
 
 
-@dataclass(frozen=True)
-class BracketAnchor:
-    """One conid's bracket anchor: the contract and the lot-anchored timestamp."""
-
-    conid: int
-    anchor: pd.Timestamp
-
-
 class _BracketHost(Protocol):
     """The ``IbkrBroker`` surface this mixin BORROWS (never re-implements).
 
@@ -121,7 +113,7 @@ class BracketProtectionMixin(_BracketHost):
         self,
         entry: OrderIntent,
         filled_qty: float,
-        target: BracketAnchor,
+        target: RefAnchor,
     ) -> Result[tuple[OrderResult, ...], FeedError]:
         """Place and CONFIRM the OCA pair for a confirmed entry fill (§4.4).
 
@@ -140,7 +132,7 @@ class BracketProtectionMixin(_BracketHost):
         self,
         symbol: str,
         children: tuple[OrderIntent, ...],
-        target: BracketAnchor,
+        target: RefAnchor,
     ) -> Result[tuple[OrderResult, ...], FeedError]:
         """Submit + CONFIRM an already-minted OCA pair and prove it rests (§4.4).
 
@@ -231,7 +223,7 @@ class BracketProtectionMixin(_BracketHost):
         # The children are ALREADY minted (a tightened or re-armed level's pair) —
         # submit them directly, never re-mint through ``bracket_children``: that
         # asserts an ENTRY action and would crash on a reduce child.
-        target = BracketAnchor(conid=conid, anchor=_lot_anchor(children[0]))
+        target = RefAnchor(conid=conid, anchor=_lot_anchor(children[0]))
         if not resting:
             # Nothing rests: this is an ARM, not a replace (the ratchet diff
             # already refused a widening; an unlevelled lot takes the pair).
@@ -338,7 +330,7 @@ class BracketProtectionMixin(_BracketHost):
         self,
         symbol: str,
         children: tuple[OrderIntent, ...],
-        target: BracketAnchor,
+        target: RefAnchor,
     ) -> tuple[TicketLite, ...]:
         """The submission tickets, each carrying ``isSingleGroup`` and its own
         ``(lot, level)`` ref (anchored on the lot's own time).
@@ -538,7 +530,6 @@ def _lot_anchor(child: OrderIntent) -> pd.Timestamp:
 
 
 __all__ = [
-    "BracketAnchor",
     "BracketProtectionMixin",
     "TicketLite",
     "child_kind",

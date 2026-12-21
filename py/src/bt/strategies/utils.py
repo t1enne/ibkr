@@ -55,36 +55,6 @@ def sized_qty(cash: float, position_size: float, price: float) -> float:
     )
 
 
-@dataclass(frozen=True)
-class PctStops:
-    """Fractional stop/target distances (e.g. ``0.05`` = 5%) and the trade side.
-
-    A pct <= 0 disables that leg, so the position is left unarmed on that side.
-    """
-
-    stop_loss: float = 0.0
-    take_profit: float = 0.0
-    is_long: bool = True
-
-
-def sl_tp_from_pct(
-    entry_price: float,
-    stops: PctStops = PctStops(),
-) -> tuple[float | None, float | None]:
-    """Compute absolute per-trade SL/TP prices from percentage params.
-
-    Returns ``(stop_loss_price, take_profit_price)``; a leg whose pct is <= 0
-    yields ``None`` so the position has no SL/TP there.
-    """
-    if stops.is_long:
-        sl = entry_price * (1 - stops.stop_loss) if stops.stop_loss > 0 else None
-        tp = entry_price * (1 + stops.take_profit) if stops.take_profit > 0 else None
-    else:
-        sl = entry_price * (1 + stops.stop_loss) if stops.stop_loss > 0 else None
-        tp = entry_price * (1 - stops.take_profit) if stops.take_profit > 0 else None
-    return sl, tp
-
-
 # ---------------------------------------------------------------------------
 # portfolio-level gross-exposure cap
 # ---------------------------------------------------------------------------

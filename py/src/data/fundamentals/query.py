@@ -36,12 +36,10 @@ from src.data.fundamentals.schema import (
     _default_conn,
     _using,
     field_names,
-    statement_of,
 )
-from src.data.fundamentals.types import FilingIdentity, SnapshotQuery
+from src.data.fundamentals.types import SnapshotQuery
 from src.data.ticker import normalise
 from src.db.models.fundamentals import refuse_legacy_sparse
-from src.timestamps import parse_timestamp
 
 if TYPE_CHECKING:
     # Import-cycle guard: the DSL context runtime-imports this module's helpers,
@@ -256,37 +254,6 @@ def statement_of_rows(rows: Sequence[FundamentalRow]) -> Statement | None:
     return next(iter(statements))
 
 
-def snapshot_to_rows(
-    snapshot: StatementSnapshot,
-    identity: FilingIdentity,
-) -> list[FundamentalRow]:
-    """Inverse of :func:`rows_to_snapshot`: one row per non-None field.
-
-    ``None`` fields are omitted — an absent field is the absence of a fact, not
-    a zero, and writing 0.0 would fabricate one.
-    """
-    statement = statement_of(snapshot)
-    start, end, filed_ts = (
-        parse_timestamp(identity.period_start),
-        parse_timestamp(identity.period_end),
-        parse_timestamp(identity.filed),
-    )
-    return [
-        FundamentalRow(
-            ticker=normalise(identity.ticker),
-            statement=statement,
-            field=name,
-            value=float(value),
-            period_start=start,
-            period_end=end,
-            filed=filed_ts,
-            form=identity.form,
-        )
-        for name, value in vars(snapshot).items()
-        if value is not None
-    ]
-
-
 #: Snapshot classes by statement, so callers build typed statements without
 #: reaching into ``schema``.
 SNAPSHOTS: dict[Statement, type] = dict(_SNAPSHOT_BY_STATEMENT)
@@ -300,6 +267,5 @@ __all__ = [
     "build_series",
     "load_stated",
     "rows_to_snapshot",
-    "snapshot_to_rows",
     "statement_of_rows",
 ]

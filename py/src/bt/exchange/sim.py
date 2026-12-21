@@ -375,7 +375,7 @@ class SimExchange:
         self,
         portfolio: PortfolioState,
         fills: tuple[FillEvent, ...],
-        options: SettlementOptions | None = None,
+        options: SettlementOptions,
     ) -> tuple[PortfolioState, tuple[FillRejection, ...], tuple[ScaleRecord, ...]]:
         """Settle a whole bar's fills atomically via the shared cohort scaler.
 

@@ -24,6 +24,7 @@ from typing import Any
 import pandas as pd
 
 from src.bt.types import PortfolioResult, StrategyConfig
+from src.data.types import CandleWindow
 
 
 @dataclass(frozen=True)
@@ -210,7 +211,6 @@ def run_sweep(request: SweepRequest) -> list[SweepResult]:
 
     from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy, load_candles
     from src.bt.parallel import ProcessPoolOptions, run_in_processes
-    from src.data.types import CandleWindow
 
     combos = grid_combos(merge)
     total = len(combos)

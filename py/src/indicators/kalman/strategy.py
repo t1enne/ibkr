@@ -10,14 +10,14 @@ signal, ~±2).
 
 Usage (inside a strategy's ``on_candle``)::
 
-    GLOBAL = {"kf": OnlinePairs(process_noise=1e-4, measurement_noise=1e-3)}
+    GLOBAL = {"kf": OnlinePairs()}
 
     def reset_global() -> None:
         global GLOBAL
-        GLOBAL = {"kf": OnlinePairs(process_noise=1e-4, measurement_noise=1e-3)}
+        GLOBAL = {"kf": OnlinePairs()}
 
     def on_candle(state, candle, params):
-        result = GLOBAL["kf"].observe(state, "SPY", "QQQ", candle.interval or "1h")
+        result = GLOBAL["kf"].observe(state, ("SPY", "QQQ"), candle.interval or "1h")
         if not result.ready:
             return []  # warmup
         if abs(result.z_score) > params.z_entry:

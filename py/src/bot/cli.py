@@ -679,6 +679,26 @@ class BotRestartCli:
     fmt: OutputFormat
 
 
+def _restart_targets(
+    args: BotRestartCli,
+    registry: BotLiveness,
+    live_options: LiveOptions,
+) -> tuple[BotTarget, ...]:
+    """The restart target set: every registry row or the explicit tokens."""
+    if args.all_bots:
+        return _all_as_targets(registry)
+    return _targets(
+        registry,
+        args.tokens,
+        # Token matching is adapter-scoped only on an explicit --adapter;
+        # --all still resolves each row through _options_for_target.
+        _TargetQuery(
+            live_options=live_options,
+            adapter=live_options.adapter if args.adapter is not None else None,
+        ),
+    )
+
+
 @bot_group.command("restart", cls=TypedCommand)
 @click.argument("tokens", nargs=-1, required=False)
 @click.option("--all", "all_bots", is_flag=True, help="Every bot the registry knows.")
@@ -726,20 +746,7 @@ def bot_restart(args: BotRestartCli) -> None:
     )
     registry = _build_registry()
     spawner = _build_spawner()
-    targets = (
-        _all_as_targets(registry)
-        if args.all_bots
-        else _targets(
-            registry,
-            args.tokens,
-            # Token matching is adapter-scoped only on an explicit --adapter;
-            # --all still resolves each row through _options_for_target.
-            _TargetQuery(
-                live_options=live_options,
-                adapter=live_options.adapter if args.adapter is not None else None,
-            ),
-        )
-    )
+    targets = _restart_targets(args, registry, live_options)
     outcomes = [
         restart_one(
             RestartRequest(

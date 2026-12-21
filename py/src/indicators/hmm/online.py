@@ -9,7 +9,7 @@ Since hmmlearn has no partial_fit, we simulate online behaviour:
 
 Usage (strategy-owned; via :class:`src.indicators.hmm.strategy.OnlineRegime`):
 
-    hmm = MarketRegimeHMMOnline(retrain_interval=50, window_size=500)
+    hmm = MarketRegimeHMMOnline(HmmOnlineConfig(retrain_interval=50, window_size=500))
     ...
     for each tick:
         regime = hmm.update(price)   # 0/1/2, held by the strategy itself

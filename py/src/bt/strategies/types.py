@@ -210,6 +210,7 @@ class DslEnv:
     empty one.
     """
 
+    # Any: strategy module's typed ``Params`` instance, or a raw dict when untyped.
     params: Any
     ta: TaContext
     symbols: tuple[str, ...]
@@ -298,6 +299,7 @@ class PlotView:
 
     symbol: str
     interval: str
+    # Any: strategy's resolved ``Params`` instance, or a raw params dict.
     params: Any = None
 
 

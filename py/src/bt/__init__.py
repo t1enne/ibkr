@@ -26,6 +26,7 @@ from src.bt.risk.handlers import (  # noqa: F401
 )
 from src.bt.strategies import init_strat
 from src.bt.types import AnalysisOptions, PortfolioResult, StrategyConfig
+from src.data.types import CandleWindow
 
 
 def load_strategy(path: str) -> StrategyConfig:
@@ -66,7 +67,6 @@ def run_backtest_results(
     ``pd.Timedelta.max`` to skip it (see ``load_candles``).
     """
     from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy, load_candles
-    from src.data.types import CandleWindow
 
     bt = Backtest(strategy_conf)
     df = load_candles(

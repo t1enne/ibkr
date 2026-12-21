@@ -38,6 +38,7 @@ from src.bt.engine.backtest import BacktestInputs
 from src.bt.output import trade_json
 from src.bt.state import ActionType, BacktestState, TradeExitReason, TradeSignal
 from src.bt.types import StrategyConfig
+from src.data.types import CandleWindow
 
 #: ``long``/``short`` open or reorient a side, ``close`` is an explicit exit
 #: directive, ``flat`` means no signal / no position (context only, never an
@@ -283,7 +284,6 @@ def _load_feed(
     """Load the MultiIndex-column OHLCV frame the engine generator consumes."""
     from src.bt import warmup_load_start
     from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy
-    from src.data.types import CandleWindow
 
     bt = Backtest(config)
     return load_candles(

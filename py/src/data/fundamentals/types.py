@@ -14,10 +14,9 @@ from pathlib import Path
 import httpx
 import pandas as pd
 
-from src.data.fundamentals.schema import Form, Statement
+from src.data.fundamentals.schema import Statement
 
 __all__ = [
-    "FilingIdentity",
     "FilingWindow",
     "FundamentalsDownloadRequest",
     "SecFetchConfig",
@@ -60,14 +59,3 @@ class SnapshotQuery:
     period: pd.Timestamp
     statement: Statement | None = None
     as_first: bool = True
-
-
-@dataclass(frozen=True)
-class FilingIdentity:
-    """The natural key of one filing (ticker, span, filed, form)."""
-
-    ticker: str
-    period_start: pd.Timestamp | str
-    period_end: pd.Timestamp | str
-    filed: pd.Timestamp | str
-    form: Form
