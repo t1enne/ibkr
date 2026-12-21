@@ -9,6 +9,13 @@ would execute, and the scope/lease/exit-code contracts are unchanged
 Run `uv run ibkr bot <command> --help` for the current defaults; this page
 states the behaviour that does not drift.
 
+A bar-derived intraday cadence (`bars[0]` under a day, no `-i/--interval`) is
+session-grid aligned: every cycle — the first one included — starts on the next
+boundary of the config exchange's session grid (`30m` → 14:30, 15:00, … UTC; `1h`
+→ 14:30, 15:30, … UTC), so a slow cycle never drifts the start time later. An
+explicit `-i/--interval` and `1d`/`1w` cadences sleep one interval after each
+cycle instead.
+
 ## Commands
 
 Every command that prints results accepts `-F text|json`. Every command that

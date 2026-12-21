@@ -6,7 +6,7 @@
 	"initial_capital": 50000,
 	"strategy_type": "vix_poc_dsl",
 	"bars": [
-		"1h",
+		"30m",
 		"1d"
 	],
 	"strategy_params": {

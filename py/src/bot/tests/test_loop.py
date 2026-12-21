@@ -11,6 +11,9 @@ the behavior that can silently regress:
   terminal (the cycle is called exactly once).
 * §2 cadence: default interval from ``bars[0]``, default ``max_age_days`` =
   twice the cadence clamped ``>= 1``, and an explicit flag always wins.
+* Session-grid alignment: a bar-derived intraday cadence starts its cycles ON
+  the session grid (14:30, 15:00, … UTC), including the first cycle — cycle
+  duration must never drift the start time later.
 
 aim: pin the loop's ordering, retry bounds, stop semantics and cadence defaults.
 """
@@ -28,7 +31,15 @@ from click.testing import CliRunner
 
 from src.bot.cli import bot_group, load_scope
 from src.bot.logschema import Level
-from src.bot.loop import BotOptions, Cadence, LoopRequest, derive_cadence, run_loop
+from src.bot.loop import (
+    BotOptions,
+    Cadence,
+    LoopRequest,
+    aligns_to_grid,
+    derive_cadence,
+    next_aligned_wake,
+    run_loop,
+)
 from src.bot.registry import BotRegistry
 from src.bot.stop import StopOutcome, StopRequest, stop_one
 from src.live.cycle import CycleOutcome
@@ -656,3 +667,111 @@ def test_bot_deferred_wake_is_clamped_to_cadence(
     assert code == 0
     assert sleeper.calls == [5.0, 5.0, 2.0]
     assert cycle.calls == 1
+
+
+# --- session-grid alignment --------------------------------------------------
+
+#: A regular US session day (Monday 2026-12-21, open 14:30 UTC) — inside the
+#: calendar's range, so the anchor comes from ``previous_open``.
+_SESSION_DAY = "2026-12-21"
+
+
+class AdvancingClock:
+    """A fake UTC clock advanced by the fake sleep seam — no real time passes."""
+
+    def __init__(self, start: str) -> None:
+        self.at = cast("pd.Timestamp", pd.Timestamp(start, tz="UTC"))
+
+    def now(self) -> pd.Timestamp:
+        return self.at
+
+    def advance(self, seconds: float) -> None:
+        self.at = cast("pd.Timestamp", self.at + pd.Timedelta(seconds=seconds))
+
+
+class ClockedSleeper:
+    """Sleep seam: advances the shared clock, optionally raising the stop flag.
+
+    *stop_after_s* is measured from the first sleep, so a test can stop the
+    loop at a chosen point of its wait without counting chunks.
+    """
+
+    def __init__(
+        self, clock: AdvancingClock, flag: Path, stop_after_s: float | None = None
+    ) -> None:
+        self.clock = clock
+        self.flag = flag
+        self.stop_after_s = stop_after_s
+        self.total = 0.0
+
+    def __call__(self, seconds: float) -> None:
+        self.clock.advance(seconds)
+        self.total += seconds
+        if self.stop_after_s is not None and self.total >= self.stop_after_s - 1e-9:
+            self.flag.write_text("")
+
+
+class ClockedCycle:
+    """``RunCycleFn`` seam recording the clock reading at each cycle START."""
+
+    def __init__(self, clock: AdvancingClock, codes: Sequence[int] = (0,)) -> None:
+        self.clock = clock
+        self.codes = list(codes)
+        self.times: list[pd.Timestamp] = []
+
+    def __call__(self, config_path: str, max_age_days: int) -> CycleOutcome:
+        self.times.append(self.clock.now())
+        index = len(self.times) - 1
+        code = self.codes[index] if index < len(self.codes) else self.codes[-1]
+        return CycleOutcome(exit_code=code, report=None, scope="", wake_at=None)
+
+
+def test_aligned_wake_uses_the_session_grid_not_the_epoch() -> None:
+    """30m and 1h wake on the session grid: for 1h that is 15:30, not 15:00."""
+    cases = [
+        ("2026-12-21 14:47", 1800, "2026-12-21 15:00"),
+        ("2026-12-21 15:00:00", 1800, "2026-12-21 15:30"),
+        ("2026-12-21 14:47", 3600, "2026-12-21 15:30"),
+    ]
+    for now_s, interval_s, want_s in cases:
+        got = next_aligned_wake(
+            cast("pd.Timestamp", pd.Timestamp(now_s, tz="UTC")), interval_s
+        )
+        assert got == pd.Timestamp(want_s, tz="UTC"), (now_s, interval_s)
+
+
+def test_only_bar_derived_intraday_cadences_are_grid_aligned() -> None:
+    """An explicit ``--interval`` and a daily bar keep the plain interval sleep."""
+    intraday = _mini_cfg(bars="30m")
+    assert aligns_to_grid(intraday, BotOptions()) is True
+    assert aligns_to_grid(intraday, BotOptions(interval=1800)) is False
+    assert aligns_to_grid(_mini_cfg(bars="1d"), BotOptions()) is False
+    assert aligns_to_grid(_mini_cfg(bars="1w"), BotOptions()) is False
+
+
+def test_first_cycle_waits_for_the_next_grid_boundary(tmp_path: Path) -> None:
+    """Started at 14:47, the first 30m cycle runs at 15:00 — never at 14:47."""
+    clock = AdvancingClock(f"{_SESSION_DAY} 14:47")
+    registry = _registry(tmp_path)
+    scope = "sim_bot_loop_deadbeef"
+    cycle = ClockedCycle(clock)
+    # Stop 10s past the 15:00 boundary: inside the post-cycle sleep, so exactly
+    # one cycle runs — and it must have started ON the boundary.
+    sleeper = ClockedSleeper(clock, registry.stop_flag_path(scope), 780.0 + 10.0)
+
+    code = run_loop(
+        LoopRequest(
+            "/cfg.json",
+            cfg=_mini_cfg(bars="30m"),
+            scope=scope,
+            registry=registry,
+            options=BotOptions(retries=0),
+            run_cycle=cycle,
+            sync=CountingSync(),
+            sleep=sleeper,
+            now=clock.now,
+        )
+    )
+
+    assert code == 0
+    assert cycle.times == [pd.Timestamp(f"{_SESSION_DAY} 15:00", tz="UTC")]

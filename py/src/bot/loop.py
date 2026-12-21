@@ -5,6 +5,12 @@ then loops ``sync -> cycle -> sleep``. Every step fails closed — most
 importantly, a failed sync never reaches the cycle, so a bot can never trade a
 stale tail.
 
+A bar-derived intraday cadence is session-grid aligned: the next cycle starts on
+the next session-anchored boundary (14:30, 15:00, … UTC for ``30m``) rather than
+one interval AFTER the previous cycle finished, so cycle duration never drifts
+the start time later. An explicit ``--interval`` and daily/weekly bars keep the
+plain after-cycle interval sleep.
+
 Seams keep the loop testable without sleeping, spawning, downloading or
 reaching IBKR: ``SleepFn`` (the stop flag is polled only BETWEEN sleep chunks,
 never mid-cycle), ``SyncFn`` (the candle refresh) and ``RunCycleFn`` (one live
@@ -25,13 +31,14 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import date
-from typing import Literal, Protocol
+from typing import Literal, Protocol, cast
 
 import pandas as pd
 
 from src.bot.journal import Journal, build_journal
 from src.bot.registry import BotRegistry
 from src.bot.sync import SyncFn, sync_cfg
+from src.data.xcal import get_xcal
 from src.live.cycle import CycleOutcome
 from src.live.ports import LifeStamp
 from src.live.types import LiveConfig
@@ -48,6 +55,10 @@ _MIN_DEFERRED_SLEEP_SECONDS = 1.0
 
 #: Seconds in one day — the unit the cadence and staleness defaults share.
 _SECONDS_PER_DAY = 86_400
+
+#: Nanoseconds in one second — the grid arithmetic works in exact integers so a
+#: wake landing exactly ON a boundary rolls forward instead of firing twice.
+_NS_PER_SECOND = 1_000_000_000
 
 #: ``"1h"``/``"30m"``/``"1d"``/``"1w"`` with a LOWER-CASE unit; the case is
 #: matched as-is so ``"1M"``/``"1H"`` fail closed instead of silently resolving
@@ -160,6 +171,65 @@ def derive_cadence(bar: str, *, interval: int | None, max_age: int | None) -> Ca
     return Cadence(interval_s, max(1, int(2 * cadence_days)))
 
 
+def aligns_to_grid(cfg: LiveConfig, options: BotOptions) -> bool:
+    """Whether this bot's cadence sits on a session-anchored intraday grid.
+
+    Only a bar-derived cadence (no ``--interval`` override) shorter than a day
+    is grid-aligned: cycles must START on the session grid. An explicit interval
+    is the operator's own cadence, and a daily/weekly bar has no intraday grid,
+    so both keep the plain after-cycle interval sleep.
+    """
+    return options.interval is None and bar_seconds(cfg.bars[0]) < _SECONDS_PER_DAY
+
+
+def _as_utc(moment: pd.Timestamp) -> pd.Timestamp:
+    """*moment* as an aware UTC timestamp (a naive value is taken as UTC)."""
+    if moment.tzinfo is None:
+        return moment.tz_localize("UTC")
+    return moment.tz_convert("UTC")
+
+
+def _utc_timestamp(nanoseconds: int) -> pd.Timestamp:
+    """A UTC timestamp from epoch nanoseconds, cast past pandas' ``NaT`` union."""
+    return cast("pd.Timestamp", pd.Timestamp(nanoseconds, tz="UTC"))
+
+
+def _session_anchor(moment: pd.Timestamp, market: str | None) -> pd.Timestamp:
+    """The most recent session open at or before *moment*, aware UTC.
+
+    Falls back to the UTC epoch when the calendar cannot answer (a date outside
+    its range, or a venue with no calendar): the caller still wakes on a fixed
+    grid, one boundary after *moment*, rather than raising inside the sleep path.
+    """
+    try:
+        anchor = get_xcal(market).previous_open(moment)
+    except Exception:  # noqa: BLE001  # out-of-range date -> epoch grid, never a crash
+        return _utc_timestamp(0)
+    return _as_utc(anchor)
+
+
+def next_aligned_wake(
+    now: pd.Timestamp, interval_s: int, market: str | None = None
+) -> pd.Timestamp:
+    """The first *interval_s* grid boundary strictly AFTER *now*, aware UTC.
+
+    The grid is anchored on the most recent session open, not on the epoch: a
+    1h cadence wakes at 14:30, 15:30, … UTC (the US open plus whole hours), so a
+    cycle's own duration never pushes the next start later. Exact nanosecond
+    floor arithmetic means *now* sitting exactly on a boundary rolls forward to
+    the next one instead of returning the same instant.
+    """
+    assert interval_s > 0, "a grid interval must be positive"
+    moment = _as_utc(now)
+    anchor = _session_anchor(moment, market)
+    step_ns = interval_s * _NS_PER_SECOND
+    # Floor the elapsed grid steps then add one: the ID of the NEXT boundary.
+    steps = (moment.value - anchor.value) // step_ns + 1
+    # Built from epoch nanoseconds, not Timedelta arithmetic: a Timedelta sum can
+    # type as NaT and this path must never carry a missing instant.
+    return _utc_timestamp(anchor.value + steps * step_ns)
+
+
 def _default_sleep(seconds: float) -> None:
     """Production sleep — the one place the loop touches the wall clock."""
     time.sleep(seconds)
@@ -252,15 +322,26 @@ def _journal_for(stamp: LifeStamp, registry: BotRegistry) -> Journal:
 
 
 def _loop_body(registry: BotRegistry, life: _Life) -> int:
-    """``sync -> cycle -> stamp -> sleep`` until a stop flag or terminal code.
+    """Wait -> sync -> cycle -> stamp until a stop flag or terminal code.
 
-    The exit code lands on the pid row EVERY cycle, not only at exit, so ``bot
-    status`` reads a live bot's most recent outcome. ``1`` is retried up to the
-    bound; ``2``/``3`` are terminal.
+    A grid-aligned bot's first wait lands on the next session boundary (journaled
+    as ``align.wait``); every later wait takes the same path. The exit code lands
+    on the pid row EVERY cycle, not only at exit, so ``bot status`` reads a live
+    bot's most recent outcome. ``1`` is retried up to the bound; ``2``/``3`` are
+    terminal.
     """
     failures = 0
     cycle = 0
+    wake_at: pd.Timestamp | None = None
     while True:
+        initial = cycle == 0
+        # An unaligned bot starts its first cycle immediately; every other wait
+        # (including an aligned bot's first) goes through ``_wait``.
+        if (not initial or aligns_to_grid(life.cfg, life.options)) and _wait(
+            registry, life, wake_at, announce=initial
+        ):
+            life.journal.emit("INFO", "stop.observed", {})
+            return 0
         cycle += 1
         started = time.monotonic()
         try:
@@ -280,9 +361,6 @@ def _loop_body(registry: BotRegistry, life: _Life) -> int:
         if failure_of in {"exhausted", "terminal"}:
             return code
         failures = failures + 1 if code == EXIT_TRANSIENT else 0
-        if _sleep_until_stop(registry, life, wake_at):
-            life.journal.emit("INFO", "stop.observed", {})
-            return 0
 
 
 def _tick(life: _Life) -> tuple[int, _Life, pd.Timestamp | None]:
@@ -318,30 +396,8 @@ def _tick(life: _Life) -> tuple[int, _Life, pd.Timestamp | None]:
     return outcome.exit_code, life, outcome.wake_at
 
 
-def _sleep_seconds(
-    cadence_s: int, wake_at: pd.Timestamp | None, now: pd.Timestamp
-) -> float:
-    """Cadence sleep, shortened to a pending next session open when bounded."""
-    if wake_at is None:
-        return float(cadence_s)
-    remaining = (wake_at - now).total_seconds()
-    if remaining <= 0.0:
-        return float(cadence_s)
-    return min(float(cadence_s), max(_MIN_DEFERRED_SLEEP_SECONDS, remaining))
-
-
-def _sleep_until_stop(
-    registry: BotRegistry,
-    life: _Life,
-    wake_at: pd.Timestamp | None = None,
-) -> bool:
-    """Sleep one interval in chunks; return True when a stop flag was seen.
-
-    The interval is split so ``bot stop``'s bounded await can observe the flag.
-    The flag is read ONLY between chunks, never inside a cycle, so no live cycle
-    is interrupted between placement and ``_persist``.
-    """
-    seconds = _sleep_seconds(life.cadence.interval_s, wake_at, life.now())
+def _poll_sleep(registry: BotRegistry, life: _Life, seconds: float) -> bool:
+    """Sleep *seconds* in stop-poll chunks; True when a stop flag was seen."""
     remaining = seconds
     while remaining > 0.0:
         chunk = min(remaining, _STOP_POLL_SECONDS)
@@ -350,6 +406,38 @@ def _sleep_until_stop(
             return True
         remaining -= chunk
     return False
+
+
+def _wait(
+    registry: BotRegistry,
+    life: _Life,
+    wake_at: pd.Timestamp | None = None,
+    *,
+    announce: bool = False,
+) -> bool:
+    """Wait for the next cycle in stop-poll chunks; True on a stop flag.
+
+    A grid-aligned intraday cadence waits until the next session-grid boundary
+    (so cycle duration never drifts the start time); everything else sleeps one
+    whole interval. ``announce`` journals the initial aligned boundary as
+    ``align.wait``. A pending next session open (``wake_at``) shortens either
+    shape, floored so a skewed or already-past open can never make the loop
+    spin. The flag is read ONLY between chunks, never inside a cycle: no live
+    cycle is interrupted between placement and ``_persist``.
+    """
+    now = life.now()
+    if aligns_to_grid(life.cfg, life.options):
+        target = next_aligned_wake(now, life.cadence.interval_s, life.cfg.exchange)
+        if announce:
+            life.journal.emit("INFO", "align.wait", {"at": target.isoformat()})
+        seconds = max(0.0, (target - now).total_seconds())
+    else:
+        seconds = float(life.cadence.interval_s)
+    if wake_at is not None:
+        remaining = (wake_at - now).total_seconds()
+        if remaining > 0.0:
+            seconds = min(seconds, max(_MIN_DEFERRED_SLEEP_SECONDS, remaining))
+    return _poll_sleep(registry, life, seconds)
 
 
 type _Transition = Literal["continue", "exhausted", "terminal"]
@@ -387,7 +475,9 @@ __all__ = [
     "LoopRequest",
     "RunCycleFn",
     "SleepFn",
+    "aligns_to_grid",
     "bar_seconds",
     "derive_cadence",
+    "next_aligned_wake",
     "run_loop",
 ]
