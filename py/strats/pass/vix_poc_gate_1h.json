@@ -1,6 +1,6 @@
 {
 	"name": "vix_poc_gate_1h",
-	"warmup": "90d",
+	"warmup": "1y",
 	"trading_start": "2020-01-01",
 	"trading_end": "2026-12-10",
 	"initial_capital": 50000,
