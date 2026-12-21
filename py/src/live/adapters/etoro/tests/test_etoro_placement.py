@@ -25,6 +25,7 @@ from httpx import Request, Response
 
 from src.bt.state import ActionType, PortfolioState, Position
 from src.exec.types import OrderType
+from src.live.adapters.etoro import adapter as etoro_adapter
 from src.live.adapters.etoro.adapter import (
     DEMO_ENDPOINTS,
     EtoroAdapter,
@@ -57,6 +58,16 @@ from src.live.types import AdapterBuildRequest, OrderIntent
 pytestmark = [pytest.mark.asyncio, pytest.mark.slow]
 
 SCOPE = "etoro_momo_breadth_div_us"
+
+
+@pytest.fixture(autouse=True)
+def _no_settle_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Settle polls never sleep real time; tests pin read counts instead."""
+
+    async def _noop(_seconds: float) -> None:
+        return None
+
+    monkeypatch.setattr(etoro_adapter, "_sleep", _noop)
 
 
 #: ``_adapter``'s baseline: a live (non-dry) placement adapter over a fresh ledger.
@@ -251,6 +262,8 @@ async def test_queued_closed_market_open_unresolved(
     assert isinstance(result, Ok)
     assert result.value[0].outcome is OrderOutcome.UNRESOLVED
     assert broker.positions == [] and len(broker.queued) == 1
+    # Queued match stops phase-1 polling: pre-read + initial settle read only.
+    assert broker.portfolio_reads == 2
 
 
 async def test_queued_closed_market_open_pending_with_allow_oth(
@@ -315,8 +328,128 @@ async def test_settle_poll_exhausted_unresolved_no_repost(
     row = result.value[0]
     assert not row.ok and row.outcome is OrderOutcome.UNRESOLVED
     assert len([p for p in _posts(router) if p.method == "POST"]) == 1
-    # pre-read + initial settle read + one re-read per settle delay, all GETs.
-    assert broker.portfolio_reads == 1 + 1 + 6
+    # pre-read + 5 reconcile reads (immediate + one per backoff delay), all GETs.
+    assert len(etoro_adapter._RECONCILE_BACKOFF_S) + 1 == 5
+    assert broker.portfolio_reads == 1 + 1 + len(etoro_adapter._RECONCILE_BACKOFF_S)
+
+
+async def test_armed_settle_delayed_attach_books_placed(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """Lot visible first, inline SL/TP on a later read => PLACED, 1 POST, booked."""
+    broker = MovingBroker()
+    broker.attach_lag_reads = 2
+    broker.install(router)
+    _seed_spy(data_db)
+    adapter = _adapter(tmp_path, data_db)
+    result = await adapter.place_cohort(_book(), (_open(),))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert row.ok and row.outcome is not OrderOutcome.UNPROTECTED
+    assert row.position_id == "etoro:920000001" and row.filled_qty == 1.0
+    assert row.fill is not None
+    assert len(_posts_only(router)) == 1  # never re-POSTed across the attach poll
+    adapter.ledger.record_results(SCOPE, result.value, pd.Timestamp.now(tz="UTC"))
+    booked = book_from_executions(adapter.ledger.executions_of(SCOPE))
+    assert set(booked.positions) == {"SPY"}
+    lot = booked.positions["SPY"][0]
+    assert lot.position_id == row.position_id and lot.qty == 1.0
+    assert booked.cash < 100_000.0  # the fill's notional booked against cash
+
+
+async def test_armed_settle_read_failure_mid_poll_recovers(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """A failed reconcile read changes nothing: attempt continues, then PLACED."""
+    broker = MovingBroker()
+    broker.attach_lag_reads = 1
+    broker.next_statuses = [200, 200, 500, 200]
+    broker.install(router)
+    _seed_spy(data_db)
+    adapter = _adapter(tmp_path, data_db)
+    result = await adapter.place_cohort(_book(), (_open(),))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert row.ok and row.position_id == "etoro:920000001" and row.fill is not None
+    assert len(_posts_only(router)) == 1
+    assert broker.portfolio_reads == 4  # pre-read, attempt, failed, recovered
+
+
+async def test_reconcile_all_reads_fail_unresolved(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """All five reconcile reads fail => UNRESOLVED, never re-POSTed."""
+    broker = MovingBroker()
+    broker.next_statuses = [200, 500, 500, 500, 500, 500]
+    broker.install(router)
+    _seed_spy(data_db)
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (_open(),))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert not row.ok and row.outcome is OrderOutcome.UNRESOLVED
+    assert row.fill is None and row.position_id is None
+    assert len(_posts_only(router)) == 1
+    assert broker.portfolio_reads == 1 + 1 + len(etoro_adapter._RECONCILE_BACKOFF_S)
+
+
+async def test_batch_opens_single_reconcile_delayed_attach(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """All opens POST first; ONE reconcile pass settles both after attach."""
+    broker = MovingBroker()
+    broker.attach_lag_reads = 1
+    broker.install(router)
+    _seed_spy(data_db)
+    adapter = _adapter(tmp_path, data_db)
+    intents = (_open(), _open(_OpenSpec(symbol="QQQ")))
+    result = await adapter.place_cohort(_book(), intents)
+    assert isinstance(result, Ok)
+    rows = result.value
+    assert [r.ok for r in rows] == [True, True]
+    assert len({r.position_id for r in rows}) == 2
+    assert len(_posts_only(router)) == 2  # one POST each, never re-POSTed
+    # Both POSTs saw only the pre-read (1): no settle read between them.
+    assert broker.post_read_counts == [1, 1]
+    # pre-read + attempt-1 read (lagged) + attempt-2 read (attached) = 3.
+    assert broker.portfolio_reads == 3
+
+
+async def test_batch_opens_adjudicates_each_leg(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """One batch, per-leg verdicts: unarmed leg PLACED, unattached armed leg
+    UNPROTECTED after the 5-attempt budget."""
+    broker = MovingBroker()
+    broker.attach_rates = False
+    broker.install(router)
+    _seed_spy(data_db)
+    intents = (_short(), _open(_OpenSpec(symbol="QQQ")))
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), intents)
+    assert isinstance(result, Ok)
+    unarmed, armed = result.value
+    assert unarmed.ok and unarmed.position_id == "etoro:920000001"
+    assert armed.outcome is OrderOutcome.UNPROTECTED
+    assert armed.position_id == "etoro:920000002" and armed.fill is not None
+    assert len(_posts_only(router)) == 2
+    assert broker.post_read_counts == [1, 1]
+    assert broker.portfolio_reads == 1 + 1 + len(etoro_adapter._RECONCILE_BACKOFF_S)
+
+
+async def test_armed_short_settle_delayed_attach_books_placed(
+    tmp_path: Path, data_db: Path, router: RecordingRouter
+) -> None:
+    """Armed SHORT uses the same attach poll: delayed SL/TP => PLACED."""
+    broker = MovingBroker()
+    broker.attach_lag_reads = 1
+    broker.install(router)
+    _seed_spy(data_db)
+    intent = replace(_short(), stop_loss=530.0, take_profit=470.0)
+    result = await _adapter(tmp_path, data_db).place_cohort(_book(), (intent,))
+    assert isinstance(result, Ok)
+    row = result.value[0]
+    assert row.ok and row.position_id == "etoro:920000001" and row.filled_qty == 1.0
+    assert len(_posts_only(router)) == 1
+    assert broker.positions[0]["isBuy"] is False
 
 
 async def test_close_by_pid_with_resolver_down(
@@ -999,8 +1132,12 @@ async def test_armed_settle_attached_ok_unattached_unprotected(
     assert row.filled_qty == 1.0
     if attached:
         assert row.ok
+        assert broker.portfolio_reads == 2  # pre-read + immediate reconcile read
     else:
         assert not row.ok and row.outcome is OrderOutcome.UNPROTECTED
+        # pre-read + 5 reconcile reads (immediate + one per backoff delay).
+        assert broker.portfolio_reads == 1 + 1 + len(etoro_adapter._RECONCILE_BACKOFF_S)
+    assert len(_posts_only(router)) == 1  # never re-POSTed on the reconcile wait
 
 
 async def test_close_unpriced_unresolved_no_fill_lot_stays(

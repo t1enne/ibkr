@@ -100,6 +100,13 @@ _FLAT_QTY_EPS = 1e-9
 #: Bounded GET-only settle poll (spec §B.8): reads at 0, 0.5, 1.5, 3.5, 6.5,
 #: 9.5, 12s — capture lag evidence ~6-10s. Tests monkeypatch this tuple.
 _SETTLE_DELAYS_S = (0.5, 1.0, 2.0, 3.0, 3.0, 2.5)
+#: Batched open reconcile: exactly FIVE GET-only reads — one immediate, then
+#: one per backoff delay (1, 2, 4, 8s => reads at 0, 1, 3, 7, 15s). eToro
+#: attaches inline SL/TP seconds AFTER the lot appears (2026-12-21 demo
+#: AUDC/IONS shorts), so a single read raced to a false UNPROTECTED; bounded
+#: to ~15s so genuinely absent levels still fail closed. Tests monkeypatch
+#: this tuple or ``_sleep`` — never sleep real time.
+_RECONCILE_BACKOFF_S = (1.0, 2.0, 4.0, 8.0)
 #: Pre-POST price-sanity tolerance (docs/etoro-btc-tape-diagnosis.md §5c):
 #: the DB close the engine sized off must sit within this relative distance
 #: of the live broker mid, else the intent is a wrong-instrument sizing.
@@ -880,6 +887,11 @@ def _attached_ok(
     )
 
 
+def _armed(intent: OrderIntent) -> bool:
+    """True iff the intent carries at least one protective level to verify."""
+    return intent.stop_loss is not None or intent.take_profit is not None
+
+
 async def _etoro_marks(
     client: EtoroClient, positions: tuple[ParsedPosition, ...]
 ) -> tuple[dict[str, float], str | None]:
@@ -1398,8 +1410,7 @@ def _placed_open_result(
     fill = _fill(
         intent, _FillSpec(qty=pos.qty, price=pos.avg_cost, commission=queued_cost)
     )
-    armed = intent.stop_loss is not None or intent.take_profit is not None
-    if armed and not _attached_ok(intent.stop_loss, intent.take_profit, pos):
+    if _armed(intent) and not _attached_ok(intent.stop_loss, intent.take_profit, pos):
         return OrderResult(
             intent=intent,
             fill=fill,
@@ -1609,10 +1620,11 @@ class EtoroAdapter:
 
         Guards (spec §B.9): dry-run refuses at the edge; ONE fresh portfolio
         read gates the whole batch (Err => Err, zero POSTs); a failed close
-        drops every open it funded; an ambiguous POST settles by a bounded
-        GET-only poll (~12s, §B.8) to PLACED/UNRESOLVED and is never
-        re-POSTed this cycle. Live opens pass the resolver's Q5 gate (§D.7;
-        seed-legal stored source + live search/instruments anchors).
+        drops every open it funded; ALL opens POST before ONE batched GET-only
+        reconcile (5 attempts, exponential backoff, §B.8) to PLACED/
+        UNPROTECTED/UNRESOLVED and are never re-POSTed this cycle. Live opens
+        pass the resolver's Q5 gate (§D.7; seed-legal stored source + live
+        search/instruments anchors).
         """
         if self.dry_run:
             return Err(feed_error("rejected", "etoro dry-run: refusing placement"))
@@ -1639,6 +1651,9 @@ class EtoroAdapter:
             residual=residual,
             closed_tickers=frozenset(closed_tickers),
         )
+        # Phase 1: validate every open (pre-POST guards) and POST them ALL
+        # before any settle read, collecting each reply into the batch.
+        prepared: list[tuple[OrderIntent, _SettleRequest]] = []
         for original in opens:
             intent = scaled_by_id.get(id(original))
             if intent is None:
@@ -1649,7 +1664,23 @@ class EtoroAdapter:
                     "dropped open: a funding close leg did not fill this cycle",
                 )
                 continue
-            results[id(original)] = await self._place_open(intent, guard)
+            outcome = await self._prepare_open(intent, guard)
+            if isinstance(outcome, OrderResult):
+                results[id(original)] = outcome
+            else:
+                prepared.append((original, outcome))
+        pending: list[tuple[OrderIntent, _SettleRequest]] = []
+        for original, request in prepared:
+            submitted = await self._submit_open(request)
+            if isinstance(submitted, OrderResult):
+                results[id(original)] = submitted
+            else:
+                pending.append((original, submitted))
+        # Phase 2: ONE reconciliation pass over the whole batch (GET-only).
+        if pending:
+            rows = await self._reconcile_opens(tuple(req for _, req in pending))
+            for (original, _), row in zip(pending, rows, strict=True):
+                results[id(original)] = row
         return Ok(tuple(results[id(i)] for i in intents))
 
     async def _place_closes(
@@ -1712,10 +1743,10 @@ class EtoroAdapter:
             )
         return parse_short_metadata(body, query, instrument_id)
 
-    async def _place_open(
+    async def _prepare_open(
         self, intent: OrderIntent, guard: _CohortGuard
-    ) -> OrderResult:
-        """One guarded open: resolver+reverify, cash/divergence/duplicate, POST, settle."""
+    ) -> OrderResult | _SettleRequest:
+        """One open's pre-POST guards: a fail row, or the request to POST."""
         resolved = await self.resolve_ticker(intent.symbol)
         if isinstance(resolved, Err):
             err = cast("FeedError", resolved.error)
@@ -1745,16 +1776,14 @@ class EtoroAdapter:
                 "unresolved",
             )
         pre_pids = frozenset(lot.key for lot in guard.account.lots)
-        return await self._submit_open(
-            _SettleRequest(
-                intent=intent,
-                instrument_id=instrument_id,
-                pre_pids=pre_pids,
-            )
+        return _SettleRequest(
+            intent=intent, instrument_id=instrument_id, pre_pids=pre_pids
         )
 
-    async def _submit_open(self, request: _SettleRequest) -> OrderResult:
-        """POST one validated open; route ambiguous/success replies to settle."""
+    async def _submit_open(
+        self, request: _SettleRequest
+    ) -> OrderResult | _SettleRequest:
+        """POST one validated open: a fail row, or the request to reconcile."""
         intent = request.intent
         instrument_id = request.instrument_id
         try:
@@ -1767,58 +1796,120 @@ class EtoroAdapter:
             )
         except EtoroError as exc:
             if exc.kind in _AMBIGUOUS_KINDS:
-                return await self._settle_open(request)
+                return request
             return _failed(intent, exc.message, exc.kind)
         order_id, costs = _parse_open_response(body)
-        return await self._settle_open(replace(request, order_id=order_id, costs=costs))
+        return replace(request, order_id=order_id, costs=costs)
 
-    async def _poll_until(
-        self, done: Callable[[AccountBook], bool]
-    ) -> Result[AccountBook, FeedError]:
-        """Bounded GET-only settle poll (§B.8): re-read until ``done`` or delays
-        exhaust (~12s total). NEVER re-POSTs; a failed read is not-done and
-        polling continues, so exhaustion surfaces the last state as-is."""
-        fetched = await self._read_account(marks=False)
-        for delay in _SETTLE_DELAYS_S:
-            if isinstance(fetched, Ok) and done(fetched.value):
-                break
-            await _sleep(delay)
+    async def _poll_reads[T](
+        self,
+        state: T,
+        step: Callable[[T, Result[AccountBook, FeedError]], T],
+        done: Callable[[T], bool],
+        delays: tuple[float, ...],
+    ) -> T:
+        """Bounded GET-only settle poll (§B.8): immediate read then one per
+        backoff delay (``len(delays) + 1`` attempts), applying ``step`` to
+        every read's result until ``done`` or exhaustion. NEVER re-POSTs; a
+        failed read is surfaced to ``step`` and polling continues."""
+        attempts = len(delays) + 1
+        for attempt in range(attempts):
             fetched = await self._read_account(marks=False)
-        return fetched
+            state = step(state, fetched)
+            if done(state) or attempt == attempts - 1:
+                break
+            await _sleep(delays[attempt])
+        return state
 
-    async def _settle_open(self, request: _SettleRequest) -> OrderResult:
-        """Settle poll: unique new position => PLACED; else UNRESOLVED."""
+    def _batch_row(
+        self, request: _SettleRequest, account: AccountBook
+    ) -> OrderResult | None:
+        """Terminal row for one leg on *account*; None keeps it reconciling."""
+        fresh = _fresh_lots(account.lots, request)
+        if len(fresh) == 1:
+            if not _armed(request.intent) or _attached_ok(
+                request.intent.stop_loss, request.intent.take_profit, fresh[0]
+            ):
+                return _placed_open_result(request, account, fresh[0])
+            return None
+        queued_hit = request.order_id is not None and any(
+            q.order_id == request.order_id for q in account.pending_orders
+        )
+        return self._unsettled_open_row(request, account) if queued_hit else None
+
+    def _unsettled_open_row(
+        self, request: _SettleRequest, account: AccountBook | None
+    ) -> OrderResult:
+        """Exhaustion row: unique fresh lot => PLACED/UNPROTECTED, queued =>
+        PENDING/UNRESOLVED, else UNRESOLVED. Fail-closed on unknown."""
         intent = request.intent
-
-        def _done(account: AccountBook) -> bool:
+        if account is not None:
             fresh = _fresh_lots(account.lots, request)
+            if len(fresh) == 1:
+                return _placed_open_result(request, account, fresh[0])
             queued_hit = request.order_id is not None and any(
                 q.order_id == request.order_id for q in account.pending_orders
             )
-            return len(fresh) == 1 or queued_hit
+            if queued_hit:
+                if self.allow_oth:
+                    return _pending_result(intent, request.order_id)
+                return _failed(
+                    intent,
+                    "open queued in ordersForOpen (market closed?); "
+                    "unresolved, no retry",
+                    "unresolved",
+                )
+        return _failed(
+            intent,
+            "open ambiguous: no unique settle match; unresolved, no retry",
+            "unresolved",
+        )
 
-        fetched = await self._poll_until(_done)
-        if isinstance(fetched, Err):
-            return _failed(
-                intent,
-                "open ambiguous and settle re-read failed; unresolved",
-                "unresolved",
-            )
-        account = fetched.value
-        # Partial adoption (units <= sent): an external lot same instrument+side
-        # opened between pre-read and settle is indistinguishable (residual).
-        fresh = _fresh_lots(account.lots, request)
-        if len(fresh) == 1:
-            return _placed_open_result(request, account, fresh[0])
-        if request.order_id is not None and any(
-            q.order_id == request.order_id for q in account.pending_orders
-        ):
-            if self.allow_oth:
-                return _pending_result(intent, request.order_id)
-            msg = "open queued in ordersForOpen (market closed?); unresolved, no retry"
-        else:
-            msg = "open ambiguous: no unique settle match; unresolved, no retry"
-        return _failed(intent, msg, "unresolved")
+    async def _reconcile_opens(
+        self, pending: tuple[_SettleRequest, ...]
+    ) -> list[OrderResult]:
+        """ONE batched GET-only reconcile: 5 reads with exponential backoff.
+
+        Reads at 0, 1, 3, 7, 15s (``_RECONCILE_BACKOFF_S``). Each read checks
+        EVERY still-pending leg: unique fresh lot AND, for armed intents,
+        attached SL/TP via ``_attached_ok``; verified legs settle PLACED on the
+        spot. A queued (ordersForOpen) leg settles on the first read showing
+        it. A failed read changes nothing and the pass continues. Exhaustion
+        adjudicates from the last confirmed read: missing levels stay fail-closed
+        UNPROTECTED, no unique lot stays UNRESOLVED. NEVER re-POSTs.
+        """
+        settled: dict[int, OrderResult] = {}
+        initial: tuple[tuple[int, ...], AccountBook | None] = (
+            tuple(range(len(pending))),
+            None,
+        )
+
+        def _step(
+            state: tuple[tuple[int, ...], AccountBook | None],
+            fetched: Result[AccountBook, FeedError],
+        ) -> tuple[tuple[int, ...], AccountBook | None]:
+            active = state[0]
+            if isinstance(fetched, Err):
+                return state
+            latest = fetched.value
+            still: list[int] = []
+            for idx in active:
+                row = self._batch_row(pending[idx], latest)
+                if row is None:
+                    still.append(idx)
+                else:
+                    settled[idx] = row
+            return tuple(still), latest
+
+        active, account = await self._poll_reads(
+            state=initial,
+            step=_step,
+            done=lambda state: not state[0],
+            delays=_RECONCILE_BACKOFF_S,
+        )
+        for idx in active:
+            settled[idx] = self._unsettled_open_row(pending[idx], account)
+        return [settled[idx] for idx in range(len(pending))]
 
     async def _place_close(
         self,
@@ -1871,7 +1962,14 @@ class EtoroAdapter:
             now = next((p for p in account.lots if p.key == intent.position_id), None)
             return now is None or now.qty < live.qty - _FLAT_QTY_EPS
 
-        fetched = await self._poll_until(_done)
+        state: Result[AccountBook, FeedError] | None = None
+        fetched = await self._poll_reads(
+            state=state,
+            step=lambda _previous, result: result,
+            done=lambda current: isinstance(current, Ok) and _done(current.value),
+            delays=_SETTLE_DELAYS_S,
+        )
+        assert fetched is not None
         if isinstance(fetched, Err):
             return _failed(
                 intent,

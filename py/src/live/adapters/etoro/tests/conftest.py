@@ -131,6 +131,16 @@ class MovingBroker:
         self.portfolio_reads = 0
         self.flat_reads_after_open = 0
         self._flat_shown = 0
+        #: After an open's lot becomes visible, serve it WITHOUT SL/TP for the
+        #: first ``attach_lag_reads`` portfolio reads (inline bracket lag).
+        self.attach_lag_reads = 0
+        self._attach_lag_shown = 0
+        #: FIFO HTTP statuses for portfolio reads; empty -> 200. Lets a test
+        #: fail one settle read mid-poll without wedging the whole route.
+        self.next_statuses: list[int] = []
+        #: portfolio_reads ordinal observed at each POST: equal values across a
+        #: batch pin that every POST landed before the first reconcile read.
+        self.post_read_counts: list[int] = []
         self.next_pid = 920000001
         self.next_oid = 410000001
         self.open_price = 500.0
@@ -150,6 +160,13 @@ class MovingBroker:
             3006: (510.0, 511.0),
         }
 
+    def _portfolio_response(self) -> Response:
+        status = self.next_statuses.pop(0) if self.next_statuses else 200
+        if status != 200:
+            self.portfolio_reads += 1
+            return Response(status, json={"errorCode": "X"})
+        return Response(200, json=self.portfolio_body())
+
     def portfolio_body(self) -> dict[str, object]:
         self.portfolio_reads += 1
         # Delayed visibility (capture lag): after an open, serve flat for
@@ -158,6 +175,11 @@ class MovingBroker:
         if shown and self._flat_shown < self.flat_reads_after_open:
             self._flat_shown += 1
             shown = []
+        elif shown and self._attach_lag_shown < self.attach_lag_reads:
+            self._attach_lag_shown += 1
+            shown = [
+                {**pos, "stopLossRate": 0.0, "takeProfitRate": 0.0} for pos in shown
+            ]
         return {
             "clientPortfolio": {
                 "positions": shown,
@@ -196,6 +218,7 @@ class MovingBroker:
 
     def _apply_open(self, body: dict[str, object]) -> dict[str, object]:
         self._flat_shown = 0
+        self._attach_lag_shown = 0
         row = self._order_row(body)
         self.next_oid += 1
         if self.post_mode == "queue":
@@ -240,7 +263,7 @@ class MovingBroker:
         for i, _route in reversed(catchall):
             router.routes._routes.pop(i)
         router.get(f"{BASE}/trading/info/demo/portfolio").mock(
-            side_effect=lambda req: Response(200, json=self.portfolio_body())
+            side_effect=lambda req: self._portfolio_response()
         )
         search_doc = json.loads((FIXTURES / "search.json").read_text())
         by_ticker = {t: d["body"] for t, d in search_doc.items() if isinstance(d, dict)}
@@ -330,6 +353,7 @@ class MovingBroker:
     def _open(self, request: httpx.Request) -> Response:
 
         self._router.posts.append(request)
+        self.post_read_counts.append(self.portfolio_reads)
 
         body = json.loads(request.content.decode())
         if self.post_mode == "reject":
