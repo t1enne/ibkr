@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
@@ -36,7 +36,7 @@ from src.indicators.types import OhlcBars, OhlcvBars
 
 if TYPE_CHECKING:
     from src.bt.engine.candle_store import CandleStore
-    from src.bt.strategies._fund_amp import FundMetric, _FundPIT
+    from src.bt.strategies._fund_amp import FundMetric
     from src.bt.strategies.fundamentals_context import Fundamentals
 
 _FIELDS = ("open", "high", "low", "close", "volume")
@@ -89,8 +89,6 @@ class TaContext:
         "_cache",
         "_complete",
         "_compute_count",
-        "_fund_pits",
-        "_fund_segments",
         "_fundamentals",
         "_store",
         "_symbols",
@@ -113,11 +111,6 @@ class TaContext:
         # filing-visibility axis for the fundamentals accessors.
         self._timestamps: dict[FeedKey, np.ndarray] = timestamps or {}
         self._fundamentals: Fundamentals | None = None
-        self._fund_pits: dict[str, _FundPIT] = {}
-        self._fund_segments: dict[
-            tuple[str, str],
-            tuple[tuple[pd.Timestamp, ...], tuple[float | None, ...]],
-        ] = {}
 
     # -- construction ---------------------------------------------------------
 
@@ -174,8 +167,6 @@ class TaContext:
             return
         self._fundamentals = store
         store.bind_bar_view(self._fundamental_series)
-        self._fund_pits = {}
-        self._fund_segments = {}
         self._cache = {
             key: arr for key, arr in self._cache.items() if key[0] != "fundamental"
         }
@@ -506,12 +497,12 @@ class TaContext:
         indicator's warm-up head. Raises when no store is bound, never serves
         an empty one.
         """
-        from src.bt.strategies._fund_amp import _FUND_READERS
+        from src.bt.strategies._fund_amp import FUND_METRICS
 
-        if metric not in _FUND_READERS:
+        if metric not in FUND_METRICS:
             raise ValueError(
                 f"unknown fundamental metric {metric!r}; "
-                f"choose from {sorted(_FUND_READERS)}"
+                f"choose from {sorted(FUND_METRICS)}"
             )
         self._require_fundamentals()
         key = self._ck("fundamental", sym, interval, metric)
@@ -528,29 +519,6 @@ class TaContext:
             )
         return self._fundamentals
 
-    def _fund_pit_for(self, sym: str) -> _FundPIT:
-        """``sym``'s PIT series off the bound store, cached per bind."""
-        from src.bt.strategies._fund_amp import fund_pit
-
-        hit = self._fund_pits.get(sym)
-        if hit is None:
-            hit = fund_pit(self._require_fundamentals(), sym)
-            self._fund_pits[sym] = hit
-        return hit
-
-    def _segments_for(
-        self, sym: str, kind: FundMetric
-    ) -> tuple[tuple[pd.Timestamp, ...], tuple[float | None, ...]]:
-        """``kind``'s filing-step segments for ``sym``, cached per bind."""
-        from src.bt.strategies._fund_amp import metric_segments
-
-        key = (sym, kind)
-        hit = self._fund_segments.get(key)
-        if hit is None:
-            hit = metric_segments(self._fund_pit_for(sym), kind)
-            self._fund_segments[key] = hit
-        return hit
-
     def _bar_stamps(self, sym: str, interval: str | None) -> np.ndarray:
         """Feed timestamps for ``(sym, interval)``, aligned with its arrays."""
         iv = interval or self._base_interval
@@ -566,17 +534,13 @@ class TaContext:
         self, sym: str, metric: FundMetric, interval: str | None
     ) -> np.ndarray:
         """Per-bar metric: last segment filed at/before each bar, else NaN."""
-        from src.bt.strategies._fund_amp import metric_at
+        from src.bt.strategies._fund_amp import fund_series_at
 
         n = len(self._series(sym, interval)["close"])
         out = np.full(n, np.nan, dtype=np.float64)
-        stamps = self._bar_stamps(sym, interval)
-        segments = self._segments_for(sym, metric)
-        for i in range(min(n, len(stamps))):
-            stamp = pd.Timestamp(stamps[i])
-            # stamps come from the bar datetime axis; NaT cannot occur here
-            value = metric_at(segments, cast("pd.Timestamp", stamp))
-            out[i] = np.nan if value is None else value
+        stamps = list(pd.DatetimeIndex(self._bar_stamps(sym, interval)))
+        values = fund_series_at(self._require_fundamentals(), sym, metric, stamps)
+        out[: min(n, len(values))] = values[: min(n, len(values))]
         return out
 
 

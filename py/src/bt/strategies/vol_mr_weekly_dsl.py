@@ -56,10 +56,9 @@ from numpy.lib.stride_tricks import sliding_window_view
 from src.bt.strategies._fund_amp import (
     FundMetric,
     FundTilt,
-    _fund_pit,
-    _ttm,
     fund_cross_section,
     fund_mult,
+    fund_ttm,
     pct_rank,
 )
 from src.bt.strategies.dsl import StrategyContext, strategy
@@ -491,10 +490,10 @@ def _turnover_pct(ctx: StrategyContext) -> dict[str, float]:
         if close.size < _TURNOVER_WIN or volume.size < _TURNOVER_WIN:
             continue
         adv = float(np.mean(close[-_TURNOVER_WIN:] * volume[-_TURNOVER_WIN:]))
-        win = _ttm(_fund_pit(ctx, sym).revenue)
-        if win is None or win.value <= 0.0 or not np.isfinite(adv):
+        rev = fund_ttm(ctx, sym, "revenue")
+        if rev is None or rev <= 0.0 or not np.isfinite(adv):
             continue
-        vals[sym] = adv / win.value
+        vals[sym] = adv / rev
     out = {sym: pct_rank(vals, sym) for sym in vals}
     assert all(np.isfinite(r) for r in out.values()), "turnover pct non-finite"
     if len(cache) > 8:  # keep the per-run cache bounded

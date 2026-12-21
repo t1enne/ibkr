@@ -148,7 +148,7 @@ from typing import cast
 
 import numpy as np
 
-from src.bt.strategies._fund_amp import FundKind, FundTilt, fund_score
+from src.bt.strategies._fund_amp import FUND_METRICS, FundKind, FundTilt, fund_score
 from src.bt.strategies.divergence_geometry import (
     DivergenceInputs,
     DivergenceParams,
@@ -166,25 +166,9 @@ from src.indicators.macro._shared import load_daily
 STRATEGY_TYPE = "mfi_pivotdiv_dsl"
 _STATE_KEY = "mfi_pivotdiv_state"
 #: The fundamentals the opt-in tilt may select: ``"off"`` (the neutral default)
-#: plus the twelve ``_fund_amp`` ``FundMetric`` literals. Pinned here so a typo in
-#: a config fails at param construction instead of silently trading tilt-free.
-_FUND_KINDS: frozenset[str] = frozenset(
-    {
-        "off",
-        "revyoy",
-        "opmarg",
-        "netmargin",
-        "revaccel",
-        "opmargd",
-        "roa",
-        "accruals",
-        "fcfmargin",
-        "netmarg_roc",
-        "fcfmarg_roc",
-        "roa_roc",
-        "eps_yoy",
-    }
-)
+#: plus every ``_fund_amp`` ``FundMetric`` literal. Derived from the amplifier
+#: itself so a metric can never be selectable in one place only.
+_FUND_KINDS: frozenset[str] = frozenset(("off", *FUND_METRICS))
 #: Ceiling on ``|fund_tilt|``: past this the multiplier clamps against
 #: ``_FUND_MULT_LO`` for most of the cross-section and stops being a tilt.
 _FUND_TILT_MAX: float = 3.0
