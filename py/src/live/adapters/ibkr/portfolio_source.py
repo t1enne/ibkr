@@ -36,6 +36,7 @@ from src.live.adapters.ibkr.mapping import (
 )
 from src.live.adapters.ibkr.trades import BookRow, reconcile
 from src.live.book import AccountBook, capital_seed
+from src.live.clock import utc_naive
 from src.live.ledger import BookSave, SqliteLedger, execution_cash_delta
 from src.live.result import Err, Ok, Result
 from src.live.types import (
@@ -159,7 +160,7 @@ def _to_position(row: BookRow, mkt_price: float, as_of: pd.Timestamp) -> Positio
         symbol=row.symbol,
         qty=row.qty,
         entry_price=row.entry_price,
-        entry_time=row.opened_at if row.opened_at is not None else as_of,
+        entry_time=utc_naive(row.opened_at if row.opened_at is not None else as_of),
         stop_loss=row.stop_loss,
         take_profit=row.take_profit,
         last_price=mkt_price if mkt_price > 0 else row.entry_price,

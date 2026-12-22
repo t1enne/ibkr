@@ -199,3 +199,23 @@ def test_book_rows_refuses_a_non_conid_lot_id() -> None:
         book_rows_from_executions(
             (_fill(_FillSpec("BUY", 10.0, 100.0, "e1", position_id="AAPL_1")),)
         )
+
+
+def test_book_from_executions_entry_time_is_naive_utc() -> None:
+    """The fill fold feeds the engine's naive-UTC clock, so entry_time must be
+    naive UTC: an offset instant converts, and a timeless fill lands naive epoch
+    (not aware epoch, which would raise on ``ctx.timestamp < entry_time``)."""
+    offset = cast("pd.Timestamp", pd.Timestamp("2025-01-02T17:00:00+02:00"))
+    stamped = book_from_executions(
+        (_fill(_FillSpec("BUY", 10.0, 100.0, "e1", ts=offset)),)
+    )
+    (lot,) = stamped.positions["AAPL"]
+    assert lot.entry_time == cast("pd.Timestamp", pd.Timestamp("2025-01-02 15:00:00"))
+    assert lot.entry_time.tz is None
+
+    untimed = book_from_executions(
+        (_fill(_FillSpec("BUY", 10.0, 100.0, "e2", ts=None)),)
+    )
+    (epoch_lot,) = untimed.positions["AAPL"]
+    assert epoch_lot.entry_time == cast("pd.Timestamp", pd.Timestamp(0))
+    assert epoch_lot.entry_time.tz is None

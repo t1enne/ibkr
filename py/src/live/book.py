@@ -32,6 +32,7 @@ from typing import Literal, Protocol, assert_never
 import pandas as pd
 
 from src.bt.state import ActionType, PortfolioState, Position
+from src.live.clock import utc_naive
 from src.live.divergence import book_from_executions
 from src.live.identity import WorkingOrder
 from src.live.scope import AdapterName, parse_scope
@@ -452,7 +453,7 @@ def book_to_state(lots: Iterable[AccountLot], seed: BookSeed) -> PortfolioState:
                 symbol=lot.symbol,
                 qty=lot.qty,
                 entry_price=lot.avg_cost,
-                entry_time=seed.as_of,
+                entry_time=utc_naive(seed.as_of),
                 stop_loss=lot.stop_loss,
                 take_profit=lot.take_profit,
                 last_price=lot.last_price

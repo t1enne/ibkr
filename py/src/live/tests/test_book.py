@@ -15,8 +15,10 @@ from src.live.book import (
     AccountBook,
     AccountLot,
     BookOwnership,
+    BookSeed,
     LotResidual,
     ScopeOwnership,
+    book_to_state,
     closes_scoped_by_owned,
     filters_by_owned,
     open_lots,
@@ -199,3 +201,20 @@ def test_unexplained_subtracts_booked_and_in_cycle_delta() -> None:
 
     assert unexplained(account, booked) == {"AAPL": 2.0, "TSLA": 2.0}
     assert unexplained(account, booked, in_cycle_delta={"AAPL": 2.0}) == {"TSLA": 2.0}
+
+
+def test_book_to_state_projects_entry_time_as_naive_utc() -> None:
+    """A seeded lot's entry_time must match the replay clock's naive-UTC domain.
+
+    The account read stamps ``as_of`` in aware UTC; stripping the tz without
+    converting would keep the offset's wall time, so an offset seed pins both.
+    """
+    seed = BookSeed(
+        cash=1000.0,
+        initial_capital=10000.0,
+        as_of=cast("pd.Timestamp", pd.Timestamp("2025-01-02T17:00:00+02:00")),
+    )
+    state = book_to_state((_LOT,), seed)
+    (lot,) = state.positions["AAPL"]
+    assert lot.entry_time == cast("pd.Timestamp", pd.Timestamp("2025-01-02 15:00:00"))
+    assert lot.entry_time.tz is None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -110,6 +111,41 @@ def test_build_snapshot_warns_only_for_our_own_conid_net_mismatch() -> None:
         )
     )
     assert agree.warnings == ()  # our net agrees; GOOG is not ours to alarm on
+
+
+def test_build_snapshot_projects_entry_time_as_naive_utc() -> None:
+    """The engine compares entry_time to its naive-UTC clock, so the projected
+    lot must be naive UTC: the row's opened_at converted, the as_of fallback too.
+    """
+    opened = build_snapshot(
+        SnapshotInputs(
+            rows=(_row(),),
+            cash=10000.0,
+            initial_capital=50000.0,
+            account=_account(),
+            warnings=(),
+            as_of=AS_OF,
+        )
+    )
+    (lot,) = opened.snapshot.portfolio.positions["AAPL"]
+    assert lot.entry_time == cast("pd.Timestamp", pd.Timestamp("2024-01-02 09:30:00"))
+    assert lot.entry_time.tz is None
+
+    fallback = build_snapshot(
+        SnapshotInputs(
+            rows=(replace(_row(), opened_at=None),),
+            cash=10000.0,
+            initial_capital=50000.0,
+            account=_account(),
+            warnings=(),
+            as_of=AS_OF,
+        )
+    )
+    (seed_lot,) = fallback.snapshot.portfolio.positions["AAPL"]
+    assert seed_lot.entry_time == cast(
+        "pd.Timestamp", pd.Timestamp("2024-01-03 00:00:00")
+    )
+    assert seed_lot.entry_time.tz is None
 
 
 @respx.mock

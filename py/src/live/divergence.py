@@ -33,6 +33,7 @@ from typing import Literal, cast
 import pandas as pd
 
 from src.bt.state import ActionType, PortfolioState, Position
+from src.live.clock import utc_naive
 from src.live.ledger_base import LedgerReadError
 from src.live.types import BookRow, ExecutionRecord
 
@@ -120,7 +121,7 @@ class _LotFold:
             symbol=self.symbol,
             qty=abs(self.signed_qty),
             entry_price=self.entry_price,
-            entry_time=self.opened_at or _EPOCH,
+            entry_time=utc_naive(self.opened_at or _EPOCH),
             stop_loss=None,
             take_profit=None,
             last_price=self.entry_price,
