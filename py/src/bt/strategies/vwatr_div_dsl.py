@@ -38,8 +38,8 @@ re-armed every base bar (``set_stops`` is tighten-only, so the arm is
 idempotent and gating it would only leave the level stale for a session).
 
 Lookahead-free on both venues: HTF reads expose COMPLETED daily buckets only,
-and the VIX read follows the shared ``visible_prints`` rule (strictly before an
-intraday bar's date; prior-session lookup unchanged on the daily venue).
+and the VIX read is the cursor-safe ``ctx.macro.vix`` series (this band keeps
+the prior-session lookup on both venues -- see ``_fred_band_score``).
 
 Sizing: ``risk_pct`` of LIVE equity times ``_amp_score`` and the structural
 ``_fred_band_score``. The ``_BOOK_SLOTS`` cap throttles per-name size before the
@@ -59,7 +59,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import cast
 
 import numpy as np
 
@@ -67,7 +67,6 @@ from src.bt.size.pure import RiskSizingRequest, risk_sized_qty
 from src.bt.state import ActionType
 from src.bt.strategies._fund_amp import FundKind, FundTilt, fund_score, pct_rank
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.macro_context import is_daily_or_larger, visible_prints
 from src.bt.strategies.types import (
     CloseSpec,
     Marker,
@@ -81,9 +80,7 @@ from src.bt.strategies.types import (
     ms,
     sparse,
 )
-from src.indicators.macro._shared import load_daily
 from src.indicators.macro.vix_band import (
-    VIX_ASSET,
     VIX_BAND_FACTOR,
     VIX_BAND_LO,
     VIX_BAND_WINDOW,
@@ -198,32 +195,12 @@ def _slope_decelerating(vwatr_arr: np.ndarray, n: int, p: Params) -> bool:
 #: only: rising vol is not the risk on this population.
 #:
 #: This is the ONE read taken at the BASE-bar cursor rather than on a completed
-#: daily bucket. ``load_daily`` forward-fills VIX onto a nightly grid; the
-#: cursor-to-index rule is interval-aware (``visible_prints``): an intraday bar
-#: sees prints strictly before its own date (the prior completed session), while
-#: a daily bar keeps its existing prior-session lookup -- identical to pre-fix.
-_FRED_CACHE_KEY = "vwatr_div_fred_series"
+#: daily bucket. It reads ``ctx.macro.vix``, the run's cursor-safe FRED series,
+#: and keeps a PRIOR-SESSION lookup on both venues: a grid row dated the bar's
+#: own day is dropped (the completed-daily arm of the macro rule exposes it,
+#: the intraday arm never does), so an intraday bar and a daily bar agree.
 # The band itself (window, rank threshold, size factor) is the shared
 # ``src.indicators.macro.vix_band`` rule: the dashboard shades what sizing does.
-
-
-def _fred_series(ctx: StrategyContext) -> tuple[np.ndarray, np.ndarray] | None:
-    """VIX prints as ``(dates, values)``, cached in ``ctx.shared`` per run.
-
-    Dense nightly grid, so a cursor lookup is one searchsorted: no per-bar disk
-    read, and no way to see a print dated after the cursor.
-    """
-    cache: dict[str, tuple[np.ndarray, np.ndarray] | None] = ctx.shared.setdefault(
-        _FRED_CACHE_KEY, {}
-    )
-    if VIX_ASSET not in cache:
-        s = load_daily(VIX_ASSET)
-        if s.empty:
-            cache[VIX_ASSET] = None
-            return None
-        dates = np.asarray(s.index.values, dtype="datetime64[ns]")
-        cache[VIX_ASSET] = (dates, s.to_numpy(dtype=float))
-    return cache[VIX_ASSET]
 
 
 def _fred_band_score(ctx: StrategyContext) -> float:
@@ -232,20 +209,19 @@ def _fred_band_score(ctx: StrategyContext) -> float:
     Neutral too when the series is missing or the cursor precedes it -- a
     missing print is not a vol signal. Lookahead-free at any cursor resolution.
     """
-    series = _fred_series(ctx)
-    if series is None:
+    vix = ctx.macro.vix
+    n = len(vix)
+    if n == 0:
         return 1.0
-    dates, values = series
-    ts = ctx.candle.timestamp
-    if is_daily_or_larger(ctx.interval):
-        # Daily venue: unchanged prior-session lookup at the midnight-labelled bar.
-        j = int(np.searchsorted(dates, np.datetime64(ts))) - 1
-    else:
-        # Intraday bar dated D cannot know D's close; reuse the macro rule.
-        j = visible_prints(cast(Any, dates), ts, ctx.interval) - 1
-    if j < 0 or not np.isfinite(values[j]):
+    day = ctx.candle.timestamp.normalize()
+    m = n - 1 if vix.date >= day else n
+    if m <= 0:
         return 1.0
-    pct = percentile_rank(values, j, VIX_BAND_WINDOW)
+    lo = max(0, m - (VIX_BAND_WINDOW + 1))
+    tail = np.asarray(vix[lo:m], dtype=float)
+    if tail.size == 0 or not np.isfinite(tail[-1]):
+        return 1.0
+    pct = percentile_rank(tail, tail.size - 1, VIX_BAND_WINDOW)
     return VIX_BAND_FACTOR if pct < VIX_BAND_LO else 1.0
 
 
