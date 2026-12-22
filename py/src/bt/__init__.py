@@ -1,35 +1,86 @@
-"""BT module — backtesting engine."""
+"""BT module — backtesting engine.
+
+Submodule re-exports (``Backtest``, ``run``, …) resolve lazily on first attribute
+access: the engine pulls in scipy and every strategy module, which a ``bt``
+command that never touches the engine (``bt combo``, ``bt screen``) must not pay
+for at startup. Import the submodule directly inside functions that need it.
+"""
+
+from __future__ import annotations
 
 import asyncio
+import importlib
 import json
+import sys
+from typing import TYPE_CHECKING, Any
 
-import pandas as pd
+if TYPE_CHECKING:
+    import pandas as pd
 
-from src.bt.cli import bt_group
-from src.bt.engine.backtest import (
-    Backtest,
-    BacktestInputs,
-    candle_generator,
-    run,
-    run_backtest,
-)
-from src.bt.exchange import (  # noqa: F401
-    SimExchange,
-    default_exchange,
-    execute_risk_event,
-    execute_signal,
-)
-from src.bt.metrics import build_symbol_attribution, get_backtest_results_analysis
-from src.bt.risk.handlers import (  # noqa: F401
-    RiskHandler,
-    default_risk_handler,
-)
-from src.bt.strategies import init_strat
-from src.bt.types import AnalysisOptions, PortfolioResult, StrategyConfig
-from src.data.types import CandleWindow
+    from src.bt.cli import bt_group
+    from src.bt.engine.backtest import (
+        Backtest,
+        BacktestInputs,
+        candle_generator,
+        run,
+        run_backtest,
+    )
+    from src.bt.exchange import (  # noqa: F401
+        SimExchange,
+        default_exchange,
+        execute_risk_event,
+        execute_signal,
+    )
+    from src.bt.metrics import build_symbol_attribution, get_backtest_results_analysis
+    from src.bt.risk.handlers import (  # noqa: F401
+        RiskHandler,
+        default_risk_handler,
+    )
+    from src.bt.strategies import init_strat
+    from src.bt.types import AnalysisOptions, PortfolioResult, StrategyConfig  # noqa: F401
+
+#: Re-exported name -> the submodule that defines it (the attribute name is the
+#: same as the public name in every case).
+_LAZY: dict[str, str] = {
+    "AnalysisOptions": "src.bt.types",
+    "Backtest": "src.bt.engine.backtest",
+    "BacktestInputs": "src.bt.engine.backtest",
+    "PortfolioResult": "src.bt.types",
+    "RiskHandler": "src.bt.risk.handlers",
+    "SimExchange": "src.bt.exchange",
+    "StrategyConfig": "src.bt.types",
+    "bt_group": "src.bt.cli",
+    "build_symbol_attribution": "src.bt.metrics",
+    "candle_generator": "src.bt.engine.backtest",
+    "default_exchange": "src.bt.exchange",
+    "default_risk_handler": "src.bt.risk.handlers",
+    "execute_risk_event": "src.bt.exchange",
+    "execute_signal": "src.bt.exchange",
+    "get_backtest_results_analysis": "src.bt.metrics",
+    "init_strat": "src.bt.strategies",
+    "run": "src.bt.engine.backtest",
+    "run_backtest": "src.bt.engine.backtest",
+}
+
+
+def __getattr__(name: str) -> Any:
+    """Import ``name`` from its submodule on first access, then cache it."""
+    module_name = _LAZY.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(module_name), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    """List the public names, lazy ones included."""
+    return sorted(set(globals()) | set(_LAZY))
 
 
 def load_strategy(path: str) -> StrategyConfig:
+    from src.bt.types import StrategyConfig
+
     with open(path) as f:
         data = json.load(f)
     return StrategyConfig(**data)
@@ -67,7 +118,12 @@ def run_backtest_results(
     ``pd.Timedelta.max`` to skip it (see ``load_candles``).
     """
     from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy, load_candles
+    from src.bt.engine.backtest import Backtest, BacktestInputs
+    from src.data.types import CandleWindow
 
+    # Resolved through the module (not imported locally) so a caller patching
+    # ``src.bt.run`` / ``src.bt.init_strat`` keeps overriding the engine call.
+    module = sys.modules[__name__]
     bt = Backtest(strategy_conf)
     df = load_candles(
         strategy_conf.symbols,
@@ -78,12 +134,15 @@ def run_backtest_results(
         ),
         GapPolicy(max_gap=DEFAULT_MAX_GAP if max_gap is None else max_gap),
     )
-    strat_mod = init_strat(strategy_conf.strategy_type)
-    return run(bt, df, BacktestInputs(strategy_mod=strat_mod))
+    strat_mod = module.init_strat(strategy_conf.strategy_type)
+    return module.run(bt, df, BacktestInputs(strategy_mod=strat_mod))
 
 
 async def backtest_async(strategy_conf: StrategyConfig) -> str:
     """Backtest a trading strategy (async version). Returns text report."""
+    from src.bt.metrics import get_backtest_results_analysis
+    from src.bt.types import AnalysisOptions
+
     results = run_backtest_results(strategy_conf)
     return get_backtest_results_analysis(
         results.pf, AnalysisOptions(benchmark_curves=results.benchmark_curves)

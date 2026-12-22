@@ -17,7 +17,7 @@ Two PIT views come out of the same row set:
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, cast
 
 import pandas as pd
 from peewee import SqliteDatabase
@@ -25,6 +25,7 @@ from peewee import SqliteDatabase
 from src.data.fundamentals.schema import (
     _SNAPSHOT_BY_STATEMENT,
     FIELD_COLUMNS_BY_STATEMENT,
+    VALUE_COLUMNS,
     BalanceSheet,
     CashFlow,
     Form,
@@ -47,6 +48,42 @@ if TYPE_CHECKING:
     from src.bt.strategies.fundamentals_context import SeriesPIT
 
 
+#: The wide columns read back per symbol, in the exact order the SELECT below
+#: returns them. Spelled out instead of ``SELECT *`` so the tuple offsets used by
+#: ``_to_rows`` cannot drift with the physical table's column order.
+_READ_COLUMNS: Final[tuple[str, ...]] = (
+    "ticker",
+    "statement",
+    "form",
+    "period_start",
+    "period_end",
+    "filed",
+    *VALUE_COLUMNS,
+)
+
+#: ``(ticker, statement, form, period_start, period_end, filed, values...)``.
+#: The statement's own value columns are a CONTIGUOUS slice of ``_READ_COLUMNS``
+#: (the field tuples are declared back to back in ``VALUE_COLUMNS``).
+_KEY_COLUMNS: Final[int] = 6
+_STATEMENT_SLICE: Final[dict[str, tuple[tuple[str, ...], int]]] = {
+    statement: (names, _READ_COLUMNS.index(names[0]))
+    for statement, names in FIELD_COLUMNS_BY_STATEMENT.items()
+}
+for _statement, (_names, _offset) in _STATEMENT_SLICE.items():
+    assert (
+        VALUE_COLUMNS[_offset - _KEY_COLUMNS : _offset - _KEY_COLUMNS + len(_names)]
+        == _names
+    ), f"{_statement} value columns are not contiguous in VALUE_COLUMNS"
+
+_SELECT_STATED: Final[str] = (
+    f"SELECT {', '.join(_READ_COLUMNS)} FROM "
+    f"{FundamentalSchema._meta.table_name} WHERE ticker = ? ORDER BY filed"
+)
+
+# Tuple offsets of the six key columns that open ``_READ_COLUMNS``.
+_TICKER, _STATEMENT, _FORM, _PERIOD_START, _PERIOD_END, _FILED = range(_KEY_COLUMNS)
+
+
 def load_stated(
     symbol: str, db_conn: SqliteDatabase | None = None
 ) -> tuple[FundamentalRow, ...]:
@@ -65,6 +102,10 @@ def load_stated(
     ``fundamental`` table yet) reads as "no fundamentals" rather than raising
     into the backtest preamble; a legacy sparse table refuses loudly (naming
     ``ibkr db migrate``) instead of failing on a missing wide column.
+
+    The rows are read through the connection's raw cursor rather than a peewee
+    model query: the ORM's per-row hydration is several times the cost of the
+    SQLite read itself, and the load runs once per symbol per backtest.
     """
     key = normalise(symbol)
     conn = db_conn if db_conn is not None else _default_conn()
@@ -72,12 +113,12 @@ def load_stated(
         if not conn.table_exists(FundamentalSchema):
             return ()
         refuse_legacy_sparse(conn)
-        query = (
-            FundamentalSchema.select()
-            .where(FundamentalSchema.ticker == key)
-            .order_by(FundamentalSchema.filed)
-        )
-        return tuple(row for record in query for row in _to_rows(record))
+        cursor = conn.execute_sql(_SELECT_STATED, (key,))
+        # One timestamp cache per symbol: the same few filing/period dates repeat
+        # across every field and statement row, and each ``Timestamp`` build is
+        # dearer than the dict hit that replaces it.
+        stamps: dict[int, pd.Timestamp] = {}
+        return tuple(row for record in cursor for row in _to_rows(record, stamps))
 
 
 def _from_ms(ms: int) -> pd.Timestamp:
@@ -85,21 +126,33 @@ def _from_ms(ms: int) -> pd.Timestamp:
     return cast(pd.Timestamp, pd.Timestamp(int(ms), unit="ms"))
 
 
-def _to_rows(record: FundamentalSchema) -> list[FundamentalRow]:
-    """peewee wide record -> sparse canonical rows (one per non-NULL field).
+def _stamp(ms: int, stamps: dict[int, pd.Timestamp]) -> pd.Timestamp:
+    """``_from_ms`` memoised per load (the same filing dates repeat per field)."""
+    cached = stamps.get(ms)
+    if cached is None:
+        cached = _from_ms(ms)
+        stamps[ms] = cached
+    return cached
 
-    The casts are peewee's: a model attribute is statically a ``Field``
-    descriptor even though ``select()`` hands back the hydrated value.
+
+def _to_rows(
+    record: Sequence[object], stamps: dict[int, pd.Timestamp]
+) -> list[FundamentalRow]:
+    """One stored wide row (a ``_READ_COLUMNS`` tuple) -> sparse canonical rows.
+
+    Absent field columns are skipped, never zero-filled, and each statement's
+    fields are read from the contiguous value slice its ``_STATEMENT_SLICE``
+    entry names.
     """
-    ticker = cast(str, record.ticker)
-    statement = cast(Statement, record.statement)
-    form = cast(Form, record.form)
-    period_start = _from_ms(cast(int, record.period_start))
-    period_end = _from_ms(cast(int, record.period_end))
-    filed = _from_ms(cast(int, record.filed))
+    ticker = cast(str, record[_TICKER])
+    statement = cast(Statement, record[_STATEMENT])
+    form = cast(Form, record[_FORM])
+    period_start = _stamp(cast(int, record[_PERIOD_START]), stamps)
+    period_end = _stamp(cast(int, record[_PERIOD_END]), stamps)
+    filed = _stamp(cast(int, record[_FILED]), stamps)
+    names, offset = _STATEMENT_SLICE[statement]
     rows: list[FundamentalRow] = []
-    for field in FIELD_COLUMNS_BY_STATEMENT[statement]:
-        value = getattr(record, field)
+    for field, value in zip(names, record[offset : offset + len(names)]):
         if value is None:
             continue
         rows.append(
@@ -175,11 +228,13 @@ def build_series(
     """
     from src.bt.strategies.fundamentals_context import SeriesPIT
 
+    # Filter to the (statement, field) slice BEFORE the as-first-stated sort:
+    # the dedupe key opens with exactly that pair, so the surviving rows are
+    # identical either way, while sorting one field's slice avoids re-sorting
+    # the symbol's whole row set once per field.
     matching = sorted(
-        (
-            row
-            for row in as_first_stated(rows)
-            if row.statement == statement and row.field == field
+        as_first_stated(
+            [row for row in rows if row.statement == statement and row.field == field]
         ),
         key=lambda r: (r.period_end, r.filed),
     )

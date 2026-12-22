@@ -3,7 +3,6 @@ from typing import Any, Literal, cast
 
 import numpy as np
 import pandas as pd
-from scipy import stats
 
 from src.bt.state import Trade
 from src.bt.table import LABEL_MAX_WIDTH, Col, Table, render
@@ -320,6 +319,11 @@ def kurtosis(equity_curve: pd.Series) -> float:
 
 
 def stability(equity_curve: pd.Series) -> float:
+    # Imported here: scipy is only needed for this one regression, and the
+    # backtest combiner imports this module for ``alpha_beta`` without ever
+    # calling it.
+    from scipy import stats
+
     clean = equity_curve.dropna()
     if len(clean) < 2:
         return 0.0

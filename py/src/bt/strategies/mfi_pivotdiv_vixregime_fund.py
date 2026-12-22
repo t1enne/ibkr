@@ -116,12 +116,16 @@ from src.bt.strategies.divergence_geometry import (
 )
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.macro_context import MacroSeries
+from src.bt.strategies.series import SeriesView
 from src.bt.strategies.types import OrderSpec, StopSpec, StrategyParams
 from src.indicators.macro.vix_band import VIX_BAND_WINDOW, percentile_rank
 
 STRATEGY_TYPE = "mfi_pivotdiv_vixregime_fund"
 
 _STATE_KEY = "mfi_pivotdiv_vixregime_state"
+
+#: ctx.shared key for the per-symbol cursor-bound series views.
+_VIEW_CACHE_KEY = "mfi_pivotdiv_vixregime_views"
 
 #: Canonical indicator definitions (structural, not fitted): the money-flow
 #: index and the average true range both use their standard 14-bar length.
@@ -188,7 +192,7 @@ class _Cand:
 
 
 @strategy(stateful=True)
-def on_candle(ctx: StrategyContext):
+def on_candle(ctx: StrategyContext) -> None:
     if ctx.phase == "warmup":
         return
     p: Params = ctx.params
@@ -390,6 +394,28 @@ def _vix_band_slope_mult(ctx: StrategyContext, p: Params) -> float:
     return _VIX_SLOPE_FACTOR if now > prev else 1.0
 
 
+def _views(ctx: StrategyContext, sym: str) -> tuple[SeriesView, SeriesView, SeriesView]:
+    """``sym``'s close/MFI/ATR views, cached per run in ``ctx.shared``.
+
+    What is cached is the cursor-bound SeriesView, never a materialised array:
+    its lengther reads the live cursor count, so the view stays cursor-safe.
+    ``ctx.shared`` is minted fresh per run/window, so nothing leaks across runs.
+    """
+    cache: dict[str, tuple[SeriesView, SeriesView, SeriesView]] = ctx.shared.setdefault(
+        _VIEW_CACHE_KEY, {}
+    )
+    hit = cache.get(sym)
+    if hit is not None:
+        return hit
+    views = (
+        ctx.ohlcv(sym).close,
+        ctx.ta.mfi(sym, period=_MFI_PERIOD),
+        ctx.ta.atr(sym, period=_ATR_PERIOD),
+    )
+    cache[sym] = views
+    return views
+
+
 def _prepare(ctx: StrategyContext, p: Params, sym: str) -> _Bar | None:
     """Build this symbol's bar and advance its pivot scanners, or ``None``.
 
@@ -400,15 +426,15 @@ def _prepare(ctx: StrategyContext, p: Params, sym: str) -> _Bar | None:
     """
     holder: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
     state = holder.get(sym) or _State()
-    o = ctx.ohlcv(sym)
-    if o is None or len(o.close) <= p.lookback + _MFI_PERIOD:
+    close_view, mfi_view, atr_view = _views(ctx, sym)
+    n = len(close_view)
+    if n <= p.lookback + _MFI_PERIOD:
         return None
-    prices = o.close.to_array()
-    n = prices.size
-    mfi = ctx.ta.mfi(sym, period=_MFI_PERIOD).to_array()
+    prices = close_view.to_array()
+    mfi = mfi_view.to_array()
     if mfi.size != n:
         return None
-    atr = ctx.ta.atr(sym, period=_ATR_PERIOD).last()
+    atr = atr_view.last()
     bar = _Bar(
         sym=sym,
         close=float(prices[-1]),
@@ -487,8 +513,7 @@ def _candidate(ctx: StrategyContext, p: Params, bar: _Bar) -> _Cand | None:
     state = holder[bar.sym]
     assert state.lows is not None and state.highs is not None
     lows = state.lows.pivots
-    sigma = _osc_sigma(bar.mfi, p.lookback)
-    if sigma <= 0.0 or len(lows) < 2:
+    if len(lows) < 2:
         return None
     new = evaluate_from_pivots(
         PivotPair(pivots=lows, opposite=state.highs.pivots, side="long"),
@@ -499,6 +524,9 @@ def _candidate(ctx: StrategyContext, p: Params, bar: _Bar) -> _Cand | None:
         return None
     gap = new.osc - lows[-2].osc
     if not np.isfinite(gap) or gap <= 0.0:
+        return None
+    sigma = _osc_sigma(bar.mfi, p.lookback)
+    if sigma <= 0.0:
         return None
     return _Cand(
         sym=bar.sym,

@@ -31,6 +31,7 @@ Everything here is pure: numpy in, a frozen result out. No engine, no state.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Literal
 
@@ -163,6 +164,28 @@ def _pivot_indices(prices: np.ndarray, spec: FractalSpec) -> list[int]:
     return [int(i) for i in cand[ok]]
 
 
+def _is_fractal(prices: list[float], idx: int, spec: FractalSpec) -> bool:
+    """True when ``prices[idx]`` is a strict fractal extreme over the window.
+
+    Scalar equivalent of :func:`_pivot_indices` at one centre: a NaN anywhere
+    in the window fails the strict comparison and so fails closed.
+    """
+    k = spec.pivot_bars
+    if k < 1 or idx < k or idx + k >= len(prices):
+        return False
+    centre = prices[idx]
+    if not math.isfinite(centre):
+        return False
+    for off in range(1, k + 1):
+        left, right = prices[idx - off], prices[idx + off]
+        if spec.high:
+            if not (centre > left and centre > right):
+                return False
+        elif not (centre < left and centre < right):
+            return False
+    return True
+
+
 def _osc_range(osc: np.ndarray) -> float:
     """Peak-to-trough range of the finite oscillator values (0.0 if degenerate)."""
     finite = osc[np.isfinite(osc)]
@@ -227,11 +250,9 @@ class PivotScanner:
             self._seen = max(self._seen, last)
             return
         lo = max(self._seen, k)
-        seg = np.asarray(self._prices[lo - k : last + k + 1], dtype=float)
-        for rel in _pivot_indices(seg, self._spec):
-            i = lo + rel - k
-            if np.isfinite(osc[i]):
-                self._pivots.append(Pivot(i, float(self._prices[i]), float(osc[i])))
+        for i in range(lo, last):
+            if _is_fractal(self._prices, i, self._spec) and np.isfinite(osc[i]):
+                self._pivots.append(Pivot(i, self._prices[i], float(osc[i])))
         self._seen = last
 
 

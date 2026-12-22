@@ -14,7 +14,9 @@ import pandas as pd
 
 from src.bt.strategies.fundamentals_context import Fundamentals
 from src.data.fundamentals.query import (
+    _to_rows,
     as_first_stated,
+    build_series,
     rows_to_snapshot,
 )
 from src.data.fundamentals.schema import (
@@ -24,6 +26,7 @@ from src.data.fundamentals.schema import (
     Statement,
 )
 from src.data.fundamentals.types import SnapshotQuery
+from src.db.models.fundamentals import VALUE_COLUMNS
 from src.utils import parse_timestamp
 
 
@@ -111,6 +114,26 @@ def test_as_first_stated_keeps_distinct_statements_for_one_span() -> None:
         )
     )
     assert len(as_first_stated([Q1, balance])) == 2
+
+
+def test_build_series_isolates_one_statement_field_from_a_mixed_row_set() -> None:
+    """Only the named field survives, restatements dropped, periods ascending."""
+    revenue = _row(_RowSpec("revenue", 7.0, "2023-01-01", "2023-03-31", "2023-05-01"))
+    assets = _row(
+        _RowSpec(
+            "assets",
+            5.0,
+            "2023-01-01",
+            "2023-03-31",
+            "2023-05-01",
+            statement="balance",
+        )
+    )
+    series = build_series(
+        [Q2, revenue, Q1_RESTATED, assets, Q1], "income", "net_income"
+    )
+    assert series[:] == [10.0, 20.0]
+    assert series.period == (ts("2023-03-31"), ts("2023-06-30"))
 
 
 # --- series cursor safety --------------------------------------------------
@@ -358,3 +381,57 @@ def test_visibility_is_per_row_when_filed_disagrees_with_period_order() -> None:
     assert ni[-1] == 3.0
     assert ni.last() == 3.0
     assert ni.forms() == ("10-K", "10-Q", "10-Q")
+
+
+# --- storage -> domain expansion: one wide row, its statement's field slice ---
+
+
+def _wide_record(
+    statement: Statement, fields: dict[str, float], ms: tuple[int, int, int]
+) -> tuple[object, ...]:
+    """A ``fundamental`` row as the raw SELECT returns it: keys, then values.
+
+    The value columns are laid out in the DB leaf's declared ``VALUE_COLUMNS``
+    order, so a field belonging to another statement still occupies its own
+    column (as it does in storage).
+    """
+    return (
+        "DEMO",
+        statement,
+        "10-Q",
+        *ms,
+        *(fields.get(name) for name in VALUE_COLUMNS),
+    )
+
+
+def test_wide_record_expands_only_its_own_statement_fields() -> None:
+    """The load path reads each statement's own columns; NULLs are skipped.
+
+    A non-NULL value in another statement's column (``revenue`` on a balance
+    row) must never leak into the expanded rows: that is the failure mode of a
+    wrong value-column offset.
+    """
+    stamps: dict[int, pd.Timestamp] = {}
+    income_row = _wide_record(
+        "income", {"revenue": 100.0, "eps_diluted": 0.5}, (1, 2, 3)
+    )
+    balance_row = _wide_record("balance", {"assets": 900.0, "revenue": 7.0}, (4, 5, 6))
+
+    income = _to_rows(income_row, stamps)
+    balance = _to_rows(balance_row, stamps)
+
+    assert [(r.statement, r.field, r.value) for r in income] == [
+        ("income", "revenue", 100.0),
+        ("income", "eps_diluted", 0.5),
+    ]
+    assert [(r.statement, r.field, r.value) for r in balance] == [
+        ("balance", "assets", 900.0)
+    ]
+    first = income[0]
+    assert first.ticker == "DEMO"
+    assert first.form == "10-Q"
+    assert first.period_start == pd.Timestamp(1, unit="ms")
+    assert first.period_end == pd.Timestamp(2, unit="ms")
+    assert first.filed == pd.Timestamp(3, unit="ms")
+    # The second record's stamps come from the same per-load memo, not a stale one.
+    assert balance[0].filed == pd.Timestamp(6, unit="ms")

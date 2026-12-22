@@ -67,6 +67,7 @@ class CandleStore(Mapping[tuple[str, str], "DataFrame"]):
         "_rows",
         "_strategy_state",
         "_ta",
+        "_visible_cache",
     )
 
     def __init__(
@@ -77,6 +78,11 @@ class CandleStore(Mapping[tuple[str, str], "DataFrame"]):
     ) -> None:
         self._rows: CandleRows = rows
         self._cursor: Timestamp | None = cursor
+        # Memo of ``_visible`` keyed by (symbol, interval, accumulated count):
+        # within one cursor tick every strategy read of a series asks for the
+        # same few (symbol, interval, n) triples, and each miss costs a
+        # datetime conversion plus a searchsorted. Cleared on ``advance``.
+        self._visible_cache: dict[tuple[str, str, int], int] = {}
         self._ta: Any = None  # optional prefetched TaContext (DSL)
         self._strategy_state: dict | None = None  # optional per-run DSL holder
         self._fundamentals: Any = None  # optional Fundamentals store (DSL)
@@ -224,12 +230,17 @@ class CandleStore(Mapping[tuple[str, str], "DataFrame"]):
         """
         if self._cursor is None:
             return n
+        key = (sym, interval, n)
+        cached = self._visible_cache.get(key)
+        if cached is not None:
+            return cached
         cols = self._rows[(sym, interval)]
         cursor_ns = np.datetime64(self._cursor.to_datetime64())
         raw = int(np.searchsorted(cols["timestamp"][:n], cursor_ns, side="right"))
-        if interval in self._htf_intervals:
-            return raw - 1 if raw > 0 else 0
-        return raw
+        visible = raw - 1 if interval in self._htf_intervals and raw > 0 else raw
+        assert 0 <= visible <= n
+        self._visible_cache[key] = visible
+        return visible
 
     def cursor_count(self, sym: str, interval: str) -> int:
         """Number of COMPLETED bars for *sym*/*interval* up to the cursor.
@@ -251,6 +262,9 @@ class CandleStore(Mapping[tuple[str, str], "DataFrame"]):
 
     def advance(self, ts: Timestamp) -> None:
         self._cursor = ts
+        # The cursor is the only input to ``_visible`` besides the accumulated
+        # counts, so moving it invalidates every memoised count.
+        self._visible_cache.clear()
 
     # -- fast path: O(1) from numpy, no DataFrame build -----------------
 

@@ -133,3 +133,32 @@ def test_is_exhausted_requires_cursor_at_final_bar():
 
 def test_is_exhausted_empty_store_is_false():
     assert CandleStore({}).is_exhausted is False
+
+
+def test_visibility_memo_never_survives_a_cursor_move() -> None:
+    """Cursor-truncated counts are memoised per tick, and a move invalidates.
+
+    A cache that outlived ``advance`` would hand the strategy a stale bar count
+    (forward = lookahead, backward = missing bars).
+    """
+    store = CandleStore(_make_rows())
+
+    store.advance(_ts("2024-01-02 10:30"))
+    assert store.cursor_count("SPY", "1h") == 1
+    store.advance(_ts("2024-01-02 11:30"))
+    assert store.cursor_count("SPY", "1h") == 2
+    store.advance(_ts("2024-01-02 09:00"))
+    assert store.cursor_count("SPY", "1h") == 0
+    store.advance(_ts("2024-01-02 12:30"))
+    assert store.cursor_count("SPY", "1h") == 3
+
+
+def test_visibility_memo_serves_repeated_reads_at_one_cursor() -> None:
+    """Repeated reads at the same tick agree, across count() and DataFrame builds."""
+    store = CandleStore(_make_rows())
+    store.advance(_ts("2024-01-02 11:00"))
+
+    first = store.cursor_count("SPY", "1h")
+    assert store.cursor_count("SPY", "1h") == first == 2
+    assert len(store[("SPY", "1h")]) == first
+    assert store.count("SPY", "1h") == 3  # base interval: absolute count
