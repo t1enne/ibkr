@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -132,23 +133,35 @@ def test_ref_is_keyed_on_the_intent_and_the_decision_bar() -> None:
     assert order_ref(intent_key(SCOPE, later_bar)).startswith(prefix)
 
 
-def test_build_ticket_close_floors_the_quantity() -> None:
-    # A reducing order must never round UP: a 1.6-share close sends 1 share, not
-    # 2 (2 would flip the 1.6 long into a 0.4 short — finding 2).
+def test_build_ticket_open_sends_a_fractional_quantity() -> None:
+    # Fractional sizing is sent as-is: no local whole-share rounding step.
+    ticket = build_ticket(
+        replace_intent(_intent(), qty=1.2345),
+        TicketSpec(
+            conid=1,
+            side=OrderSide.BUY,
+            order_ref=order_ref(intent_key(SCOPE, _intent())),
+        ),
+    )
+    assert ticket.body["quantity"] == 1.2345
+
+
+def test_build_ticket_close_sends_the_exact_fractional_quantity() -> None:
+    # A reducing order carries the exact fractional lot qty (the close guard,
+    # not a whole-share floor, keeps it from overshooting the account net).
     intent = replace_intent(_intent(action=ActionType.close, position_id="55"), qty=1.6)
     ref = order_ref(intent_key(SCOPE, intent))
     ticket = build_ticket(
         intent,
         TicketSpec(conid=1, side=order_side(intent, ActionType.long), order_ref=ref),
     )
-    assert ticket.body["quantity"] == 1.0
-    assert ticket.rounded
+    assert ticket.body["quantity"] == 1.6
 
 
-def test_build_ticket_close_that_floors_to_zero_is_refused() -> None:
-    # A sub-share close floors to 0: refuse it, never send 1 (which would flip).
-    intent = replace_intent(_intent(action=ActionType.close, position_id="55"), qty=0.6)
-    with pytest.raises(OrderMappingError, match="non-positive whole-share"):
+def test_build_ticket_non_positive_quantity_is_refused() -> None:
+    # Never send a zero/negative size: refuse it at the mapping boundary.
+    intent = replace_intent(_intent(action=ActionType.close, position_id="55"), qty=0.0)
+    with pytest.raises(OrderMappingError, match="non-positive"):
         build_ticket(
             intent,
             TicketSpec(
@@ -467,11 +480,15 @@ def test_cohort_that_already_fits_is_not_scaled() -> None:
 
 def test_scaled_open_that_floors_to_zero_is_dropped() -> None:
     plan = scale_open_cohort(
-        (_open("AAPL", 100.0, 5000.0), _open("MSFT", 1.0, 5000.0)),
+        (_open("AAPL", 100.0, 5000.0), _open("MSFT", 0.0001, 5000.0)),
         _FLAT_PARAMS,
     )
+    assert plan.scale is not None
     assert [d.intent.symbol for d in plan.dropped] == ["MSFT"]
-    assert sorted(i.qty for i in plan.intents) == [49.0]
+    (aapl,) = [i for i in plan.intents if i.symbol == "AAPL"]
+    expected = math.floor(100.0 * plan.scale.scale * 1e4) / 1e4
+    assert aapl.qty == expected
+    assert aapl.qty != 49.0  # 4-dp floor, not whole shares
 
 
 def _probe_fills(symbols: tuple[str, ...], cash: float, params: ExecutionParams):

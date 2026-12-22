@@ -124,16 +124,6 @@ class LiveConsole:
             err=True,
         )
 
-    def rounded(self, symbol: str, qty: float, whole: int) -> None:
-        """Fractional qty rounded to whole shares."""
-        click.echo(
-            self._ts_prefix()
-            + click.style(" ~", fg="white", dim=True)
-            + " "
-            + self._sym(symbol, "rounded", f"{round(qty, 2):g}→{whole}"),
-            err=True,
-        )
-
     # -- failures / rejections --------------------------------------------------
 
     def rejected(self, symbol: str, action: str, reason: str) -> None:
@@ -263,16 +253,7 @@ def console_log(message: str) -> None:
     cns = _CONSOLE
     # Recurring broker log patterns (src/live/adapters/ibkr/broker.py)
     m = message
-    if m.startswith("rounded "):
-        # rounded {symbol} qty {qty} -> {whole} (whole shares)
-        parts = m.split()
-        if len(parts) >= 5:
-            cns.rounded(
-                parts[1], float(parts[3]), int(parts[5]) if len(parts) > 5 else 0
-            )
-        else:
-            cns.raw(m)
-    elif m.startswith("adopting already-working order "):
+    if m.startswith("adopting already-working order "):
         # adopting already-working order {id} for {ref}
         cns.raw(m)
     elif m.startswith("cohort scaled "):

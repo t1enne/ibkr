@@ -12,7 +12,7 @@ Three pure mappings live here, all table-tested and free of I/O:
   opens in the order reconcile emitted). It no longer affects any ref: identity
   is keyed on the intent, never the batch position.
 - ``scale_open_cohort`` — the backtest's ONE shared cash scale applied to a live
-  over-cash OPEN cohort (whole-share floor). It reserves the cohort's estimated
+  over-cash OPEN cohort (4-dp floor). It reserves the cohort's estimated
   commission and requests at the friction-adjusted (executed) price, and takes
   its scale decision from the SAME ``src.bt.portfolio.pure.cohort_cash_scale``
   the backtest's ``_scale_opens`` calls, so the live scale can never exceed the
@@ -59,7 +59,7 @@ from src.live.adapters.ibkr.mapping import canonical_order_id, num, opt_str
 from src.live.identity import WorkingOrder
 from src.live.protect import is_terminal_status
 from src.live.pure import intent_to_signal, ref_candle
-from src.live.types import OrderIntent
+from src.live.types import FLAT_QTY_EPS, OrderIntent
 
 #: Deterministic timestamp for the synthetic cohort-sizing probes. Only the
 #: friction/commission figures depend on it (price, not time), so a constant
@@ -110,8 +110,6 @@ class Ticket:
     #: filled ``OrderResult`` can report the lot the fill will land on.
     conid: int
     body: dict[str, object]
-    #: True when the intent's fractional quantity was rounded to whole shares.
-    rounded: bool = False
 
 
 @dataclass(frozen=True)
@@ -194,25 +192,23 @@ def round_to_tick(price: float, tick: Decimal = _TICK_SIZE) -> float:
     return float(quantized)
 
 
-def whole_quantity(intent: OrderIntent) -> int:
-    """The whole-share quantity the ticket will actually carry.
+def order_quantity(intent: OrderIntent) -> float:
+    """The fractional share quantity the ticket will actually carry.
 
-    A REDUCING order (``close``) FLOORS so it can never overshoot the position
-    it reduces; an opening order rounds to nearest. The ONE definition of the
-    rounding rule: ``build_ticket`` and the edge's cash guard both call it, so
-    the guard bounds the quantity that is really sent (never the pre-round one).
+    Passes the intent's sized quantity through unchanged (upstream sizing is
+    already 4 dp): a REDUCING order must never be rounded UP past the position
+    it reduces, which the close guard enforces by comparing this exact quantity
+    against the account net. The ONE definition: ``build_ticket`` and the edge's
+    guards both call it, so a guard bounds the quantity that is really sent.
+    Refuses a non-finite or non-positive quantity.
     """
-    whole = (
-        math.floor(intent.qty)
-        if intent.action is ActionType.close
-        else round(intent.qty)
-    )
-    if whole <= 0:
+    qty = intent.qty
+    if not math.isfinite(qty) or qty <= 0:
         raise OrderMappingError(
-            f"{intent.symbol}: quantity {intent.qty!r} rounds to {whole} shares; "
-            f"refusing to place a non-positive whole-share order"
+            f"{intent.symbol}: quantity {qty!r} is not a positive finite share "
+            f"count; refusing to place a non-positive order"
         )
-    return whole
+    return float(qty)
 
 
 def validate_order(intent: OrderIntent) -> None:
@@ -221,8 +217,8 @@ def validate_order(intent: OrderIntent) -> None:
     Split from ``build_ticket`` so a caller can refuse an unsupported intent
     BEFORE any network round trip (the pre-flight working-orders read), and so
     the edge's cash guard bounds a quantity that has already been proven
-    positive-whole. Raising ``OrderMappingError`` keeps the refusal a value at
-    the edge.
+    positive. Raising ``OrderMappingError`` keeps the refusal a value at the
+    edge.
 
     The kind table (plan D4, spec §Step 3):
 
@@ -246,7 +242,7 @@ def validate_order(intent: OrderIntent) -> None:
             f"{intent.order_type.value} entry for {intent.symbol} is not supported "
             f"live yet: LMT carry-over lands in phase 4 (MKT only in phase 3)"
         )
-    whole_quantity(intent)
+    order_quantity(intent)
 
 
 def _validate_protective(intent: OrderIntent) -> None:
@@ -306,17 +302,17 @@ def build_ticket(intent: OrderIntent, spec: TicketSpec) -> Ticket:
     must outlive the session; there is no rollover rule because nothing local
     remembers it). A protective body carries the level on ``price`` — the STP
     trigger field is ``price`` (spec §0), never ``auxPrice``. Quantities are
-    whole shares: a fractional ``qty`` is rounded and flagged, never sent as-is
-    (``whole_quantity``). The side comes from ``order_side`` (the caller
+    fractional (``order_quantity``): the sized share count is sent as-is, never
+    rounded to whole shares. The side comes from ``order_side`` (the caller
     resolves a close's lot side from the replayed book before it gets here), so
     this function never guesses a direction.
     """
     validate_order(intent)
-    whole = whole_quantity(intent)
+    qty = order_quantity(intent)
     body: dict[str, object] = {
         "conid": spec.conid,
         "side": spec.side.value,
-        "quantity": float(whole),
+        "quantity": qty,
         "orderType": intent.order_type.value,
         "tif": "GTC" if intent.protective else "DAY",
         "cOID": spec.order_ref,
@@ -337,7 +333,6 @@ def build_ticket(intent: OrderIntent, spec: TicketSpec) -> Ticket:
         order_ref=spec.order_ref,
         side=spec.side,
         conid=spec.conid,
-        rounded=abs(intent.qty - whole) > 1e-9,
         body=body,
     )
 
@@ -455,7 +450,7 @@ def match_terminal_unfilled(
 # -- cohort cash scaling (backtest parity) -----------------------------------
 
 #: The 4 dp floor ``src.bt.portfolio.pure._scale_opens`` applies to a scaled qty.
-#: Matched here so live and backtest agree BEFORE the live-only whole-share step.
+#: Matched here so live and backtest agree on the scaled quantity.
 _QTY_DP = 1e4
 
 
@@ -495,12 +490,11 @@ def scale_open_cohort(
     still needs. A budget at or below the reserve returns NO scale (the shared
     ``cohort_cash_scale`` decision), so the opens stay at plan size and the
     per-intent cash guard refuses them individually as ``rejected`` — a
-    re-mintable outcome, never a silently scale-to-zero drop. Two live-only
-    consequences of orders being whole shares: a scaled qty is FLOORED to whole
-    shares (round-to-nearest could resize it back UP past the budget), and one
-    that floors to 0 shares is DROPPED rather than sent as a 0-share order. An
-    unprovable budget (opens disagreeing on their bound) fails closed — every
-    open is dropped, none sent.
+    re-mintable outcome, never a silently scale-to-zero drop. A scaled qty is
+    FLOORED to 4 dp (round-to-nearest could resize it back UP past the budget),
+    and one that floors to 0 shares is DROPPED rather than sent as a 0-share
+    order. An unprovable budget (opens disagreeing on their bound) fails closed
+    — every open is dropped, none sent.
     """
     opens = tuple(i for i in intents if i.action in (ActionType.long, ActionType.short))
     if len(opens) <= 1:
@@ -583,14 +577,13 @@ def _refuse_opens(
 def _apply_scale(
     opens: tuple[OrderIntent, ...], scale: float
 ) -> tuple[dict[OrderIntent, OrderIntent], list[OpenDrop], tuple[str, ...]]:
-    """Scaled opens (whole shares), the drops, and the affected symbols."""
+    """Scaled opens (4-dp floor), the drops, and the affected symbols."""
     scaled: dict[OrderIntent, OrderIntent] = {}
     dropped: list[OpenDrop] = []
     members: list[str] = []
     for intent in opens:
         reduced = math.floor(intent.qty * scale * _QTY_DP) / _QTY_DP
-        whole = math.floor(reduced)
-        if whole <= 0:
+        if reduced <= FLAT_QTY_EPS:
             dropped.append(
                 OpenDrop(
                     intent,
@@ -599,8 +592,8 @@ def _apply_scale(
                 )
             )
             members.append(intent.symbol)
-        elif float(whole) != intent.qty:
-            scaled[intent] = replace(intent, qty=float(whole))
+        elif reduced != intent.qty:
+            scaled[intent] = replace(intent, qty=reduced)
             members.append(intent.symbol)
     return scaled, dropped, tuple(members)
 
@@ -748,6 +741,7 @@ __all__ = [
     "is_terminal_status",
     "match_terminal_unfilled",
     "match_working",
+    "order_quantity",
     "order_side",
     "order_state",
     "order_status_description",
@@ -758,5 +752,4 @@ __all__ = [
     "scale_open_cohort",
     "status_to_fill",
     "validate_order",
-    "whole_quantity",
 ]

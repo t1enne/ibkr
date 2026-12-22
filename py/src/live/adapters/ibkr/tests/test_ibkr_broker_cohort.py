@@ -119,8 +119,8 @@ async def test_lone_open_is_never_scaled() -> None:
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_scaled_open_that_floors_to_zero_is_dropped() -> None:
-    """A scaled open whose whole-share qty is 0 is reported, never submitted."""
+async def test_scaled_open_floors_to_4dp_and_drops_only_zero() -> None:
+    """A scaled open sends its 4-dp fractional qty; one below the epsilon drops."""
     submit = respx.post(SUBMIT).mock(
         return_value=httpx.Response(200, json=[{"order_id": "979320001"}])
     )
@@ -130,20 +130,20 @@ async def test_scaled_open_that_floors_to_zero_is_dropped() -> None:
     result = await broker().place_cohort(
         (
             sized_open("AAPL", qty=100.0, bound=5000.0),
-            sized_open("MSFT", qty=1.0, bound=5000.0),
+            sized_open("MSFT", qty=0.0001, bound=5000.0),
         )
     )
 
     results = cohort_ok(result)
     by_symbol = {r.intent.symbol: r for r in results}
-    assert by_symbol["AAPL"].ok and by_symbol["AAPL"].intent.qty == 49.0
+    assert by_symbol["AAPL"].ok and by_symbol["AAPL"].intent.qty == 49.9999
     assert by_symbol["MSFT"].ok is False
     assert "floors to 0 shares" in by_symbol["MSFT"].message
     posted = [
         json.loads(call.request.content.decode())["orders"][0]["quantity"]
         for call in submit.calls
     ]
-    assert posted == [49.0]  # only AAPL was sent
+    assert posted == [49.9999]  # only AAPL was sent, at its fractional qty
 
 
 @respx.mock

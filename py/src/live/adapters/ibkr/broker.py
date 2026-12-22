@@ -77,6 +77,7 @@ from src.live.adapters.ibkr.orders import (
     is_terminal_status,
     match_terminal_unfilled,
     match_working,
+    order_quantity,
     order_side,
     order_state,
     order_status_description,
@@ -86,7 +87,6 @@ from src.live.adapters.ibkr.orders import (
     scale_open_cohort,
     status_to_fill,
     validate_order,
-    whole_quantity,
 )
 from src.live.adapters.ibkr.protect import BracketProtectionMixin
 from src.live.adapters.ibkr.trades import Execution
@@ -975,26 +975,25 @@ class IbkrBroker(BracketProtectionMixin):
     ) -> FeedError | None:
         """The pre-submit safety guards, run before any working-orders read.
 
-        A REDUCING order is refused unless the WHOLE-share quantity it will send
-        is no larger than the account net AND the net is on the side the order
-        reduces (a SELL reduces a long net, a BUY a short one) — so a close on a
-        shared account can never flip a smaller foreign net into an open. An
-        unreadable net still fails closed. An OPEN is bounded by the decision-time
-        ``cash_bound`` applied to the whole-share quantity the ticket will carry
-        (never the pre-round request, which could round up past the bound), then
-        cross-checked against the account net (:meth:`_open_exposure_guard`) net of
-        ``in_cycle_delta`` — the signed change this cohort's own confirmed closes
-        already made to the account.
+        A REDUCING order is refused unless the quantity it will send is no
+        larger than the account net AND the net is on the side the order reduces
+        (a SELL reduces a long net, a BUY a short one) — so a close on a shared
+        account can never flip a smaller foreign net into an open. An unreadable
+        net still fails closed. An OPEN is bounded by the decision-time
+        ``cash_bound`` applied to the fractional quantity the ticket will carry
+        (never the pre-round request), then cross-checked against the account net
+        (:meth:`_open_exposure_guard`) net of ``in_cycle_delta`` — the signed
+        change this cohort's own confirmed closes already made to the account.
         """
         if intent.action is ActionType.close:
             return await self._close_guard(intent, leg.side, leg.conid)
         try:
-            whole = whole_quantity(intent)
+            qty = order_quantity(intent)
         except OrderMappingError as exc:
             return feed_error("rejected", f"{intent.symbol}: {exc}", intent.symbol)
         # The cash bound is LOCAL (no I/O): check it first so an intent that
         # cannot even state its funding is refused without an account round trip.
-        refused = self._open_cash_guard(intent, whole)
+        refused = self._open_cash_guard(intent, qty)
         if refused is not None:
             return refused
         return await self._open_exposure_guard(intent, leg.conid, route.in_cycle_delta)
@@ -1136,21 +1135,21 @@ class IbkrBroker(BracketProtectionMixin):
                 f"would open a position",
                 intent.symbol,
             )
-        whole = whole_quantity(intent)
-        if whole > abs(net) + _FLAT_EPS:
+        qty = order_quantity(intent)
+        if qty > abs(net) + _FLAT_EPS:
             return feed_error(
                 "divergence",
-                f"refused close {intent.symbol} (conid {conid}): close qty {whole:g} "
+                f"refused close {intent.symbol} (conid {conid}): close qty {qty:g} "
                 f"exceeds the account net {round(abs(net), 2):g}, which would open a position",
                 intent.symbol,
             )
         return None
 
-    def _open_cash_guard(self, intent: OrderIntent, whole: int) -> FeedError | None:
+    def _open_cash_guard(self, intent: OrderIntent, qty: float) -> FeedError | None:
         """Refuse an open whose TICKET notional exceeds its funded cash bound.
 
         The bound is ``intent.cash_bound`` — the EXACT cash reconcile passed to
-        the sizer — re-checked against ``whole * ref_price``, the notional of the
+        the sizer — re-checked against ``qty * ref_price``, the notional of the
         order actually sent. An intent that cannot state a bound, or a non-finite
         / non-positive reference price, is UNDETERMINABLE and fails closed.
         """
@@ -1170,7 +1169,7 @@ class IbkrBroker(BracketProtectionMixin):
                 f"({price!r}) to bound the notional against the cash",
                 intent.symbol,
             )
-        notional = whole * price
+        notional = qty * price
         if notional > bound * (1.0 + _OPEN_CASH_TOLERANCE):
             return feed_error(
                 "rejected",
@@ -1296,11 +1295,6 @@ class IbkrBroker(BracketProtectionMixin):
             )
         except OrderMappingError as exc:
             return Err(feed_error("rejected", f"{intent.symbol}: {exc}", intent.symbol))
-        if ticket.rounded:
-            self._log(
-                f"rounded {intent.symbol} qty {round(intent.qty, 2):g} -> "
-                f"{round(cast('float', ticket.body['quantity']), 2):g} (whole shares)"
-            )
         submitted = await self._submit(account, ticket, key)
         if isinstance(submitted, Err):
             return Err(cast("FeedError", submitted.error))

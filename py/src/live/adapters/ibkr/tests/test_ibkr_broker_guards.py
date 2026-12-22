@@ -13,6 +13,7 @@ regression test for new behaviour.
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
 import httpx
@@ -411,3 +412,60 @@ async def test_a_refused_close_reports_the_unsafe_divergence_outcome() -> None:
     assert close_result.outcome is OrderOutcome.DIVERGENCE
     assert OrderOutcome.DIVERGENCE in _UNSAFE_OUTCOMES
     assert submit.call_count == 0  # nothing was sent against an unexplained net
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_fractional_open_sends_the_fractional_quantity() -> None:
+    """A fractional OPEN is sent as-is: no local whole-share rounding."""
+    submit = respx.post(SUBMIT).mock(
+        return_value=httpx.Response(200, json=[{"order_id": ORDER_ID}])
+    )
+    respx.get(STATUS).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "order_status": "Filled",
+                "cum_fill": "1.2345",
+                "total_size": "1.2345",
+                "average_price": "100.5",
+            },
+        )
+    )
+    mock_no_working_orders()
+    intent = OrderIntent(
+        symbol="AAPL",
+        action=ActionType.long,
+        qty=1.2345,
+        ref_price=100.0,
+        reason="open long (flat->long)",
+        cash_bound=1000.0,
+    )
+
+    placed = ok_result(await broker().place(intent))
+
+    assert placed.ok
+    posted = json.loads(submit.calls[0].request.content.decode())["orders"][0]
+    assert posted["quantity"] == 1.2345
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_fractional_close_exceeding_a_fractional_net_is_refused() -> None:
+    """A fractional close must not overshoot a smaller fractional account net."""
+    submit = respx.post(SUBMIT).mock(
+        return_value=httpx.Response(200, json=[{"order_id": ORDER_ID}])
+    )
+    respx.get(POSITIONS).mock(
+        return_value=httpx.Response(
+            200, json=[{"conid": CONID, "contractDesc": "AAPL", "position": 0.5}]
+        )
+    )
+    mock_no_working_orders()
+    seeded = long_lot("555000111", qty=1.6)
+
+    error = failure(await broker().place(close_intent(qty=1.6), seeded))
+
+    assert "exceeds the account net" in error.message
+    assert error.kind == "divergence"
+    assert submit.call_count == 0  # the flip is refused, nothing sent
