@@ -142,16 +142,19 @@
     "min_gap_bars": 5,
     "min_osc_gap": 5.0,
     "atr_period": 7,
+    "trail_mode": "chandelier",
     "trail_atr_mult": 1.2,
-    "entry_stop_atr": 3.0,
-    "risk_pct": 0.075,
+    "entry_stop_atr": 4.0,
+    "risk_pct": 0.085,
     "warmup_bars": 60,
-    "cooldown_bars": 5,
+    "cooldown_bars": 10,
     "rank_topk": 3,
     "tape_min": 0.02,
     "allow_longs": true,
     "allow_shorts": false,
     "vix_hi": 0.55,
-    "vix_band_factor": 0.5
+    "vix_band_factor": 0.5,
+    "quality_floor": 0.0,
+    "quality_amp": 0.5
   }
 }

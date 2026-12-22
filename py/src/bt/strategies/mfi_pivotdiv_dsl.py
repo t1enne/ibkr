@@ -13,12 +13,15 @@ returns the lots this bar can fund per admitted side; the rank slice is clamped
 to that count (partial entry, not a whole-bar skip) and each lot is padded so no
 fill is scaled or rejected; shorts fund from cash too. Sizing is participation-modulated with no
 knob: ``risk_pct`` scaled by a shrink-only multiplier in ``[_AMP_FLOOR, 1]`` from
-the signal bar's volume percentile in ``_VOL_WIN`` (:func:`_size_amp`) -- dry volume is absorption, heavy volume is distribution. An opt-in VIX percentile band has TWO edges, both shrink-only by ``vix_band_factor`` and both OFF by default: the calm end (``vix_band_lo`` > 0) damps while VIX ranks below it, the elevated end (``vix_hi`` < 1) damps while VIX ranks above it.
+the signal bar's volume percentile in ``_VOL_WIN`` (:func:`_size_amp`) -- dry volume is absorption, heavy volume is distribution. One more shrink-only knob is opt-in: ``quality_floor`` < 1.0 ramps the lot down across a signal bar's absorption-quality band (:func:`_quality`, structural anchors), 1.0 = OFF. ``quality_amp`` > 0 tilts that same ramp two-sided (:func:`_quality_mult`: the top of the band is sized above ``risk_pct``), and ``slot_refill`` drops a zero-lot candidate before the per-side ranking so the next-ranked one fills the slot (:func:`_slot_admitted`). An opt-in VIX percentile band has TWO edges, both shrink-only by ``vix_band_factor`` and both OFF by default: the calm end (``vix_band_lo`` > 0) damps while VIX ranks below it, the elevated end (``vix_hi`` < 1) damps while VIX ranks above it.
 
 Opt-in backdrop gate (``tape_min``) governs ENTRY ADMISSION, not size: per bar the
 cross-section is read once (universe median ``r20 = close[-1]/close[-21] - 1``) and
 admits new entries only while ``-med >= tape_min``; exits and management are
 unaffected, shorts gate symmetrically. ``tape_min=0.0`` is OFF, a byte-identical no-op; fewer than ``_PULLBACK_MIN_SYMBOLS`` contributors fails OPEN.
+
+The benchmark is a never-traded identity by CONFIG: ``benchmark_symbols`` names it
+and ``symbols`` must not list it (the entry loop no longer screens for it).
 
 Documented negatives -- do not re-probe without new evidence (all REMOVED):
 - VIX level band, VIX dynamics, VIX term-structure sizing: negative/flat.
@@ -115,6 +118,17 @@ Surface is flat; ``tape_min`` is a plateau, not a spike. See ``strats/README.md`
   5/6 pairs -- r.075/k3 1.45 vs 1.56, k5 1.14 vs 1.37, r.15/k3 1.31 vs 1.33, r.15/k5 1.19 vs 1.35;
   k1 1.36 vs 1.35 (noise, lower Ann). The in-sample score-vs-R Spearman -0.125 does not convert into
   a ranking edge; do not re-probe rank-axis inversion.
+- ``rank_key="quality"`` (rank the per-side slice on the absorption score instead of the MFI
+  gap): NEGATIVE, REMOVED from the shipped config. Flatter Sharpe than the default axis and a
+  wider MaxDD -- the score carries signal as a SIZE input, not as a cross-sectional ordering.
+  Do not re-probe rank axes on this trigger.
+- ``quality_min`` admission veto (drop candidates whose absorption score is below a floor):
+  NEGATIVE on both the quality-ranked and the default-ranked book. It removes the low-score
+  trades that carry the right tail, so the Sharpe gain never survives the loss of return; the
+  shrink-only size ramp is the correct way to price the score.
+- ``pivot_lock`` same-pivot re-entry lock (drop a candidate built on the swing a closed lot was
+  built on): NEGATIVE, REMOVED. The excluded re-entries are not concentrated where the
+  trade-level read suggested; Sharpe flat-to-down and MaxDD wider. Do not re-probe.
 - WIP ``strats/wip/mfi_pivotdiv_r100.json`` (r .10, otherwise the pass config): SR 1.55 / Ann 11.48%
   / MaxDD -5.77% / 644 trades / Scaled-Rejected 0; 4-fold OOS mean 1.543 / min 0.384 (pass config
   1.562 / 0.363). Split holds but still trails SPY (Total 112.37% vs 121.97%) -- WIP, not pass.
@@ -153,6 +167,7 @@ from src.bt.strategies.divergence_geometry import (
     DivergenceInputs,
     DivergenceParams,
     FractalSpec,
+    Pivot,
     PivotPair,
     PivotScanner,
     Side,
@@ -172,6 +187,22 @@ _FUND_KINDS: frozenset[str] = frozenset(("off", *FUND_METRICS))
 #: Ceiling on ``|fund_tilt|``: past this the multiplier clamps against
 #: ``_FUND_MULT_LO`` for most of the cross-section and stops being a tilt.
 _FUND_TILT_MAX: float = 3.0
+#: Ceiling on ``quality_amp``: past this the amplified lot outruns the cash the
+#: affordability test reserves for it. Mirrors ``_FUND_TILT_MAX``.
+_QUALITY_AMP_MAX: float = 3.0
+#: Allowed trail geometries; anything else is a config typo, not a mode.
+_TRAIL_MODES: frozenset[str] = frozenset(("chandelier", "donchian_atr"))
+#: Allowed rank axes; anything else is a config typo, not a mode.
+_RANK_KEYS: frozenset[str] = frozenset(("mfi", "quality"))
+#: Absorption-quality component scales (STRUCTURAL, not params): the value of
+#: each feature at which that component contributes nothing, plus the quality
+#: band the size ramp maps onto ``[quality_floor, 1]``. See :func:`_quality`.
+_Q_RNG_ATR: float = 2.0
+_Q_VSHOCK: float = 3.0
+_Q_MFI: float = 50.0
+_Q_GAP: float = 20.0
+_Q_LO: float = 0.30
+_Q_HI: float = 0.65
 
 
 @dataclass(frozen=True)
@@ -180,6 +211,8 @@ class _State:
     best_short: float | None = None  # running best (highest) close while short
     was_in_position: bool = False  # previous bar held a position
     last_exit_bar: int = -1  # bar index of the last close (-1 = never)
+    entry_pivot_idx: int = -1  # later swing idx of the lot now open (-1 = none)
+    last_exit_pivot: int = -1  # later swing idx of the lot just closed (-1 = none)
     lows: PivotScanner | None = None  # cached swing-low scanner (price init)
     highs: PivotScanner | None = None  # cached swing-high scanner
 
@@ -191,6 +224,8 @@ class _Bar:
     sym: str
     n: int  # bars visible (bar index of "now")
     close: float
+    high: float  # this bar's high, for the absorption-quality read
+    low: float  # this bar's low, for the absorption-quality read
     atr: float
     prices: np.ndarray  # close series, last element = now
     mfi: np.ndarray  # MFI series, same length as ``prices``
@@ -212,6 +247,12 @@ class Params(StrategyParams):
     # -- risk / exits --
     atr_period: int = 14
     trail_atr_mult: float = 1.5  # chandelier trail off the running extreme
+    # -- trail geometry (opt-in) --
+    # "chandelier": the running-extreme trail above (default, unchanged).
+    # "donchian_atr": prior ``trail_len`` bars' high/low off the current bar,
+    # widened by ``trail_atr_mult * ATR`` (see ``_trail_donchian``).
+    trail_mode: str = "chandelier"
+    trail_len: int = 20  # Donchian lookback, current bar excluded
     entry_stop_atr: float = 3.0  # structural stop, ATRs beyond entry
     risk_pct: float = 0.05  # lot notional as a fraction of live equity
     warmup_bars: int = 60
@@ -251,14 +292,69 @@ class Params(StrategyParams):
     # ``fund_score`` maps ``1 + strength*(2r - 1)`` and already ranks ``accruals``
     # inverted. 0.0 = OFF (byte-identical no-op); ``|fund_tilt| <= 3.0``.
     fund_tilt: float = 0.0
+    # -- absorption-quality score -> shrink-only size ramp (opt-in) --
+    # Floor of the ramp: the lot of the LOWEST-quality candidate. 1.0 = OFF
+    # (byte-identical no-op); 0.0 ramps all the way down to a zero lot. Alone it
+    # keeps the multiplier <= 1, so the ``_affordable`` cash guarantee and
+    # ``_tilt_size``'s ``assert 0.0 <= size <= base`` still hold; ``quality_amp``
+    # below is what lifts the ceiling. See ``_quality``.
+    quality_floor: float = 1.0
+    # -- two-sided quality ramp (opt-in) --
+    # Amplifies the ramp above: the quality multiplier becomes
+    # ``amp * (quality_floor + (1 - quality_floor) * q_norm)`` with the two-sided
+    # factor ``amp = 1 + quality_amp * (2 * q_norm - 1)`` clamped at a zero lot,
+    # so the TOP of the band is sized above ``risk_pct`` (up to ``1 +
+    # quality_amp``) and the bottom below it. 0.0 = OFF (byte-identical: the
+    # shrink-only ramp path is untouched). Because an amplified lot can exceed
+    # ``lot_unit``, ``_affordable`` is sized on the MAXIMUM amplified lot
+    # ``lot_unit * (1 + quality_amp)`` and ``_tilt_size``'s assertion is relaxed
+    # to that same bound. Negative values are REJECTED (asserted): shrinking the
+    # top half is what ``quality_floor`` already does. See ``_quality_mult``.
+    quality_amp: float = 0.0
+    # -- slot refill (opt-in) --
+    # Drop a candidate the quality ramp sizes to a ZERO lot BEFORE the per-side
+    # ranking, so the next-ranked candidate takes the slot instead of the empty
+    # one (without it the zero lot holds the slot and ``_enter`` silently skips
+    # it). Same predicate as the ramp itself: :func:`_slot_admitted`. False =
+    # OFF (byte-identical no-op).
+    slot_refill: bool = False
+    # -- rank axis for the per-side topk slice --
+    # "mfi" (default, unchanged) ranks by the divergence gap; "quality" ranks
+    # by the absorption score, then the gap, then symbol.
+    rank_key: str = "mfi"
+    # -- quality admission veto --
+    # Candidates below this score are dropped before the cohort is ranked.
+    # 0.0 = OFF (byte-identical no-op). See ``_side_entry``.
+    quality_min: float = 0.0
+    # -- same-pivot re-entry lock (opt-in) --
+    # A closed lot's later swing idx is remembered; the next candidate built on
+    # that same swing is dropped. False = OFF (byte-identical no-op). See
+    # ``_exit_blocked`` and ``_side_entry``.
+    pivot_lock: bool = False
 
     def __post_init__(self) -> None:
+        assert self.trail_mode in _TRAIL_MODES, (
+            f"trail_mode must be one of {sorted(_TRAIL_MODES)}, got {self.trail_mode!r}"
+        )
+        assert self.trail_len > 0, f"trail_len must be > 0, got {self.trail_len!r}"
         assert self.fund_kind in _FUND_KINDS, (
             f"fund_kind must be 'off' or a FundMetric, got {self.fund_kind!r}"
         )
         assert abs(self.fund_tilt) <= _FUND_TILT_MAX, (
             f"fund_tilt must satisfy |fund_tilt| <= {_FUND_TILT_MAX}, "
             f"got {self.fund_tilt!r}"
+        )
+        assert 0.0 <= self.quality_floor <= 1.0, (
+            f"quality_floor must be in [0, 1], got {self.quality_floor!r}"
+        )
+        assert 0.0 <= self.quality_amp <= _QUALITY_AMP_MAX, (
+            f"quality_amp must be in [0, {_QUALITY_AMP_MAX}], got {self.quality_amp!r}"
+        )
+        assert 0.0 <= self.quality_min <= 1.0, (
+            f"quality_min must be in [0, 1], got {self.quality_min!r}"
+        )
+        assert self.rank_key in _RANK_KEYS, (
+            f"rank_key must be one of {sorted(_RANK_KEYS)}, got {self.rank_key!r}"
         )
 
 
@@ -276,6 +372,8 @@ class _Entry:
     pivot_osc: float
     vol_pct: float  # percentile of this bar's volume in the trailing window
     spread_pct: float  # own-name Corwin-Schultz percentile (0.5 = not read)
+    quality: float  # absorption score in [0, 1] (see ``_quality``)
+    pivot_idx: int  # bar index of the pair's LATER swing (re-entry lock key)
 
 
 @strategy(stateful=True)
@@ -301,8 +399,11 @@ def on_candle(ctx: StrategyContext):
     buckets: dict[Side, list[_Entry]] = {"long": [], "short": []}
     for sym in ctx.symbols:
         entry = _process_symbol(ctx, p, sym)
-        if entry is not None and admit:
-            buckets[entry.side].append(entry)
+        if entry is None or not admit:
+            continue
+        if not _slot_admitted(p, entry):
+            continue
+        buckets[entry.side].append(entry)
     if not admit:
         return
     cohort = buckets["long"] + buckets["short"]
@@ -312,10 +413,13 @@ def on_candle(ctx: StrategyContext):
     if equity <= 0 or p.risk_pct <= 0:
         return
     lot_unit = p.risk_pct * equity * (1.0 + max(pad, 0.0))
+    # ``quality_amp`` is the one knob that can size a lot ABOVE ``lot_unit``, so
+    # the affordability test is run on the maximum amplified lot: every lot the
+    # ramp can emit is <= this unit, which keeps slots*lot <= cash/sides.
     allowance = _affordable(
         cash=float(ctx.state.portfolio.cash),
         sides=sides,
-        lot_unit=lot_unit,
+        lot_unit=lot_unit * (1.0 + max(0.0, p.quality_amp)),
     )
     if allowance <= 0:
         return
@@ -324,7 +428,9 @@ def on_candle(ctx: StrategyContext):
     # lot is <= risk_pct*equity*(1+pad) and per-side cash is cash/sides (split in
     # _affordable), so slots*lot <= cash/sides keeps the cash guarantee intact.
     slots = min(topk, allowance)
-    cohort_entries = _rank(buckets["long"], slots) + _rank(buckets["short"], slots)
+    cohort_entries = _rank(buckets["long"], slots, p.rank_key) + _rank(
+        buckets["short"], slots, p.rank_key
+    )
     for entry in cohort_entries:
         _enter(ctx, entry, _tilt_size(ctx, entry, vix_band))
 
@@ -534,10 +640,109 @@ def _size_amp(vol_pct: float) -> float:
     return _AMP_FLOOR + (1.0 - _AMP_FLOOR) * dry
 
 
-def _rank(entries: list[_Entry], topk: int) -> list[_Entry]:
-    """Order the cohort strongest MFI gap first, deterministic symbol tie-break."""
-    ranked = sorted(entries, key=lambda e: (-e.score, e.sym))
+def _rank(entries: list[_Entry], topk: int, rank_key: str) -> list[_Entry]:
+    """Order the cohort strongest first, deterministic symbol tie-break.
+
+    ``rank_key == "mfi"`` (the default) sorts on the divergence gap exactly as
+    the module always has; ``"quality"`` sorts on the absorption score first,
+    the gap second, the symbol last -- same cardinality, different admission
+    order into the per-side ``topk`` slice.
+    """
+    if rank_key == "quality":
+        ranked = sorted(entries, key=lambda e: (-e.quality, -e.score, e.sym))
+    else:
+        ranked = sorted(entries, key=lambda e: (-e.score, e.sym))
     return ranked[:topk] if topk > 0 else ranked
+
+
+def _quality_mult(p: Params, quality: float) -> float:
+    """Absorption-quality size multiplier; 1.0 while BOTH ramp knobs are OFF.
+
+    ``q_norm`` is the quality band clipped onto ``[0, 1]``, so the shrink-only
+    ramp is ``quality_floor + (1 - quality_floor) * q_norm`` in
+    ``[quality_floor, 1]``. ``quality_amp`` then multiplies that ramp by the
+    two-sided factor ``1 + quality_amp * (2 * q_norm - 1)``: the top of the band
+    is fitted up to ``1 + quality_amp``, the bottom down to ``1 - quality_amp``.
+    The product is clamped at 0.0 -- a lot cannot be negative, and the zero lot
+    is exactly what the ``slot_refill`` filter in :func:`on_candle` drops -- so
+    the multiplier is bounded by ``1 + quality_amp`` either way.
+
+    ONE formula, two callers (:func:`_tilt_size` and :func:`_slot_admitted`), so
+    a candidate the ramp sizes to zero is exactly a candidate the refill path
+    drops. Pure in ``(params, entry.quality)``.
+    """
+    q_norm = _clip01((quality - _Q_LO) / (_Q_HI - _Q_LO))
+    ramp = p.quality_floor + (1.0 - p.quality_floor) * q_norm
+    if p.quality_amp > 0.0:
+        ramp *= 1.0 + p.quality_amp * (2.0 * q_norm - 1.0)
+    # Unclamped the product bottoms at ``1 - quality_amp`` (a negative lot is
+    # clamped away below) and tops at ``1 + quality_amp``.
+    assert -_QUALITY_AMP_MAX <= ramp <= 1.0 + _QUALITY_AMP_MAX
+    return max(0.0, ramp)
+
+
+def _slot_admitted(p: Params, entry: _Entry) -> bool:
+    """True while ``entry`` may hold a per-side slot.
+
+    With ``slot_refill`` ON a candidate the quality ramp sizes to a zero lot is
+    dropped BEFORE the ranking, so the next-ranked candidate fills the slot
+    instead of the empty one; OFF keeps today's behaviour (the zero lot holds the
+    slot and ``_enter`` silently skips it).
+    """
+    return not p.slot_refill or _quality_mult(p, entry.quality) > 0.0
+
+
+def _clip01(x: float) -> float:
+    """Clamp a scalar to the unit interval; non-finite input scores ``0.0``.
+
+    ``min``/``max`` alone would turn a NaN into FULL credit (``min(1.0, nan)``
+    is ``1.0`` in Python and ``max(0.0, 1.0)`` keeps it), so a non-finite value
+    is rejected before the clamp.
+    """
+    if not np.isfinite(x):
+        return 0.0
+    return max(0.0, min(1.0, x))
+
+
+def _quality(p: Params, bar: _Bar, osc_gap: float) -> float:
+    """Absorption-quality score in ``[0, 1]``: mean of four clipped components.
+
+    Each component reads "this bar is quiet absorption, not distribution":
+    range/ATR (a wide panic bar absorbs nothing), volume shock vs the trailing
+    20-bar mean (heavy volume is supply, not exhaustion), the MFI level itself,
+    and how little the divergence gap cleared the admission floor (a marginal
+    gap is trigger noise). Every component clips to ``[0, 1]``, so the score is
+    both a 0..1 rank axis and a shrink-only size input.
+
+    Missing or degenerate data scores **0.0 for that component** -- never credit:
+    an ATR that is non-positive or a non-finite range falls back to
+    ``_Q_RNG_ATR``, a non-finite last volume or a non-finite/non-positive
+    trailing mean volume to ``_Q_VSHOCK``, and a non-finite MFI to ``_Q_MFI``;
+    each fallback is the value at which its component clips to zero, and
+    :func:`_clip01` rejects any remaining NaN the same way.
+    """
+    rng = bar.high - bar.low
+    rng_atr = rng / bar.atr if bar.atr > 0.0 and np.isfinite(rng) else _Q_RNG_ATR
+    prior = bar.volumes[-21:-1]
+    mean_vol = float(np.mean(prior)) if prior.size else 0.0
+    vol_now = float(bar.volumes[-1])
+    # A degenerate or non-finite volume read is missing data, not a shock: fall
+    # back to the value whose component clips to 0.0, not to vshock == 1.0
+    # (which would credit 1 - 1/3 of the component).
+    vshock = (
+        vol_now / mean_vol
+        if mean_vol > 0.0 and np.isfinite(mean_vol) and np.isfinite(vol_now)
+        else _Q_VSHOCK
+    )
+    mfi_now = float(bar.mfi[-1])
+    mfi_lvl = mfi_now if np.isfinite(mfi_now) else _Q_MFI
+    parts = (
+        _clip01(1.0 - rng_atr / _Q_RNG_ATR),
+        _clip01(1.0 - vshock / _Q_VSHOCK),
+        _clip01((_Q_MFI - mfi_lvl) / _Q_MFI),
+        _clip01(1.0 - (osc_gap - p.min_osc_gap) / _Q_GAP),
+    )
+    return sum(parts) / len(parts)
 
 
 def _fund_mult(ctx: StrategyContext, sym: str) -> float:
@@ -576,7 +781,12 @@ def _tilt_size(ctx: StrategyContext, entry: _Entry, vix_band: float) -> float:
     fund = _fund_mult(ctx, entry.sym)
     if fund != 1.0:
         size *= fund
-    assert 0.0 <= size <= base
+    if p.quality_floor < 1.0 or p.quality_amp > 0.0:
+        size *= _quality_mult(p, entry.quality)
+    # The quality ramp is the only knob that can lift a lot above ``base``: it
+    # tops out at ``1 + quality_amp``, which is exactly the bound ``_affordable``
+    # is sized on (see ``on_candle``), so the cash guarantee still holds.
+    assert 0.0 <= size <= base * (1.0 + max(0.0, p.quality_amp))
     return size
 
 
@@ -616,7 +826,7 @@ def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> _Entry | None:
     qty = ctx.quantity(sym)
     if qty != 0:
         _save(holder, sym, state, was_in_position=True)
-        _trail(ctx, state, bar)
+        _trail(ctx, bar)
         return None
     if _exit_blocked(ctx, bar):
         return None
@@ -653,6 +863,8 @@ def _prepare(ctx: StrategyContext, p: Params, sym: str) -> _Bar | None:
         sym=sym,
         n=n,
         close=float(prices[-1]),
+        high=float(o.high.last()),
+        low=float(o.low.last()),
         atr=atr if np.isfinite(atr) else 0.0,
         prices=prices,
         mfi=mfi,
@@ -679,7 +891,17 @@ def _exit_blocked(ctx: StrategyContext, bar: _Bar) -> bool:
     state = holder[bar.sym]
     last = bar.n if state.was_in_position else state.last_exit_bar
     if state.was_in_position:
-        _save(holder, bar.sym, state, was_in_position=False, last_exit_bar=bar.n)
+        # The lock is armed only while the knob is on: default-off must not even
+        # write the field, so the control path stays byte-identical.
+        lock = {"last_exit_pivot": state.entry_pivot_idx} if p.pivot_lock else {}
+        _save(
+            holder,
+            bar.sym,
+            state,
+            was_in_position=False,
+            last_exit_bar=bar.n,
+            **lock,
+        )
     if p.cooldown_bars <= 0 or last < 0:
         return False
     return bar.n - last < p.cooldown_bars
@@ -691,42 +913,55 @@ def _divergence_entry(p: Params, state: _State, bar: _Bar) -> _Entry | None:
     lows, highs = state.lows.pivots, state.highs.pivots
     geo = _geometry(p)
     if p.allow_longs:
-        new = evaluate_from_pivots(
-            PivotPair(pivots=lows, opposite=highs, side="long"),
-            DivergenceInputs(prices=bar.prices, osc=bar.mfi, atr=bar.atr),
-            geo,
-        )
-        if new is not None:
-            return _Entry(
-                bar.sym,
-                "long",
-                new.osc - lows[-2].osc,
-                bar.close,
-                bar.atr,
-                new.price,
-                new.osc,
-                _vol_pct(bar.volumes),
-                bar.spread_pct,
-            )
+        entry = _side_entry(p, state, bar, lows, highs, "long", geo)
+        if entry is not None:
+            return entry
     if p.allow_shorts:
-        new = evaluate_from_pivots(
-            PivotPair(pivots=highs, opposite=lows, side="short"),
-            DivergenceInputs(prices=bar.prices, osc=bar.mfi, atr=bar.atr),
-            geo,
-        )
-        if new is not None:
-            return _Entry(
-                bar.sym,
-                "short",
-                highs[-2].osc - new.osc,
-                bar.close,
-                bar.atr,
-                new.price,
-                new.osc,
-                _vol_pct(bar.volumes),
-                bar.spread_pct,
-            )
+        return _side_entry(p, state, bar, highs, lows, "short", geo)
     return None
+
+
+def _side_entry(
+    p: Params,
+    state: _State,
+    bar: _Bar,
+    own: list[Pivot],
+    opposite: list[Pivot],
+    side: Side,
+    geo: DivergenceParams,
+) -> _Entry | None:
+    """One side's candidate: accepted pair -> lock -> veto -> entry.
+
+    ``own`` are the side's own fractals (lows long / highs short), so its last
+    element is the pair's LATER swing -- the key the re-entry lock compares.
+    """
+    new = evaluate_from_pivots(
+        PivotPair(pivots=own, opposite=opposite, side=side),
+        DivergenceInputs(prices=bar.prices, osc=bar.mfi, atr=bar.atr),
+        geo,
+    )
+    if new is None:
+        return None
+    pivot_idx = own[-1].idx
+    if p.pivot_lock and pivot_idx == state.last_exit_pivot:
+        return None
+    osc_gap = (new.osc - own[-2].osc) if side == "long" else (own[-2].osc - new.osc)
+    quality = _quality(p, bar, osc_gap)
+    if p.quality_min > 0.0 and quality < p.quality_min:
+        return None
+    return _Entry(
+        bar.sym,
+        side,
+        osc_gap,
+        bar.close,
+        bar.atr,
+        new.price,
+        new.osc,
+        _vol_pct(bar.volumes),
+        bar.spread_pct,
+        quality,
+        pivot_idx,
+    )
 
 
 def _scanners(state: _State, p: Params, bar: _Bar) -> _State:
@@ -752,12 +987,66 @@ def _scanners(state: _State, p: Params, bar: _Bar) -> _State:
     return state
 
 
-def _trail(ctx: StrategyContext, state: _State, bar: _Bar) -> None:
-    """Ratchet the chandelier trail; close the lot when it trips."""
+def _trail_donchian(
+    ctx: StrategyContext,
+    holder: dict[str, _State],
+    bar: _Bar,
+    side: Side,
+    long: bool,
+) -> None:
+    """Donchian + ATR-buffer stop for an open lot; hold while data is short.
+
+    The channel is the PRIOR ``trail_len`` bars, the current bar excluded, so a
+    bar's own range can never hide the break that should stop the lot out. The
+    buffer is ``trail_atr_mult * ATR`` (0.0 = raw channel). Reads are cursor-safe
+    (``SeriesView.tail`` clamps to visible bars): no lookahead.
+    """
+    p: Params = ctx.params
+    o = ctx.ohlcv(bar.sym)
+    if o is None or len(o.high) < p.trail_len + 1 or not (bar.atr > 0):
+        return
+    prior = p.trail_len + 1  # tail includes the current bar, dropped below
+    hi = float(np.max(o.high.tail(prior)[:-1]))
+    lo = float(np.min(o.low.tail(prior)[:-1]))
+    buffer = p.trail_atr_mult * bar.atr
+    stop = lo - buffer if long else hi + buffer
+    hit = bar.close <= stop if long else bar.close >= stop
+    if not hit:
+        return
+    # Save onto the LIVE state: a copy snapshotted before ``was_in_position``
+    # was stamped would write the flag back stale (see :func:`_trail`).
+    state = holder[bar.sym]
+    key = "best_long" if long else "best_short"
+    _save(holder, bar.sym, state, **{key: None})
+    ctx.close(
+        bar.sym,
+        CloseSpec(
+            reason=(
+                f"[pivotdiv] trail donchian_atr {side} {bar.sym}: "
+                f"close {bar.close:.2f} vs stop {stop:.2f} "
+                f"({p.trail_len}bar, {p.trail_atr_mult:.1f}ATR)"
+            )
+        ),
+    )
+
+
+def _trail(ctx: StrategyContext, bar: _Bar) -> None:
+    """Ratchet the chandelier trail; close the lot when it trips.
+
+    Every write builds on the LIVE per-symbol state, never on a copy captured
+    earlier in the bar: ``_process_symbol`` stamps ``was_in_position=True`` just
+    before calling here, and saving a stale ``False`` back would disarm
+    :func:`_exit_blocked` (no cooldown, no ``last_exit_pivot``) on every new-best
+    bar and on the exit bar itself.
+    """
     p: Params = ctx.params
     holder: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
+    state = holder[bar.sym]
     side: Side = "long" if ctx.quantity(bar.sym) > 0 else "short"
     long = side == "long"
+    if p.trail_mode == "donchian_atr":
+        _trail_donchian(ctx, holder, bar, side, long)
+        return
     best = state.best_long if long else state.best_short
     key = "best_long" if long else "best_short"
     if best is None or not (best > 0):
@@ -794,6 +1083,10 @@ def _enter(ctx: StrategyContext, entry: _Entry, size: float) -> None:
     close, atr = entry.close, entry.atr
     if not (atr > 0 and close > 0 and 0 < size <= 1):
         return
+    if p.pivot_lock:
+        # Remember which swing this lot was built on: the exit arms the lock.
+        holder: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
+        _save(holder, entry.sym, holder[entry.sym], entry_pivot_idx=entry.pivot_idx)
     stop_dist = p.entry_stop_atr * atr
     reason = (
         f"[pivotdiv] {entry.side} {entry.sym}: MFI swing div at "
