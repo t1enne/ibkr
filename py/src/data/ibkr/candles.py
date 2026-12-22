@@ -1,7 +1,7 @@
 import asyncio
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import cast
 
@@ -64,6 +64,25 @@ CHUNK_THROTTLE_STATUSES = frozenset({429, 503})
 CHUNK_THROTTLE_ATTEMPTS = 6
 
 _NO_SINKS = CandleSinks()
+
+
+@dataclass(frozen=True)
+class FetchWindow:
+    """A range a fetch may still cover; ``window`` end is clamped to the tape's end."""
+
+    window: CandleWindow
+    delisted: bool
+
+
+@dataclass(frozen=True)
+class NothingOwed:
+    """A delisted tape with no request owed in this window."""
+
+    delisted_at: datetime
+
+
+#: The tape's end decides whether a fetch may run at all, and over what range.
+type FetchScope = FetchWindow | NothingOwed
 
 #: SQL day bucket of a candle timestamp (UTC epoch millis). The same key
 #: :func:`find_internal_gaps` scans, so a stored "session" and a missing day are
@@ -212,6 +231,39 @@ def _stored_market(ticker: str) -> str | None:
     """
     row = SymbolSchema.get_or_none(SymbolSchema.ticker == ticker)
     return row.market if row is not None else None
+
+
+def _delisted_at_ms(ticker: str) -> int | None:
+    """The tape's ``delisted_at`` (ms epoch UTC) or ``None``."""
+    row = SymbolSchema.get_or_none(SymbolSchema.ticker == ticker)
+    return None if row is None else row.delisted_at
+
+
+def fetch_scope(ticker: str, window: CandleWindow) -> FetchWindow | NothingOwed:
+    """The window a fetch of *ticker* may cover, from the tape's end.
+
+    A listed tape is untouched. A delisted one has its window clamped to the
+    stamp; a tape with no stored rows owes nothing ever once the stamp's UTC
+    day has begun (a stamp naming today is already effective), and so does a
+    window that starts at or after the stamp.
+    """
+    from_datetime = window.from_datetime
+    to_datetime = window.to_datetime
+    assert from_datetime is not None, "fetch_scope needs a start bound"
+    assert to_datetime is not None, "fetch_scope needs an end bound"
+    stamp = _delisted_at_ms(ticker)
+    if stamp is None:
+        return FetchWindow(window, delisted=False)
+    end = timestamp_to_datetime(stamp)
+    oldest, newest = get_existing_range_sync(ticker)
+    if oldest is None and newest is None and end.date() <= _today_utc():
+        return NothingOwed(end)
+    clamped = replace(window, to_datetime=min(to_datetime, end))
+    clamped_to = clamped.to_datetime
+    assert clamped_to is not None, "fetch_scope needs an end bound"
+    if from_datetime >= clamped_to:
+        return NothingOwed(end)
+    return FetchWindow(clamped, delisted=True)
 
 
 def _is_all_non_trading(
@@ -463,10 +515,7 @@ def _merge_and_sort_gaps(
 
 
 def get_existing_range_sync(ticker: str) -> tuple[int | None, int | None]:
-    """Returns (oldest_timestamp, newest_timestamp) for ticker, or (None, None) if empty.
-
-    Synchronous — use get_existing_range() from async contexts to avoid blocking the event loop.
-    """
+    """Returns (oldest_timestamp, newest_timestamp) for ticker, or (None, None) if empty."""
     result = (
         CandleSchema.select(
             fn.MIN(CandleSchema.timestamp).alias("oldest"),
@@ -479,11 +528,6 @@ def get_existing_range_sync(ticker: str) -> tuple[int | None, int | None]:
     if result is None or result.oldest is None:
         return None, None
     return result.oldest, result.newest
-
-
-async def get_existing_range(ticker: str) -> tuple[int | None, int | None]:
-    """Async wrapper around get_existing_range_sync to avoid blocking the event loop."""
-    return await asyncio.to_thread(get_existing_range_sync, ticker)
 
 
 async def _fetch_candles_iterative(
@@ -700,16 +744,36 @@ async def candles(
 
     sink = sinks.on_chunk if sinks.on_chunk is not None else _write_chunk
     resolved = replace(request, ticker=ticker, window=window)
+    sealed = await asyncio.to_thread(_delisted_at_ms, ticker) is not None
     for gap_start, gap_end in gaps:
-        await _fetch_candles_iterative(
-            replace(
-                resolved,
-                window=replace(window, from_datetime=gap_start, to_datetime=gap_end),
-            ),
-            CandleSinks(on_chunk=sink, on_rows=sinks.on_rows),
-        )
+        try:
+            await _fetch_candles_iterative(
+                replace(
+                    resolved,
+                    window=replace(
+                        window, from_datetime=gap_start, to_datetime=gap_end
+                    ),
+                ),
+                CandleSinks(on_chunk=sink, on_rows=sinks.on_rows),
+            )
+        except CandleFetchError:
+            if not sealed:
+                raise
+            _log_warn(
+                f"{ticker} delisted; gap {gap_start:%Y-%m-%d}"
+                f"→{gap_end:%Y-%m-%d} unrecoverable"
+            )
+            break
 
     return await remaining_gaps(ticker, window)
+
+
+def _missing_gaps(ticker: str, window: CandleWindow) -> list[tuple[datetime, datetime]]:
+    """Stored-vs-requested gaps of *ticker* over *window* (edges + internal)."""
+    oldest_existing, newest_existing = get_existing_range_sync(ticker)
+    edge = calculate_gaps(window, (oldest_existing, newest_existing))
+    internal = find_internal_gaps(ticker, window, 48.0)
+    return _merge_and_sort_gaps(edge + internal)
 
 
 async def planned_gaps(
@@ -722,18 +786,25 @@ async def planned_gaps(
 
     The single definition of "what is missing": :func:`candles` fetches exactly
     these ranges and the download planner counts exactly these, so a progress
-    total cannot drift from the work actually queued. Merged and chronological.
+    total cannot drift from the work actually queued. Merged and chronological;
+    a delisted tape's ranges are clamped to the stamp (see :func:`fetch_scope`).
     """
     from_datetime = window.from_datetime
     to_datetime = window.to_datetime
     assert from_datetime is not None, "planned_gaps needs a start bound"
     assert to_datetime is not None, "planned_gaps needs an end bound"
-    if force_fetch:
-        return [(from_datetime, to_datetime)]
-    oldest_existing, newest_existing = await get_existing_range(ticker)
-    edge = calculate_gaps(window, (oldest_existing, newest_existing))
-    internal = await asyncio.to_thread(find_internal_gaps, ticker, window, 48.0)
-    return _merge_and_sort_gaps(edge + internal)
+    scope = await asyncio.to_thread(fetch_scope, ticker, window)
+    match scope:
+        case NothingOwed():
+            return []
+        case FetchWindow(window=scoped):
+            scoped_from = scoped.from_datetime
+            scoped_to = scoped.to_datetime
+            assert scoped_from is not None, "planned_gaps needs a start bound"
+            assert scoped_to is not None, "planned_gaps needs an end bound"
+            if force_fetch:
+                return [(scoped_from, scoped_to)]
+            return await asyncio.to_thread(_missing_gaps, ticker, scoped)
 
 
 def gap_sessions(
@@ -808,16 +879,15 @@ async def remaining_gaps(
 
     Re-reads the stored edges and re-scans internals, so it reports what a
     later reader would actually find rather than what a fetch claimed to write.
-    *window.market* is the venue whose holidays are not owed bars.
+    *window.market* is the venue whose holidays are not owed bars; a delisted
+    tape's ranges are clamped to the stamp (see :func:`fetch_scope`).
     """
-    oldest, newest = await get_existing_range(ticker)
-    edge = calculate_gaps(window, (oldest, newest))
-    internal = await asyncio.to_thread(find_internal_gaps, ticker, window, 48.0)
-    return _merge_and_sort_gaps(edge + internal)
-    oldest, newest = await get_existing_range(ticker)
-    edge = calculate_gaps(window, (oldest, newest))
-    internal = await asyncio.to_thread(find_internal_gaps, ticker, window)
-    return _merge_and_sort_gaps(edge + internal)
+    scope = await asyncio.to_thread(fetch_scope, ticker, window)
+    match scope:
+        case NothingOwed():
+            return []
+        case FetchWindow(window=scoped):
+            return await asyncio.to_thread(_missing_gaps, ticker, scoped)
 
 
 def gap_range(

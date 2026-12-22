@@ -15,6 +15,9 @@ per-ticker logic private. The public surface:
 
   resolve_symbols       — ticker strings → resolved ISymbol objects
   validate_tickers      — ticker strings → their series keys (raises if unmapped)
+  symbol_facts          — a stored series key's venue and delisting stamp
+  delisted_at_for       — a stored series key's delisting stamp, if any
+  set_delisted_at       — stamp or clear a stored series key's tape end
   market_for_ticker     — a stored series key's venue, for calendar selection
   load_universe_config  — load/validate a universe .json file
 """
@@ -28,7 +31,13 @@ import logging
 from src.data.ibkr import get_contract_info, lookup
 from src.data.ibkr.lookup import listing_exchange
 from src.data.ticker import base_of, normalise
-from src.data.types import ISymbol, SymbolSchema, UniverseConf, isymbol_from_row
+from src.data.types import (
+    ISymbol,
+    SymbolFacts,
+    SymbolSchema,
+    UniverseConf,
+    isymbol_from_row,
+)
 from src.data.venue import bare_ticker, is_bare_venue, series_key, venue_for_key
 from src.db.models.broker_symbol import broker_id_for
 from src.intervals import NATIVE_BAR
@@ -185,14 +194,50 @@ async def resolve_symbols(
     return [s for s in results if s is not None]
 
 
+def symbol_facts(ticker: str) -> SymbolFacts:
+    """The ``symbol`` row's facts for *ticker* (one read).
+
+    A missing row yields a ``SymbolFacts`` with ``market=None`` and
+    ``delisted_at=None``, so callers never branch on a nullable row.
+    """
+    key = normalise(ticker)
+    row = SymbolSchema.get_or_none(SymbolSchema.ticker == key)
+    if row is None:
+        return SymbolFacts(key=key, market=None, delisted_at=None)
+    return SymbolFacts(
+        key=str(row.ticker),
+        market=str(row.market),
+        delisted_at=row.delisted_at,
+    )
+
+
+def delisted_at_for(ticker: str) -> int | None:
+    """The tape's ``delisted_at`` (ms epoch UTC), or ``None`` while listed."""
+    return symbol_facts(ticker).delisted_at
+
+
 def market_for_ticker(ticker: str) -> str | None:
     """The stored venue for series key *ticker*, or ``None`` when not in the DB.
 
     A read-only seam for the calendar paths: whether a date owes bars depends on
     the venue, and the DB row is the only place the venue is recorded.
     """
-    row = SymbolSchema.get_or_none(SymbolSchema.ticker == normalise(ticker))
-    return row.market if row is not None else None
+    return symbol_facts(ticker).market
+
+
+def set_delisted_at(ticker: str, at: int | None) -> None:
+    """Stamp *ticker*'s tape end (ms epoch UTC), or clear it (``None``) on relist.
+
+    Raises:
+        ValueError: the series has no ``symbol`` row — a typo must not silently
+            delist nothing (nor create a row).
+    """
+    key = normalise(ticker)
+    row = SymbolSchema.get_or_none(SymbolSchema.ticker == key)
+    if row is None:
+        raise ValueError(f"no symbol row for {key}")
+    row.delisted_at = at
+    row.save(only=[SymbolSchema.delisted_at])
 
 
 # ── Universe configuration ─────────────────────────────────────

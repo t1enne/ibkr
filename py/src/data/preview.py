@@ -14,12 +14,7 @@ from datetime import date, datetime
 import click
 
 from src.data._shared import display_preview, resolve_symbol_list
-from src.data.ibkr.candles import (
-    _merge_and_sort_gaps,
-    calculate_gaps,
-    find_internal_gaps,
-    get_existing_range,
-)
+from src.data.ibkr.candles import planned_gaps
 from src.data.symbols import resolve_symbols
 from src.data.types import (
     CandleWindow,
@@ -56,17 +51,13 @@ async def preview(
     assert to_dt is not None, "preview needs an end bound"
 
     async def _plan_for(symbol: ISymbol) -> FetchPlan:
-        oldest, newest = await get_existing_range(symbol.ticker)
         sym_window = replace(window, market=symbol.market)
-        edge_gaps = calculate_gaps(sym_window, (oldest, newest))
-        internal_gaps = await asyncio.to_thread(
-            find_internal_gaps, symbol.ticker, sym_window, 48.0
-        )
-        all_gaps = _merge_and_sort_gaps(edge_gaps + internal_gaps)
+        gaps = await planned_gaps(symbol.ticker, sym_window)
         return FetchPlan(
             ticker=symbol.ticker,
             conid=symbol.conid,
-            gaps=all_gaps,
+            gaps=list(gaps),
+            delisted_at=symbol.delisted_at,
         )
 
     plans = await asyncio.gather(*[_plan_for(s) for s in resolved])

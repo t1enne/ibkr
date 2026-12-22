@@ -1,22 +1,33 @@
 """Shared helpers for data CLI commands.
 
 Pure display/gap helpers shared across the `data` command modules
-(query, dl, preview). No side effects, no ORM access.
+(query, dl, preview). No side effects; DB reads go through `src.data.symbols`.
 """
 
 from __future__ import annotations
 
 import json
 import sys
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import click
 import pandas as pd
 
 from src.data.db import query_candles
-from src.data.symbols import load_universe_config, market_for_ticker
+from src.data.ibkr.candles import timestamp_to_datetime
+from src.data.symbols import (
+    load_universe_config,
+    market_for_ticker,
+    symbol_facts,
+)
 from src.data.ticker import normalise
-from src.data.types import CandleWindow, PreviewResult, SymbolRequest, UniverseConf
+from src.data.types import (
+    CandleWindow,
+    PreviewResult,
+    SymbolFacts,
+    SymbolRequest,
+    UniverseConf,
+)
 from src.data.xcal import is_non_trading_day
 from src.timestamps import to_optional_ts
 
@@ -70,15 +81,16 @@ def find_gaps_48h(
     return gaps
 
 
-def recap(df: pd.DataFrame, label: str, market: str | None = None) -> str:
-    """Build a recap string for a symbol's data.
-
-    Shows: start, end, total rows, and any gaps >48h on *market*'s calendar.
-    """
+def recap(df: pd.DataFrame, subject: SymbolFacts) -> str:
+    """Build a recap string for one series: rows, range, gaps, delisting note."""
     if df.empty:
-        return f"{label}: no data"
+        if subject.delisted_at is not None:
+            return (
+                f"{subject.key}: {_delist_note(subject.delisted_at)}, no stored rows"
+            )
+        return f"{subject.key}: no data"
 
-    gaps = find_gaps_48h(df, market)
+    gaps = find_gaps_48h(df, subject.market)
     gap_lines = ""
     if gaps:
         pieces = "\n  ".join(
@@ -87,12 +99,29 @@ def recap(df: pd.DataFrame, label: str, market: str | None = None) -> str:
         )
         gap_lines = f"\n  gaps >48h ({len(gaps)}):\n  {pieces}"
 
+    delisted = (
+        f"  {_delist_note(subject.delisted_at)}"
+        if subject.delisted_at is not None
+        else ""
+    )
     return (
-        f"{label}: {len(df)} rows"
+        f"{subject.key}: {len(df)} rows"
         f"  {df.index[0].strftime('%Y-%m-%d %H:%M')}"
         f" → {df.index[-1].strftime('%Y-%m-%d %H:%M')}"
-        f"{gap_lines}"
+        f"{gap_lines}{delisted}"
     )
+
+
+def _day(ms: int) -> str:
+    """The UTC calendar day of an ms epoch stamp, ``YYYY-MM-DD``."""
+    return timestamp_to_datetime(ms).strftime("%Y-%m-%d")
+
+
+def _delist_note(ms: int) -> str:
+    """``delisted DATE`` once its UTC day has begun, ``delists DATE`` before."""
+    day = timestamp_to_datetime(ms).date()
+    verb = "delists" if day > datetime.now(UTC).date() else "delisted"
+    return f"{verb} {_day(ms)}"
 
 
 def print_recap(
@@ -110,7 +139,7 @@ def print_recap(
     for sym in symbols:
         key = normalise(sym)
         df = query_candles(key, window)
-        click.echo(recap(df, key, market_for_ticker(key)), err=True)
+        click.echo(recap(df, symbol_facts(key)), err=True)
 
 
 def read_ohlcv_stdin() -> pd.DataFrame:
@@ -227,12 +256,21 @@ def display_preview(
         click.echo(f"{ticker} (conid {plan.conid}):", err=True)
 
         if plan.gaps:
+            suffix = (
+                f" ({_delist_note(plan.delisted_at)})"
+                if plan.delisted_at is not None
+                else ""
+            )
             for g in plan.gaps:
                 click.echo(
                     f"  fetch: {g[0].strftime('%Y-%m-%d %H:%M')}"
-                    f" → {g[1].strftime('%Y-%m-%d %H:%M')}",
+                    f" → {g[1].strftime('%Y-%m-%d %H:%M')}{suffix}",
                     err=True,
                 )
+        elif plan.delisted_at is not None:
+            click.echo(
+                f"  fetch: none ({_delist_note(plan.delisted_at)})", err=True
+            )
         else:
             click.echo("  fetch: up to date", err=True)
 

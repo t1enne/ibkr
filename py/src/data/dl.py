@@ -316,17 +316,27 @@ async def _progress_sink(
 def _report(result: SyncResult, *, file: TextIO | None = None) -> None:
     """Render the run's final table: totals, then one row per symbol.
 
-    A symbol is a problem only when it failed or still has gaps; clean symbols
-    collapse into the header count so a 300-symbol universe stays readable.
+    A symbol is a problem only when it failed, still has gaps, or is delisted;
+    clean symbols collapse into the header count so a 300-symbol universe stays
+    readable. A delisted symbol is listed even with no gaps — its state is a
+    fact worth surfacing, never a silent skip.
     """
     out = file or sys.stderr
     styler = Styler(enabled=out.isatty())
-    broken = [s for s in result.symbols if not (s.ok and not s.gaps)]
+    broken = [
+        s
+        for s in result.symbols
+        if s.delisted_at is not None or not (s.ok and not s.gaps)
+    ]
 
-    complete = sum(1 for s in result.symbols if s.ok and not s.gaps)
+    complete = sum(
+        1 for s in result.symbols if s.ok and not s.gaps and s.delisted_at is None
+    )
+    delisted = sum(1 for s in result.symbols if s.delisted_at is not None)
     heading = (
         f"resolved {result.resolved}  "
         f"complete {complete}  "
+        f"delisted {delisted}  "
         f"failed {sum(1 for s in result.symbols if not s.ok)}  "
         f"gaps {result.gaps_found}  "
         f"unresolved {len(result.unresolved)}"
@@ -337,10 +347,17 @@ def _report(result: SyncResult, *, file: TextIO | None = None) -> None:
         click.echo("  no failures, no remaining gaps", err=out is sys.stderr, file=out)
         return
 
+    def _state(outcome: SymbolOutcome) -> str:
+        if not outcome.ok:
+            return "failed"
+        if outcome.delisted_at is not None:
+            return "delisted"
+        return "gaps" if outcome.gaps else "ok"
+
     rows = tuple(
         (
             s.ticker,
-            "failed" if not s.ok else ("gaps" if s.gaps else "ok"),
+            _state(s),
             str(len(s.gaps)) if s.gaps else "-",
             gap_range(s.gaps),
             (s.error or "")[:80],
@@ -418,9 +435,19 @@ def _result(
     """The run's outcome table: one :class:`SymbolOutcome` per symbol in series
     space, plus the unresolved keys the caller asked for."""
     outcomes = tuple(
-        SymbolOutcome(sym.ticker, sym.conid, error="fetch failed")
+        SymbolOutcome(
+            sym.ticker,
+            sym.conid,
+            error="fetch failed",
+            delisted_at=sym.delisted_at,
+        )
         if fetched.get(sym.ticker) is None
-        else SymbolOutcome(sym.ticker, sym.conid, gaps=tuple(fetched[sym.ticker] or ()))
+        else SymbolOutcome(
+            sym.ticker,
+            sym.conid,
+            gaps=tuple(fetched[sym.ticker] or ()),
+            delisted_at=sym.delisted_at,
+        )
         for sym in symbols
     )
 

@@ -27,12 +27,19 @@ from src.db.connection import db
 
 
 class SymbolSchema(Model):
-    """One tape's listing, keyed by its ticker (the series key, PK)."""
+    """One tape's listing, keyed by its ticker (the series key, PK).
+
+    ``delisted_at`` is the ms epoch UTC instant the tape ENDED (end of the UTC
+    delisting day), or ``NULL`` while still listed. Operator-set only
+    (``ibkr data delist``); no download or live cycle writes it, and it is never
+    a filter on stored candle rows — only the fetch planner reads it.
+    """
 
     ticker = CharField(primary_key=True)
     name = CharField(null=True)
     market = CharField()
     currency = CharField()
+    delisted_at = IntegerField(null=True)
 
     class Meta:
         database = db

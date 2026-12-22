@@ -32,6 +32,7 @@ from src.db.migrations.versions import data_0003_symbol_ticker_unique as m0003
 from src.db.migrations.versions import data_0004_broker_symbol as m0004
 from src.db.migrations.versions import data_0005_ticker_identity as m0005
 from src.db.migrations.versions import data_0006_fundamentals_wide as m0006
+from src.db.migrations.versions import data_0007_symbol_delisted_at as m0007
 
 pytestmark = pytest.mark.db
 
@@ -92,9 +93,13 @@ def test_a_fresh_file_applies_the_registry_in_tuple_order_once(db):
         m0004.NAME,
         m0005.NAME,
         m0006.NAME,
+        m0007.NAME,
     )
     assert run_pending(db, DATA_MIGRATIONS) == (), "a second run applies once"
     assert "symbol_symbol_idx" not in _indexes(db)
+    assert "delisted_at" in {
+        str(r[1]) for r in db.execute_sql("PRAGMA table_info(symbol)")
+    }
     # ``data_0005`` makes the ticker the PRIMARY KEY, so the standalone unique
     # index ``data_0003`` added is now redundant and goes with the old table.
     assert "symbol_ticker_unique" not in _indexes(db)
@@ -138,6 +143,7 @@ def test_a_split_series_needs_no_migration(db):
         m0004.NAME,
         m0005.NAME,
         m0006.NAME,
+        m0007.NAME,
     ), "the baseline was already applied by the seed"
 
 

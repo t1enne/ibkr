@@ -24,7 +24,7 @@ existing ``from src.data.types import SymbolSchema, db`` keeps working unchanged
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import TypedDict
+from typing import TypedDict, cast
 
 from src.db.connection import db
 from src.db.models.candles import CandleSchema, SymbolSchema
@@ -40,6 +40,7 @@ __all__ = [
     "ICandle",
     "ISymbol",
     "PreviewResult",
+    "SymbolFacts",
     "SymbolOutcome",
     "SymbolRequest",
     "SymbolSchema",
@@ -66,7 +67,17 @@ def isymbol_from_row(row: SymbolSchema, broker_id: str) -> ISymbol:
         market=str(row.market),
         currency=str(row.currency),
         name=None if row.name is None else str(row.name),
+        delisted_at=cast("int | None", row.delisted_at),
     )
+
+
+@dataclass(frozen=True)
+class SymbolFacts:
+    """What the ``symbol`` row says about one series key."""
+
+    key: str
+    market: str | None
+    delisted_at: int | None
 
 
 @dataclass
@@ -89,6 +100,7 @@ class ISymbol:
     market: str
     currency: str
     name: str | None = None
+    delisted_at: int | None = None
 
 
 @dataclass
@@ -228,6 +240,7 @@ class SymbolOutcome:
     conid: int
     gaps: tuple[tuple[datetime, datetime], ...] = ()
     error: str | None = None
+    delisted_at: int | None = None
 
     @property
     def ok(self) -> bool:
@@ -242,6 +255,7 @@ class FetchPlan:
     ticker: str
     conid: int
     gaps: list[tuple[datetime, datetime]]
+    delisted_at: int | None = None
 
 
 @dataclass(frozen=True)
