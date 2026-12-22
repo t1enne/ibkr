@@ -33,6 +33,13 @@ if TYPE_CHECKING:
     from src.bt.strategies.macro_context import Macro
     from src.bt.strategies.ta_context import TaContext
 
+#: Surface/repair tag convention shared with the live layer. A two-leg surface
+#: tags BOTH legs ``surface:<a>/<b>`` so a half-open open is visible in a cycle
+#: report; a heal emission tags the missing leg ``repair:<held_sym>`` so the
+#: live bridge sizes it from the held lot and treats it as fresh.
+SURFACE_TAG_PREFIX = "surface:"
+REPAIR_TAG_PREFIX = "repair:"
+
 T = TypeVar("T", bound="StrategyParams")
 
 

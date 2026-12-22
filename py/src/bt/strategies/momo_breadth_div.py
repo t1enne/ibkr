@@ -44,8 +44,14 @@ from typing import Literal, cast
 
 import numpy as np
 
+from src.bt.strategies._pair_repair import emit_repair, half_open_held
 from src.bt.strategies.dsl import StrategyContext, strategy
-from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
+from src.bt.strategies.types import (
+    SURFACE_TAG_PREFIX,
+    CloseSpec,
+    OrderSpec,
+    StrategyParams,
+)
 
 STRATEGY_TYPE = "momo_breadth_div"
 
@@ -490,15 +496,33 @@ def _shut(ctx: StrategyContext, legs: tuple[str, ...], reason: str) -> None:
 def _open(ctx: StrategyContext, req: _OpenRequest) -> SurfaceState:
     """Open both legs at one share and stamp the episode's entry bucket."""
     assert len(req.legs) == 2, f"a surface trades exactly two legs, got {req.legs!r}"
+    tag = f"{SURFACE_TAG_PREFIX}{req.legs[0]}/{req.legs[1]}"
     ctx.long(
         req.legs[0],
-        OrderSpec(size=req.size, reason=req.reason, size_mode="equity"),
+        OrderSpec(size=req.size, reason=req.reason, size_mode="equity", tag=tag),
     )
     ctx.short(
         req.legs[1],
-        OrderSpec(size=req.size, reason=req.reason, size_mode="equity"),
+        OrderSpec(size=req.size, reason=req.reason, size_mode="equity", tag=tag),
     )
     return SurfaceState(entry_bucket=req.bucket)
+
+
+def _exit_decision(st: SurfaceState, req: _ManageRequest) -> tuple[str, bool] | None:
+    """The exit a holding surface fires this bar: ``(reason, arms_lock)`` or None.
+
+    Revert goes first and never arms the lock; the staleness cap runs only when
+    the entry bucket is known (a seeded book's age is unknown) and arms it.
+    """
+    reason = _revert_exit(req.label, req.sig)
+    if reason is not None:
+        return (reason, False)
+    if st.entry_bucket is None:
+        return None
+    reason = _stale_exit(req.label, req.bucket - st.entry_bucket, req.cap)
+    if reason is None:
+        return None
+    return (reason, True)
 
 
 def _manage(
@@ -514,19 +538,37 @@ def _manage(
     unknown, so only the revert rule applies — never age it out on this run's
     clock.
     """
-    reason = _revert_exit(req.label, req.sig)
-    if reason is not None:
-        _shut(ctx, req.legs, reason)
+    decision = _exit_decision(st, req)
+    if decision is None:
         return st
-    if st.entry_bucket is None:
-        return st
-    reason = _stale_exit(req.label, req.bucket - st.entry_bucket, req.cap)
-    if reason is None:
-        return st
+    reason, arms_lock = decision
     _shut(ctx, req.legs, reason)
+    if not arms_lock:
+        return st
     # A cap exit arms the re-entry lock. The episode itself survives the close:
     # the fill lands next bar, and only a NEW entry rewrites the anchor.
     return replace(st, lock=True)
+
+
+def _heal_half_open(
+    ctx: StrategyContext,
+    st: SurfaceState,
+    req: _ManageRequest,
+    held_leg: str,
+) -> SurfaceState:
+    """One half-open surface's bar: exit if one fired, else re-emit the missing leg.
+
+    A half-open surface must never just HOLD: the missing leg would never be
+    re-emitted. An exit that fires closes the held leg through ``_manage``
+    (never heal a surface being closed); otherwise emit only the missing leg,
+    unless its order is already in flight.
+    """
+    if _exit_decision(st, req) is not None:
+        return _manage(ctx, st, req)
+    missing = req.legs[1] if held_leg == req.legs[0] else req.legs[0]
+    if not _pending(ctx, (missing,)):
+        emit_repair(ctx, req.legs, held_leg, req.label)
+    return st
 
 
 # ---------------------------------------------------------------------------
@@ -542,14 +584,11 @@ def _step_pair(ctx: StrategyContext, st: State, bucket: int) -> State:
         return st
     legs = _pair_legs(p)
     if _pair_held(ctx, legs):
-        return replace(
-            st,
-            pair=_manage(
-                ctx,
-                st.pair,
-                _ManageRequest(legs, _PAIR_LABEL, d, _MAX_HOLD, bucket),
-            ),
-        )
+        req = _ManageRequest(legs, _PAIR_LABEL, d, _MAX_HOLD, bucket)
+        held = half_open_held(ctx, legs)
+        if held is not None:
+            return replace(st, pair=_heal_half_open(ctx, st.pair, req, held))
+        return replace(st, pair=_manage(ctx, st.pair, req))
     # Flat: a revert releases the lock; nothing else does.
     flat = replace(st.pair, lock=st.pair.lock and d >= _REVERT)
     # Cash non-overlap from the pair's side: no book may hold while it opens.
@@ -576,6 +615,37 @@ def _admit_order(p: Params, signals: Signals, flat: tuple[int, ...]) -> tuple[in
     )
 
 
+def _resolve_book(
+    ctx: StrategyContext,
+    st: SurfaceState,
+    book: Book,
+    sig: float,
+    p: Params,
+    bucket: int,
+    blocked: bool,
+) -> tuple[SurfaceState, bool]:
+    """One book's bar: manage a held surface, else gate a flat entry.
+
+    Returns its next state and whether it is a qualified flat entry (admission
+    ranks those). A half-open surface heals via ``_heal_half_open`` and is
+    NEVER admitted as flat.
+    """
+    legs = (book.a, book.b)
+    label = f"book {legs[0]}/{legs[1]}"
+    if _held(ctx, book):
+        req = _ManageRequest(legs, label, sig, p.book_cap, bucket)
+        held = half_open_held(ctx, legs)
+        if held is not None:
+            return (_heal_half_open(ctx, st, req, held), False)
+        return (_manage(ctx, st, req), False)
+    if _pending(ctx, legs):  # still filling (or closing): not flat yet
+        return (st, False)
+    # Flat: a revert releases the lock; nothing else does.
+    flat = replace(st, lock=st.lock and sig >= _REVERT)
+    qualified = sig > _book_entry(p) and not flat.lock and not blocked
+    return (flat, qualified)
+
+
 def _step_books(ctx: StrategyContext, st: State, bucket: int) -> State:
     """Advance every configured book: manage what holds, then admit the strongest.
 
@@ -593,7 +663,6 @@ def _step_books(ctx: StrategyContext, st: State, bucket: int) -> State:
     # The pair entered THIS bucket cannot be seen as a position or a pending
     # order yet, so its entry bucket is the third tell.
     blocked = _pair_busy(ctx, _pair_legs(p)) or st.pair.entry_bucket == bucket
-    entry = _book_entry(p)
     free = _slots(p) - _books_busy(ctx, p)
     states = list(st.books)
     qualified: list[int] = []
@@ -601,23 +670,9 @@ def _step_books(ctx: StrategyContext, st: State, bucket: int) -> State:
         sig = st.signal.books[i]
         if sig is None:  # this book's own grids say nothing on this bar
             continue
-        legs = (book.a, book.b)
-        label = f"book {legs[0]}/{legs[1]}"
-        if _held(ctx, book):
-            states[i] = _manage(
-                ctx,
-                states[i],
-                _ManageRequest(legs, label, sig, p.book_cap, bucket),
-            )
-            continue
-        if _pending(ctx, legs):  # still filling (or closing): not flat yet
-            continue
-        # Flat: a revert releases the lock; nothing else does.
-        flat = replace(states[i], lock=states[i].lock and sig >= _REVERT)
-        states[i] = flat
-        if not sig > entry or flat.lock or blocked:
-            continue
-        qualified.append(i)
+        states[i], ok = _resolve_book(ctx, states[i], book, sig, p, bucket, blocked)
+        if ok:
+            qualified.append(i)
     # Rank only once every surface's bar is resolved: a book closed THIS bar
     # still holds cash, so ``free`` was measured before any admission.
     for i in _admit_order(p, st.signal, tuple(qualified))[: max(free, 0)]:
