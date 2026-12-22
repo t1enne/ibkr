@@ -1525,9 +1525,7 @@ def test_pf_json_keeps_all_working_orders() -> None:
             _wo(f"{_TAG_S1}-b", 4392, "Limit", order_id="102", level=261.48),
         )
     )
-    doc = json.loads(
-        render_pf(PfReport(as_of=TS, stores=(), reads=(read,)), "json")
-    )
+    doc = json.loads(render_pf(PfReport(as_of=TS, stores=(), reads=(read,)), "json"))
     assert len(doc["broker"]["working_orders"]) == 2
 
 
@@ -1539,9 +1537,7 @@ def test_pf_ibkr_positions_show_bracket_levels_and_hide_the_legs(
     and every order.
     """
     ledger = _seed_ibkr_env(tmp_path, monkeypatch)
-    _seed_open_lot(
-        ledger, "ibkr_cfg", _SeedLotSpec(pid="4392", symbol="AME", qty=13.0)
-    )
+    _seed_open_lot(ledger, "ibkr_cfg", _SeedLotSpec(pid="4392", symbol="AME", qty=13.0))
     positions: list[dict[str, object]] = [
         {
             "acctId": "DU1",
