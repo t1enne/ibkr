@@ -192,11 +192,14 @@ def run_screen_from_strategy(request: ScreenRequest) -> ScreenRun:
     # is data_end) and fresh-vs-held attribution stays correct. ``warmup`` is 0:
     # the loaded tail already IS the span the strategy sees, so there is no
     # second warmup collapse — every loaded bar is tradable tape.
+    # A screen runs on the config's execution feed when it declares one
+    # (``exec_bars``), else on ``bars``; research commands keep reading ``bars``.
     config = replace(
         cfg,
         warmup="0d",
         trading_start=_iso(warm_start),
         trading_end=_iso(data_end),
+        bars=list(cfg.exec_bars) if cfg.exec_bars else cfg.bars,
     )
     bt = Backtest(config)
     df = _load_feed(config, max_gap=request.max_gap)

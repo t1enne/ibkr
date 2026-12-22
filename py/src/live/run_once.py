@@ -484,7 +484,7 @@ def load_strat_config(path: str) -> LiveConfig:
         symbols=tuple(strategy.symbols),
         initial_capital=strategy.initial_capital,
         strategy_params=params,
-        bars=tuple(strategy.bars),
+        bars=tuple(strategy.exec_bars or strategy.bars),
         warmup=strategy.warmup,
         commission=commission,
         spread_bps=spread_bps,

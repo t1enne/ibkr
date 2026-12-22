@@ -6,12 +6,16 @@ observer firing once per fresh emission, pre-_finalize) is covered by the
 engine tests; feeding a stubbed engine is not re-tested here (no new signal).
 """
 
+from types import SimpleNamespace
 from typing import cast
 
 import pandas as pd
+import pytest
 
+import src.bt.screen.run_strategy as screen_mod
 from src.bt.screen.run_strategy import (
     Posture,
+    ScreenRequest,
     ScreenRow,
     ScreenRun,
     SignalCollector,
@@ -19,6 +23,7 @@ from src.bt.screen.run_strategy import (
     _held_trades,
     _project,
     _resolve_posture,
+    run_screen_from_strategy,
 )
 from src.bt.state import (
     ActionType,
@@ -205,3 +210,51 @@ def test_held_trades_order_by_entry_time_desc_not_insertion():
     new = _trade(TradeExitReason.end, "TSLA", entry_time=TS_NEWER)
     held = _held_trades((old, tie_b, tie_a, new))
     assert [t.symbol for t in held] == ["TSLA", "AAPL", "NVDA", "MSFT"]
+
+
+def test_screen_runs_on_exec_bars_when_declared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A config declaring ``exec_bars`` must screen on that feed (base = 30m)
+    # while its research ``bars`` stay daily: the feed loader is asked for
+    # 30m and the resolved run config carries the full exec feed.
+    cfg = StrategyConfig(
+        name="t",
+        strategy_type="trend",
+        symbols=["AAPL"],
+        initial_capital=100_000.0,
+        warmup="300d",
+        trading_start="2025-01-01",
+        trading_end="2025-06-10",
+        bars=["1d"],
+        exec_bars=["30m", "1d"],
+        strategy_params={},
+    )
+    requested: list[StrategyConfig] = []
+
+    def _fake_load_feed(
+        config: StrategyConfig, max_gap: pd.Timedelta | None = None
+    ) -> pd.DataFrame:
+        requested.append(config)
+        idx = pd.DatetimeIndex([TS], name="timestamp")
+        return pd.DataFrame({"close": [100.0]}, index=idx)
+
+    monkeypatch.setattr(screen_mod, "load_strategy", lambda _path: cfg)
+    monkeypatch.setattr(screen_mod, "_data_end", lambda _cfg: TS)
+    monkeypatch.setattr(screen_mod, "_load_feed", _fake_load_feed)
+    monkeypatch.setattr(screen_mod, "init_strat", lambda _t: object())
+    monkeypatch.setattr(
+        screen_mod,
+        "run",
+        lambda *_args: SimpleNamespace(
+            final_state=SimpleNamespace(candles={}),
+            pf=SimpleNamespace(trades=()),
+        ),
+    )
+
+    run = run_screen_from_strategy(ScreenRequest(config_path="x.json"))
+
+    assert len(requested) == 1
+    assert requested[0].bars == ["30m", "1d"]
+    assert requested[0].bars[0] == "30m"
+    assert run.config.bars == ["30m", "1d"]

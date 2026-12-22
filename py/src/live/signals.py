@@ -81,7 +81,10 @@ def live_signals(
         )
     )
     rows, state = screen.rows, screen.state
-    base_iv = config.bars[0]
+    # The ref price must come from the feed the screen ACTUALLY ran on (its
+    # resolved bars, i.e. ``exec_bars`` when declared), never the raw config's
+    # research base interval.
+    base_iv = screen.config.bars[0]
     out: list[LiveSignal] = []
     for row in rows:
         if row.tag.startswith(REPAIR_TAG_PREFIX):

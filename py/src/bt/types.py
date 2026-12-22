@@ -106,6 +106,10 @@ class StrategyConfig:
     #: stamp the resolved value here, which is what carries it into the
     #: fan-out workers (sweep/split/optimize pickle only a ``StrategyConfig``).
     fill_next_bar: bool | None = None
+    #: Execution feed for the SCREEN/LIVE path: ``bt screen`` and ``src/live``
+    #: run on these bars when present, else ``bars``. ``bt run/split/sweep/``
+    #: ``optimize/combo`` keep reading ``bars`` (research is untouched).
+    exec_bars: list[str] | None = None
 
     def __post_init__(self) -> None:
         if not self.scope:
