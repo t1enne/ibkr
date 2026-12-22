@@ -36,7 +36,12 @@ from src.bt.state import ActionType
 from src.data.ibkr.client import IbkrClient, IbkrError
 from src.exec.refs import scope_tag
 from src.exec.types import OrderSide, OrderType
-from src.live.adapters.ibkr.orders import TicketSpec, build_ticket, classify_reply
+from src.live.adapters.ibkr.orders import (
+    TicketSpec,
+    build_ticket,
+    classify_reply,
+    round_to_tick,
+)
 from src.live.identity import OrderOutcome, WorkingOrder
 from src.live.protect import (
     ProtectionTarget,
@@ -502,10 +507,13 @@ def _order_ids(index: Mapping[str, WorkingOrder]) -> frozenset[str]:
 
 
 def _leg_level(child: OrderIntent) -> float:
-    """The resting trigger/limit a protective child carries (asserted present)."""
+    """The resting trigger/limit a protective child carries (asserted present).
+
+    Quantized to the submitted tick so the report matches the wire price.
+    """
     level = child.stop_loss if child.order_type is OrderType.STP else child.take_profit
     assert level is not None
-    return level
+    return round_to_tick(level)
 
 
 def _wire_side(child: OrderIntent) -> OrderSide:

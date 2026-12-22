@@ -13,7 +13,8 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from src.bt.state import PortfolioState
+from src.bt.state import ActionType, PortfolioState
+from src.bt.strategies.types import REPAIR_TAG_PREFIX, SURFACE_TAG_PREFIX
 from src.live.divergence import Divergence
 from src.live.identity import OrderOutcome
 from src.live.pure import OrderResult
@@ -70,22 +71,27 @@ class CycleReport:
     #: Intents skipped because their symbol's venue was closed at ``as_of``.
     #: Safe by construction: nothing was submitted and the next open re-mints it.
     skipped: tuple[VenueSkip, ...] = ()
+    #: Surfaces left half-open this cycle — split surface open legs or failed
+    #: repairs. Unsafe: one leg of a two-leg book is naked.
+    half_open: tuple[str, ...] = ()
 
     def is_unsafe(self) -> bool:
         """Whether this cycle failed to safely do its job (the exit-code predicate).
 
         The ONE definition of "unsafe", so the CLI's exit code cannot drift from
         the report it prints. A cycle is unsafe when placement or resync reported
-        a cohort-level error, when the two books disagree on any lot, or when any
-        order result is in a state that leaves the order's true disposition
-        unknown or stuck (see :data:`_UNSAFE_OUTCOMES`). A clean cycle
-        (``REJECTED``/``UNFILLED`` are terminal and honest, a ``PLACED``/``ADOPTED``
-        fill is settled, a ``PENDING`` accepted resting/queued order claims no
-        fill) is safe.
+        a cohort-level error, when the two books disagree on any lot, when any
+        surface is left half-open, or when any order result is in a state that
+        leaves the order's true disposition unknown or stuck (see
+        :data:`_UNSAFE_OUTCOMES`). A clean cycle (``REJECTED``/``UNFILLED`` are
+        terminal and honest, a ``PLACED``/``ADOPTED`` fill is settled, a
+        ``PENDING`` accepted resting/queued order claims no fill) is safe.
         """
         if self.placement_error is not None or self.resync_error is not None:
             return True
         if self.divergences:
+            return True
+        if self.half_open:
             return True
         return any(result.outcome in _UNSAFE_OUTCOMES for result in self.results)
 
@@ -110,6 +116,61 @@ _UNSAFE_OUTCOMES: frozenset[OrderOutcome] = frozenset(
     }
 )
 
+#: Outcomes that prove an open leg LANDED. A surface group with at least one of
+#: these and one missing leg (see ``_OPEN_IN_FLIGHT``) is half-open.
+_OPENED_OUTCOMES: frozenset[OrderOutcome] = frozenset(
+    {OrderOutcome.PLACED, OrderOutcome.ADOPTED}
+)
+
+#: Outcomes that leave an absent leg unresolved-but-not-failed: a resting order
+#: or an unproven bracket is NOT a half-open book, and a repair still working is
+#: not a failed repair.
+_OPEN_IN_FLIGHT: frozenset[OrderOutcome] = frozenset(
+    {OrderOutcome.PENDING, OrderOutcome.UNPROTECTED}
+)
+
+
+def _opened(result: OrderResult) -> bool:
+    """True when *result* proves its open leg landed (``ok`` and placed/adopted)."""
+    return result.ok and result.outcome in _OPENED_OUTCOMES
+
+
+def half_open_surfaces(results: tuple[OrderResult, ...]) -> tuple[str, ...]:
+    """Surfaces this cycle left half-open, in first-seen order, deduped.
+
+    OPEN results only. A ``surface:<a>/<b>`` group is half-open when at least one
+    leg OPENED and at least one is not open and not in flight (a ``PENDING`` or
+    ``UNPROTECTED`` leg is not treated as missing). A failed heal repair
+    (``repair:<held>`` for its missing symbol) is named ``<tag>-><symbol>``
+    unless its outcome is placed, adopted, pending or unprotected.
+    """
+    opens = tuple(
+        result
+        for result in results
+        if result.intent.action in (ActionType.long, ActionType.short)
+    )
+    groups: dict[str, list[OrderResult]] = {}
+    for result in opens:
+        tag = result.intent.tag
+        if tag.startswith(SURFACE_TAG_PREFIX):
+            groups.setdefault(tag, []).append(result)
+    named: list[str] = []
+    for tag, legs in groups.items():
+        if any(_opened(leg) for leg in legs) and any(
+            not _opened(leg) and leg.outcome not in _OPEN_IN_FLIGHT for leg in legs
+        ):
+            named.append(tag)
+    for result in opens:
+        tag = result.intent.tag
+        if not tag.startswith(REPAIR_TAG_PREFIX):
+            continue
+        if _opened(result) or result.outcome in _OPEN_IN_FLIGHT:
+            continue
+        label = f"{tag}->{result.intent.symbol}"
+        if label not in named:
+            named.append(label)
+    return tuple(named)
+
 
 def skipped_wake_at(report: CycleReport) -> pd.Timestamp | None:
     """Earliest next session open over *report*'s venue-skipped intents."""
@@ -125,8 +186,8 @@ def unsafe_outcomes(report: CycleReport) -> tuple[str, ...]:
     ``placement_error``/``resync_error`` kinds first (each prefixed so a kind
     cannot be mistaken for an order outcome), then every disagreement the
     divergence oracle found (named by lot, so the operator knows WHICH book to
-    reconcile), then every distinct unsafe order outcome present. Empty exactly
-    when :meth:`CycleReport.is_unsafe` is False.
+    reconcile), then every half-open surface, then every distinct unsafe order
+    outcome present. Empty exactly when :meth:`CycleReport.is_unsafe` is False.
     """
     named: list[str] = []
     if report.placement_error is not None:
@@ -138,6 +199,8 @@ def unsafe_outcomes(report: CycleReport) -> tuple[str, ...]:
             f"divergence:{divergence.symbol}:{divergence.position_id or '-'}"
             f":{divergence.kind}"
         )
+    for tag in report.half_open:
+        named.append(f"half_open:{tag}")
     for result in report.results:
         if result.outcome in _UNSAFE_OUTCOMES and result.outcome.value not in named:
             named.append(result.outcome.value)

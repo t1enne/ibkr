@@ -42,6 +42,7 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Literal, cast
 
 import pandas as pd
@@ -63,6 +64,11 @@ from src.live.types import OrderIntent
 #: friction/commission figures depend on it (price, not time), so a constant
 #: keeps ``scale_open_cohort`` pure and its scale reproducible.
 _PROBE_TS = cast("pd.Timestamp", pd.Timestamp(0))
+
+#: Minimum price variation floor for protective levels. US equities quote in
+#: 0.01 increments; no instrument-specific tick lookup exists in the adapter, so
+#: every protective STP/LMT price is quantized to this floor before submit.
+_TICK_SIZE = Decimal("0.01")
 
 #: IBKR's ``orderStatus.order_status`` values. ``Filled``/``Cancelled``/
 #: ``Inactive`` end an order's life; everything else (including an unknown string
@@ -168,6 +174,26 @@ def order_side(
         f"close {intent.symbol} lot {intent.position_id!r}: lot not found in the "
         f"seeded book, so its side (and thus the order's BUY/SELL) is unknown"
     )
+
+
+def round_to_tick(price: float, tick: Decimal = _TICK_SIZE) -> float:
+    """Quantize *price* to the instrument tick floor (US equities: 0.01).
+
+    Pure. Rounds half-up to the nearest tick so the wire price is an exact
+    multiple of the minimum price variation (IBKR rejects any other price).
+    Refuses a non-finite price and a rounded level that is not strictly > 0.
+    """
+    if not math.isfinite(price):
+        raise OrderMappingError(f"price {price!r} must be finite to round to a tick")
+    quantized = (Decimal(str(price)) / tick).to_integral_value(
+        rounding=ROUND_HALF_UP
+    ) * tick
+    if quantized <= 0:
+        raise OrderMappingError(
+            f"price {price!r} rounds to {quantized} on a {tick} tick; refusing a "
+            f"non-positive order price"
+        )
+    return float(quantized)
 
 
 def whole_quantity(intent: OrderIntent) -> int:
@@ -298,11 +324,13 @@ def build_ticket(intent: OrderIntent, spec: TicketSpec) -> Ticket:
         "cOID": spec.order_ref,
     }
     if intent.protective:
-        body["price"] = (
+        level = (
             intent.stop_loss
             if intent.order_type is OrderType.STP
             else intent.take_profit
         )
+        assert level is not None
+        body["price"] = round_to_tick(level)
     if spec.exchange:
         # A BVME/IBIS listing must never be routed as a naked SMART order: the
         # venue is part of the instruction, not a default the broker guesses.
@@ -689,6 +717,7 @@ __all__ = [
     "order_status_of",
     "parse_working_order",
     "placement_order",
+    "round_to_tick",
     "scale_open_cohort",
     "status_to_fill",
     "validate_order",

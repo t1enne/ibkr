@@ -231,6 +231,89 @@ async def test_pair_never_re_read_as_submitted_reports_unprotected() -> None:
     assert row.error_kind == "unprotected"
 
 
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("entry_action", "account_position", "expected_close_side"),
+    [(ActionType.long, 1, "SELL"), (ActionType.short, -1, "BUY")],
+)
+async def test_rejected_protection_rolls_back_the_fresh_lot_with_its_known_side(
+    entry_action: ActionType, account_position: int, expected_close_side: str
+) -> None:
+    """A rejected protective pair closes the fresh fill, never abandoning it.
+
+    The pre-cycle seeded book is empty (or lacks the just-created lot), so the
+    rollback close must resolve its BUY/SELL from the entry we just traded,
+    while the protective child also goes out on a tick-rounded price.
+    """
+    submit_calls: list[list[dict[str, object]]] = []
+
+    def submit(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        orders = cast("list[dict[str, object]]", body.get("orders", []))
+        submit_calls.append(orders)
+        if any("isSingleGroup" in json.dumps(o) for o in orders):
+            return httpx.Response(
+                200,
+                json={
+                    "error": "The price 146.91 does not conform to the minimum "
+                    "price variation of 0.01 for this instrument."
+                },
+            )
+        return httpx.Response(200, json=[{"order_id": ORDER_ID}])
+
+    respx.post(SUBMIT).mock(side_effect=submit)
+    respx.get(STATUS).mock(return_value=httpx.Response(200, json=filled_status()))
+    respx.get(OPEN_ORDERS).mock(return_value=httpx.Response(200, json={"orders": []}))
+    # The account is flat on the entry's open guard, then holds the just-filled
+    # lot on the rollback close's guard.
+    respx.get(f"{BASE}portfolio/{ACCOUNT}/positions/0").mock(
+        side_effect=[
+            httpx.Response(200, json=[]),
+            httpx.Response(
+                200,
+                json=[
+                    {
+                        "conid": 265598,
+                        "contractDesc": "AAPL",
+                        "position": account_position,
+                    }
+                ],
+            ),
+        ]
+    )
+
+    entry = OrderIntent(
+        symbol="AAPL",
+        action=entry_action,
+        qty=1.0,
+        ref_price=100.0,
+        reason="open",
+        stop_loss=146.91058482,
+        decision_ts=TS,
+        cash_bound=1000.0,
+    )
+
+    results = cohort_ok(await broker().place_cohort((entry,)))
+
+    # The protective child went out on the tick-rounded price.
+    pair_orders = [
+        o for o in submit_calls if any("isSingleGroup" in json.dumps(x) for x in o)
+    ]
+    assert len(pair_orders) == 1
+    assert pair_orders[0][0]["price"] == 146.91
+    # The rollback close was submitted with the side the entry proved.
+    close_orders = [o for o in submit_calls if o not in pair_orders]
+    assert len(close_orders) == 2  # entry + rollback close
+    close_ticket = close_orders[-1][0]
+    assert close_ticket["side"] == expected_close_side
+    assert close_ticket["orderType"] == "MKT"
+    # The cycle still reports UNPROTECTED (exit 3) alongside the close.
+    assert any(r.outcome.value == "unprotected" for r in results)
+    closed = [r for r in results if r.intent.reason.startswith("synthetic close")]
+    assert len(closed) == 1 and closed[0].ok is True
+
+
 # --- item 2: the per-cycle naked-lot backstop -------------------------------
 
 #: The conid the bracket fixture rests on (AAPL on the captured read).

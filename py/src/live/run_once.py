@@ -538,6 +538,7 @@ def _render_json(report: CycleReport, scope: str = "") -> str:
         "divergences": [asdict(d) for d in report.divergences],
         # Advisory read findings flow through too (never an exit-3 reason).
         "warnings": list(report.warnings),
+        "half_open": list(report.half_open),
         "portfolio_before": _portfolio_dict(report.portfolio_before),
     }
     return json.dumps(doc, default=_json_default, indent=2)
@@ -601,6 +602,8 @@ def _render_text(report: CycleReport, scope: str = "") -> str:
         blocks.append([f"warning: {w}" for w in report.warnings])
     if report.divergences:
         blocks.append(_divergence_lines(report.divergences))
+    if report.half_open:
+        blocks.append([f"half_open: {tag}" for tag in report.half_open])
     blocks.append(
         [f"costs: bookkeeping={report.cost.bookkeeping} sizing={report.cost.sizing}"]
     )

@@ -23,6 +23,12 @@ exit conditioned on holding that lot would never fire. ``book`` seeds the run's
 portfolio with the lots the live book actually holds, so the strategy's own exit
 rule can be evaluated against them. It is the book the CYCLE read (the account's
 truth), never a re-derivation.
+
+**Repair rows.** A row tagged ``repair:<held>`` is a strategy heal emission for a
+HALF-OPEN surface: the ``<held>`` sibling is in the live book, the row's symbol is
+the missing leg. It is decided from the CURRENT book (not a historical setup
+bar), so it bypasses the age filter and is sized off the held sibling's notional
+over the live missing-leg price; any missing input drops the row (fail closed).
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ import pandas as pd
 from src.bt import load_strategy
 from src.bt.screen import ScreenRequest, ScreenRow, run_screen_from_strategy
 from src.bt.state import BacktestState, PortfolioState, create_initial_backtest_state
+from src.bt.strategies.types import REPAIR_TAG_PREFIX
 from src.bt.types import StrategyConfig
 from src.live.types import LiveSignal, SignalAction
 from src.utils import parse_timestamp
@@ -77,6 +84,11 @@ def live_signals(
     base_iv = config.bars[0]
     out: list[LiveSignal] = []
     for row in rows:
+        if row.tag.startswith(REPAIR_TAG_PREFIX):
+            repair = _repair_signal(row, state, base_iv, book)
+            if repair is not None:
+                out.append(repair)
+            continue
         if not _is_fresh(row, max_age_days):
             continue
         action = _action_of(row)
@@ -87,6 +99,48 @@ def live_signals(
             continue
         out.append(_to_live_signal(row, action, price))
     return tuple(out)
+
+
+def _repair_signal(
+    row: ScreenRow,
+    state: BacktestState,
+    base_iv: str,
+    book: PortfolioState | None,
+) -> LiveSignal | None:
+    """A half-open repair row -> ``LiveSignal``; ``None`` drops it (fail closed).
+
+    The repair is decided from the CURRENT live book, so it skips the age filter
+    (a stale setup bar says nothing about a half-open book today). The held
+    sibling must be in the book with usable prices on both legs; the quantity is
+    the held notional over the live missing-leg price.
+    """
+    held_sym = row.tag.removeprefix(REPAIR_TAG_PREFIX)
+    action = _action_of(row)
+    if action is None:
+        return None
+    if book is None or not book.positions.get(held_sym):
+        return None
+    missing_price = _ref_price(state, row.symbol, base_iv)
+    held_price = _ref_price(state, held_sym, base_iv)
+    if missing_price is None or held_price is None:
+        return None
+    held_qty = sum(abs(lot.qty) for lot in book.positions[held_sym])
+    qty = round(held_qty * held_price / missing_price, 4)
+    if not math.isfinite(qty) or qty <= 0:
+        return None
+    return LiveSignal(
+        symbol=row.symbol,
+        action=action,
+        score=row.score,
+        reasons=row.signals,
+        signal_ts=row.ts,
+        price=missing_price,
+        qty=qty,
+        bar_ts=row.ts,
+        stop_loss=row.stop_loss,
+        take_profit=row.take_profit,
+        tag=row.tag,
+    )
 
 
 def _seed_state(book: PortfolioState, config: StrategyConfig) -> BacktestState:

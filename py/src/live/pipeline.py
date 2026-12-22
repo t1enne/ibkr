@@ -38,7 +38,7 @@ from src.live.protect import (
 )
 from src.live.pure import OrderResult
 from src.live.reconcile import PricingFn, ReconcileInputs, reconcile
-from src.live.report import CycleReport, VenueSkip
+from src.live.report import CycleReport, VenueSkip, half_open_surfaces
 from src.live.result import Err, Ok, Result
 from src.live.signals import live_signals
 from src.live.types import (
@@ -206,6 +206,7 @@ async def run_cycle(inputs: CycleInputs) -> CycleReport:
         else:
             placed = await execute_cohort(adapter, pf.portfolio, placed_intents)
         results, placement_error = _merge(resync_results + attested, placed)
+        half_open = half_open_surfaces(results)
         if not dry_run:
             _persist(
                 _PersistRequest(
@@ -229,6 +230,7 @@ async def run_cycle(inputs: CycleInputs) -> CycleReport:
         divergences=divergences,
         warnings=pf.warnings,
         skipped=skipped,
+        half_open=half_open,
     )
 
 

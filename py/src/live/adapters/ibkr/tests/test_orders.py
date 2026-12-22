@@ -33,6 +33,7 @@ from src.live.adapters.ibkr.orders import (
     order_state,
     parse_working_order,
     placement_order,
+    round_to_tick,
     scale_open_cohort,
     status_to_fill,
     validate_order,
@@ -222,6 +223,46 @@ def test_protective_lmt_ticket_is_gtc_and_carries_the_limit_on_price() -> None:
     assert ticket.body["orderType"] == "LMT"
     assert ticket.body["tif"] == "GTC"
     assert ticket.body["price"] == 108.0
+
+
+def test_protective_stp_price_is_quantized_to_the_tick() -> None:
+    # ATR arithmetic yields sub-tick prices; the wire price must be a multiple
+    # of the 0.01 minimum price variation or IBKR rejects the child UNPROTECTED.
+    child = replace_intent(
+        _intent(action=ActionType.close, position_id="1"),
+        order_type=OrderType.STP,
+        stop_loss=146.91058482,
+    )
+    child = replace_intent(child, protective=True, position_side=ActionType.long)
+    ticket = build_ticket(
+        child,
+        TicketSpec(
+            conid=1,
+            side=OrderSide.SELL,
+            order_ref=order_ref(intent_key(SCOPE, child)),
+        ),
+    )
+
+    assert ticket.body["price"] == 146.91
+    assert round_to_tick(2.37127072) == 2.37
+
+
+def test_protective_level_rounding_to_non_positive_is_refused() -> None:
+    child = replace_intent(
+        _intent(action=ActionType.close, position_id="1"),
+        order_type=OrderType.STP,
+        stop_loss=0.004,
+    )
+    child = replace_intent(child, protective=True, position_side=ActionType.long)
+    with pytest.raises(OrderMappingError, match="non-positive"):
+        build_ticket(
+            child,
+            TicketSpec(
+                conid=1,
+                side=OrderSide.SELL,
+                order_ref=order_ref(intent_key(SCOPE, child)),
+            ),
+        )
 
 
 def test_protective_stp_requires_a_finite_positive_stop_level() -> None:

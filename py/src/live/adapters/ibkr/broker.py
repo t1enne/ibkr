@@ -710,6 +710,10 @@ class IbkrBroker(BracketProtectionMixin):
             reason="synthetic close: bracket not proven resting",
             position_id=str(conid),
             decision_ts=fill.timestamp,
+            # The just-filled lot is not in the pre-cycle seeded book; the entry
+            # we just traded proves its side, so the rollback close can resolve
+            # its BUY/SELL instead of failing as "lot not found".
+            position_side=intent.action,
         )
         return await self._place(close, route)
 
@@ -852,8 +856,14 @@ class IbkrBroker(BracketProtectionMixin):
             return Err(feed_error("rejected", f"{intent.symbol}: {exc}", intent.symbol))
         try:
             # Resolve the side FIRST: a close whose lot is not in the seeded book
-            # is an error, and it must fail before any network round trip.
-            side = order_side(intent, position_side_of(book, intent))
+            # falls back to the intent's own proven lot side (a rollback close of
+            # this cycle's fresh fill), then fails closed when neither source
+            # proves it — before any network round trip.
+            book_side = position_side_of(book, intent)
+            side = order_side(
+                intent,
+                book_side if book_side is not None else intent.position_side,
+            )
             conid = await self._conid(intent.symbol)
         except (OrderMappingError, ValueError, IbkrError) as exc:
             kind = exc.kind if isinstance(exc, IbkrError) else "rejected"

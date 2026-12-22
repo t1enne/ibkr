@@ -364,6 +364,21 @@ async def test_close_against_the_opposite_net_side_is_refused() -> None:
 
 @respx.mock
 @pytest.mark.asyncio
+async def test_close_with_no_book_lot_and_no_own_fill_side_is_refused() -> None:
+    """Neither the seeded book nor the intent proves the side -> fail closed."""
+    submit = respx.post(SUBMIT).mock(
+        return_value=httpx.Response(200, json=[{"order_id": ORDER_ID}])
+    )
+
+    error = failure(await broker().place(close_intent()))
+
+    assert error.kind == "rejected"
+    assert "lot not found" in error.message
+    assert submit.call_count == 0
+
+
+@respx.mock
+@pytest.mark.asyncio
 async def test_a_refused_close_reports_the_unsafe_divergence_outcome() -> None:
     """End to end through a cohort: the refusal carries ``DIVERGENCE``.
 
