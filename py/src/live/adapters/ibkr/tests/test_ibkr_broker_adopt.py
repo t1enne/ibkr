@@ -288,9 +288,7 @@ async def test_a_different_decision_bar_mints_a_new_ref_and_does_post() -> None:
     dead["filledQuantity"] = 0.0
     dead["order_status_description"] = "Order Not Submitted"
     accepted = [{"order_id": ORDER_ID}]
-    submit = respx.post(SUBMIT).mock(
-        return_value=httpx.Response(200, json=accepted)
-    )
+    submit = respx.post(SUBMIT).mock(return_value=httpx.Response(200, json=accepted))
     session = {"orders": [dead]}
     respx.get(f"{BASE}iserver/account/orders").mock(
         return_value=httpx.Response(200, json=session)

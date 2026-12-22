@@ -57,6 +57,7 @@ from src.bt.state import ActionType, ExecutionParams, FillEvent
 from src.exec.types import Fill, OrderSide, OrderState, OrderType
 from src.live.adapters.ibkr.mapping import canonical_order_id, num, opt_str
 from src.live.identity import WorkingOrder
+from src.live.protect import is_terminal_status
 from src.live.pure import intent_to_signal, ref_candle
 from src.live.types import OrderIntent
 
@@ -70,12 +71,9 @@ _PROBE_TS = cast("pd.Timestamp", pd.Timestamp(0))
 #: every protective STP/LMT price is quantized to this floor before submit.
 _TICK_SIZE = Decimal("0.01")
 
-#: IBKR's ``orderStatus.order_status`` values. ``Filled``/``Cancelled``/
-#: ``Inactive`` end an order's life; everything else (including an unknown string
-#: the spec does not list, and ``WarnState``) keeps the poll alive so a status we
-#: do not recognise can never be mistaken for a fill.
+#: IBKR's ``orderStatus.order_status`` value for a filled order. The terminal
+#: predicate lives in ``src.live.protect`` so the edge and ``pf`` share one rule.
 _FILLED = "Filled"
-_TERMINAL_STATUSES = frozenset({_FILLED, "Cancelled", "Inactive"})
 
 #: ``order_status`` -> the shared ``OrderState``. Absent keys are ``PENDING``.
 _STATUS_TO_STATE: Mapping[str, OrderState] = {
@@ -445,9 +443,7 @@ def match_terminal_unfilled(
     rejection.
     """
     terminals = [
-        o
-        for o in orders
-        if o.order_ref == ref and is_terminal_status(o.status)
+        o for o in orders if o.order_ref == ref and is_terminal_status(o.status)
     ]
     if any(o.status == _FILLED or o.filled_qty > 0 for o in terminals):
         return None
@@ -690,11 +686,6 @@ def order_status_description(status: Mapping[str, object]) -> str:
     — the reason an operator (and the report) needs instead of a bare status.
     """
     return opt_str(status.get("order_status_description")).strip()
-
-
-def is_terminal_status(status: str) -> bool:
-    """True when a raw status string is one an order never leaves."""
-    return status in _TERMINAL_STATUSES
 
 
 def is_terminal(status: Mapping[str, object]) -> bool:

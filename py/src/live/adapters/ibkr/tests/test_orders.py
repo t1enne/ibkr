@@ -116,9 +116,7 @@ def test_ref_is_keyed_on_the_intent_and_the_decision_bar() -> None:
         _intent(), decision_ts=cast("pd.Timestamp", CYCLE_TS + pd.Timedelta(minutes=5))
     )
     assert intent_key(SCOPE, early) == intent_key(SCOPE, same_bar)
-    assert order_ref(intent_key(SCOPE, early)) == order_ref(
-        intent_key(SCOPE, same_bar)
-    )
+    assert order_ref(intent_key(SCOPE, early)) == order_ref(intent_key(SCOPE, same_bar))
     assert order_ref(intent_key(SCOPE, later_bar)) != order_ref(
         intent_key(SCOPE, early)
     )
