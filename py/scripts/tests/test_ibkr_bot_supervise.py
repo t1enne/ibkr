@@ -151,7 +151,7 @@ def test_exit3_self_heals_once_on_a_clean_book(
 
     assert len(calls) == 1
     out = capsys.readouterr().out
-    assert "SELF-HEALED ibkr_mfi_pivotdiv_vixband" in out
+    assert "SELF-HEALED — ibkr_mfi_pivotdiv_vixband" in out
     assert out.count("ALERT ") == 1
     assert "self-heal already attempted" in out
 

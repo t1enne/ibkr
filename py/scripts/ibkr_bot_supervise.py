@@ -119,7 +119,7 @@ def _target(repo_root: Path, adapter: str, stem: str) -> _ScopeTarget:
 def _alert(message: str) -> None:
     # STDOUT on purpose: the Hermes no_agent cron job delivers only stdout, so
     # an alert written to stderr would never reach the operator.
-    print(f"ALERT {message}")
+    print(f"🚨 ALERT — {message}")
 
 
 def _repo_root() -> Path:
@@ -183,7 +183,7 @@ def _ensure_gateway_supervisor(repo_root: Path) -> None:
             start_new_session=True,
         )
     pidfile.write_text(str(proc.pid))
-    print(f"GW supervisor started pid={proc.pid} log={log_path}")
+    print(f"✅ GW supervisor started — pid {proc.pid} · log {log_path}")
 
 
 def _stems(repo_root: Path) -> tuple[str, ...]:
@@ -458,17 +458,33 @@ def _restart(target: _ScopeTarget) -> tuple[bool, str]:
             "--adapter",
             target.adapter,
             f"strats/pass/{target.stem}.json",
+            "-F",
+            "json",
         ],
         cwd=target.repo_root,
         capture_output=True,
         text=True,
         check=False,
     )
-    summary = " ".join(proc.stdout.split())
+    detail = _start_message(proc.stdout)
     if proc.returncode != 0:
-        detail = summary or " ".join(proc.stderr.split())
+        detail = detail or " ".join(proc.stderr.split())
         return False, f"rc={proc.returncode}: {detail}"
-    return True, summary
+    return True, detail or "started"
+
+
+def _start_message(stdout: str) -> str:
+    """The ``bot start -F json`` RESULT message (``live (pid N)`` etc.)."""
+    try:
+        outcomes: object = json.loads(stdout)
+    except ValueError:
+        return " ".join(stdout.split())
+    if not isinstance(outcomes, list) or not outcomes:
+        return ""
+    first = outcomes[0]
+    if not isinstance(first, dict):
+        return ""
+    return str(first.get("message") or "").strip()
 
 
 def _handle_restart(
@@ -484,7 +500,7 @@ def _handle_restart(
         _alert_once(
             entry,
             "crash-loop",
-            f"{scope} crash loop quarantined — restarts refused until it is"
+            f"{scope} · crash loop quarantined — restarts refused until it is"
             f" started live (ibkr bot start strats/pass/{stem}.json"
             f" --adapter {adapter})",
         )
@@ -497,17 +513,17 @@ def _handle_restart(
         _alert_once(
             entry,
             "crash-loop",
-            f"{scope} crash loop: {len(restarts)} restarts in"
+            f"{scope} · crash loop: {len(restarts)} restarts in"
             f" {int(RESTART_WINDOW.total_seconds() // 60)}m with no live bot"
-            f" — refusing further restarts log={log_glob}",
+            f" — refusing further restarts · log {log_glob}",
         )
         return True
     code = None if row is None else row["exit_code"]
     ok, detail = _restart(target)
     if not ok:
-        _alert_once(entry, "restart-failed", f"{scope} restart failed {detail}")
+        _alert_once(entry, "restart-failed", f"{scope} · restart failed: {detail}")
         return False
-    print(f"RESTARTED {scope} exit={_fmt_code(code)} -> {detail}")
+    print(f"🔄 RESTARTED — {scope} · exit {_fmt_code(code)} → {detail}")
     restarts.append(run.now)
     entry["restarts"] = [_iso(ts) for ts in restarts]
     entry["alert"] = None
@@ -525,8 +541,8 @@ def _handle_unsafe(target: _ScopeTarget, run: _SupervisorRun) -> bool:
         _alert_once(
             entry,
             f"unsafe:structural:{marker}",
-            f"{scope} unsafe-cycle exit={UNSAFE_EXIT_CODE} refused auto-restart"
-            f" (structural refusal: {marker}) log={log_glob}",
+            f"{scope} · unsafe cycle (exit {UNSAFE_EXIT_CODE}) · auto-restart refused"
+            f" (structural refusal: {marker}) · log {log_glob}",
         )
         return True
     pf_cache = run.pf_cache
@@ -540,27 +556,29 @@ def _handle_unsafe(target: _ScopeTarget, run: _SupervisorRun) -> bool:
             _alert_once(
                 entry,
                 "unsafe:self-heal-restart-failed",
-                f"{scope} self-heal restart failed {detail}",
+                f"{scope} · self-heal restart failed: {detail}",
             )
             return False
         entry["self_heal_at"] = _iso(run.now)
         entry["alert"] = None
-        print(f"SELF-HEALED {scope} exit={UNSAFE_EXIT_CODE} book=clean -> {detail}")
+        print(
+            f"🩹 SELF-HEALED — {scope} · exit {UNSAFE_EXIT_CODE} · book clean → {detail}"
+        )
         return True
     if clean:
         _alert_once(
             entry,
             "unsafe:self-heal-failed",
-            f"{scope} unsafe-cycle exit={UNSAFE_EXIT_CODE} self-heal already"
+            f"{scope} · unsafe cycle (exit {UNSAFE_EXIT_CODE}) · self-heal already"
             f" attempted at {entry.get('self_heal_at')} — still unsafe, manual"
-            f" decision required log={log_glob}",
+            f" decision required · log {log_glob}",
         )
         return True
     _alert_once(
         entry,
         "unsafe:blocked",
-        f"{scope} unsafe-cycle exit={UNSAFE_EXIT_CODE} refused auto-restart"
-        f" (book not clean: {reason}) log={log_glob}",
+        f"{scope} · unsafe cycle (exit {UNSAFE_EXIT_CODE}) · auto-restart refused"
+        f" (book not clean: {reason}) · log {log_glob}",
     )
     return True
 
@@ -593,7 +611,7 @@ def _handle(
     _alert_once(
         entry,
         f"unknown:{_fmt_code(code)}",
-        f"{scope} unexpected exit={_fmt_code(code)} refused auto-restart",
+        f"{scope} · unexpected exit {_fmt_code(code)} · auto-restart refused",
     )
     return True
 
