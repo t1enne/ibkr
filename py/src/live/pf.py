@@ -48,6 +48,11 @@ from src.live.ledger import ExecutionRecord, SqliteLedger, StrategyAudit
 from src.live.scope import AdapterName
 from src.shared.style import PLAIN, Role, Styler
 
+#: The broker status a FILLED row carries. The ``pf`` working-orders table
+#: drops those rows: the positions/stats tables already carry the fills, and a
+#: fill the fold missed surfaces through the existing divergence check.
+_FILLED_STATUS = "Filled"
+
 #: The side label a signed quantity reduces to; the broker side and the store
 #: side both use it so a long/short lot compares directly.
 _LONG = "long"
@@ -846,7 +851,9 @@ def _broker_lines(read: BrokerRead, style: Styler = PLAIN) -> list[str]:
 
     The account's positions are NOT repeated here - they are folded into the
     ``positions`` table, where each store row carries its matching ``acct_*``
-    cells and any lot no scope claims appears as its own ``foreign`` row.
+    cells and any lot no scope claims appears as its own ``foreign`` row. Filled
+    rows are dropped from the working-orders table (kept in the raw json): the
+    positions/stats tables already carry them.
     """
     account = read.account
     scalars = [f"adapter={account.adapter}", f"source={account.source or '-'}"]
@@ -874,6 +881,7 @@ def _broker_lines(read: BrokerRead, style: Styler = PLAIN) -> list[str]:
                         "ours" if order in ours else "foreign",
                     )
                     for order in account.working_orders
+                    if order.status != _FILLED_STATUS
                 ),
             ),
             style,

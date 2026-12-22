@@ -399,8 +399,11 @@ uv run ibkr live adopt strats/pass/<cfg>.json  # dry run: repair the scope's fil
 2. **The order ref is bar-free** — `scope_tag-token`, from
    `(scope, symbol, action, position_id)` (crc32 token), never the clock or the
    bar and with no attempt tail. A durable id must not move because a sibling in
-   the same batch appeared, and a re-send reuses the same ref (IBKR cOID dedupe
-   absorbs it).
+   the same batch appeared, and a re-send reuses the same ref. The gateway
+   REFUSES a duplicate cOID and still mints a NEW dead order row for it
+   (measured), so the placement guard must consult the terminal rows of the SAME
+   working-orders read and never re-POST a ref the session already holds; the
+   retry waits for the session rollover to release the registry.
 3. **Ambiguity is never reported as "not placed".** Absence from the gateway's
    working-orders read proves nothing: that endpoint lists working orders **and**
    orders filled/cancelled in the current session. Unknown is reported as
@@ -408,10 +411,10 @@ uv run ibkr live adopt strats/pass/<cfg>.json  # dry run: repair the scope's fil
 4. **The broker is the only owner of OPEN state.** There is no
    `live_order_intent` table (dropped by `live_0002`): whether an order exists
    is decided from the broker's working-orders + executions reads alone.
-   Never re-mint an order whose predecessor may still be working — a re-send
-   is absorbed by IBKR cOID dedupe on the bar-free `scope_tag-token` ref
-   only after those reads prove absence; ambiguity reports `unresolved`,
-   never "not placed" (see invariant 3).
+   Never re-mint an order whose predecessor may still be working — a re-send is
+   allowed only once those reads prove no predecessor is working AND the session
+   holds no terminal row for the ref (invariant 2); ambiguity reports
+   `unresolved`, never "not placed" (see invariant 3).
 5. **Adoption matches our own `order_ref` by exact `scope_tag` prefix.** Never
    symbol+side — the account is shared with other scopes and with a human.
 

@@ -11,7 +11,9 @@ alarm: a pure (bar-free, drift-free) ref is all identity needs:
 
 ``token`` is the full 32-bit crc32 of ``symbol|action|position_id`` rendered as
 eight hex digits — a pure function of the key, so the SAME intent always mints
-the same ref (a re-send reuses it and IBKR's own ``cOID`` dedupe absorbs it).
+the same ref. The gateway REFUSES a duplicate ``cOID`` and still mints a NEW
+(dead) row for it, so a re-send is the placement guard's decision: it must see
+no working AND no terminal-unfilled row for the ref before it POSTs.
 The decision bar, the batch membership and the wall clock are NOT in the ref.
 """
 
@@ -32,8 +34,8 @@ class IntentKey:
 
     ``position_id`` is ``None`` for an open, the lot's conid for a close. Two
     keys are equal exactly when they name the same order; the same key always
-    mints the same ``cOID`` (see :func:`order_ref`), so a re-send is absorbed by
-    the broker's ``cOID`` dedupe while a distinct order is distinct by key.
+    mints the same ``cOID`` (see :func:`order_ref`), so a re-send names the same
+    order while a distinct order is distinct by key.
     """
 
     scope: str
@@ -75,8 +77,9 @@ def ref_prefix(key: IntentKey) -> str:
 def order_ref(key: IntentKey) -> str:
     """The cOID for *key*: ``scope_tag-token`` (bar-free, no attempt tail).
 
-    Same key always mints the same ref, so a duplicate re-send is absorbed by the
-    broker's ``cOID`` dedupe rather than swallowed-then-replaced.
+    Same key always mints the same ref, so a duplicate re-send carries the same
+    cOID the gateway already saw — which it refuses while still minting a new
+    dead row, so the placement guard refuses the re-POST itself.
     """
     return f"{scope_tag(key.scope)}-{key.token()}"
 
@@ -123,6 +126,9 @@ class WorkingOrder:
     filled_qty: float
     order_type: str = ""
     level: float | None = None
+    #: The gateway's ``order_status_description`` (``""`` when the row or the
+    #: ``orderStatus`` body omits it) — the real reason behind a bare status.
+    description: str = ""
 
 
 class OrderOutcome(Enum):

@@ -73,9 +73,11 @@ from src.live.adapters.ibkr.orders import (
     is_fully_filled,
     is_terminal,
     is_terminal_status,
+    match_terminal_unfilled,
     match_working,
     order_side,
     order_state,
+    order_status_description,
     order_status_of,
     parse_working_order,
     placement_order,
@@ -479,11 +481,13 @@ class IbkrBroker(BracketProtectionMixin):
         # INV-1: a SUCCESSFUL working-orders read is a precondition for ANY POST.
         # The read is also the dedupe: a working order carrying our pure ref means
         # the order already exists at the broker — ADOPT it, never re-submit.
-        index = await self._working_index()
-        if isinstance(index, Err):
-            return Err(cast("FeedError", index.error))
+        rows = await self._order_rows()
+        if isinstance(rows, Err):
+            return Err(cast("FeedError", rows.error))
         found = match_working(
-            tuple(index.value.values()), ref_prefix(key), prefer=order_ref(key)
+            tuple(_working_of(rows.value).values()),
+            ref_prefix(key),
+            prefer=order_ref(key),
         )
         if found is not None:
             self._log(
@@ -496,6 +500,15 @@ class IbkrBroker(BracketProtectionMixin):
         guarded = await self._guard_lost_predecessor(intent, key)
         if guarded is not None:
             return guarded
+        # The SAME read carries the session's dead rows. The gateway refuses a
+        # duplicate cOID and still mints a NEW dead row for it (measured), so a
+        # terminal-unfilled row for our ref means the session already holds this
+        # ref: reporting it beats re-POSTing into the pile (invariant 2).
+        dead = match_terminal_unfilled(
+            rows.value, ref_prefix(key), prefer=order_ref(key)
+        )
+        if dead is not None:
+            return Err(_session_held_error(intent, dead))
         return await self._submit_new(account, intent, leg)
 
     async def place_cohort(
@@ -908,31 +921,47 @@ class IbkrBroker(BracketProtectionMixin):
             or await self._client.resolve_account()
         )
 
-    async def _working_index(self) -> Result[dict[str, WorkingOrder], FeedError]:
-        """Every WORKING, joinable order of ours keyed by ``cOID``, or ``Err``.
+    async def _order_rows(self) -> Result[tuple[WorkingOrder, ...], FeedError]:
+        """Every joinable order row of OURS from ONE working-orders read, or ``Err``.
 
-        A failed read is ALWAYS an ``Err`` — never ``None`` or an empty index —
+        ``/iserver/account/orders`` lists working orders AND the orders ended in
+        the current session (filled/cancelled/inactive), so one fetch is the
+        evidence for both: the working index and the ``match_terminal_unfilled``
+        guard that stops a re-POST into a duplicate-cOID dead row.
+
+        A failed read is ALWAYS an ``Err`` — never ``None`` or an empty tuple —
         so the caller fails closed (no POST) rather than mistaking "unreadable"
-        for "nothing working" (the fail-open bug this replaces). A foreign row
-        (no ``order_ref``) is dropped by the parser; a row with no readable
-        ``order_id`` cannot be joined or waited on and is skipped; and a row the
-        gateway lists as already terminal (it lists filled/cancelled orders for
-        the session) must NOT be adopted — adopting a dead order would block a
-        legitimate re-send.
+        for "nothing there" (the fail-open bug this replaces). A foreign row (no
+        ``order_ref``) is dropped by the parser; a row with no readable
+        ``order_id`` cannot be joined or waited on and is skipped.
         """
         try:
             raw = await self._client.open_orders()
         except IbkrError as exc:
             return Err(feed_error(exc.kind, f"open_orders: {exc}"))
-        index: dict[str, WorkingOrder] = {}
-        for entry in raw:
-            parsed = parse_working_order(entry)
-            if parsed is None or not parsed.order_id:
-                continue
-            if is_terminal_status(parsed.status):
-                continue
-            index.setdefault(parsed.order_ref, parsed)
-        return Ok(index)
+        return Ok(
+            tuple(
+                parsed
+                for entry in raw
+                if (parsed := parse_working_order(entry)) is not None
+                and parsed.order_id
+            )
+        )
+
+    async def _working_index(self) -> Result[dict[str, WorkingOrder], FeedError]:
+        """Every WORKING, joinable order of ours keyed by ``cOID``, or ``Err``.
+
+        A failed read is ALWAYS an ``Err`` (via :meth:`_order_rows`), so the
+        caller fails closed (no POST) rather than mistaking "unreadable" for
+        "nothing working". A row the gateway lists as already terminal (it lists
+        filled/cancelled/inactive orders for the session) must NOT be adopted —
+        adopting a dead order would block a legitimate re-send, and the
+        placement guard consults those rows separately.
+        """
+        rows = await self._order_rows()
+        if isinstance(rows, Err):
+            return Err(cast("FeedError", rows.error))
+        return Ok(_working_of(rows.value))
 
     async def _pre_guard(
         self,
@@ -1591,7 +1620,8 @@ class IbkrBroker(BracketProtectionMixin):
                     kind="rejected",
                     message=(
                         f"order {trace.ticket.order_ref} ({trace.order_id}) "
-                        f"status {raw}: nothing filled"
+                        f"status {_status_text(raw, order_status_description(status))}"
+                        f": nothing filled"
                     ),
                     symbol=trace.intent.symbol,
                 )
@@ -1687,6 +1717,40 @@ class IbkrBroker(BracketProtectionMixin):
             else signal.timestamp,
             spread=fill.spread,
         )
+
+
+def _working_of(rows: tuple[WorkingOrder, ...]) -> dict[str, WorkingOrder]:
+    """The WORKING rows of one read, keyed by ``cOID`` (terminal rows dropped)."""
+    index: dict[str, WorkingOrder] = {}
+    for parsed in rows:
+        if is_terminal_status(parsed.status):
+            continue
+        index.setdefault(parsed.order_ref, parsed)
+    return index
+
+
+def _status_text(raw: str, description: str) -> str:
+    """A status plus the gateway's own description when the row carries one."""
+    return f"{raw} ({description})" if description else raw
+
+
+def _session_held_error(intent: OrderIntent, row: WorkingOrder) -> FeedError:
+    """The refusal for a ref the session already holds as a terminal dead order.
+
+    The row's own description (``Order Not Submitted``) is the reason reported —
+    never "not placed" (the submit WAS sent) and never a vague "already
+    registered": nothing was POSTed this cycle, and the session releases the ref
+    at rollover.
+    """
+    detail = _status_text(row.status, row.description)
+    return feed_error(
+        "rejected",
+        f"{intent.symbol}: order {row.order_ref} ({row.order_id}) is already "
+        f"terminal in this session's order read ({detail}); the session holds "
+        f"this ref, so nothing was submitted — the retry waits for the session "
+        f"rollover to release it",
+        intent.symbol,
+    )
 
 
 def _outcome_for_kind(kind: str) -> OrderOutcome:

@@ -207,30 +207,59 @@ async def test_reply_loop_overflow_adopts_a_live_order() -> None:
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_a_cancelled_same_session_order_does_not_block_a_resend() -> None:
-    """``/iserver/account/orders`` lists cancelled session orders.
+async def test_a_terminal_unfilled_row_for_our_ref_is_never_reposted() -> None:
+    """The F1 guard: the session already holds a dead row for our ref -> no POST.
 
-    The parsed status is terminal, so the row must be skipped when building the
-    working index — otherwise it is adopted and the broker waits on a dead order,
-    blocking the legitimate re-send for the rest of the session.
+    ``/iserver/account/orders`` lists the session's terminal rows (a refused
+    market-data confirm leaves the order ``Inactive`` / "Order Not Submitted")
+    and the gateway REFUSES the duplicate cOID while minting a NEW dead row for
+    it either way — so the guard reports that row's own description and posts
+    nothing. Pre-change this re-POSTed the identical ref every cycle.
     """
     intent = open_intent()
     ref = order_ref(intent_key(SCOPE, intent))
-    cancelled = captured_working_order(ref)
-    cancelled["status"] = "Cancelled"
-    cancelled["order_ccp_status"] = "Cancelled"
-    submit = respx.post(SUBMIT).mock(
-        return_value=httpx.Response(200, json=[{"order_id": ORDER_ID}])
-    )
+    dead = captured_working_order(ref)
+    dead["status"] = "Inactive"
+    dead["order_ccp_status"] = "Inactive"
+    dead["filledQuantity"] = 0.0
+    dead["order_status_description"] = "Order Not Submitted"
+    session = {"orders": [dead]}
+    # No SUBMIT route is mocked: respx raises on any request it cannot answer,
+    # so a POST would fail this test loudly as well as tripping the assert below.
     respx.get(f"{BASE}iserver/account/orders").mock(
-        return_value=httpx.Response(200, json={"orders": [cancelled]})
+        return_value=httpx.Response(200, json=session)
+    )
+
+    (result,) = cohort_ok(await broker().place_cohort((intent,)))
+
+    assert result.ok is False
+    assert result.outcome is OrderOutcome.REJECTED
+    assert "Order Not Submitted" in result.message
+    assert "not placed" not in result.message
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_a_filled_row_for_the_ref_stays_on_the_fill_path() -> None:
+    """A FILLED terminal row belongs to the fill fold, never to the dead-row guard."""
+    intent = open_intent()
+    ref = order_ref(intent_key(SCOPE, intent))
+    filled = captured_working_order(ref)
+    filled["status"] = "Filled"
+    filled["order_ccp_status"] = "Filled"
+    filled["filledQuantity"] = 1.0
+    session = {"orders": [filled]}
+    accepted = [{"order_id": ORDER_ID}]
+    submit = respx.post(SUBMIT).mock(return_value=httpx.Response(200, json=accepted))
+    respx.get(f"{BASE}iserver/account/orders").mock(
+        return_value=httpx.Response(200, json=session)
     )
     respx.get(STATUS).mock(return_value=httpx.Response(200, json=filled_status()))
 
     placed = ok_result(await broker().place(intent))
 
-    assert placed.ok
-    assert submit.called  # the dead order did NOT block the re-send
+    assert placed.ok  # the dead-row guard did NOT turn a fill into a rejection
+    assert submit.called
 
 
 @respx.mock

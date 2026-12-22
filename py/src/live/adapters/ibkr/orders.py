@@ -372,7 +372,9 @@ def parse_working_order(entry: object) -> WorkingOrder | None:
     wire's ``orderType`` is the SL-vs-TP discriminator and the resting
     trigger/limit is ``stop_price`` (an STP) or ``price`` (an LMT) — the broker
     is the single source of truth for levels. Both fields are carried, never
-    guessed; an unreadable level reads ``None``.
+    guessed; an unreadable level reads ``None``. ``order_status_description``
+    (when the row carries it, e.g. ``Order Not Submitted`` for an ``Inactive``
+    order) rides along as ``description`` so a dead row reports its real reason.
     """
     if not isinstance(entry, Mapping):
         return None
@@ -396,6 +398,7 @@ def parse_working_order(entry: object) -> WorkingOrder | None:
         ),
         order_type=order_type,
         level=level if level > 0 else None,
+        description=opt_str(body.get("order_status_description")),
     )
 
 
@@ -420,6 +423,38 @@ def match_working(
             if order.order_ref == prefer:
                 return order
     return matches[0]
+
+
+def match_terminal_unfilled(
+    orders: Sequence[WorkingOrder], prefix: str, *, prefer: str | None = None
+) -> WorkingOrder | None:
+    """The session's TERMINAL, UNFILLED row for *prefix*, or ``None``.
+
+    ``/iserver/account/orders`` lists the session's dead orders too (Inactive,
+    Cancelled), and the gateway REFUSES a duplicate cOID while still minting a
+    NEW dead row for it (measured) — so a re-POST of a ref this read already
+    holds as terminal-unfilled only grows that pile. The caller consults this
+    when no WORKING row matched and uses it to NOT POST.
+
+    A FILLED (or partially filled) terminal row is NOT this guard's business:
+    its fill belongs to the fold, so ANY filled row of the prefix returns
+    ``None`` and leaves the caller on the fill path — a fill is never reported
+    as a rejection.
+    """
+    terminals = [
+        o
+        for o in orders
+        if o.order_ref.startswith(prefix) and is_terminal_status(o.status)
+    ]
+    if any(o.status == _FILLED or o.filled_qty > 0 for o in terminals):
+        return None
+    if not terminals:
+        return None
+    if prefer is not None:
+        for order in terminals:
+            if order.order_ref == prefer:
+                return order
+    return terminals[0]
 
 
 # -- cohort cash scaling (backtest parity) -----------------------------------
@@ -648,6 +683,16 @@ def order_status_of(status: Mapping[str, object]) -> str:
     return opt_str(status.get("order_status")).strip()
 
 
+def order_status_description(status: Mapping[str, object]) -> str:
+    """The gateway's own text for why a status is what it is (``""`` if absent).
+
+    Measured on ``order/status/{id}`` for a dead order: ``order_status`` reads
+    ``Inactive`` while ``order_status_description`` reads ``Order Not Submitted``
+    — the reason an operator (and the report) needs instead of a bare status.
+    """
+    return opt_str(status.get("order_status_description")).strip()
+
+
 def is_terminal_status(status: str) -> bool:
     """True when a raw status string is one an order never leaves."""
     return status in _TERMINAL_STATUSES
@@ -711,9 +756,11 @@ __all__ = [
     "is_fully_filled",
     "is_terminal",
     "is_terminal_status",
+    "match_terminal_unfilled",
     "match_working",
     "order_side",
     "order_state",
+    "order_status_description",
     "order_status_of",
     "parse_working_order",
     "placement_order",
