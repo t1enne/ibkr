@@ -76,6 +76,23 @@ def is_resting_status(status: str) -> bool:
     return status.strip().upper() in _RESTING
 
 
+#: The wire statuses that end an order's life. Everything else (``Submitted``,
+#: ``PreSubmitted``, ``PendingSubmit``, and an unknown status) is still live at
+#: the broker, so a status we do not recognise can never be mistaken for dead.
+_TERMINAL: frozenset[str] = frozenset({"FILLED", "CANCELLED", "INACTIVE"})
+
+
+def is_terminal_status(status: str) -> bool:
+    """Whether a wire order status is one an order never leaves.
+
+    The ONE terminal rule, shared by the IBKR poll/terminal classifier and the
+    ``pf`` working-orders filter, so the edge and the display cannot disagree
+    about what "terminal" means. Case/whitespace tolerant because the wire is;
+    an unknown status is NOT terminal (fail-live).
+    """
+    return status.strip().upper() in _TERMINAL
+
+
 def _finite_positive(level: float | None) -> bool:
     """Whether a level is a usable absolute price (finite, strictly > 0)."""
     return level is not None and math.isfinite(level) and level > _MIN_LEVEL
