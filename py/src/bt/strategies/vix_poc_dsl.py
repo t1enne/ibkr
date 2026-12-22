@@ -100,6 +100,7 @@ class Params(StrategyParams):
     tp_short_lo_mult: float = 1.0
     tp_short_hi_mult: float = 1.0
     sl_short_hi_mult: float = 1.0
+    bench: str = "SPY"
 
 
 @dataclass(frozen=True)
@@ -186,6 +187,9 @@ def _check_params(p: Params) -> None:
     if p.risk_pct == 0.0:
         assert 0.0 < p.size <= 1.0
     assert p.sl_atr > 0 and p.tp_atr > 0
+    assert isinstance(p.bench, str) and p.bench != "" and p.bench == p.bench.upper(), (
+        f"bench must be a non-empty uppercase symbol, got {p.bench!r}"
+    )
     assert (
         p.tp_short_lo_mult > 0.0
         and p.tp_short_hi_mult > 0.0
@@ -519,8 +523,8 @@ def on_candle(ctx: StrategyContext) -> None:
     holders: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
     pending: list[_PendingEntry] = []
     for sym in ctx.symbols:
-        if sym.startswith("GATE_"):
-            continue  # macro gauge series: fed for gates, never traded
+        if sym.startswith("GATE_") or sym == p.bench:
+            continue  # macro gauge series / benchmark: never traded
         n_sig = len(ctx.ohlcv(sym, si).close)
         new_bucket, state = _bucket_guard(ctx, holders.get(sym) or _State(), n_sig)
         holders[sym] = state
