@@ -127,12 +127,10 @@
     "TLS",
     "OSPN",
     "MITK",
-    "QQQ",
     "QLYS",
     "TENB",
     "ATEN",
-    "INOD",
-    "SPY"
+    "INOD"
   ],
   "benchmark_symbols": [
     "SPY"
