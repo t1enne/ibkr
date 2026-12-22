@@ -15,6 +15,8 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
+from src.indicators.macro.vix_band import VIX_BAND_LO, band_active
+
 # Any: the payload is raw JSON from ``output.render_plot_json`` — its values
 # stay untyped until a helper narrows them (scalars, lists, nested dicts).
 Payload = dict[str, Any]
@@ -28,6 +30,8 @@ _RED = "#f85149"
 _GREY_LIGHT = "#cfd3d5"  # rising candles
 _GREY_DARK = "#6b7280"  # falling candles (kept readable on dark)
 _ACCENT = "#58a6ff"  # strategy equity line
+_VIX_LINE = "#94a3b8"  # muted VIX level line (band row)
+_VIX_BAND_FILL = "rgba(245, 158, 11, 0.22)"  # amber shade over derisked bars
 _BENCH_COLORS = ("#a78bfa", "#f59e0b", "#38bdf8", "#94a3b8")
 _GRID = "#2a2f3a"  # dark gridlines
 _INK = "#e6e8eb"  # primary text on dark
@@ -279,12 +283,17 @@ def metrics_frame(payload: Payload) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 
-def _curve_series(points: list[dict[str, Any]]) -> pd.Series:
-    """``[{"ts", "equity"}]`` points -> float Series indexed by timestamp."""
+def _curve_series(points: list[dict[str, Any]], key: str = "equity") -> pd.Series:
+    """``[{"ts", key}]`` points -> float Series indexed by timestamp."""
     if not points:
         return pd.Series(dtype="float64", index=pd.DatetimeIndex([], name="ts"))
     ts = pd.to_datetime([p["ts"] for p in points])
-    return pd.Series([float(p["equity"]) for p in points], index=ts).sort_index()
+    return pd.Series([float(p[key]) for p in points], index=ts).sort_index()
+
+
+def vix_series(payload: Payload) -> pd.Series:
+    """VIX level series from the payload's optional ``vix`` points (may be empty)."""
+    return _curve_series(payload.get("vix") or [], "vix")
 
 
 def equity_frame(payload: Payload) -> pd.DataFrame:
@@ -368,8 +377,8 @@ def _add_equity_traces(fig: go.Figure, frame: pd.DataFrame) -> None:
         )
 
 
-def _add_drawdown(fig: go.Figure, frame: pd.DataFrame) -> None:
-    """Strategy drawdown area in row 2."""
+def _add_drawdown(fig: go.Figure, frame: pd.DataFrame, row: int = 2) -> None:
+    """Strategy drawdown area in ``row``."""
     if _STRATEGY_COL not in frame.columns:
         return
     dd = drawdown_series(frame[_STRATEGY_COL].dropna())
@@ -386,25 +395,70 @@ def _add_drawdown(fig: go.Figure, frame: pd.DataFrame) -> None:
             fillcolor="rgba(230, 69, 69, 0.18)",
             showlegend=False,
         ),
+        row=row,
+        col=1,
+    )
+
+
+def _add_vix_band(fig: go.Figure, vix: pd.Series) -> None:
+    """VIX level line in row 2 with the low-vol derisk periods shaded.
+
+    The shade is a second trace of the same series masked to band-active bars, so
+    the marked periods are the ones sizing de-risked (``band_active``).
+    """
+    active = band_active(vix.to_numpy(dtype=float))
+    shaded = vix.where(pd.Series(active, index=vix.index))
+    fig.add_trace(
+        go.Scatter(
+            x=vix.index,
+            y=vix,
+            mode="lines",
+            name="VIX",
+            line={"color": _VIX_LINE, "width": 1.4},
+        ),
+        row=2,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=shaded.index,
+            y=shaded,
+            mode="lines",
+            name=f"VIX band (pct<{VIX_BAND_LO:g})",
+            line={"color": _VIX_LINE, "width": 1.2},
+            fill="tozeroy",
+            fillcolor=_VIX_BAND_FILL,
+        ),
         row=2,
         col=1,
     )
 
 
 def equity_chart(payload: Payload) -> go.Figure:
-    """Equity curves (strategy + benchmarks) above the strategy drawdown row."""
+    """Equity curves above the VIX band row (when the payload carries VIX) and drawdown."""
     frame = equity_frame(payload)
+    vix = vix_series(payload)
+    has_vix = not vix.empty
+    rows = 3 if has_vix else 2
     fig = make_subplots(
-        rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.06, row_heights=[3, 1]
+        rows=rows,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.06,
+        row_heights=[3, 1, 1] if has_vix else [3, 1],
     )
     if frame.empty:
         fig.add_annotation(text="No equity curve recorded.", showarrow=False)
         return _apply_theme(fig, height=520)
+    dd_row = rows
     _add_equity_traces(fig, frame)
-    _add_drawdown(fig, frame)
+    if has_vix:
+        _add_vix_band(fig, vix)
+        fig.update_yaxes(tickformat=".0f", row=2, col=1)
+    _add_drawdown(fig, frame, dd_row)
     fig.update_yaxes(tickformat=",.0f", row=1, col=1)
-    fig.update_yaxes(tickformat=".0%", row=2, col=1)
-    return _apply_theme(fig, height=520)
+    fig.update_yaxes(tickformat=".0%", row=dd_row, col=1)
+    return _apply_theme(fig, height=560 if has_vix else 520)
 
 
 # ---------------------------------------------------------------------------

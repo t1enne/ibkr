@@ -52,6 +52,7 @@ ATR, not Wilder -- ``ctx.ta.atr`` would silently change every stop distance. A
 ``warmup`` must cover that many TRADING days.
 
 Single kill switch: ``decel_ratio=0`` turns the divergence exit OFF.
+The configured benchmark (``bench``) is never traded.
 """
 
 from __future__ import annotations
@@ -81,6 +82,13 @@ from src.bt.strategies.types import (
     sparse,
 )
 from src.indicators.macro._shared import load_daily
+from src.indicators.macro.vix_band import (
+    VIX_ASSET,
+    VIX_BAND_FACTOR,
+    VIX_BAND_LO,
+    VIX_BAND_WINDOW,
+    percentile_rank,
+)
 
 STRATEGY_TYPE = "vwatr_div_dsl"
 _STATE_KEY = "vwatr_div_state"
@@ -130,6 +138,16 @@ class Params(StrategyParams):
     select_bars: int = 126  # re-selection period in DAILY bars (~6 months)
     # -- exit --
     decel_ratio: float = 0.1  # VWATR slope-divergence exit; 0 turns it OFF
+    # Benchmark identity: the never-traded benchmark (same semantics as
+    # momo_breadth_div's ``bench``); the entry/signal loops skip it.
+    bench: str = "SPY"
+
+    def __post_init__(self) -> None:
+        assert (
+            isinstance(self.bench, str)
+            and self.bench != ""
+            and self.bench == self.bench.upper()
+        ), f"bench must be a non-empty uppercase symbol, got {self.bench!r}"
 
 
 @strategy(stateful=True)
@@ -138,8 +156,8 @@ def on_candle(ctx: StrategyContext) -> None:
         return
     p: Params = ctx.params
     for sym in ctx.symbols:
-        if sym.startswith("GATE_"):
-            continue  # synthetic macro series: fed for the gate, never traded
+        if sym.startswith("GATE_") or sym == p.bench:
+            continue  # synthetic macro series / benchmark: never traded
         _process_symbol(ctx, p, sym)
 
 
@@ -184,13 +202,9 @@ def _slope_decelerating(vwatr_arr: np.ndarray, n: int, p: Params) -> bool:
 #: cursor-to-index rule is interval-aware (``visible_prints``): an intraday bar
 #: sees prints strictly before its own date (the prior completed session), while
 #: a daily bar keeps its existing prior-session lookup -- identical to pre-fix.
-_FRED_ASSET: str = "vix"
-_FRED_WIN: int = 250
-_RS_BAND_LO: float = 0.45
-#: Low-vol size factor (structural). Lower is the Sharpe end of the frontier,
-#: higher the Ann end.
-_RS_BAND_FACTOR: float = 0.80
 _FRED_CACHE_KEY = "vwatr_div_fred_series"
+# The band itself (window, rank threshold, size factor) is the shared
+# ``src.indicators.macro.vix_band`` rule: the dashboard shades what sizing does.
 
 
 def _fred_series(ctx: StrategyContext) -> tuple[np.ndarray, np.ndarray] | None:
@@ -202,33 +216,18 @@ def _fred_series(ctx: StrategyContext) -> tuple[np.ndarray, np.ndarray] | None:
     cache: dict[str, tuple[np.ndarray, np.ndarray] | None] = ctx.shared.setdefault(
         _FRED_CACHE_KEY, {}
     )
-    if _FRED_ASSET not in cache:
-        s = load_daily(_FRED_ASSET)
+    if VIX_ASSET not in cache:
+        s = load_daily(VIX_ASSET)
         if s.empty:
-            cache[_FRED_ASSET] = None
+            cache[VIX_ASSET] = None
             return None
         dates = np.asarray(s.index.values, dtype="datetime64[ns]")
-        cache[_FRED_ASSET] = (dates, s.to_numpy(dtype=float))
-    return cache[_FRED_ASSET]
-
-
-def _percentile_rank(series: np.ndarray, i: int, window: int) -> float:
-    """Fraction of the trailing window (current excluded) strictly below
-    ``series[i]``; 0.5 neutral on out-of-bounds / NaN / thin window."""
-    if i < 0 or i >= series.size:
-        return 0.5
-    current = series[i]
-    if not np.isfinite(current):
-        return 0.5
-    hist = series[max(0, i - window) : i]
-    hist = hist[np.isfinite(hist)]
-    if hist.size < 2:
-        return 0.5
-    return float(np.mean(hist < current))
+        cache[VIX_ASSET] = (dates, s.to_numpy(dtype=float))
+    return cache[VIX_ASSET]
 
 
 def _fred_band_score(ctx: StrategyContext) -> float:
-    """``_RS_BAND_FACTOR`` in the low-vol bucket, neutral otherwise.
+    """``VIX_BAND_FACTOR`` in the low-vol bucket, neutral otherwise.
 
     Neutral too when the series is missing or the cursor precedes it -- a
     missing print is not a vol signal. Lookahead-free at any cursor resolution.
@@ -246,8 +245,8 @@ def _fred_band_score(ctx: StrategyContext) -> float:
         j = visible_prints(cast(Any, dates), ts, ctx.interval) - 1
     if j < 0 or not np.isfinite(values[j]):
         return 1.0
-    pct = _percentile_rank(values, j, _FRED_WIN)
-    return _RS_BAND_FACTOR if pct < _RS_BAND_LO else 1.0
+    pct = percentile_rank(values, j, VIX_BAND_WINDOW)
+    return VIX_BAND_FACTOR if pct < VIX_BAND_LO else 1.0
 
 
 #: Trend amplifier constants. Slow SMA slope (short horizons carry no rank IC)
@@ -347,7 +346,7 @@ def _breakout_count(ctx: StrategyContext, p: Params) -> int:
     tradable = _selection(ctx, p) if p.select_top_n > 0 else None
     count = 0
     for sym in ctx.symbols:
-        if sym.startswith("GATE_") or ctx.quantity(sym) != 0:
+        if sym.startswith("GATE_") or sym == p.bench or ctx.quantity(sym) != 0:
             continue
         if tradable is not None and sym not in tradable:
             continue
@@ -408,7 +407,7 @@ def _trend_cross_section(
     slopes: dict[str, float] = {}
     above: dict[str, bool] = {}
     for sym in ctx.symbols:
-        if sym.startswith("GATE_"):
+        if sym.startswith("GATE_") or sym == p.bench:
             continue
         o = ctx.ohlcv(sym, _state_interval(ctx))
         if o is None or len(o.close) < 2 * _TREND_LOOK:

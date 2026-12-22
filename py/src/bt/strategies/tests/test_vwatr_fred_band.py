@@ -18,6 +18,7 @@ import pytest
 
 from src.bt.strategies import vwatr_div_dsl as vwatr
 from src.bt.strategies.dsl import StrategyContext
+from src.indicators.macro.vix_band import VIX_BAND_FACTOR
 
 
 def _series(defaults: float, overrides: dict[str, float], days: int = 30) -> pd.Series:
@@ -49,7 +50,7 @@ def test_intraday_cursor_reads_prior_completed_session(monkeypatch):
     """T+1 intraday sees T's low print, never T+1's own high close."""
     series = _series(20.0, {"2025-01-21": 10.0, "2025-01-22": 30.0})
     assert _score(monkeypatch, series, "2025-01-22 13:30", "30m") == pytest.approx(
-        vwatr._RS_BAND_FACTOR
+        VIX_BAND_FACTOR
     )
 
 

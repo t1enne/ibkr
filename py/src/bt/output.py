@@ -97,6 +97,34 @@ def benchmark_json(benchmark_curves: dict[str, pd.Series]) -> dict[str, Any]:
     return {sym: equity_points(curve) for sym, curve in benchmark_curves.items()}
 
 
+def _vix_points(equity_curve: pd.Series) -> list[dict[str, Any]]:
+    """VIX prints over the equity-curve span as ``[{"ts", "vix"}]``.
+
+    Empty when the curve or the asset is missing, and on any failure: the
+    dashboard's band row is optional dressing, never a reason to fail a computed
+    backtest (same contract as ``_splice_plot_specs``).
+    """
+    if equity_curve.empty:
+        return []
+    try:
+        from src.indicators.macro._shared import load_daily
+        from src.indicators.macro.vix_band import VIX_ASSET
+
+        vix = load_daily(VIX_ASSET)
+        if vix.empty:
+            return []
+        span = (vix.index >= equity_curve.index[0]) & (
+            vix.index <= equity_curve.index[-1]
+        )
+        return [
+            {"ts": _ts_str(ts) or str(ts), "vix": float(val)}
+            for ts, val in vix[span].items()
+        ]
+    except Exception:  # optional payload key, never fatal
+        logger.warning("plot payload: VIX series unavailable", exc_info=True)
+        return []
+
+
 def render_result_json(results: Any, *, include_trades: bool = True) -> dict[str, Any]:
     """BacktestResults -> one JSON-ready dict.
 
@@ -192,6 +220,9 @@ def render_plot_json(
         out["trades"] = trades
     out["equity_curve"] = equity_points(results.pf.equity_curve)
     out["benchmark_curves"] = benchmark_json(results.benchmark_curves)
+    vix = _vix_points(results.pf.equity_curve)
+    if vix:
+        out["vix"] = vix
     return out
 
 

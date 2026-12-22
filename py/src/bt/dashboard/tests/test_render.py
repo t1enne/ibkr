@@ -313,9 +313,26 @@ def test_curve_stats_frame_values() -> None:
 def test_equity_chart_traces_and_empty_payload() -> None:
     fig = equity_chart(_payload())
     assert [trace.name for trace in fig.data] == ["Strategy", "SPY", "Drawdown"]
+    assert fig.data[-1].yaxis == "y2"  # no vix key -> drawdown stays in row 2
     empty = equity_chart({})
     assert len(empty.data) == 0
     assert any("No equity curve" in a.text for a in empty.layout.annotations)
+
+
+def test_equity_chart_inserts_vix_band_row_between_equity_and_drawdown() -> None:
+    payload = _payload()
+    payload["vix"] = [
+        {"ts": ts, "vix": value}
+        for ts, value in zip(_TS, (30.0, 20.0, 15.0, 10.0), strict=True)
+    ]
+    fig = equity_chart(payload)
+    names = [trace.name for trace in fig.data]
+    assert names == ["Strategy", "SPY", "VIX", "VIX band (pct<0.45)", "Drawdown"]
+    assert fig.data[2].yaxis == "y2"  # vix in the new row 2
+    assert fig.data[-1].yaxis == "y3"  # drawdown pushed to row 3
+    shaded = fig.data[3].y
+    assert list(pd.isna(shaded[:2])) == [True, True]  # no rank yet -> unshaded
+    assert list(shaded[2:]) == [15.0, 10.0]  # band active from the 3rd print
 
 
 def test_header_summary_digest() -> None:
