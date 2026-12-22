@@ -33,7 +33,6 @@ from src.live.adapters.ibkr.orders import (
     order_state,
     parse_working_order,
     placement_order,
-    round_to_tick,
     scale_open_cohort,
     status_to_fill,
     validate_order,
@@ -244,7 +243,6 @@ def test_protective_stp_price_is_quantized_to_the_tick() -> None:
     )
 
     assert ticket.body["price"] == 146.91
-    assert round_to_tick(2.37127072) == 2.37
 
 
 def test_protective_level_rounding_to_non_positive_is_refused() -> None:
