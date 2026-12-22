@@ -4,12 +4,13 @@ SRC_DIRS := src/bt src/bot src/data src/exec src/gw src/indicators src/live src/
 SRC      := $(SRC_DIRS) 
 # Root tests dir is optional; drop it from argv when absent so pytest doesn't exit 4.
 TEST_DIRS := $(wildcard tests)
-.PHONY: help lint format check test test-fast test-db run exec
+.PHONY: help lint format check test test-fast test-db policy run exec
 
 help:
 	@echo "Usage:"
 	@echo "  make run  <cli-args>  — Run the CLI"
-	@echo "  make check            — Lint + format + typecheck + tests"
+	@echo "  make check            — Lint + format + typecheck + policy + tests"
+	@echo "  make policy           — Static policy gate (test LOC ratio, arity, no mocks)"
 	@echo "  make test             — Run all non-db tests (fast + slow)"
 	@echo "  make test-fast        — Run not-slow, not-db tests"
 	@echo "  make test-db          — Run db tests only (never alongside other tests)"
@@ -39,6 +40,9 @@ format:
 typecheck:
 	uv run ty check $(SRC)
 
+policy:
+	uv run python scripts/check_policy.py
+
 test:
 	uv run pytest $(SRC_DIRS) $(TEST_DIRS) -v -m 'not db'
 
@@ -50,7 +54,7 @@ test-db:
 test-fast:
 	uv run pytest $(SRC_DIRS) $(TEST_DIRS) --no-header -q -m 'not slow and not db'
 
-check: lint format typecheck test-fast
+check: lint format typecheck policy test-fast
 
 run:
 	@if [ -n "$(ARGS)" ]; then \

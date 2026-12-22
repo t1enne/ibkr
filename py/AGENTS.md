@@ -136,6 +136,30 @@ uv run ibkr bt combo a.json b.json --weights "0.6,0.4"  # blend legs, one report
 # is harmless -- it only costs spawn time.
 ```
 
+## Static policy gate (`make policy`)
+
+`scripts/check_policy.py` is a stdlib-only AST checker wired into `make check`
+(`check: lint format typecheck policy test-fast`). Three rules:
+
+1. **test-loc** — code LOC (non-blank, non-comment) in test files (any
+   `tests/` directory, `test_*.py`, `conftest.py`) must be **< 25%** of total
+   Python code LOC scanned under `src/`, `tests/`, `scripts/`.
+2. **arity** — no function takes more than **3** parameters (4+ fails).
+   `self`/`cls` are excluded; `*args` and `**kwargs` each count as one
+   parameter. Positional and keyword-only parameters both count.
+3. **no-mock** — tests must not import mock-object libraries
+   (`unittest.mock`, `pytest_mock`, `mock`) nor take the `mocker` or
+   `monkeypatch` fixtures. The only allowed test double is **respx playback of
+   captured fixtures** loaded from a `tests/fixtures/` directory: inline
+   `httpx.Response(json=...)` payloads and respx tests with no fixtures
+   reference are violations.
+
+Strategy modules are NOT exempt from the arity or mock rules. Output is one
+`path:line: rule — detail` line per violation plus a summary line with the
+measured test LOC ratio and per-rule counts; exit 1 when any rule fails. The
+gate is allowed to fail on the current tree — violations are paid down as
+follow-up work, not by loosening the gate.
+
 ### Fills: rejected or scaled = results not solid
 
 A cash shortfall SCALES a multi-open cohort (entries land at `scale × plan`),
