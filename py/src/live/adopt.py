@@ -39,8 +39,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
-from src.live.rounding import round2
-
 #: The side label a residual reduces to; the stored row's ``side`` column.
 Side = Literal["BUY", "SELL"]
 
@@ -222,7 +220,7 @@ def _foreign_owners(
     legitimate repair.
     """
     return ", ".join(
-        f"{owner.scope} ({round2(owner.qty):g})"
+        f"{owner.scope} ({round(owner.qty, 2):g})"
         for owner in owned_lots.get(lot_key, ())
         if owner.scope != scope
     )
@@ -236,8 +234,8 @@ def _opposed(position: BookPosition, residual: float) -> str:
     """
     side: Side = "BUY" if residual > 0 else "SELL"
     return (
-        f"would book {side} {round2(abs(residual)):g} but the broker holds "
-        f"{round2(position.signed_qty):+g} — verify by hand"
+        f"would book {side} {round(abs(residual), 2):g} but the broker holds "
+        f"{round(position.signed_qty, 2):+g} — verify by hand"
     )
 
 

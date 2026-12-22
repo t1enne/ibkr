@@ -38,7 +38,6 @@ import math
 from dataclasses import replace
 
 from src.exec.types import OrderSide
-from src.live.rounding import round2
 from src.live.types import FLAT_QTY_EPS as _EPS
 from src.live.types import BookRow, Execution, StrategyBook, is_ours
 
@@ -70,7 +69,7 @@ def _apply(
         warnings.append(
             f"conid {execution.conid} {execution.symbol}: reopened after flat "
             f"(execution {execution.execution_id}, {execution.side.value} "
-            f"{round2(execution.qty):g} @ {round2(execution.price):g})"
+            f"{round(execution.qty, 2):g} @ {round(execution.price, 2):g})"
         )
         return _open_row(execution, signed), tuple(warnings)
 
@@ -113,7 +112,7 @@ def _apply(
     warnings.append(
         f"conid {execution.conid} {execution.symbol}: flip "
         f"{row.side}->{_side_of(signed)} (execution {execution.execution_id}, "
-        f"{execution.side.value} {round2(execution.qty):g} @ {round2(execution.price):g})"
+        f"{execution.side.value} {round(execution.qty, 2):g} @ {round(execution.price, 2):g})"
     )
     return _open_row(execution, signed, residual=execution.qty - row.qty), tuple(
         warnings

@@ -48,7 +48,6 @@ from src.live.protect import (
 )
 from src.live.pure import OrderResult, ref_candle, trade_signal
 from src.live.pure_plan import _cash_delta
-from src.live.rounding import round2
 from src.live.types import OrderIntent, SignalSpec
 
 #: The flat-net epsilon for the breach check (mirrors the close guard's).
@@ -248,7 +247,7 @@ def apply_bracket(
             ok=True,
             message=(
                 f"protect {child.symbol} {_kind_child(child)} level="
-                f"{round2(_leg_level(child)):g} resting GTC cOID={row['order_ref']}"
+                f"{round(_leg_level(child), 2):g} resting GTC cOID={row['order_ref']}"
             ),
             position_id=children[0].position_id,
             outcome=OrderOutcome.PLACED,
@@ -323,8 +322,8 @@ def fire_stops(
             side, fill.filled_qty * fill.executed_price, fill.commission
         )
         message = (
-            f"stop {intent.symbol} FIRED qty={round2(fill.filled_qty):g} "
-            f"@ {round2(cast('float', lot['mark'])):g} (level {round2(level):g}); sibling cancelled"
+            f"stop {intent.symbol} FIRED qty={round(fill.filled_qty, 2):g} "
+            f"@ {round(cast('float', lot['mark']), 2):g} (level {round(level, 2):g}); sibling cancelled"
         )
         run.scope.log(message)
         results.append(

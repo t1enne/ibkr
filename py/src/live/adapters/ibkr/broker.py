@@ -110,7 +110,6 @@ from src.live.protect import (
 )
 from src.live.pure import OrderResult, position_side_of, trade_signal
 from src.live.result import Err, Ok, Result
-from src.live.rounding import round2
 from src.live.types import (
     FLAT_QTY_EPS,
     FeedError,
@@ -537,7 +536,7 @@ class IbkrBroker(BracketProtectionMixin):
         if plan.scale is not None:
             report = plan.scale
             self._log(
-                f"cohort scaled x{round2(report.scale):g}: requested "
+                f"cohort scaled x{round(report.scale, 2):g}: requested "
                 f"{report.requested:.2f} > budget {report.budget:.2f}; reduced "
                 f"{', '.join(report.members)}"
             )
@@ -1084,8 +1083,8 @@ class IbkrBroker(BracketProtectionMixin):
         return feed_error(
             "divergence",
             f"refused open {intent.symbol} (conid {conid}): the account holds "
-            f"{round2(landed):+g} that the booked net {round2(booked):g} plus our in-cycle closes "
-            f"{round2(in_cycle_delta):+g} do not explain — a fill we cannot see may be "
+            f"{round(landed, 2):+g} that the booked net {round(booked, 2):g} plus our in-cycle closes "
+            f"{round(in_cycle_delta, 2):+g} do not explain — a fill we cannot see may be "
             f"live, or our book is ahead of the account",
             intent.symbol,
         )
@@ -1133,7 +1132,7 @@ class IbkrBroker(BracketProtectionMixin):
             return feed_error(
                 "divergence",
                 f"refused close {intent.symbol} (conid {conid}): account net "
-                f"{round2(net):g} is on the opposite side to the {side.value} close, which "
+                f"{round(net, 2):g} is on the opposite side to the {side.value} close, which "
                 f"would open a position",
                 intent.symbol,
             )
@@ -1142,7 +1141,7 @@ class IbkrBroker(BracketProtectionMixin):
             return feed_error(
                 "divergence",
                 f"refused close {intent.symbol} (conid {conid}): close qty {whole:g} "
-                f"exceeds the account net {round2(abs(net)):g}, which would open a position",
+                f"exceeds the account net {round(abs(net), 2):g}, which would open a position",
                 intent.symbol,
             )
         return None
@@ -1299,15 +1298,15 @@ class IbkrBroker(BracketProtectionMixin):
             return Err(feed_error("rejected", f"{intent.symbol}: {exc}", intent.symbol))
         if ticket.rounded:
             self._log(
-                f"rounded {intent.symbol} qty {round2(intent.qty):g} -> "
-                f"{round2(cast('float', ticket.body['quantity'])):g} (whole shares)"
+                f"rounded {intent.symbol} qty {round(intent.qty, 2):g} -> "
+                f"{round(cast('float', ticket.body['quantity']), 2):g} (whole shares)"
             )
         submitted = await self._submit(account, ticket, key)
         if isinstance(submitted, Err):
             return Err(cast("FeedError", submitted.error))
         order_id = submitted.value
         self._log(
-            f"submitted {intent.action.value} {intent.symbol} qty={round2(intent.qty):g} "
+            f"submitted {intent.action.value} {intent.symbol} qty={round(intent.qty, 2):g} "
             f"cOID={ticket.order_ref} order_id={order_id}"
         )
         result = await self.wait_filled(order_id, intent, ticket)
@@ -1571,8 +1570,8 @@ class IbkrBroker(BracketProtectionMixin):
                         kind="unfilled",
                         message=(
                             f"order {trace.ticket.order_ref} ({trace.order_id}) "
-                            f"status {raw} with only {round2(fill.qty):g} of "
-                            f"{round2(trace.intent.qty):g} filled"
+                            f"status {raw} with only {round(fill.qty, 2):g} of "
+                            f"{round(trace.intent.qty, 2):g} filled"
                         ),
                         symbol=trace.intent.symbol,
                         filled_qty=fill.qty,
@@ -1581,8 +1580,8 @@ class IbkrBroker(BracketProtectionMixin):
             )
         position_id = trace.intent.position_id or str(trace.ticket.conid)
         message = (
-            f"{trace.intent.action.value} {trace.intent.symbol} qty={round2(fill.qty):g} "
-            f"@ {round2(fill.price):g} cOID={trace.ticket.order_ref} "
+            f"{trace.intent.action.value} {trace.intent.symbol} qty={round(fill.qty, 2):g} "
+            f"@ {round(fill.price, 2):g} cOID={trace.ticket.order_ref} "
             f"order_id={trace.order_id}"
         )
         self._log(message)
@@ -1672,8 +1671,8 @@ class IbkrBroker(BracketProtectionMixin):
         if filled_qty > 0:
             message = (
                 f"order {trace.ticket.order_ref} ({trace.order_id}) still {raw} "
-                f"after {self._timeout_s:g}s with {round2(filled_qty):g} of "
-                f"{round2(trace.intent.qty):g} filled"
+                f"after {self._timeout_s:g}s with {round(filled_qty, 2):g} of "
+                f"{round(trace.intent.qty, 2):g} filled"
             )
         else:
             message = (
