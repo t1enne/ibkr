@@ -191,11 +191,12 @@ def is_ours(scope: str, execution: Execution) -> bool:
     Delegates to :func:`identity.ref_is_tag` — the SINGLE ownership predicate
     the broker adoption, the protective legs and the pf report also use — so the
     trades attribution (this book-advancing seam) can never drift from the
-    identity layer that mints the refs. The live ref is ``{scope_tag}-{token}``
-    (no attempt tail), the token is dashless, so an exact match on the whole tag
-    keeps scope ``momentum`` from claiming refs minted by ``momentum-v2`` /
-    ``momentum-2``, and the non-collapsing tag keeps ``momentum_v2`` from
-    claiming ``momentum-v2``'s.
+    identity layer that mints the refs. The live ref is
+    ``{scope_tag}-{key_token}-{bar_token}`` (or the legacy one-token
+    ``{scope_tag}-{key_token}``), the tokens are dashless, so an exact match on
+    the whole tag keeps scope ``momentum`` from claiming refs minted by
+    ``momentum-v2`` / ``momentum-2``, and the non-collapsing tag keeps
+    ``momentum_v2`` from claiming ``momentum-v2``'s.
 
     The import is deferred to call time: ``identity`` imports ``OrderIntent``
     from this module, so a top-level import here would close a cycle.
@@ -271,9 +272,9 @@ class LiveSignal:
     signal_ts: pd.Timestamp | None
     price: float  # ref price (last close of the decision bar)
     qty: float  # absolute shares; 0.0 = unsized (size from config)
-    #: The newest data bar this signal was decided on. AUDIT ONLY on the live
-    #: path: the order cOID is bar-free (``src.live.identity`` — a scope-token-
-    #: attempt), NOT anchored here, so a new bar never mints a new ref (INV-2).
+    #: The newest data bar this signal was decided on. It anchors the order cOID
+    #: on the live path (``src.live.identity`` — the bar-scoped ref's bar token),
+    #: so one decision bar = one attempt and the next bar mints a new ref (INV-2).
     bar_ts: pd.Timestamp | None = None
     stop_loss: float | None = None
     take_profit: float | None = None
@@ -298,9 +299,9 @@ class OrderIntent:
     take_profit: float | None = None
     tag: str = ""
     #: The decision bar this intent was derived from (see ``LiveSignal.bar_ts``).
-    #: AUDIT ONLY on the live path — the broker does NOT anchor the cOID on it
-    #: (the cOID is the bar-free ``identity`` ref), so this is recorded for audit
-    #: and for a DAY order's rollover check, never for identity (INV-2).
+    #: The broker cOID is BAR-SCOPED on it (``src.live.identity``): the same bar
+    #: always mints the same ref (one attempt per bar), and the next bar mints a
+    #: new one (INV-2). Also used for a DAY order's rollover check.
     decision_ts: pd.Timestamp | None = None
     #: The shared order vocabulary. Phase 3 places MKT only; an LMT intent is
     #: refused by the IBKR adapter until carry-over policy exists (phase 4).

@@ -20,7 +20,7 @@ import pandas as pd
 from src.bt.state import ActionType, PortfolioState, Position, TradeSignal
 from src.exec.refs import scope_tag
 from src.exec.types import OrderType
-from src.live.identity import OrderOutcome, WorkingOrder
+from src.live.identity import OrderOutcome, WorkingOrder, ref_is_tag
 from src.live.protect import (
     ProtectionTarget,
     ProtectiveRefSpec,
@@ -130,12 +130,13 @@ def test_protective_ref_distinct_per_level_stable_per_resend() -> None:
     assert a != b  # tightened stop: distinct
     assert a != tp  # distinct per kind
     assert a.startswith(f"{TAG}-")
-    assert a.rsplit("-", 1)[0] == TAG  # dashless token keeps the tag exact
+    assert ref_is_tag(a, TAG)  # bar-scoped: two dashless tail tokens
+    assert len(a[len(TAG) + 1 :].split("-")) == 2
 
 
-def test_protective_ref_is_lot_anchored_not_clock_or_bar() -> None:
+def test_protective_ref_is_lot_anchored_not_clock() -> None:
     # A different lot (its own fill time) must mint a different ref; the wall
-    # clock and the decision bar must NEVER enter the identity.
+    # clock must NEVER enter the identity (the bar token is the anchor's minute).
     other_lot = cast("pd.Timestamp", TS + pd.Timedelta(minutes=5))
     a = protective_ref(
         TAG,

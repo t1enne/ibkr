@@ -74,7 +74,7 @@ async def test_executions_sweep_refuses_to_remint_a_filled_predecessor() -> None
 
     No durable record exists, but the trades window already carries a fill for
     this key — a submit would be a duplicate, so the broker finds it via the
-    (bar-free) ref and refuses to mint.
+    key token (the bar-scoped ref's key segment) and refuses to mint.
     """
     intent = open_intent()
     key = intent_key("momentum", intent)

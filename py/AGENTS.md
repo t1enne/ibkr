@@ -396,14 +396,19 @@ uv run ibkr live adopt strats/pass/<cfg>.json  # dry run: repair the scope's fil
 
 1. **Never POST after a failed working-orders read.** Fail closed: a duplicate
    order is unbounded exposure, a skipped cycle is recoverable next bar.
-2. **The order ref is bar-free** — `scope_tag-token`, from
-   `(scope, symbol, action, position_id)` (crc32 token), never the clock or the
-   bar and with no attempt tail. A durable id must not move because a sibling in
-   the same batch appeared, and a re-send reuses the same ref. The gateway
-   REFUSES a duplicate cOID and still mints a NEW dead order row for it
-   (measured), so the placement guard must consult the terminal rows of the SAME
-   working-orders read and never re-POST a ref the session already holds; the
-   retry waits for the session rollover to release the registry.
+2. **The order ref is bar-scoped** — `scope_tag-key_token-bar_token`, from
+   `(scope, symbol, action, position_id)` (8-hex crc32 key token) plus the
+   decision bar's base36 minute index (`decision_ts_ms // 60_000`), never the
+   wall clock and with no attempt counter or side state. One attempt per
+   decision bar: a same-bar re-cycle mints the SAME ref and our own placement
+   guard refuses the duplicate before the POST (it consults the terminal rows
+   of the SAME working-orders read for the EXACT current-bar ref — the gateway
+   REFUSES a duplicate cOID and still mints a NEW dead row for it, measured).
+   A new decision bar mints a NEW ref, so the retry is OUR rule — the gateway's
+   session cOID registry is NOT depended on. A durable id must not move because
+   a sibling in the same batch appeared; a still-WORKING order from an earlier
+   bar (or a legacy one-token ref) is adopted by the KEY-level prefix
+   (`scope_tag-key_token`), never doubled.
 3. **Ambiguity is never reported as "not placed".** Absence from the gateway's
    working-orders read proves nothing: that endpoint lists working orders **and**
    orders filled/cancelled in the current session. Unknown is reported as
@@ -412,9 +417,10 @@ uv run ibkr live adopt strats/pass/<cfg>.json  # dry run: repair the scope's fil
    `live_order_intent` table (dropped by `live_0002`): whether an order exists
    is decided from the broker's working-orders + executions reads alone.
    Never re-mint an order whose predecessor may still be working — a re-send is
-   allowed only once those reads prove no predecessor is working AND the session
-   holds no terminal row for the ref (invariant 2); ambiguity reports
-   `unresolved`, never "not placed" (see invariant 3).
+   allowed only once those reads prove no predecessor is working AND the same
+   decision bar holds no terminal row for the exact current-bar ref
+   (invariant 2); ambiguity reports `unresolved`, never "not placed" (see
+   invariant 3).
 5. **Adoption matches our own `order_ref` by exact `scope_tag` prefix.** Never
    symbol+side — the account is shared with other scopes and with a human.
 
@@ -482,7 +488,8 @@ wrong field name and hid the bug through several review passes.
 A `src/live` test earns its place only when it pins one of these behaviours:
 
 1. **Order-safety invariants** (see §Live trading): never POST after a failed
-   working-orders read; the order ref is bar-free; ambiguity is reported
+   working-orders read; the order ref is bar-scoped (one attempt per decision
+   bar, a same-bar duplicate refused by our own guard); ambiguity is reported
    `unresolved`, never as "not placed"; an OPEN intent is never re-minted;
    adoption matches our own `order_ref` by exact `scope_tag` prefix.
 2. **Exit-code contract**: clean cycle `0`, config/stale/gateway `1`, usage `2`,
@@ -735,7 +742,7 @@ src/bt/
 └── metrics.py          # Performance metrics (pure functions)
 
 src/live/
-├── identity.py         # IntentKey / IntentRecord / order identity (bar-free cOID)
+├── identity.py         # IntentKey / IntentRecord / order identity (bar-scoped cOID)
 ├── reconcile.py        # pure: signals + book → OrderIntent[] (posture diff)
 ├── pipeline.py         # the cycle: lease → resync → reconcile → place → record
 ├── report.py           # CycleReport + the unsafe predicate (the exit-code source)

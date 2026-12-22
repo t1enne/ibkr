@@ -4,10 +4,10 @@ Three pure mappings live here, all table-tested and free of I/O:
 
 - ``build_ticket`` — an ``OrderIntent`` plus the conid we resolved for it becomes
   the ``singleOrderSubmissionRequest`` body IBKR wants (``conid``, ``side``,
-  ``quantity``, ``orderType``, ``tif``, ``cOID``). The ``cOID`` is now supplied
-  by the CALLER (``src.live.identity.order_ref``) — the intent's bar-free token
-  plus an attempt counter — so this function mints no identity of its own and
-  the same key always maps to the same prefix regardless of the decision bar.
+  ``quantity``, ``orderType``, ``tif``, ``cOID``). The ``cOID`` is supplied by
+  the CALLER (``src.live.identity.order_ref``) — the key token plus the decision
+  bar's token — so this function mints no identity of its own and the same key
+  on the same bar maps to the same ref regardless of the wall clock.
 - ``placement_order`` — the deterministic placement order (closes first, then
   opens in the order reconcile emitted). It no longer affects any ref: identity
   is keyed on the intent, never the batch position.
@@ -407,13 +407,13 @@ def match_working(
 ) -> WorkingOrder | None:
     """The one working order whose ref starts with *prefix*, chosen deterministically.
 
-    *prefix* is ``scope_tag-token-``: an exact scope+key prefix, never a
-    symbol/side match, so a shared account's foreign orders are never adopted.
-    With the ref now pure (no attempt tail), a key names at most one working
-    order, so the prefix match is unique in a steady state. ``prefer`` (the ref
-    the caller is about to send or already holds) still wins when it is working,
-    so a re-send adopts the exact order it minted rather than an arbitrary match;
-    otherwise the first match is deterministic.
+    *prefix* is the KEY-level ``scope_tag-key_token`` (no bar): an exact
+    scope+key prefix, never a symbol/side match, so a shared account's foreign
+    orders are never adopted. It matches a legacy one-token ref AND a bar-scoped
+    ref from ANY decision bar — a still-working order from an earlier bar is
+    adopted, never doubled. ``prefer`` (the exact current-bar ref) still wins
+    when it is working, so a same-bar re-send adopts the exact order it minted
+    rather than an earlier bar's; otherwise the first match is deterministic.
     """
     matches = [o for o in orders if o.order_ref.startswith(prefix)]
     if not matches:
@@ -426,9 +426,9 @@ def match_working(
 
 
 def match_terminal_unfilled(
-    orders: Sequence[WorkingOrder], prefix: str, *, prefer: str | None = None
+    orders: Sequence[WorkingOrder], ref: str
 ) -> WorkingOrder | None:
-    """The session's TERMINAL, UNFILLED row for *prefix*, or ``None``.
+    """The session's TERMINAL, UNFILLED row for the EXACT current-bar *ref*.
 
     ``/iserver/account/orders`` lists the session's dead orders too (Inactive,
     Cancelled), and the gateway REFUSES a duplicate cOID while still minting a
@@ -436,24 +436,23 @@ def match_terminal_unfilled(
     holds as terminal-unfilled only grows that pile. The caller consults this
     when no WORKING row matched and uses it to NOT POST.
 
+    EXACT, not prefix: a prior bar's terminal row carries a DIFFERENT ref and
+    must NOT block the next bar's POST — the next bar is a plain retry.
+
     A FILLED (or partially filled) terminal row is NOT this guard's business:
-    its fill belongs to the fold, so ANY filled row of the prefix returns
-    ``None`` and leaves the caller on the fill path — a fill is never reported
-    as a rejection.
+    its fill belongs to the fold, so ANY filled row of the ref returns ``None``
+    and leaves the caller on the fill path — a fill is never reported as a
+    rejection.
     """
     terminals = [
         o
         for o in orders
-        if o.order_ref.startswith(prefix) and is_terminal_status(o.status)
+        if o.order_ref == ref and is_terminal_status(o.status)
     ]
     if any(o.status == _FILLED or o.filled_qty > 0 for o in terminals):
         return None
     if not terminals:
         return None
-    if prefer is not None:
-        for order in terminals:
-            if order.order_ref == prefer:
-                return order
     return terminals[0]
 
 

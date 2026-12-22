@@ -1365,7 +1365,7 @@ live_group.add_command(live_flatten)
 @click.option(
     "--order-ref",
     required=True,
-    help="Bar-free client order ref to cancel (needs an adapter with cancel-by-ref, i.e. `ibkr`).",
+    help="Client order ref to cancel (scope_tag-key_token-bar_token; needs an adapter with cancel-by-ref, i.e. `ibkr`).",
 )
 @click.option("--dry-run", is_flag=True, help="Print the resolved broker order id.")
 def live_cancel(args: LiveCancelCli) -> None:

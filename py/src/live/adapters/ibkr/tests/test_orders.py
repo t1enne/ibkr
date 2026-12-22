@@ -13,6 +13,7 @@ import pytest
 from src.bt.exchange import execute_signal
 from src.bt.portfolio.pure import _scale_opens
 from src.bt.state import ActionType, ExecutionParams, PortfolioState
+from src.exec.refs import scope_tag
 from src.exec.types import (
     FixedCommission,
     OrderSide,
@@ -43,6 +44,7 @@ from src.live.identity import (
     order_ref,
     ref_is_ours,
     ref_is_tag,
+    ref_key_token,
     ref_prefix,
 )
 from src.live.pure import intent_to_signal, ref_candle
@@ -102,22 +104,34 @@ def test_close_without_a_lot_side_is_an_error() -> None:
 # --- ticket body ------------------------------------------------------------
 
 
-def test_ref_is_pure_and_keyed_on_the_intent() -> None:
-    # INV-2: the cOID is a pure function of (scope, symbol, action, position_id)
-    # with NO attempt tail. It never embeds the decision bar, so a re-run on a
-    # LATER bar mints the SAME ref; the working-order pre-flight adopts it and
-    # IBKR's own cOID dedupe absorbs a duplicate send instead of duplicating.
-    early = _intent()
-    late = replace_intent(_intent(), decision_ts=CYCLE_TS)
-    assert intent_key(SCOPE, early) == intent_key(SCOPE, late)
-    assert order_ref(intent_key(SCOPE, early)) == order_ref(intent_key(SCOPE, late))
+def test_ref_is_keyed_on_the_intent_and_the_decision_bar() -> None:
+    # INV-2: cOID = scope_tag-key_token-bar_token. Same key on the SAME decision
+    # bar mints the SAME ref (one attempt per bar); a later bar mints a NEW ref
+    # (a plain retry, no gateway-registry wait).
+    early = replace_intent(_intent(), decision_ts=CYCLE_TS)
+    same_bar = replace_intent(
+        _intent(), decision_ts=cast("pd.Timestamp", CYCLE_TS + pd.Timedelta(seconds=45))
+    )
+    later_bar = replace_intent(
+        _intent(), decision_ts=cast("pd.Timestamp", CYCLE_TS + pd.Timedelta(minutes=5))
+    )
+    assert intent_key(SCOPE, early) == intent_key(SCOPE, same_bar)
+    assert order_ref(intent_key(SCOPE, early)) == order_ref(
+        intent_key(SCOPE, same_bar)
+    )
+    assert order_ref(intent_key(SCOPE, later_bar)) != order_ref(
+        intent_key(SCOPE, early)
+    )
     # A different intent (different symbol) mints a different ref.
     assert order_ref(intent_key(SCOPE, _intent("MSFT"))) != order_ref(
         intent_key(SCOPE, early)
     )
-    # The ref is the whole attribution: prefix and ref coincide (no attempt tail).
+    # The key-level prefix carries no bar and matches BOTH bars of the key.
     key = intent_key(SCOPE, early)
-    assert ref_prefix(key) == order_ref(key)
+    prefix = ref_prefix(key)
+    assert prefix == f"{scope_tag(SCOPE)}-{key.token()}"
+    assert order_ref(key) == f"{prefix}-{key.bar_token()}"
+    assert order_ref(intent_key(SCOPE, later_bar)).startswith(prefix)
 
 
 def test_build_ticket_close_floors_the_quantity() -> None:
@@ -541,17 +555,15 @@ def _working(order_ref: str, order_id: str, filled_qty: float = 0.0) -> WorkingO
 
 
 def test_match_working_prefers_the_exact_ref_else_the_first_match() -> None:
-    """``prefer`` (the exact pure ref) wins over a longer legacy ref sharing the prefix.
+    """``prefer`` (the exact current-bar ref) wins over another bar sharing the prefix.
 
-    The pure ref IS the prefix, so a key names at most one working order in a
-    steady state. An order carrying a legacy attempt tail (a ref minted by the
-    OLD scheme, ``prefix-attempt``) still shares the prefix, so ``prefer`` is what
-    lets the caller pick the exact pure ref; without it the first match is
-    returned deterministically.
+    The key-level prefix matches a legacy one-token ref AND a bar-scoped ref from
+    any decision bar, so ``prefer`` is what lets the caller pick the exact
+    current-bar ref; without it the first match is returned deterministically.
     """
-    key = intent_key(SCOPE, _intent())
+    key = intent_key(SCOPE, replace_intent(_intent(), decision_ts=CYCLE_TS))
     prefix = ref_prefix(key)
-    legacy = _working(f"{prefix}-0", order_id="0")  # an older attempt-tail ref
+    legacy = _working(prefix, order_id="0")  # a legacy one-token ref
     exact = _working(order_ref(key), order_id="1")
     by_prefer = match_working((legacy, exact), prefix, prefer=order_ref(key))
     assert by_prefer is not None and by_prefer.order_id == "1"
@@ -559,28 +571,40 @@ def test_match_working_prefers_the_exact_ref_else_the_first_match() -> None:
     assert plain is not None and plain.order_id == "0"  # first entry wins
 
 
-def test_ref_is_tag_matches_only_the_exact_scope_segment() -> None:
-    """R: the ONE ``ours`` predicate matches ``tag-token`` and nothing longer.
+def test_ref_is_tag_accepts_one_or_two_tail_tokens_only() -> None:
+    """R: the ONE ``ours`` predicate accepts the legacy one-token and the new
+    bar-scoped two-token ref, never a foreign tag and never a 3+ token tail.
 
-    Mutation: revert ``ref_is_tag`` to a ``startswith(f"{tag}-")`` prefix test
-    and ``tag`` wrongly claims ``tag-abc-def`` (a multi-segment tail), which is
-    how a sibling scope's ref used to read as ours.
+    Mutation: a ``startswith(f"{tag}-")`` prefix test claims ``tag-abc-def-ghi``
+    (a 3+ token tail); a ``rpartition`` test rejects the two-token bar-scoped
+    shape, hiding a legacy order from the guard.
     """
-    assert ref_is_tag("tag-abc", "tag") is True
-    assert ref_is_tag("tag-abc-def", "tag") is False
+    assert ref_is_tag("tag-abc", "tag") is True  # legacy one-token
+    assert ref_is_tag("tag-abc-def", "tag") is True  # bar-scoped two-token
+    assert ref_is_tag("tag-abc-def-ghi", "tag") is False  # 3+ token tail
     assert ref_is_tag("tag", "tag") is False
     assert ref_is_tag("tag-abc", "tag-x") is False
+    assert ref_is_tag("tag-abc-", "tag") is False
 
 
-def test_ref_is_ours_attributes_only_this_scope_s_pure_ref() -> None:
-    """Ownership: the whole scope tag, never a bar, and never another scope's ref."""
-    key = intent_key(SCOPE, _intent("AAPL"))
+def test_ref_is_ours_attributes_both_live_shapes_and_no_foreign_tag() -> None:
+    """Ownership: legacy one-token AND bar-scoped refs of this scope, never another."""
+    key = intent_key(SCOPE, replace_intent(_intent("AAPL"), decision_ts=CYCLE_TS))
     ref = order_ref(key)
     assert ref_is_ours(SCOPE, ref)
-    # A different key (same scope) shares the scope segment but not the token.
-    other = intent_key(SCOPE, _intent("MSFT"))
-    assert ref_is_ours(SCOPE, ref)
-    assert ref.rsplit("-", 1)[-1] != order_ref(other).rsplit("-", 1)[-1]
+    # A legacy one-token ref (pre-bar-scope) is still ours — never invisible.
+    legacy = f"{scope_tag(SCOPE)}-{key.token()}"
+    assert ref_is_ours(SCOPE, legacy)
+    assert ref_key_token(legacy, scope_tag(SCOPE)) == key.token()
+    assert ref_key_token(ref, scope_tag(SCOPE)) == key.token()
+    # A different key (same scope) has a different key token.
+    other = intent_key(SCOPE, replace_intent(_intent("MSFT"), decision_ts=CYCLE_TS))
+    assert ref_key_token(ref, scope_tag(SCOPE)) != ref_key_token(
+        order_ref(other), scope_tag(SCOPE)
+    )
     # A foreign scope's ref is not ours even with the same token shape.
-    foreign = order_ref(intent_key("other_scope", _intent("AAPL")))
+    foreign = order_ref(
+        intent_key("other_scope", replace_intent(_intent("AAPL"), decision_ts=CYCLE_TS))
+    )
     assert not ref_is_ours(SCOPE, foreign)
+    assert ref_key_token(foreign, scope_tag(SCOPE)) is None

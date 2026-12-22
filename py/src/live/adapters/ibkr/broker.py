@@ -3,12 +3,14 @@
 Implements ``LiveBroker`` over the Client Portal Gateway. Four things make this
 adapter real rather than a wrapper:
 
-1. **Identity + broker-truth dedupe.** A ``cOID`` is a pure ``scope_tag-token``
-   built by ``src.live.identity`` from ``(scope, symbol, action, position_id)`` —
-   bar-free, no attempt tail. There is NO durable open-order store: whether an
-   order exists is decided by READS. Before any mint the adapter reads the
-   working orders (INV-1) and, when none carries our ref, sweeps the executions
-   window; a working order with our ref is ADOPTED, a swept fill means a
+1. **Identity + broker-truth dedupe.** A ``cOID`` is a pure
+   ``scope_tag-key_token-bar_token`` built by ``src.live.identity`` from
+   ``(scope, symbol, action, position_id)`` plus the DECISION BAR's token — one
+   attempt per decision bar, no attempt counter. There is NO durable open-order
+   store: whether an order exists is decided by READS. Before any mint the
+   adapter reads the working orders (INV-1) and, when none carries our key
+   prefix, sweeps the executions window; a working order for the key (any bar,
+   including a legacy one-token ref) is ADOPTED, a swept fill means a
    predecessor already filled (``unresolved``, never re-mint).
 2. **The reply-confirmation loop.** ``POST /iserver/account/{acct}/orders`` does
    not always return an ``order_id``: for a warning it returns an order *reply
@@ -95,7 +97,7 @@ from src.live.identity import (
     WorkingOrder,
     intent_key,
     order_ref,
-    ref_is_tag,
+    ref_key_token,
     ref_prefix,
 )
 from src.live.ledger_base import LedgerReadError
@@ -479,15 +481,18 @@ class IbkrBroker(BracketProtectionMixin):
         if refused is not None:
             return Err(refused)
         # INV-1: a SUCCESSFUL working-orders read is a precondition for ANY POST.
-        # The read is also the dedupe: a working order carrying our pure ref means
-        # the order already exists at the broker — ADOPT it, never re-submit.
+        # The read is also the dedupe: a working order carrying our KEY prefix
+        # (any bar, legacy or bar-scoped) means the order already exists at the
+        # broker — ADOPT it, never re-submit. The exact current-bar ref is
+        # preferred when it is the one working.
         rows = await self._order_rows()
         if isinstance(rows, Err):
             return Err(cast("FeedError", rows.error))
+        ref = order_ref(key)
         found = match_working(
             tuple(_working_of(rows.value).values()),
             ref_prefix(key),
-            prefer=order_ref(key),
+            prefer=ref,
         )
         if found is not None:
             self._log(
@@ -502,11 +507,10 @@ class IbkrBroker(BracketProtectionMixin):
             return guarded
         # The SAME read carries the session's dead rows. The gateway refuses a
         # duplicate cOID and still mints a NEW dead row for it (measured), so a
-        # terminal-unfilled row for our ref means the session already holds this
-        # ref: reporting it beats re-POSTing into the pile (invariant 2).
-        dead = match_terminal_unfilled(
-            rows.value, ref_prefix(key), prefer=order_ref(key)
-        )
+        # terminal-unfilled row for THIS bar's EXACT ref means this decision bar
+        # already attempted the order: report it instead of re-POSTing. A prior
+        # bar's dead row carries a different ref and never blocks this POST.
+        dead = match_terminal_unfilled(rows.value, ref)
         if dead is not None:
             return Err(_session_held_error(intent, dead))
         return await self._submit_new(account, intent, leg)
@@ -1217,23 +1221,23 @@ class IbkrBroker(BracketProtectionMixin):
     ) -> Result[Execution | None, FeedError]:
         """One execution already attributable to *key*, or ``None`` (fail-closed read).
 
-        A fill matches when its ref carries this scope's tag AND the key's token
-        — the pure ref of this key (a legacy attempt tail, should one surface in
-        the trades window, still carries the same tag+token, so it is caught
-        too).
+        A fill matches when its ref is OURS and its KEY token equals this key's
+        token (:func:`src.live.identity.ref_key_token` parses both the bar-scoped
+        two-token shape and the legacy one-token shape; an unparseable ref fails
+        closed and is skipped).
         """
         try:
             raw = await self._client.trades()
         except IbkrError as exc:
             return Err(feed_error(exc.kind, f"trades: {exc}", key.symbol))
         executions, _ = parse_executions(raw)
+        tag = scope_tag(self._scope)
         return Ok(
             next(
                 (
                     e
                     for e in executions
-                    if ref_is_tag(e.order_ref, scope_tag(self._scope))
-                    and e.order_ref.rsplit("-", 1)[-1] == key.token()
+                    if ref_key_token(e.order_ref, tag) == key.token()
                 ),
                 None,
             )
@@ -1271,12 +1275,13 @@ class IbkrBroker(BracketProtectionMixin):
         intent: OrderIntent,
         leg: _ResolvedLeg,
     ) -> Result[OrderResult, FeedError]:
-        """Build the ticket with the PURE ref, submit, and settle the wait.
+        """Build the ticket with the bar-scoped ref, submit, and settle the wait.
 
-        The same key always mints the same ref, so if the submit lands twice the
-        broker's own ``cOID`` dedupe absorbs the second send — and the pre-flight
-        reads (working orders + executions sweep) already proved no predecessor
-        exists before this POST.
+        The same key on the same decision bar always mints the same ref, so a
+        duplicate send carries the cOID the gateway already saw; the pre-flight
+        reads (working orders for the key prefix + executions sweep + the exact
+        current-bar terminal guard) already proved no attempt exists this bar
+        before this POST.
         """
         key = intent_key(self._scope, intent)
         try:
@@ -1436,7 +1441,7 @@ class IbkrBroker(BracketProtectionMixin):
         index = await self._working_index()
         if isinstance(index, Err):
             return self._ambiguous_error(reason, read_ok=False)
-        # The ticket's ref IS the key's pure ref — the exact prefix to match.
+        # The ticket's ref IS the exact current-bar ref — match it exactly.
         found = match_working(
             tuple(index.value.values()), ticket.order_ref, prefer=ticket.order_ref
         )
@@ -1735,20 +1740,19 @@ def _status_text(raw: str, description: str) -> str:
 
 
 def _session_held_error(intent: OrderIntent, row: WorkingOrder) -> FeedError:
-    """The refusal for a ref the session already holds as a terminal dead order.
+    """The refusal for a ref this decision bar already attempted.
 
     The row's own description (``Order Not Submitted``) is the reason reported —
     never "not placed" (the submit WAS sent) and never a vague "already
-    registered": nothing was POSTed this cycle, and the session releases the ref
-    at rollover.
+    registered": nothing was POSTed this cycle, and the decision bar's attempt
+    was already made (the next bar mints a new ref).
     """
     detail = _status_text(row.status, row.description)
     return feed_error(
         "rejected",
         f"{intent.symbol}: order {row.order_ref} ({row.order_id}) is already "
-        f"terminal in this session's order read ({detail}); the session holds "
-        f"this ref, so nothing was submitted — the retry waits for the session "
-        f"rollover to release it",
+        f"terminal in this session's order read ({detail}); the decision bar's "
+        f"attempt was already made, so nothing was submitted",
         intent.symbol,
     )
 

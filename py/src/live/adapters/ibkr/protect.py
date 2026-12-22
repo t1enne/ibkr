@@ -16,8 +16,9 @@ still exits 3 instead of passing as clean.
 
 Refs are minted from the LOT's own open/fill time (the entry fill's timestamp
 for a same-cycle pair, the lot's ``entry_time`` for a re-arm) — never the wall
-clock or the decision bar — so a re-send of the same ``(lot, level)`` reuses the
-ref while a tightened level mints a new one (F11, spec §4.2/§Design).
+clock — and bar-scoped by that anchor's minute, so a re-send of the same
+``(lot, level)`` reuses the ref while a tightened level mints a new one (F11,
+spec §4.2/§Design).
 
 Mixed into ``IbkrBroker``: it borrows the broker's client, account, log,
 ``_working_index`` and reply machinery, so this module stays a small mixin and

@@ -53,23 +53,24 @@ def _exec(case: _ExecCase) -> Execution:
     )
 
 
-def test_is_ours_attributes_the_bar_free_ref() -> None:
-    # cOID = {scope_tag}-{token}; the live identity layer mints NO attempt tail.
-    # is_ours delegates to identity.ref_is_ours, so a real 2-part ref is ours.
-    ref = f"{scope_tag(SCOPE)}-ffb76999"
-    assert ref.rsplit("-", 1)[0] == scope_tag(SCOPE)  # dashless token -> tag exact
-    assert is_ours(SCOPE, _exec(_ExecCase("o", OrderSide.BUY, 1, 1, ref=ref)))
+def test_is_ours_attributes_both_live_ref_shapes() -> None:
+    # cOID = {scope_tag}-{key_token}-{bar_token} (or the legacy one-token shape).
+    # is_ours delegates to identity.ref_is_ours, so both live shapes are ours.
+    legacy = f"{scope_tag(SCOPE)}-ffb76999"
+    bar_scoped = f"{scope_tag(SCOPE)}-ffb76999-kf2a"
+    assert is_ours(SCOPE, _exec(_ExecCase("o", OrderSide.BUY, 1, 1, ref=legacy)))
+    assert is_ours(SCOPE, _exec(_ExecCase("o", OrderSide.BUY, 1, 1, ref=bar_scoped)))
     # A sibling scope with the same slug but a different hash owns a different ref.
     other = f"{scope_tag('momentum-v2')}-1a2b3c4d"
     assert is_ours("momentum-v2", _exec(_ExecCase("o", OrderSide.BUY, 1, 1, ref=other)))
     assert not is_ours(
         "momentum", _exec(_ExecCase("o", OrderSide.BUY, 1, 1, ref=other))
     )
-    # A ref carrying the OLD attempt tail is NOT a live 2-part ref.
-    legacy = _exec(
-        _ExecCase("o", OrderSide.BUY, 1, 1, ref=f"{scope_tag(SCOPE)}-ffb76999-00")
+    # A 3+ token tail is not a live ref shape.
+    too_long = _exec(
+        _ExecCase("o", OrderSide.BUY, 1, 1, ref=f"{scope_tag(SCOPE)}-ffb76999-00-00")
     )
-    assert not is_ours(SCOPE, legacy)
+    assert not is_ours(SCOPE, too_long)
 
 
 def test_round_trip_leaves_one_closed_row_not_two_lots() -> None:

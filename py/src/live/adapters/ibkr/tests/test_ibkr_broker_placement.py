@@ -1,8 +1,9 @@
 """``IbkrBroker`` clean placements: submit -> reply -> confirm, then fill wait.
 
-The critical-path assertions: a clean submit mints the PURE single-arg ref (the
-broker's own ``cOID`` dedupe then absorbs a duplicate), and every terminal wait
-branch reports its honest outcome — never a silent success.
+The critical-path assertions: a clean submit mints the bar-scoped ref (key
++ decision-bar tokens; the broker's own ``cOID`` dedupe then absorbs a same-bar
+duplicate), and every terminal wait branch reports its honest outcome — never a
+silent success.
 """
 
 from __future__ import annotations
@@ -58,7 +59,8 @@ async def test_place_submits_then_waits_for_the_fill() -> None:
     assert len(posted["orders"]) == 1
     ticket = posted["orders"][0]
     assert ticket["orderType"] == "MKT" and ticket["tif"] == "DAY"
-    # The PURE single-arg ref: same key always mints the same cOID, no attempt tail.
+    # The bar-scoped ref: the key token plus the decision bar's token, no attempt
+    # tail and no wall-clock timestamp.
     assert ticket["cOID"] == order_ref(intent_key(SCOPE, intent))
 
 

@@ -75,7 +75,7 @@ def _default_empty_executions():
     """Defaults for the two reads a bare ``place`` makes.
 
     The executions window is empty: ``place`` sweeps it before minting whenever
-    no working order carries the key's pure ref, so an empty read means no lost
+    no working order carries the key's prefix, so an empty read means no lost
     predecessor and most tests proceed to submit. The account is FLAT: the OPEN
     exposure cross-check sees no unexplained net. A test that needs a position
     re-mocks the same ``POSITIONS`` route (respx overrides it in place).

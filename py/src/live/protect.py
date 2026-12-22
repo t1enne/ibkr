@@ -9,8 +9,8 @@ here persists a level, stamps a column or keeps an intent row.
   intent, and the edge derives the wire reduce side from it; qty is the confirmed
   fill). The entry ticket never carries a level (spec §Step 3).
 - :func:`protective_ref` — distinct per ``(lot, level)``, stable for a re-send
-  of the same pair, anchored on the lot's OWN open/fill time (never the decision
-  bar, never the clock).
+  of the same pair, anchored on the lot's OWN open/fill time and bar-scoped by
+  its minute (never the wall clock).
 - :func:`resting_legs` — OUR resting protective legs on a conid, ANY count
   (0..n), ours-by-tag (:func:`src.live.identity.ref_is_tag`) + conid + a
   resting status (:func:`is_resting_status`)
@@ -39,7 +39,7 @@ import pandas as pd
 
 from src.bt.state import ActionType, PortfolioView, Position, TradeSignal
 from src.exec.types import OrderType
-from src.live.identity import OrderOutcome, WorkingOrder, ref_is_tag
+from src.live.identity import OrderOutcome, WorkingOrder, bar_token, ref_is_tag
 from src.live.pure import OrderResult
 from src.live.types import FLAT_QTY_EPS, OrderIntent, synthetic_conid
 
@@ -174,7 +174,7 @@ def _child(entry: OrderIntent, spec: _ChildSpec) -> OrderIntent:
         stop_loss=spec.price if spec.kind == StopKind else None,
         take_profit=spec.price if spec.kind == TakeKind else None,
         tag=entry.tag,
-        decision_ts=entry.decision_ts,
+        decision_ts=spec.anchor,
         order_type=spec.order_type,
         protective=True,
         position_side=entry.action,
@@ -186,7 +186,9 @@ def _lot_time(entry: OrderIntent) -> pd.Timestamp:
 
     The ref rule needs the lot's OWN open/fill time — never the decision bar of
     a sibling and never the wall clock — so a re-send reuses the ref. An entry
-    with no timestamp anchors at the epoch, which is stable and deterministic.
+    with no timestamp anchors at the epoch, which is stable and deterministic;
+    the child copies this anchor as its ``decision_ts``, so a protective leg's
+    bar token is always the entry's bar (never missing, never the clock).
     """
     ts = entry.decision_ts
     if ts is None:
@@ -216,12 +218,13 @@ class RefAnchor:
 def protective_ref(scope_tag: str, spec: ProtectiveRefSpec) -> str:
     """The cOID of one protective leg: distinct per ``(lot, level)``, stable per re-send.
 
-    The token is the full 32-bit crc32 of the lot+level identity rendered as
+    The key token is the full 32-bit crc32 of the lot+level identity rendered as
     eight hex digits — a pure function of ``(symbol, conid, lot-anchored time,
     kind, level)``, so a re-send of the SAME level mints the SAME ref (IBKR's
     ``cOID`` dedupe absorbs it) while a tightened level mints a NEW ref (a
-    REPLACE is never swallowed as a duplicate). The lot-anchored ``anchor`` is
-    the lot's own open/fill time — never the decision bar or wall clock.
+    REPLACE is never swallowed as a duplicate). The bar token is the base36
+    minute of the lot's own anchor (its open/fill time), so a protective ref is
+    bar-scoped like an entry's; the anchor is never the wall clock.
     """
     assert spec.kind in _LEVEL_KINDS, f"unknown protective kind {spec.kind!r}"
     assert _finite_positive(spec.level), f"level {spec.level!r} must be finite and > 0"
@@ -229,7 +232,7 @@ def protective_ref(scope_tag: str, spec: ProtectiveRefSpec) -> str:
         f"{spec.symbol}|{spec.conid}|{spec.anchor.value}|{spec.kind}|{spec.level}"
     )
     token = f"{zlib.crc32(identity.encode('utf-8')):08x}"
-    return f"{scope_tag}-{token}"
+    return f"{scope_tag}-{token}-{bar_token(spec.anchor)}"
 
 
 def child_ref(scope_tag: str, child: OrderIntent, target: RefAnchor) -> str:
@@ -238,7 +241,7 @@ def child_ref(scope_tag: str, child: OrderIntent, target: RefAnchor) -> str:
     The child's kind and level decide the token; the ``anchor`` is the lot's OWN
     open/fill time — for a just-opened lot the ENTRY FILL's timestamp, for a
     re-arm the lot's ``entry_time`` read from the live book (both are stable per
-    lot, never the decision bar or the wall clock).
+    lot, never the wall clock). The ref's bar token is that anchor's minute.
     """
     if child.order_type is OrderType.STP:
         kind: LevelKind = StopKind
@@ -516,7 +519,7 @@ def _level_entry(signal: TradeSignal, lot: Position) -> OrderIntent:
 
 
 def _lot_time_of(lot: Position) -> pd.Timestamp:
-    """The lot's own open time (never the clock/decision bar) for its refs."""
+    """The lot's own open time (never the clock) for its refs."""
     return (
         lot.entry_time
         if lot.entry_time is not None

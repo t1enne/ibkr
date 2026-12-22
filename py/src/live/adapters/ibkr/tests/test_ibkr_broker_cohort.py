@@ -225,7 +225,7 @@ async def test_close_is_sequenced_before_open_in_the_cohort() -> None:
     ]
     assert bodies[0] != bodies[1]
     # The close is placed first and carries a SELL; the open a BUY. Their refs are
-    # bar-free key tokens (distinct per intent) with no decision-bar segment.
+    # key+bar tokens (distinct per intent) with no wall-clock timestamp.
     assert '"side":"SELL"' in bodies[0] and '"side":"BUY"' in bodies[1]
     assert "20240603T143000" not in bodies[0]
 

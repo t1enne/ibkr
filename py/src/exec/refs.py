@@ -2,9 +2,10 @@
 
 These helpers previous defined the ref for BOTH sides and are still exported for
 compat and by ``src.exec.tests.test_refs``, but the LIVE path does not use them:
-``src.live.identity.order_ref`` mints the live ref ``scope_tag-token-attempt``,
-bar-free, so adoption survives bars, days and reruns (INV-2 is the INVERSE of
-what the cycle-anchored scheme here assumes).
+``src.live.identity.order_ref`` mints the live ref
+``scope_tag-key_token-bar_token`` (key identity plus the decision bar's minute),
+so adoption survives bars, days and reruns (INV-2 is the INVERSE of what the
+cycle-anchored scheme here assumes).
 
 A ref here is ``f"{slug(scope)}-{cycle_ts:%Y%m%dT%H%M%S}-{seq:03d}"`` (plan rev
 4.1 §4). ``scope`` is a stable strategy identity that survives a config edit,
@@ -68,7 +69,7 @@ def assign_seqs(identities: list[str]) -> list[int]:
     """BACKTEST/SIM-ONLY: seq per identity, collision-broken deterministically.
 
     The live path never calls it — ``identity.order_ref`` keys the ref directly
-    on the intent with an attempt counter, no batch seq. ``_seq_of`` is already
+    on the intent and its decision bar, no batch seq. ``_seq_of`` is already
     stable across runs; on the (rare) collision of two identities mapping to the
     same seq, the *later* one in sorted identity order is bumped until free.
     """
@@ -91,7 +92,7 @@ def order_ref(scope: str, cycle_ts: pd.Timestamp, seq: int) -> str:
     """BACKTEST/SIM-ONLY stable order ref: ``<slug>-<YYYYMMDDTHHMMSS>-<seq>``.
 
     Bar-anchored, so it is the INV-2 scheme the live path REPLACED with the
-    bar-free ``identity.order_ref``. Left for the simulator/matching seam whose
+    bar-scoped ``identity.order_ref``. Left for the simulator/matching seam whose
     ref is a pure in-process dedupe token (no cross-cycle adoption), and for the
     test ``test_refs``. A live reader should look at ``src.live.identity``.
     """
