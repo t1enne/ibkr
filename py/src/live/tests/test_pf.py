@@ -22,6 +22,7 @@ from httpx import Response
 from src.bt.state import ActionType, FillEvent
 from src.data.db import get_connection
 from src.db.models.broker_symbol import BROKER_SYMBOL_DDL
+from src.exec.refs import scope_tag
 from src.live import cli as live_cli
 from src.live.book import (
     AccountBook,
@@ -30,6 +31,7 @@ from src.live.book import (
     ScopeOwnership,
 )
 from src.live.cli import _legacy_scopes, load_strat_config
+from src.live.identity import WorkingOrder
 from src.live.ledger import ExecutionRecord, SqliteLedger, StrategySeed
 from src.live.pf import (
     BrokerRead,
@@ -1158,7 +1160,9 @@ def _seed_ibkr_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SqliteLed
 
 
 def _mock_ibkr_routes(
-    router: respx.MockRouter, positions: list[dict[str, object]]
+    router: respx.MockRouter,
+    positions: list[dict[str, object]],
+    orders: list[dict[str, object]] | None = None,
 ) -> None:
     """Mock the gateway routes one IBKR account read touches."""
     base = "https://localhost:5000/v1/api/"
@@ -1171,7 +1175,7 @@ def _mock_ibkr_routes(
         return_value=Response(200, json=positions)
     )
     router.get(f"{base}iserver/account/orders").mock(
-        return_value=Response(200, json={"orders": []})
+        return_value=Response(200, json={"orders": orders or []})
     )
 
 
@@ -1405,3 +1409,190 @@ def test_pf_all_sim_with_no_sim_scope_still_reads_the_book(
     assert report["broker"]["adapter"] == "sim"
     assert report["broker"]["warnings"] == []
     assert report["divergence"] == []
+
+
+# --- bracket legs belong to the position row ---------------------------------
+
+_TAG_S1 = scope_tag("S1")
+
+
+def _wo(
+    ref: str,
+    conid: int,
+    order_type: str,
+    *,
+    order_id: str,
+    level: float | None = None,
+    status: str = "Submitted",
+    side: str = "SELL",
+    symbol: str = "AME",
+) -> WorkingOrder:
+    return WorkingOrder(
+        order_ref=ref,
+        order_id=order_id,
+        conid=conid,
+        symbol=symbol,
+        side=side,
+        status=status,
+        filled_qty=0.0,
+        order_type=order_type,
+        level=level,
+    )
+
+
+def _bracket_read(orders: tuple[WorkingOrder, ...]) -> BrokerRead:
+    """One account read: an open AME lot (conid 4392) we own, plus *orders*."""
+    lot = replace(_acct("4392", "AME"), qty=13.0)
+    return BrokerRead(
+        account=replace(_account((lot,)), working_orders=orders),
+        ownership=(ScopeOwnership(scope="S1", lot_ids=frozenset({"4392"})),),
+        adapter_net={"4392": 13.0},
+    )
+
+
+def _working_section(read: BrokerRead) -> str:
+    """The rendered working-orders block, so layout edits stay out of the test."""
+    text = render_pf(PfReport(as_of=TS, stores=(), reads=(read,)), "text")
+    start = text.index("working orders:")
+    end = text.find("\ndivergence:", start)
+    return text[start:end].strip()
+
+
+def test_pf_hides_an_open_lots_own_bracket_legs() -> None:
+    """The lot's own resting STP/LMT pair is not repeated in working orders."""
+    read = _bracket_read(
+        (
+            _wo(f"{_TAG_S1}-a", 4392, "Stop", order_id="101", level=224.87),
+            _wo(
+                f"{_TAG_S1}-b",
+                4392,
+                "Limit",
+                order_id="102",
+                level=261.48,
+                status="PreSubmitted",
+            ),
+        )
+    )
+    assert _working_section(read) == "working orders: none"
+
+
+def test_pf_keeps_an_orphan_duplicate_and_foreign_leg_visible() -> None:
+    """Only a single STP + single LMT per open lot is a bracket; everything else
+    stays visible (a second stop, an orphan leg, a foreign order, a resting entry).
+    """
+    read = _bracket_read(
+        (
+            _wo(f"{_TAG_S1}-a", 4392, "Stop", order_id="101", level=224.87),
+            _wo(
+                f"{_TAG_S1}-b",
+                4392,
+                "Stop",
+                order_id="102",
+                level=210.0,
+                status="PreSubmitted",
+            ),
+            _wo(f"{_TAG_S1}-c", 4392, "Limit", order_id="103", level=261.48),
+            _wo(f"{_TAG_S1}-orphan", 777, "Stop", order_id="201", level=50.0),
+            _wo("otherclient-x", 4392, "Stop", order_id="202", level=224.87),
+            _wo(f"{_TAG_S1}-entry", 4392, "Market", order_id="203"),
+        )
+    )
+    section = _working_section(read)
+    assert all(
+        order_id in section for order_id in ("101", "102", "103", "201", "202", "203")
+    )
+
+
+def test_pf_hides_ours_and_keeps_a_foreign_leg_on_the_same_lot() -> None:
+    """A foreign live order is never suppressed, even on an open lot's conid."""
+    read = _bracket_read(
+        (
+            _wo(f"{_TAG_S1}-a", 4392, "Stop", order_id="101", level=224.87),
+            _wo(f"{_TAG_S1}-b", 4392, "Limit", order_id="102", level=261.48),
+            _wo("otherclient-x", 4392, "Stop", order_id="202", level=224.87),
+        )
+    )
+    section = _working_section(read)
+    assert "202" in section
+    assert "101" not in section and "102" not in section
+
+
+def test_pf_json_keeps_all_working_orders() -> None:
+    """Suppression is display-only: the raw JSON array keeps every order."""
+    read = _bracket_read(
+        (
+            _wo(f"{_TAG_S1}-a", 4392, "Stop", order_id="101", level=224.87),
+            _wo(f"{_TAG_S1}-b", 4392, "Limit", order_id="102", level=261.48),
+        )
+    )
+    doc = json.loads(
+        render_pf(PfReport(as_of=TS, stores=(), reads=(read,)), "json")
+    )
+    assert len(doc["broker"]["working_orders"]) == 2
+
+
+def test_pf_ibkr_positions_show_bracket_levels_and_hide_the_legs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: on IBKR the resting legs supply the position's sl/tp cells
+    and are not repeated as working-order rows; the JSON keeps both the levels
+    and every order.
+    """
+    ledger = _seed_ibkr_env(tmp_path, monkeypatch)
+    _seed_open_lot(
+        ledger, "ibkr_cfg", _SeedLotSpec(pid="4392", symbol="AME", qty=13.0)
+    )
+    positions: list[dict[str, object]] = [
+        {
+            "acctId": "DU1",
+            "conid": 4392,
+            "contractDesc": "AME",
+            "position": 13,
+            "avgCost": 238.0,
+            "mktPrice": 237.68,
+            "currency": "USD",
+        }
+    ]
+    orders: list[dict[str, object]] = [
+        {
+            "order_ref": f"{scope_tag('ibkr_cfg')}-a",
+            "orderId": "101",
+            "conid": 4392,
+            "ticker": "AME",
+            "side": "SELL",
+            "order_status": "PreSubmitted",
+            "orderType": "Stop",
+            "stop_price": 224.87,
+        },
+        {
+            "order_ref": f"{scope_tag('ibkr_cfg')}-b",
+            "orderId": "102",
+            "conid": 4392,
+            "ticker": "AME",
+            "side": "SELL",
+            "order_status": "Submitted",
+            "orderType": "Limit",
+            "price": 261.48,
+        },
+    ]
+    with respx.mock(assert_all_called=False) as router:
+        _mock_ibkr_routes(router, positions, orders)
+        json_result = CliRunner().invoke(
+            live_cli.live_pf, ["--all", "--adapter", "ibkr", "-F", "json"]
+        )
+    assert json_result.exit_code == 0, json_result.output
+    report = json.loads(json_result.output)
+    (lot,) = report["broker"]["positions"]
+    assert (lot["stop_loss"], lot["take_profit"]) == (224.87, 261.48)
+    (row,) = report["positions"]
+    assert (row["stop_loss"], row["take_profit"]) == (224.87, 261.48)
+    assert len(report["broker"]["working_orders"]) == 2
+    with respx.mock(assert_all_called=False) as router:
+        _mock_ibkr_routes(router, positions, orders)
+        text_result = CliRunner().invoke(
+            live_cli.live_pf, ["--all", "--adapter", "ibkr"]
+        )
+    assert text_result.exit_code == 0, text_result.output
+    assert "working orders: none" in text_result.output
+    assert "224.87" in text_result.output and "261.48" in text_result.output
+    assert "101" not in text_result.output and "102" not in text_result.output

@@ -17,10 +17,11 @@ import respx
 
 from src.data.ibkr.client import IbkrClient, IbkrClientConfig
 from src.exec.refs import scope_tag
-from src.live.adapters.ibkr.account import AccountQuery, read_ibkr_account
-from src.live.adapters.ibkr.mapping import series_symbols
+from src.live.adapters.ibkr.account import AccountQuery, lot_levels, read_ibkr_account
+from src.live.adapters.ibkr.mapping import SeriesSymbols, series_symbols
 from src.live.adapters.ibkr.portfolio_source import IbkrPortfolioSource
 from src.live.book import scope_lots
+from src.live.identity import WorkingOrder
 from src.live.result import Ok
 from src.live.tests.ledgers import live_ledger
 from src.live.types import PortfolioSnapshot
@@ -172,3 +173,119 @@ async def test_cycle_fetch_never_reads_the_working_orders_endpoint(
         fetched = await source.fetch()
     assert isinstance(fetched, Ok)
     assert orders.call_count == 0
+
+
+def _working(
+    conid: int, order_type: str, level: float, *, status: str = "Submitted"
+) -> WorkingOrder:
+    return WorkingOrder(
+        order_ref=f"tag-{conid}-{order_type}-{level}",
+        order_id="1",
+        conid=conid,
+        symbol="AME",
+        side="SELL",
+        status=status,
+        filled_qty=0.0,
+        order_type=order_type,
+        level=level,
+    )
+
+
+def test_lot_levels_reads_a_single_resting_stop_and_target() -> None:
+    """A resting STP/LMT pair on the conid is the lot's (stop_loss, take_profit).
+
+    Dead (Inactive) legs and other conids are not the lot's bracket.
+    """
+    working = (
+        _working(4392, "Stop", 224.87, status="PreSubmitted"),
+        _working(4392, "Limit", 261.48),
+        _working(4392, "Stop", 1.0, status="Inactive"),
+        _working(999, "Stop", 12.0),
+    )
+    assert lot_levels(4392, working) == (224.87, 261.48)
+
+
+def test_lot_levels_refuses_an_ambiguous_duplicate_stop() -> None:
+    """Two resting STP legs on one conid name no single stop (never a guess)."""
+    working = (
+        _working(4392, "Stop", 224.87),
+        _working(4392, "Stop", 210.0, status="PreSubmitted"),
+        _working(4392, "Limit", 261.48),
+    )
+    assert lot_levels(4392, working) == (None, 261.48)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_account_read_fills_lot_levels_from_the_resting_bracket() -> None:
+    """Regression: the IBKR positions endpoint carries no SL/TP; the resting
+
+    legs supply them so ``live pf`` can print the ``sl``/``tp`` cells.
+    """
+    respx.get(f"{BASE}portfolio/DU1/summary").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "netliquidation": {"amount": 50000.0},
+                "totalcashvalue": {"amount": 40000.0},
+            },
+        )
+    )
+    respx.post(f"{BASE}portfolio/DU1/positions/invalidate").mock(
+        return_value=httpx.Response(200, json={})
+    )
+    respx.get(f"{BASE}portfolio/DU1/positions/0").mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {
+                    "acctId": "DU1",
+                    "conid": 4392,
+                    "contractDesc": "AME",
+                    "position": 13,
+                    "avgCost": 238.0,
+                    "mktPrice": 237.68,
+                    "currency": "USD",
+                }
+            ],
+        )
+    )
+    respx.get(f"{BASE}iserver/account/orders").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "orders": [
+                    {
+                        "order_ref": "tag-a",
+                        "orderId": "1",
+                        "conid": 4392,
+                        "ticker": "AME",
+                        "side": "SELL",
+                        "order_status": "PreSubmitted",
+                        "orderType": "Stop",
+                        "stop_price": 224.87,
+                    },
+                    {
+                        "order_ref": "tag-b",
+                        "orderId": "2",
+                        "conid": 4392,
+                        "ticker": "AME",
+                        "side": "SELL",
+                        "order_status": "Submitted",
+                        "orderType": "Limit",
+                        "price": 261.48,
+                    },
+                ]
+            },
+        )
+    )
+    client = IbkrClient(IbkrClientConfig(base_url=BASE, account="DU1"))
+    try:
+        result = await read_ibkr_account(
+            client, AccountQuery(account="DU1", symbols=SeriesSymbols())
+        )
+    finally:
+        await client.aclose()
+    assert isinstance(result, Ok)
+    (lot,) = result.value.lots
+    assert (lot.key, lot.stop_loss, lot.take_profit) == ("4392", 224.87, 261.48)

@@ -44,6 +44,7 @@ from src.live.adapters.ibkr.stable_positions import (
 )
 from src.live.book import AccountBook, AccountLot
 from src.live.identity import WorkingOrder
+from src.live.protect import StopKind, TakeKind, is_resting_status, kind_of
 from src.live.result import Err, Ok, Result
 from src.live.types import FeedError, feed_error
 
@@ -115,8 +116,45 @@ def _working_orders(entries: list[dict[str, object]]) -> tuple[WorkingOrder, ...
     )
 
 
-def account_lot(position: IbkrPosition, symbols: SeriesSymbols) -> AccountLot:
-    """One net IBKR position as an ``AccountLot`` in the STORE symbol spelling."""
+def lot_levels(
+    conid: int, working: tuple[WorkingOrder, ...]
+) -> tuple[float | None, float | None]:
+    """The resting protective ``(stop_loss, take_profit)`` levels on *conid*.
+
+    A RESTING (Submitted/PreSubmitted) STP leg on the conid supplies the stop
+    and a resting LMT leg the target, each at the broker-reported ``level`` —
+    the broker is the single source of truth for levels. Only a UNIQUE leg of a
+    kind is trusted: two resting STP legs on one conid are an ambiguous
+    duplicate no single level can be read from, so that level stays ``None``
+    (the duplicate stays visible in the working-orders table).
+    """
+    legs = tuple(
+        order
+        for order in working
+        if order.conid == conid and is_resting_status(order.status)
+    )
+    stops = tuple(order.level for order in legs if kind_of(order) == StopKind)
+    takes = tuple(order.level for order in legs if kind_of(order) == TakeKind)
+    return (
+        stops[0] if len(stops) == 1 else None,
+        takes[0] if len(takes) == 1 else None,
+    )
+
+
+def account_lot(
+    position: IbkrPosition,
+    symbols: SeriesSymbols,
+    working: tuple[WorkingOrder, ...] = (),
+) -> AccountLot:
+    """One net IBKR position as an ``AccountLot`` in the STORE symbol spelling.
+
+    ``working`` is the account's parsed open-orders read: the resting protective
+    legs on this conid become the lot's ``stop_loss``/``take_profit`` so a report
+    can show the levels the broker actually rests (IBKR's positions endpoint
+    carries none). Display/evidence only — the CYCLES' protective logic reads the
+    resting legs themselves, never these fields.
+    """
+    stop_loss, take_profit = lot_levels(position.conid, working)
     return AccountLot(
         key=str(position.conid),
         symbol=symbols.key_of(position.symbol),
@@ -125,6 +163,8 @@ def account_lot(position: IbkrPosition, symbols: SeriesSymbols) -> AccountLot:
         avg_cost=position.avg_cost,
         last_price=position.mkt_price if position.mkt_price > 0 else None,
         market_value=position.qty * position.mkt_price,
+        stop_loss=stop_loss,
+        take_profit=take_profit,
     )
 
 
@@ -175,7 +215,10 @@ def _stable_book(
         account=source.account,
         source=source.source,
         as_of=snapshot.read_at,
-        lots=tuple(account_lot(pos, source.symbols) for pos in snapshot.positions),
+        lots=tuple(
+            account_lot(pos, source.symbols, parts.working)
+            for pos in snapshot.positions
+        ),
         cash=parts.summary.total_cash,
         net_liquidation=parts.summary.net_liquidation,
         working_orders=parts.working,
@@ -237,6 +280,7 @@ __all__ = [
     "AccountQuery",
     "AccountSource",
     "account_lot",
+    "lot_levels",
     "positions_book",
     "read_ibkr_account",
 ]

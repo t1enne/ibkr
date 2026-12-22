@@ -22,6 +22,7 @@ adapters and are supplied by the CLI; everything here is pure.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 from typing import cast
@@ -45,7 +46,7 @@ from src.live.book import (
 from src.live.capabilities import capabilities_of
 from src.live.identity import WorkingOrder, ref_is_tag
 from src.live.ledger import ExecutionRecord, SqliteLedger, StrategyAudit
-from src.live.protect import is_terminal_status
+from src.live.protect import is_terminal_status, kind_of
 from src.live.scope import AdapterName
 from src.shared.style import PLAIN, Role, Styler
 
@@ -646,6 +647,43 @@ def _owned_working_orders(read: BrokerRead) -> tuple[WorkingOrder, ...]:
     )
 
 
+def _bracket_legs(read: BrokerRead) -> frozenset[WorkingOrder]:
+    """The open lots' own bracket legs — the rows the working-orders table hides.
+
+    A leg is OURS (its ref carries a scope this read answers for), non-terminal,
+    protective by wire ``orderType`` (STP/LMT) and on a conid an OPEN lot is
+    held on (the account's lot OR one our scopes own). A lot's bracket is at
+    most ONE STP and ONE LMT on its conid: a second leg of the same kind is an
+    ambiguous orphan/duplicate, so NONE of that conid's legs are suppressed and
+    all stay visible. A leg on a conid with no open lot (an orphan) and any
+    foreign leg are never suppressed.
+    """
+    open_ids = {lot.key for lot in read.account.lots} | _claimed_ids(read)
+    legs_by_conid: dict[str, list[WorkingOrder]] = {}
+    for order in _owned_working_orders(read):
+        if is_terminal_status(order.status) or not kind_of(order):
+            continue
+        if str(order.conid) not in open_ids:
+            continue
+        legs_by_conid.setdefault(str(order.conid), []).append(order)
+    suppressed: set[WorkingOrder] = set()
+    for legs in legs_by_conid.values():
+        kinds = Counter(kind_of(order) for order in legs)
+        if all(count == 1 for count in kinds.values()):
+            suppressed.update(legs)
+    return frozenset(suppressed)
+
+
+def _display_working_orders(read: BrokerRead) -> tuple[WorkingOrder, ...]:
+    """The non-terminal working orders minus the open lots' own bracket legs."""
+    hidden = _bracket_legs(read)
+    return tuple(
+        order
+        for order in read.account.working_orders
+        if not is_terminal_status(order.status) and order not in hidden
+    )
+
+
 def _broker_warnings(read: BrokerRead) -> tuple[str, ...]:
     """The account warnings plus the report-only eToro notes when applicable."""
     warnings = read.account.warnings
@@ -851,8 +889,10 @@ def _broker_lines(read: BrokerRead, style: Styler = PLAIN) -> list[str]:
     Terminal orders (``Filled``, ``Cancelled``, ``Inactive`` - ours or foreign)
     are dropped from the working-orders table (kept in the raw json): a filled
     or dead attempt is not state, and the cycle report already printed what
-    happened. Only non-terminal (live) rows remain; no rows renders
-    ``working orders: none``.
+    happened. The open lots' own bracket legs are hidden too (the positions
+    table's ``sl``/``tp`` cells carry their levels); a duplicate leg, an orphan
+    leg whose lot is not open and any foreign live order still surface. Only
+    these live rows remain; no rows renders ``working orders: none``.
     """
     account = read.account
     scalars = [f"adapter={account.adapter}", f"source={account.source or '-'}"]
@@ -879,8 +919,7 @@ def _broker_lines(read: BrokerRead, style: Styler = PLAIN) -> list[str]:
                         order.order_ref,
                         "ours" if order in ours else "foreign",
                     )
-                    for order in account.working_orders
-                    if not is_terminal_status(order.status)
+                    for order in _display_working_orders(read)
                 ),
             ),
             style,
