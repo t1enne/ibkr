@@ -5,8 +5,12 @@
 	"trading_end": "2026-12-10",
 	"initial_capital": 50000,
 	"strategy_type": "vix_poc_dsl",
-	"bars": [
+	"exec_bars": [
 		"30m",
+		"1d"
+	],
+	"bars": [
+		"2h",
 		"1d"
 	],
 	"strategy_params": {
