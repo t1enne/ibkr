@@ -32,6 +32,7 @@ from src.bt.state import (
     TradeSignal,
 )
 from src.live.identity import OrderOutcome
+from src.live.rounding import round2
 from src.live.types import LiveSignal, OrderIntent, PortfolioView, SignalSpec, SimCohort
 
 
@@ -329,8 +330,8 @@ def _result(
         qty = lot.qty if lot is not None else routed.signal.qty
         fill = replace(routed, filled_qty=qty, signal=replace(routed.signal, qty=qty))
     message = (
-        f"{intent.action.value} {intent.symbol} qty={fill.signal.qty} "
-        f"@ {fill.executed_price:.4f}"
+        f"{intent.action.value} {intent.symbol} qty={round2(fill.signal.qty):g} "
+        f"@ {round2(fill.executed_price):g}"
     )
     settlement.log(message)
     return OrderResult(

@@ -57,6 +57,7 @@ from src.live.protect import (
 )
 from src.live.pure import OrderResult
 from src.live.result import Err, Ok, Result
+from src.live.rounding import round2
 from src.live.types import FeedError, OrderIntent, feed_error
 
 #: How many order-reply messages we will confirm for one pair before giving up.
@@ -476,7 +477,7 @@ class BracketProtectionMixin(_BracketHost):
                 ok=True,
                 message=(
                     f"protect {child.symbol} {child_kind(child)} level="
-                    f"{_leg_level(child):g} resting GTC cOID={leg.order_ref} "
+                    f"{round2(_leg_level(child)):g} resting GTC cOID={leg.order_ref} "
                     f"order_id={leg.order_id}"
                 ),
                 position_id=children[0].position_id,

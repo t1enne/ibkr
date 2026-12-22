@@ -101,6 +101,7 @@ from src.live.pipeline import PortfolioFetchError, SignalSource
 from src.live.position_book import BookReader, position_book_reader
 from src.live.pure import manual_close_signals
 from src.live.result import Err
+from src.live.rounding import round2
 
 # The cycle orchestration lives in ``src.live.run_once`` (plan §3): ``src/bot``
 # imports it directly, so this module is a CONSUMER, never the implementation.
@@ -1866,8 +1867,8 @@ def _plan_cells(row: AdoptRow) -> tuple[str, ...]:
         row.symbol,
         row.lot_key,
         row.side,
-        f"{row.qty:g}",
-        f"{row.price:.4f}",
+        f"{round2(row.qty):g}",
+        f"{round2(row.price):g}",
         f"{row.cash_delta:.2f}",
         row.execution_id,
     )

@@ -59,6 +59,7 @@ from src.live.adapters.ibkr.mapping import canonical_order_id, num, opt_str
 from src.live.identity import WorkingOrder
 from src.live.protect import is_terminal_status
 from src.live.pure import intent_to_signal, ref_candle
+from src.live.rounding import round2
 from src.live.types import OrderIntent
 
 #: Deterministic timestamp for the synthetic cohort-sizing probes. Only the
@@ -594,7 +595,7 @@ def _apply_scale(
             dropped.append(
                 OpenDrop(
                     intent,
-                    f"dropped open {intent.symbol}: scaled qty {reduced:g} floors "
+                    f"dropped open {intent.symbol}: scaled qty {round2(reduced):g} floors "
                     f"to 0 shares",
                 )
             )

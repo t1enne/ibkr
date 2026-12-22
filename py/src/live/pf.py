@@ -47,6 +47,7 @@ from src.live.capabilities import capabilities_of
 from src.live.identity import WorkingOrder, ref_is_tag
 from src.live.ledger import ExecutionRecord, SqliteLedger, StrategyAudit
 from src.live.protect import is_terminal_status, kind_of
+from src.live.rounding import round2
 from src.live.scope import AdapterName
 from src.shared.style import PLAIN, Role, Styler
 
@@ -914,7 +915,7 @@ def _broker_lines(read: BrokerRead, style: Styler = PLAIN) -> list[str]:
                         order.symbol,
                         order.side,
                         order.order_id,
-                        f"{order.filled_qty:g}",
+                        f"{round2(order.filled_qty):g}",
                         order.status,
                         order.order_ref,
                         "ours" if order in ours else "foreign",
@@ -1033,7 +1034,7 @@ def _position_cells(row: PositionRow, lots: tuple[AccountLot, ...]) -> tuple[str
         row.symbol,
         row.side,
         row.status,
-        f"{row.qty:g}",
+        f"{round2(row.qty):g}",
         _opt(row.entry),
         _opt(row.last),
         _money(row.unrealized),
@@ -1041,7 +1042,7 @@ def _position_cells(row: PositionRow, lots: tuple[AccountLot, ...]) -> tuple[str
         _opt(row.stop_loss),
         _opt(row.take_profit),
         lots[0].key if lots else "-",
-        f"{qty:g}" if lots else "-",
+        f"{round2(qty):g}" if lots else "-",
         _opt(avg),
         f"{sum(lot.market_value for lot in lots):.2f}" if lots else "-",
         "ours" if lots else "-",
@@ -1061,7 +1062,7 @@ def _foreign_cells(lot: AccountLot, adapter: AdapterName) -> tuple[str, ...]:
         lot.symbol,
         lot.side,
         "foreign",
-        f"{lot.qty:g}",
+        f"{round2(lot.qty):g}",
         _opt(lot.avg_cost),
         _opt(last),
         "-",
@@ -1069,7 +1070,7 @@ def _foreign_cells(lot: AccountLot, adapter: AdapterName) -> tuple[str, ...]:
         _opt(lot.stop_loss),
         _opt(lot.take_profit),
         lot.key,
-        f"{lot.qty:g}",
+        f"{round2(lot.qty):g}",
         _opt(lot.avg_cost),
         f"{lot.market_value:.2f}",
         "none",
@@ -1093,7 +1094,7 @@ def _ts(value: pd.Timestamp | None) -> str:
 
 def _opt(value: float | None) -> str:
     """A price cell at the table's precision, or ``-`` when the lot has none."""
-    return "-" if value is None else f"{value:.4f}"
+    return "-" if value is None else f"{round2(value):g}"
 
 
 def _divergence(report: PfReport) -> tuple[str, ...]:

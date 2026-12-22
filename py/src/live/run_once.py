@@ -51,6 +51,7 @@ from src.live.pipeline import CycleInputs, SignalSource, run_cycle
 from src.live.ports import BotStartInProgressError, LifeStamp, RegistryPort, SyncPort
 from src.live.pure import OrderResult
 from src.live.report import CycleReport, skipped_wake_at
+from src.live.rounding import round2
 from src.live.scope import AdapterName, filename_scope
 from src.live.scope import config_hash as intent_config_hash
 from src.live.signals import live_signals
@@ -584,7 +585,7 @@ def _divergence_lines(divergences: tuple[Divergence, ...]) -> list[str]:
     """
     return [
         f"divergence: {d.symbol} {d.position_id or '-'} {d.kind} "
-        f"ours={d.ours_qty:g} account={d.account_qty:g}"
+        f"ours={round2(d.ours_qty):g} account={round2(d.account_qty):g}"
         for d in divergences
     ]
 
@@ -635,7 +636,12 @@ def _signal_block(report: CycleReport) -> list[str]:
         "signals",
         _SIGNAL_COLS,
         tuple(
-            (sig.symbol, str(sig.action), f"{sig.score:.4f}", f"{sig.price:.4f}")
+            (
+                sig.symbol,
+                str(sig.action),
+                f"{round2(sig.score):g}",
+                f"{round2(sig.price):g}",
+            )
             for sig in report.signals
         ),
     )
@@ -650,8 +656,8 @@ def _intent_block(report: CycleReport) -> list[str]:
             (
                 intent.symbol,
                 intent.action.value,
-                f"{intent.qty:g}",
-                f"{intent.ref_price:.4f}",
+                f"{round2(intent.qty):g}",
+                f"{round2(intent.ref_price):g}",
                 intent.reason,
             )
             for intent in report.intents
@@ -688,8 +694,10 @@ def _order_block(report: CycleReport) -> list[str]:
                 result.intent.action.value,
                 result.outcome.value,
                 result.error_kind or "-",
-                f"{result.intent.qty:g}",
-                f"{result.filled_qty:g}" if result.filled_qty is not None else "-",
+                f"{round2(result.intent.qty):g}",
+                f"{round2(result.filled_qty):g}"
+                if result.filled_qty is not None
+                else "-",
                 f"{result.message}{_partial_note(result)}",
             )
             for result in report.results
@@ -740,7 +748,7 @@ def _partial_note(result: OrderResult) -> str:
     filled = result.filled_qty
     if filled is None or not 0.0 < filled < result.intent.qty:
         return ""
-    return f" partial={filled:g}/{result.intent.qty:g} short={result.intent.qty - filled:g}"
+    return f" partial={round2(filled):g}/{round2(result.intent.qty):g} short={round2(result.intent.qty - filled):g}"
 
 
 def _portfolio_dict(portfolio: PortfolioState) -> dict[str, object]:

@@ -38,6 +38,7 @@ from src.live.adapters.ibkr.trades import BookRow, reconcile
 from src.live.book import AccountBook, capital_seed
 from src.live.ledger import BookSave, SqliteLedger, execution_cash_delta
 from src.live.result import Err, Ok, Result
+from src.live.rounding import round2
 from src.live.types import (
     Execution,
     FeedError,
@@ -143,7 +144,7 @@ def _account_mismatch_warnings(
             continue
         found.append(
             f"account/our-book mismatch on {row.symbol or row.conid} (conid "
-            f"{row.conid}): ours {ours:+g}, account {other:+g}; another scope "
+            f"{row.conid}): ours {round2(ours):+g}, account {round2(other):+g}; another scope "
             f"or a manual fill can share this conid"
         )
     return tuple(found)

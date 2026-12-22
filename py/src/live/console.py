@@ -12,6 +12,8 @@ from dataclasses import dataclass
 
 import click
 
+from src.live.rounding import round2
+
 
 def _ts() -> str:
     return datetime.datetime.now().strftime("[%Y-%m-%d %H:%M:%S]")
@@ -74,13 +76,15 @@ class LiveConsole:
 
     def placed(self, notice: _OrderNotice) -> None:
         """Order filled/placed successfully."""
-        rest = f"@{notice.price:.4f}" if notice.price else ""
+        rest = f"@{round2(notice.price):g}" if notice.price else ""
         ident = f"order_id={notice.order_id}" if notice.order_id else ""
         click.echo(
             self._ts_prefix()
             + click.style(" ✓", fg="green")
             + " "
-            + self._sym(notice.symbol, notice.action, f"{notice.qty:g}", rest, ident),
+            + self._sym(
+                notice.symbol, notice.action, f"{round2(notice.qty):g}", rest, ident
+            ),
             err=True,
         )
 
@@ -91,7 +95,10 @@ class LiveConsole:
             + click.style(" ▶", fg="cyan")
             + " "
             + self._sym(
-                notice.symbol, notice.action, f"{notice.qty:g}", f"cOID={notice.ref}"
+                notice.symbol,
+                notice.action,
+                f"{round2(notice.qty):g}",
+                f"cOID={notice.ref}",
             ),
             err=True,
         )
@@ -125,7 +132,7 @@ class LiveConsole:
             self._ts_prefix()
             + click.style(" ~", fg="white", dim=True)
             + " "
-            + self._sym(symbol, "rounded", f"{qty:g}→{whole}"),
+            + self._sym(symbol, "rounded", f"{round2(qty):g}→{whole}"),
             err=True,
         )
 
@@ -178,7 +185,7 @@ class LiveConsole:
         click.echo(
             self._ts_prefix()
             + click.style(" §", fg="yellow")
-            + f" cohort scaled x{totals.scale:.4f}: {totals.members} reduced "
+            + f" cohort scaled x{round2(totals.scale):g}: {totals.members} reduced "
             + click.style(f"${totals.requested:.2f}→${totals.budget:.2f}", fg="yellow"),
             err=True,
         )

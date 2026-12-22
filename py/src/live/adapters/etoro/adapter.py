@@ -73,6 +73,7 @@ from src.live.identity import OrderOutcome
 from src.live.ledger import SqliteLedger
 from src.live.pure import OrderResult, intent_to_signal, ref_candle, trade_signal
 from src.live.result import Err, Ok, Result
+from src.live.rounding import round2
 from src.live.types import (
     AdapterBuildRequest,
     FeedError,
@@ -1080,7 +1081,7 @@ def _price_sanity(
     if mid is None:
         return (
             f"price guard {intent.symbol}: no usable broker rate for sizing "
-            f"price {intent.ref_price} — refusing blind"
+            f"price {round2(intent.ref_price):g} — refusing blind"
         )
     # NaN/inf must be caught here, not by the tolerance compare: every
     # `nan > tol` / `nan <= 0` test is False, so a non-finite ref would sail
@@ -1090,13 +1091,13 @@ def _price_sanity(
     if not (math.isfinite(intent.ref_price) and math.isfinite(mid)):
         return (
             f"price guard {intent.symbol}: non-finite price (sizing "
-            f"{intent.ref_price}, mid {mid}) — refusing"
+            f"{round2(intent.ref_price):g}, mid {round2(mid):g}) — refusing"
         )
     dev = abs(intent.ref_price - mid) / mid
     if dev > tol:
         return (
             f"price guard {intent.symbol}: sizing price {intent.ref_price} vs "
-            f"broker mid {mid} off by {dev:.4f} > {tol:.2f}"
+            f"broker mid {round2(mid):g} off by {round2(dev):g} > {tol:.2f}"
         )
     return None
 
@@ -1222,7 +1223,7 @@ def _open_guard_divergence(intent: OrderIntent, guard: _CohortGuard) -> str | No
     net = guard.residual.get(intent.symbol)
     if net is None:
         return None
-    return f"open guard divergence {intent.symbol}: unexplained account net {net:g}"
+    return f"open guard divergence {intent.symbol}: unexplained account net {round2(net):g}"
 
 
 @dataclass(frozen=True)
@@ -1345,7 +1346,7 @@ def _scale_opens(
             dropped.append(
                 _failed(
                     intent,
-                    f"cohort scale x{scale:.4f} floors {intent.symbol} to zero",
+                    f"cohort scale x{round2(scale):g} floors {intent.symbol} to zero",
                     "unfunded",
                 )
             )

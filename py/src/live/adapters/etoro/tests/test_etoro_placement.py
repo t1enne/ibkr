@@ -1294,7 +1294,9 @@ async def test_price_guard_wrong_instrument_rejects_zero_posts(
     assert not row.ok and row.outcome is OrderOutcome.REJECTED
     assert row.error_kind == "rejected"
     assert "20.47" in row.message and "47958.3" in row.message
-    assert "0.9996" in row.message  # the ratio, reported not just implied
+    assert (
+        "off by 1 > 0.05" in row.message
+    )  # the ratio at 2 dp, reported not just implied
     assert [p for p in _posts(router) if p.method == "POST"] == []
 
 
