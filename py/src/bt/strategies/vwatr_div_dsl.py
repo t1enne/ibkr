@@ -38,7 +38,8 @@ re-armed every base bar (``set_stops`` is tighten-only, so the arm is
 idempotent and gating it would only leave the level stale for a session).
 
 Lookahead-free on both venues: HTF reads expose COMPLETED daily buckets only,
-and the VIX read resolves the greatest grid date at or before the cursor.
+and the VIX read follows the shared ``visible_prints`` rule (strictly before an
+intraday bar's date; prior-session lookup unchanged on the daily venue).
 
 Sizing: ``risk_pct`` of LIVE equity times ``_amp_score`` and the structural
 ``_fred_band_score``. The ``_BOOK_SLOTS`` cap throttles per-name size before the
@@ -57,7 +58,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 
@@ -65,6 +66,7 @@ from src.bt.size.pure import RiskSizingRequest, risk_sized_qty
 from src.bt.state import ActionType
 from src.bt.strategies._fund_amp import FundKind, FundTilt, fund_score, pct_rank
 from src.bt.strategies.dsl import StrategyContext, strategy
+from src.bt.strategies.macro_context import is_daily_or_larger, visible_prints
 from src.bt.strategies.types import (
     CloseSpec,
     Marker,
@@ -178,10 +180,10 @@ def _slope_decelerating(vwatr_arr: np.ndarray, n: int, p: Params) -> bool:
 #: only: rising vol is not the risk on this population.
 #:
 #: This is the ONE read taken at the BASE-bar cursor rather than on a completed
-#: daily bucket. ``load_daily`` forward-fills VIX onto a nightly grid, so the
-#: print resolved at the cursor is at most the previous session's close -- the
-#: value a daily-bar run reads for that session -- and it steps at the first
-#: base bar of each day, the same bucket the entry is evaluated on.
+#: daily bucket. ``load_daily`` forward-fills VIX onto a nightly grid; the
+#: cursor-to-index rule is interval-aware (``visible_prints``): an intraday bar
+#: sees prints strictly before its own date (the prior completed session), while
+#: a daily bar keeps its existing prior-session lookup -- identical to pre-fix.
 _FRED_ASSET: str = "vix"
 _FRED_WIN: int = 250
 _RS_BAND_LO: float = 0.45
@@ -235,7 +237,13 @@ def _fred_band_score(ctx: StrategyContext) -> float:
     if series is None:
         return 1.0
     dates, values = series
-    j = int(np.searchsorted(dates, np.datetime64(ctx.candle.timestamp))) - 1
+    ts = ctx.candle.timestamp
+    if is_daily_or_larger(ctx.interval):
+        # Daily venue: unchanged prior-session lookup at the midnight-labelled bar.
+        j = int(np.searchsorted(dates, np.datetime64(ts))) - 1
+    else:
+        # Intraday bar dated D cannot know D's close; reuse the macro rule.
+        j = visible_prints(cast(Any, dates), ts, ctx.interval) - 1
     if j < 0 or not np.isfinite(values[j]):
         return 1.0
     pct = _percentile_rank(values, j, _FRED_WIN)
