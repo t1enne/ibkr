@@ -104,6 +104,16 @@ def test_calendars_follow_the_venue_not_the_ticker():
     assert calendar_code(None) == "XNYS"
 
 
+def test_gateway_venue_aliases_derive_the_same_series_key():
+    # The gateway names one exchange several ways: Xetra ETFs come back as
+    # IBIS2 and London ETFs as LSEETF. Both must derive the suffix the key
+    # already names, and carry that venue's calendar.
+    assert series_key("VWCE", "IBIS2") == "VWCE.DE"
+    assert series_key("SWDA", "LSEETF") == "SWDA.L"
+    assert calendar_code("IBIS2") == "XETR"
+    assert calendar_code("LSEETF") == "XLON"
+
+
 def test_the_canonical_inverse_covers_every_suffix_it_can_produce():
     # Resolution asks ONE venue per suffix, so a suffix with no canonical spelling
     # would silently fall back to the universe's exchange (a US search for an

@@ -67,3 +67,22 @@ def test_a_named_foreign_venue_is_never_taken_for_a_us_listing():
     )
 
     assert select_listings([value]) == ()
+
+
+def test_venue_filter_accepts_a_venue_alias_with_the_same_suffix():
+    # The gateway serves Xetra ETFs under IBIS2 and London ETFs under LSEETF
+    # while the series key only carries the shared suffix — the alias must match
+    # or every ETF on those venues is unresolvable.
+    xetra_etf = _item(
+        description="IBIS2", company_header="VANG FTSE AW - IBIS2", sections=None
+    )
+    london_etf = _item(
+        description="LSEETF", company_header="ISHARES CORE - LSEETF", sections=None
+    )
+    frankfurt = _item(description="FWB", company_header="SAP - FWB", sections=None)
+
+    assert select_listings([xetra_etf], "IBIS") == (xetra_etf,)
+    assert select_listings([london_etf], "LSE") == (london_etf,)
+    assert select_listings([frankfurt], "IBIS") == (frankfurt,)
+    # A different suffix family still refuses.
+    assert select_listings([xetra_etf], "LSE") == ()

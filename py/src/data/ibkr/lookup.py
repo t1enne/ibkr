@@ -23,6 +23,7 @@ from ib_rest_api_client.models import (
 )
 
 from src.data.ibkr.client import default_client
+from src.data.venue import VENUE_SUFFIXES
 
 US_EXCHANGES: frozenset[str] = frozenset(
     {
@@ -81,19 +82,38 @@ def listing_exchange(entry: SecdefSearchResponseItem) -> str | None:
     return None
 
 
+def _same_venue_family(listed: str | None, wanted: str) -> bool:
+    """True when two gateway venue codes derive the same series-key suffix.
+
+    The gateway names one exchange several ways (Xetra ``IBIS``/``IBIS2``,
+    London ``LSE``/``LSEETF``) while a series key carries only the shared
+    suffix. Matching the venue code alone drops those listings; the suffix
+    family is the vocabulary the key actually names.
+    """
+    if listed is None:
+        return False
+    listed_suffix = VENUE_SUFFIXES.get(listed.strip().upper())
+    return listed_suffix is not None and listed_suffix == VENUE_SUFFIXES.get(wanted)
+
+
 def select_listings(
     items: list[SecdefSearchResponseItem],
     exchange: str | None = None,
 ) -> tuple[SecdefSearchResponseItem, ...]:
     """Filter secdef candidates to one venue (the US set when *exchange* is unset).
 
+    A candidate matches when its venue code equals *exchange* or names the same
+    series-key suffix family (``IBIS2`` answers an ``IBIS`` Xetra lookup).
     Empty when nothing matches — the caller decides whether that is a refusal.
     """
     if exchange is None:
         return tuple(item for item in items if _is_usd_stock(item))
     wanted = exchange.strip().upper()
     return tuple(
-        item for item in items if (listing_exchange(item) or "").upper() == wanted
+        item
+        for item in items
+        if (listing_exchange(item) or "").upper() == wanted
+        or _same_venue_family(listing_exchange(item), wanted)
     )
 
 
