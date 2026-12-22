@@ -364,6 +364,14 @@ def _position_bar(ctx: StrategyContext, state: _State, pos: Position) -> _State:
     p: Params = ctx.params
     sym = pos.symbol
     is_long = pos.type == ActionType.long
+    if state.entry_px <= 0.0:
+        # Seeded live-book lot (no in-run entry): the hold clock starts at its
+        # real entry time, and the book fill is the time-stop origin.
+        if ctx.timestamp < pos.entry_time:
+            return _flip_fallback(ctx, state, pos)
+        assert np.isfinite(pos.entry_price)
+        assert pos.entry_price > 0.0
+        state = replace(state, entry_px=float(pos.entry_price))
     state = replace(state, hold_bars=state.hold_bars + 1)
     if p.time_stop_bars > 0 and state.hold_bars > p.time_stop_bars:
         assert state.entry_px > 0.0
