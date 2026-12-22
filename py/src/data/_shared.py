@@ -85,9 +85,7 @@ def recap(df: pd.DataFrame, subject: SymbolFacts) -> str:
     """Build a recap string for one series: rows, range, gaps, delisting note."""
     if df.empty:
         if subject.delisted_at is not None:
-            return (
-                f"{subject.key}: {_delist_note(subject.delisted_at)}, no stored rows"
-            )
+            return f"{subject.key}: {_delist_note(subject.delisted_at)}, no stored rows"
         return f"{subject.key}: no data"
 
     gaps = find_gaps_48h(df, subject.market)
@@ -268,9 +266,7 @@ def display_preview(
                     err=True,
                 )
         elif plan.delisted_at is not None:
-            click.echo(
-                f"  fetch: none ({_delist_note(plan.delisted_at)})", err=True
-            )
+            click.echo(f"  fetch: none ({_delist_note(plan.delisted_at)})", err=True)
         else:
             click.echo("  fetch: up to date", err=True)
 
