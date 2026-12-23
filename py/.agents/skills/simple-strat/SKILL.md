@@ -153,4 +153,4 @@ Report, concisely:
 - Full report only — no filtering, no re-derived metrics, no scratch report files.
 - No sweep to rescue a loser. Sweeps only confirm the surviving knobs.
 - `bt split` before calling it validated; `pass` classification needs user approval.
-- Respect Stage 0 doctrine: declare the archetype; VIX is the only leading indicator (price-derived indicators confirm/time/exit); prefer dynamic score→size over binary filters; every added knob needs a justification.
+- Respect Stage 0 doctrine: declare the archetype; VIX is the only leading indicator (price-derived indicators confirm/time/exit); prefer dynamic score→size over binary filters; a strategy should self-observe its own recent performance (own DD, realized vol, MFE capture, win-rate) and scale size with it (size only, never a veto); every added knob needs a justification.

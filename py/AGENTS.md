@@ -50,7 +50,10 @@ Full text in `SKILL.md` § Workflow. In order:
    Stage 0): declare Mean Reversion / Trend / Arbitrage; VIX is the only
    leading indicator (price-derived indicators only confirm/time/exit);
    prefer dynamic score→size (damp/amplify size via bands/distances/
-   fundamentals/macros) over binary filters + fixed size.
+   fundamentals/macros) over binary filters + fixed size; strategies must
+   self-observe their own recent performance (own drawdown, realized vol,
+   MFE capture, win-rate) and scale size with it — size only, never a
+   binary veto or a leading signal, multiplier floored above zero.
 3. **Develop on 10 symbols, 2 years.** Write the config with **10 symbols** and
    a **2-year window** — the development sample, wide enough for
    signal-to-noise to be readable (1 symbol / ≤1y reports mostly noise). Then

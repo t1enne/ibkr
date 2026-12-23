@@ -97,6 +97,32 @@ map uses the regime and degrades gracefully — one score map replaces many
 static thresholds, so justify each score input (minimum-params payoff).
 Structural caps (max size, cash) still bind.
 
+**Self-observing sizing — the strategy watches its own results.** A strategy
+should observe its OWN recent realized performance and feed it back into
+position size. Keep a small rolling record of its own closed trades / equity
+path in `ctx.shared` (stateful DSL — minted fresh per run/window, so it is
+split/sweep-safe) and expose at least these observations:
+
+- **Drawdown** — distance from the strategy's own rolling equity peak.
+- **Realized volatility** — dispersion of its own recent per-trade or per-bar returns.
+- **MFE capture** — realized P&L as a fraction of max favorable excursion: is the exit giving profit back?
+- **Win rate** — hit rate over the last N closed trades.
+
+Map those observations into a **continuous size multiplier**, in the same
+spirit as score→size above: damp when its own recent record is poor (deep own
+DD, high own vol, low capture, cold win rate) and restore — or amplify up to a
+structural cap — when the record is strong. Rules:
+
+- **Size only.** The multiplier never sets direction, entry or exit; it scales
+  a signal that already passed its own rules. Never a binary veto.
+- **Backward-looking, never a leading edge.** Realized own-performance is
+  price-derived — it does not predict. It may only damp/amplify size, never
+  gate entries as if it were a forecast.
+- **Floor the multiplier above zero.** A looping de-risk (multiplier → 0, no
+  trades, no new observations) starves the feedback; the window must be long
+  enough that one loss does not shut the strategy down.
+- **Structural caps still bind** (max size, cash, cohort scale).
+
 ### Stage 1 — Develop on 10 symbols, 2 years
 
 Write the strategy config with **`symbols` = 10 instruments** and a trading
