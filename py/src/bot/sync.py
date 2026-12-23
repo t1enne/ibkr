@@ -23,18 +23,26 @@ import asyncio
 import fcntl
 import math
 import os
+import sqlite3
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, timedelta
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol, cast
+
+import pandas as pd
 
 from src.bt.warmup import parse_warmup_days
 from src.data.dl import DownloadRequest, download
 from src.data.types import SyncResult
+from src.data.xcal import get_xcal, venue_open_on
 from src.db.path import resolve_db_path
-from src.intervals import NATIVE_BAR
+from src.intervals import NATIVE_BAR, bar_minutes
+from src.live.freshness import _newest_ms
 from src.live.types import LiveConfig
+
+if TYPE_CHECKING:
+    from src.bot.journal import Journal
 
 #: How long one sync may take before the bot gives up and retries. Deliberately
 #: generous: a full-history backfill of a large universe is slow but finite.
@@ -43,13 +51,25 @@ SYNC_TIMEOUT_S = 900.0
 #: The async download seam (the real ``download`` in production).
 type DownloadFn = Callable[[DownloadRequest], Awaitable[SyncResult | None]]
 
+#: Upper bound on how far back the fast path walks for a closed session bar.
+#: Covers weeks of consecutive holidays; a larger closure is a calendar bug and
+#: fails loudly rather than looping forever.
+_BACKSTEP_LIMIT = 2048
+
+
+def _utc_now() -> pd.Timestamp:
+    """Production wall clock (UTC) for the sync fast path."""
+    return pd.Timestamp.now(tz="UTC")
+
 
 @dataclass(frozen=True)
 class SyncSettings:
-    """Timeout plus the injected download seam for one sync call."""
+    """Timeout, clock, journal and the injected download seam for one sync."""
 
     timeout_s: float = SYNC_TIMEOUT_S
     fetch: DownloadFn = download
+    now: Callable[[], pd.Timestamp] = _utc_now
+    journal: Journal | None = None
 
 
 class SyncFn(Protocol):
@@ -104,6 +124,100 @@ async def _download(
     await asyncio.wait_for(fetch(request), timeout=timeout_s)
 
 
+def _session_close_ms(start: pd.Timestamp, market: str | None) -> int | None:
+    """Session close (ms epoch) for *start*'s session, or ``None`` if unknown.
+
+    Out-of-range dates (or a venue with no calendar) return ``None`` so the
+    caller can fall back to the weekday rule instead of raising.
+    """
+    try:
+        calendar = get_xcal(market)
+        label = calendar.minute_to_session(start)
+        return int(calendar.session_close(label).value // 1_000_000)
+    except Exception:  # noqa: BLE001  # out-of-range date -> weekday fallback
+        return None
+
+
+def _closed_bar(start_ms: int, end_ms: int, market: str | None) -> bool:
+    """Whether a bar on that grid belongs to an open session and fits its close."""
+    start = cast("pd.Timestamp", pd.Timestamp(start_ms, unit="ms", tz="UTC"))
+    if not venue_open_on(start, market):
+        return False
+    close_ms = _session_close_ms(start, market)
+    if close_ms is None:
+        return start.weekday() < 5
+    return end_ms <= close_ms
+
+
+def expected_bar_start_ms(now: pd.Timestamp, market: str | None = None) -> int:
+    """Start (ms epoch) of the newest closed ``NATIVE_BAR`` session bar at *now*.
+
+    A candidate bar must have closed (``end <= now``), start on an open minute
+    for *market*'s calendar (early closes included) and end no later than that
+    session's close. Steps back on the ``NATIVE_BAR`` grid until one matches;
+    out-of-range dates fall back to the weekday rule via the xcal helpers.
+    """
+    minutes = bar_minutes(NATIVE_BAR)
+    assert minutes is not None, f"NATIVE_BAR must parse: {NATIVE_BAR!r}"
+    step_ms = minutes * 60_000
+    moment = now.tz_convert("UTC") if now.tzinfo else now.tz_localize("UTC")
+    now_ms = int(moment.timestamp() * 1000)
+    candidate = (now_ms // step_ms) * step_ms
+    for _ in range(_BACKSTEP_LIMIT):
+        end_ms = candidate + step_ms
+        if end_ms <= now_ms and _closed_bar(candidate, end_ms, market):
+            return candidate
+        candidate -= step_ms
+    raise AssertionError(
+        f"no closed {NATIVE_BAR} session bar within {_BACKSTEP_LIMIT} steps of {now}"
+    )
+
+
+def _newest_or_none(symbols: tuple[str, ...]) -> int | None:
+    """Newest stored candle timestamp for *symbols*, or ``None`` when absent."""
+    if not symbols:
+        return None
+    try:
+        return _newest_ms(symbols, None)
+    except sqlite3.Error:
+        return None
+
+
+def sync_is_current(
+    cfg: LiveConfig, *, now: pd.Timestamp, market: str | None = None
+) -> bool:
+    """Whether the config's stored tail already holds the newest closed bar."""
+    expected = expected_bar_start_ms(now, cfg.exchange if market is None else market)
+    newest = _newest_or_none(cfg.symbols)
+    return newest is not None and newest >= expected
+
+
+def _iso(ms: int) -> str:
+    """UTC ISO rendering of an epoch-ms timestamp."""
+    return pd.Timestamp(ms, unit="ms", tz="UTC").isoformat()
+
+
+def _skip_fields(
+    newest_ms: int, expected_ms: int, market: str | None
+) -> dict[str, str]:
+    """The structured ``sync.skip`` field set."""
+    return {
+        "newest": _iso(newest_ms),
+        "expected": _iso(expected_ms),
+        "market": market or "default",
+    }
+
+
+def _emit_skip(journal: Journal | None, fields: dict[str, str]) -> None:
+    """Journal the skip line; a journal failure never breaks the sync path."""
+    if journal is None:
+        return
+    try:
+        journal.emit("INFO", "sync.skip", fields)
+    except Exception:  # noqa: BLE001  # logging is never on the trade path
+        return
+
+
 def sync_cfg(
     cfg: LiveConfig,
     *,
@@ -117,7 +231,16 @@ def sync_cfg(
     for most configs — must never be written into it. A raise or a timeout
     propagates: the loop maps it to exit 1 and never runs the cycle on the
     stale tail.
+
+    Fast path: when the newest stored bar is already the most recent closed
+    ``NATIVE_BAR`` bar for the venue's calendar, skip the lock and download
+    (journaling one ``sync.skip`` line).
     """
+    expected = expected_bar_start_ms(settings.now(), cfg.exchange)
+    newest = _newest_or_none(cfg.symbols)
+    if newest is not None and newest >= expected:
+        _emit_skip(settings.journal, _skip_fields(newest, expected, cfg.exchange))
+        return
     from_date = derive_from_date(cfg, today)
     request = DownloadRequest(tuple(cfg.symbols), from_date=from_date, bar=NATIVE_BAR)
     with _exclusive_sync_lock():
@@ -130,6 +253,8 @@ __all__ = [
     "SyncFn",
     "SyncSettings",
     "derive_from_date",
+    "expected_bar_start_ms",
     "sync_cfg",
+    "sync_is_current",
     "sync_lock_path",
 ]

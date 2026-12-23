@@ -31,13 +31,14 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import date
+from functools import partial
 from typing import Literal, Protocol, cast
 
 import pandas as pd
 
 from src.bot.journal import Journal, build_journal
 from src.bot.registry import BotRegistry
-from src.bot.sync import SyncFn, sync_cfg
+from src.bot.sync import SyncFn, SyncSettings, sync_cfg
 from src.data.xcal import get_xcal
 from src.live.cycle import CycleOutcome
 from src.live.ports import LifeStamp
@@ -287,6 +288,13 @@ def run_loop(request: LoopRequest) -> int:
             if request.journal is not None
             else _journal_for(stamp, request.registry)
         )
+        # Bind the bot's journal into the real sync's skip line; an injected
+        # fake (any other ``SyncFn``) is left untouched.
+        sync: SyncFn = (
+            partial(sync_cfg, settings=SyncSettings(journal=log))
+            if request.sync is sync_cfg
+            else request.sync
+        )
         request.registry.write_pid_record(stamp, request.config_path)
         if request.on_ready is not None:
             request.on_ready()
@@ -297,7 +305,7 @@ def run_loop(request: LoopRequest) -> int:
             options=request.options,
             cadence=cadence,
             run_cycle=request.run_cycle,
-            sync=request.sync,
+            sync=sync,
             sleep=request.sleep,
             today=request.today,
             journal=log,
