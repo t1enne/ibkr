@@ -107,7 +107,7 @@ still reports the count (text note / top-level `total_trades`).
 uv run ibkr bt run strats/trend.json       # CLI entry point
 uv run ibkr data query SPY                 # Query SPY data from the local DB
 make run bt run strats/trend.json          # Make shortcut
-make check                                 # lint + format + typecheck + test
+make check                                 # lint + format + typecheck + policy + tests
 make test                                  # all tests
 make test-fast                             # quick tests
 
@@ -170,7 +170,8 @@ summary says so. An empty scan (no Python files, or no `src/` under the scan
 root) fails loudly with exit 1 instead of silently passing. Output is one
 `path:line: rule — detail` line per violation, the package breakdown line,
 optional `--report` line, and one summary line; exit 1 on any failure, 0
-otherwise.
+otherwise. On a test-loc failure the preferred remedy is a production-code
+assertion, not more test lines.
 
 ### Fills: rejected or scaled = results not solid
 

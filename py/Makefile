@@ -1,6 +1,6 @@
 MAKEFLAGS += --no-print-directory --silent
 
-SRC_DIRS := src/bt src/bot src/data src/exec src/gw src/indicators src/live src/research src/db src/shared
+SRC_DIRS := src/bt src/bot src/data src/exec src/gw src/indicators src/live src/research src/db src/shared scripts
 SRC      := $(SRC_DIRS) 
 # Root tests dir is optional; drop it from argv when absent so pytest doesn't exit 4.
 TEST_DIRS := $(wildcard tests)

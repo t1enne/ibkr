@@ -43,6 +43,7 @@ _DB_PATH_ENV = "IBKR_DB_PATH"
 #: The non-candle tables copied from the source, in FK-safe order.
 _SEED_TABLES: tuple[str, ...] = ("symbol", "broker_symbol", "fundamental")
 
+
 def _default_bar() -> str:
     """The stored granularity — the only bar a download may ask for.
 

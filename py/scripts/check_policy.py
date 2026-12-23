@@ -24,8 +24,9 @@ violations to files changed against ``<rev>`` while the test-loc ratio stays
 tree-wide; ``--report`` lists the largest test files by code LOC.
 
 Prints one ``path:line: rule — detail`` line per violation, a per-package
-test-loc breakdown, and one summary line. Exits 1 on any regression, a failing
-ratio, or an empty scan; 0 otherwise.
+test-loc breakdown, and one summary line. On a test-loc failure the preferred
+remedy is a production-code assertion, not more test lines. Exits 1 on any
+regression, a failing ratio, or an empty scan; 0 otherwise.
 """
 
 from __future__ import annotations
@@ -51,6 +52,12 @@ KNOWN_RULES = ("arity", "inline-response", "no-mock", "parse", "respx-no-fixture
 BASELINE_REL = "scripts/policy_baseline.json"
 PACKAGE_LIMIT = 5
 REPORT_LIMIT = 10
+TEST_LOC_HINT = (
+    "hint: test-loc limit exceeded — preferred remedy is assertions in "
+    "hot/critical production code (fail fast where the invariant can break), "
+    'not more test lines; deleting "not eligible" tests is a last resort, '
+    "never gut critical-path coverage; see docs/plans/assertions/BRIEF.md"
+)
 
 
 @dataclass(frozen=True)
@@ -168,6 +175,13 @@ def ratio_ok(test_loc: int, total_loc: int) -> bool:
     if total_loc <= 0:
         return True
     return test_loc / total_loc < TEST_RATIO_LIMIT
+
+
+def ratio_failure_hint(report: Report) -> str | None:
+    """Remedy hint when the test-loc ratio fails; None when it passes."""
+    if ratio_ok(report.test_loc, report.total_loc):
+        return None
+    return TEST_LOC_HINT
 
 
 def package_ratio(stat: PackageStat) -> float:
@@ -351,6 +365,8 @@ def _banned_import(node: ast.AST) -> str | None:
 def _mock_import_violations(target: Target) -> list[Violation]:
     out: list[Violation] = []
     for node in ast.walk(target.tree):
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
         banned = _banned_import(node)
         if banned is not None:
             out.append(
@@ -881,6 +897,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if options.report:
         print(top_tests_line(report))
     print(summary_line(report, health))
+    hint = ratio_failure_hint(report)
+    if hint is not None:
+        print(hint)
     return 0 if health.passed else 1
 
 

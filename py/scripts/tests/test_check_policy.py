@@ -164,6 +164,7 @@ def test_gate_ratchet_and_update_baseline(
     out = capsys.readouterr().out
     assert "src/app.py:1: arity" in out
     assert "baseline: FAIL" in out
+    assert POLICY.TEST_LOC_HINT not in out
     assert POLICY.main([str(tmp_path), "--update-baseline"]) == 0
     capsys.readouterr()
     baseline = POLICY.load_baseline(tmp_path / "scripts" / "policy_baseline.json")
@@ -290,3 +291,31 @@ def test_scan_reports_ratio_and_violations(tmp_path: Path) -> None:
     assert report.total_loc == 4
     assert not POLICY.ratio_ok(report.test_loc, report.total_loc)
     assert report.violations == ()
+
+
+def test_ratio_failure_prints_assertion_hint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failing = tmp_path / "failing"
+    passing = tmp_path / "passing"
+    _write_tree(
+        failing,
+        {
+            "src/mod.py": "VALUE = 1\n",
+            "src/tests/test_x.py": "def t():\n    pass\n    pass\n",
+        },
+    )
+    _write_tree(
+        passing,
+        {
+            "src/mod.py": "VALUE1 = 1\nVALUE2 = 2\nVALUE3 = 3\nVALUE4 = 4\n",
+            "src/tests/test_x.py": "VALUE = 1\n",
+        },
+    )
+    assert POLICY.main([str(failing)]) == 1
+    out = capsys.readouterr().out
+    assert POLICY.TEST_LOC_HINT in out
+    assert "docs/plans/assertions/BRIEF.md" in out
+    assert POLICY.main([str(passing)]) == 0
+    out = capsys.readouterr().out
+    assert POLICY.TEST_LOC_HINT not in out
