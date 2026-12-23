@@ -28,14 +28,6 @@ Why these lean rules preserve that thesis:
   for the fade. When the trailing percentile band itself is rising over
   ``vix_slope_bars`` rows, the lot is halved (structural factor), normal
   otherwise. Open lots always trail normally.
-* REALIZED-VOL TARGET (``vol_target``, default 0.0 = off): an annualized
-  volatility target on the strategy's OWN equity curve. When armed, the lot is
-  scaled by the target divided by the annualized standard deviation of the
-  run's recent daily equity returns, so the book de-risks itself while its own
-  equity is choppier than the target. The scale is shrink-only and floored, so
-  a calm curve trades as sized and the book never disappears. Read from the
-  run's own recorded equity, so it is structural rather than a fit to any
-  instrument.
 * FUNDAMENTAL SIZE TILT (``_fund_amp.fund_score``): among the names firing a
   divergence, the lot is multiplied by a conserved-in-expectation re-rank of
   the TTM free-cash-flow margin's year-over-year change (``fcfmarg_roc``,
@@ -58,13 +50,6 @@ Why these lean rules preserve that thesis:
   divergences at once; the median split keeps exposure in the strongest
   exhaustion waves and keeps the correlated marginal tail out. Every lot is
   still ``<= lot_unit``, so the cash invariant holds by construction.
-* EXPOSURE (``exposure``, default 1.0 = unchanged): scales the notional of the
-  SAME admitted set and caps invested equity at ``exposure * equity``. Slots and
-  budget are read off the deployable cash above the exposure buffer
-  (``cash_eff = min(cash, room)``), so lowering it shrinks the book without
-  letting spare cash admit extra candidates and every ratio stays
-  scale-invariant; at ``exposure == 1.0`` the buffer vanishes and the slot count
-  is the plain cash allowance.
 * RESTING STOP (the same as ``mfi_pivotdiv_stop`` vs ``mfi_pivotdiv_lean``): the same
   chandelier level (``best - trail_atr_mult * ATR``) is armed as a ratcheting
   resting stop via ``ctx.set_stops`` instead of being tested against the close
@@ -135,14 +120,6 @@ _ATR_PERIOD: int = 14
 #: Structural half-size factor when the VIX percentile band is rising.
 _VIX_SLOPE_FACTOR: float = 0.5
 
-#: Realized-vol target structure: trailing equity observations kept per run,
-#: the return window length, the shrink-only floor, and the annualization.
-_VOL_CACHE_KEY = "mfi_pivotdiv_vixregime_equity"
-_VOL_MAX_POINTS: int = 64
-_VOL_WINDOW: int = 20
-_VOL_FLOOR: float = 0.25
-_VOL_ANNUAL_SQRT: float = float(np.sqrt(252.0))
-
 
 @dataclass(frozen=True)
 class Params(StrategyParams):
@@ -157,8 +134,6 @@ class Params(StrategyParams):
     risk_pct: float = 0.075  # lot at a full-strength (score 1.0) divergence
     vix_damp: float = 0.5  # max size damp at the top of the VIX percentile
     vix_slope_bars: int = 5  # band-rank lookback rows; 0 = slope rule OFF
-    vol_target: float = 0.0  # annualized equity-vol target; 0.0 = OFF
-    exposure: float = 1.0  # fraction of equity the book may deploy; 1.0 = unchanged
 
 
 @dataclass(frozen=True)
@@ -196,14 +171,10 @@ def on_candle(ctx: StrategyContext) -> None:
     if ctx.phase == "warmup":
         return
     p: Params = ctx.params
-    # Once per bar (on_candle fires once per timestamp): the run's own equity
-    # is the input the realized-vol target reads.
-    _record_equity(ctx)
     if p.risk_pct <= 0.0:
         return
     vix_mult = _vix_damp_mult(ctx, p)
     slope_mult = _vix_band_slope_mult(ctx, p)
-    vol_mult = _vol_target_mult(ctx, p)
     rank_now, inverted = _vix_state(ctx)
     defer = (rank_now > 0.5) and not inverted
     cands: list[_Cand] = []
@@ -231,12 +202,8 @@ def on_candle(ctx: StrategyContext) -> None:
     if equity <= 0 or lot_unit <= 0.0:
         return
     cash = float(ctx.state.portfolio.cash)
-    invested = equity - cash
-    room = max(0.0, p.exposure * equity - invested)
-    cash_eff = max(0.0, min(cash, room))
-    lot = lot_unit * p.exposure
-    slots = _affordable(cash_eff, lot)
-    budget = min(cash, room, slots * lot)
+    slots = _affordable(cash, lot_unit)
+    budget = min(cash, slots * lot_unit)
     n = len(cands)
     admitted = [cand for pos, cand in enumerate(cands) if (n - pos) / n > 0.5]
     spent = 0.0
@@ -246,7 +213,7 @@ def on_candle(ctx: StrategyContext) -> None:
         mult = fund_score(ctx, cand.sym, _FUND_TILT)
         size = min(
             1.0,
-            lot * cand.score * vix_mult * slope_mult * vol_mult * mult / equity,
+            lot_unit * cand.score * vix_mult * slope_mult * mult / equity,
         )
         if spent + size * equity > budget:
             continue
@@ -330,42 +297,6 @@ def _vix_damp_mult(ctx: StrategyContext, p: Params) -> float:
     pct = percentile_rank(vix, vix.size - 1, VIX_BAND_WINDOW)
     excess = max(0.0, min(1.0, (pct - 0.5) / 0.5))
     return 1.0 - min(1.0, p.vix_damp) * excess
-
-
-def _record_equity(ctx: StrategyContext) -> None:
-    """Append this bar's equity, keeping only the trailing window.
-
-    Called once per bar from ``on_candle`` after the warmup return, so the
-    series is the run's own equity curve and nothing is read forward. The
-    buffer is capped at ``_VOL_MAX_POINTS`` so it cannot grow without bound.
-    """
-    points = list(ctx.shared.get(_VOL_CACHE_KEY, ()))
-    points.append(float(ctx.current_equity()))
-    ctx.shared[_VOL_CACHE_KEY] = points[-_VOL_MAX_POINTS:]
-
-
-def _vol_target_mult(ctx: StrategyContext, p: Params) -> float:
-    """Shrink-only size scale from the run's own realized equity volatility.
-
-    ``vol_target / realized_vol`` where ``realized_vol`` is the annualized
-    standard deviation of the last ``_VOL_WINDOW`` daily equity returns,
-    capped at 1.0 and floored at ``_VOL_FLOOR``. Neutral (1.0) when the target
-    is off, the recorded series is too short to read, or the realized vol is
-    not a positive finite number.
-    """
-    if p.vol_target <= 0.0:
-        return 1.0
-    points = list(ctx.shared.get(_VOL_CACHE_KEY, ()))
-    if len(points) < _VOL_WINDOW + 1:
-        return 1.0
-    eq = np.asarray(points[-(_VOL_WINDOW + 1) :], dtype=float)
-    prev = eq[:-1]
-    if np.any(prev <= 0.0):
-        return 1.0
-    realized = float(np.std((eq[1:] - prev) / prev)) * _VOL_ANNUAL_SQRT
-    if not np.isfinite(realized) or realized <= 0.0:
-        return 1.0
-    return max(_VOL_FLOOR, min(1.0, p.vol_target / realized))
 
 
 def _vix_band_slope_mult(ctx: StrategyContext, p: Params) -> float:
