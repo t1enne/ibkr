@@ -1,29 +1,42 @@
 """Static policy gate for the repo, wired into ``make check`` as ``make policy``.
 
-Three rules, stdlib only (``ast`` + ``pathlib``):
+Stdlib only (``ast``, ``pathlib``, ``subprocess``). Three rule families:
 
 1. ``test-loc`` — code LOC in test files (any ``tests/`` directory,
    ``test_*.py``, ``conftest.py``) must stay **< 25%** of total Python code
-   LOC. Code LOC = non-blank, non-comment lines.
+   LOC. Code LOC = non-blank, non-comment lines. The summary also ranks the
+   per-package test-loc share so the number says where the fat is.
 2. ``arity`` — no function takes more than **3** parameters. ``self``/``cls``
    are excluded; ``*args`` and ``**kwargs`` each count as one parameter.
 3. ``no-mock`` / fixtures only — test files must not import mock-object
    libraries (``unittest.mock``, ``pytest_mock``, ``mock``) nor take the
    ``mocker`` or ``monkeypatch`` fixtures. The only allowed test double is
-   ``respx`` playback of payloads loaded from a ``tests/fixtures/`` directory:
-   inline ``httpx.Response(json=...)`` stand-ins and respx tests with no
-   fixtures reference are violations.
+   ``respx`` playback of payloads loaded from a real, non-empty
+   ``tests/fixtures/`` directory: inline ``httpx.Response`` or ``respx``
+   route payloads, payloads bound to literals in the same function scope, and
+   respx tests with no fixtures evidence are violations.
 
-Prints one ``path:line: rule — detail`` line per violation, then a summary line
-with the measured test LOC ratio and per-rule counts. Exits 1 when any rule
-fails, 0 otherwise. The gate is allowed to fail on an existing tree.
+Violations are compared against a per-rule baseline
+(``scripts/policy_baseline.json``): a rule whose count exceeds its accepted
+baseline fails, counts at or under it pass and are reported.
+``--update-baseline`` writes the current counts; ``--changed <rev>`` limits
+violations to files changed against ``<rev>`` while the test-loc ratio stays
+tree-wide; ``--report`` lists the largest test files by code LOC.
+
+Prints one ``path:line: rule — detail`` line per violation, a per-package
+test-loc breakdown, and one summary line. Exits 1 on any regression, a failing
+ratio, or an empty scan; 0 otherwise.
 """
 
 from __future__ import annotations
 
+import argparse
 import ast
+import json
+import subprocess
 import sys
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 PARAM_LIMIT = 3
@@ -33,6 +46,11 @@ SKIP_PARTS = frozenset({"__pycache__", ".venv", ".git", ".ruff_cache"})
 BANNED_MODULES = ("unittest.mock", "pytest_mock", "mock")
 BANNED_FIXTURES = ("monkeypatch", "mocker")
 PAYLOAD_KWARGS = ("json", "content", "data", "text")
+RESPX_METHODS = ("get", "post", "put", "patch", "delete", "options", "head", "route")
+KNOWN_RULES = ("arity", "inline-response", "no-mock", "parse", "respx-no-fixture")
+BASELINE_REL = "scripts/policy_baseline.json"
+PACKAGE_LIMIT = 5
+REPORT_LIMIT = 10
 
 
 @dataclass(frozen=True)
@@ -57,12 +75,55 @@ class Violation:
 
 
 @dataclass(frozen=True)
+class FileStat:
+    """Code LOC for one scanned file."""
+
+    rel: str
+    loc: int
+    is_test: bool
+
+
+@dataclass(frozen=True)
+class PackageStat:
+    """Code LOC totals for one package bucket."""
+
+    name: str
+    test_loc: int
+    total_loc: int
+
+
+@dataclass(frozen=True)
 class Report:
     """Everything one scan measured."""
 
     violations: tuple[Violation, ...]
     test_loc: int
     total_loc: int
+    scanned_files: int
+    packages: tuple[PackageStat, ...]
+    top_tests: tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True)
+class Health:
+    """Ratchet evaluation of a report against a baseline."""
+
+    passed: bool
+    regressions: tuple[str, ...]
+    counts: tuple[tuple[str, int], ...]
+    baseline: tuple[tuple[str, int], ...]
+    changed_rev: str | None
+    baseline_updated: bool
+
+
+@dataclass(frozen=True)
+class Options:
+    """Parsed command-line options."""
+
+    root: Path
+    changed: str | None
+    update_baseline: bool
+    report: bool
 
 
 def code_loc(source: str) -> int:
@@ -84,6 +145,14 @@ def is_test_path(path: Path) -> bool:
     )
 
 
+def package_of(rel: str) -> str:
+    """Bucket a repo-relative path into its top-level or ``src/<pkg>`` package."""
+    parts = rel.split("/")
+    if parts[0] == "src" and len(parts) > 2:
+        return f"{parts[0]}/{parts[1]}"
+    return parts[0]
+
+
 def param_count(node: ast.FunctionDef | ast.AsyncFunctionDef) -> int:
     """Count a function's parameters; ``self``/``cls`` excluded, varargs count 1."""
     args = node.args
@@ -101,13 +170,147 @@ def ratio_ok(test_loc: int, total_loc: int) -> bool:
     return test_loc / total_loc < TEST_RATIO_LIMIT
 
 
-def _iter_functions(tree: ast.Module):
+def package_ratio(stat: PackageStat) -> float:
+    """Test share of one package's code LOC."""
+    if stat.total_loc <= 0:
+        return 0.0
+    return stat.test_loc / stat.total_loc
+
+
+def aggregate_packages(files: Sequence[FileStat]) -> tuple[PackageStat, ...]:
+    """Sum test and total LOC per package bucket."""
+    buckets: dict[str, tuple[int, int]] = {}
+    for file in files:
+        name = package_of(file.rel)
+        test_loc, total_loc = buckets.get(name, (0, 0))
+        next_test = test_loc + (file.loc if file.is_test else 0)
+        buckets[name] = (next_test, total_loc + file.loc)
+    return tuple(
+        PackageStat(name=name, test_loc=test_loc, total_loc=total_loc)
+        for name, (test_loc, total_loc) in sorted(buckets.items())
+    )
+
+
+def rank_packages(
+    files: Sequence[FileStat], limit: int = PACKAGE_LIMIT
+) -> tuple[PackageStat, ...]:
+    """Worst test-loc packages first, capped at ``limit``."""
+    stats = [stat for stat in aggregate_packages(files) if stat.test_loc > 0]
+    stats.sort(key=lambda stat: (-package_ratio(stat), -stat.test_loc, stat.name))
+    return tuple(stats[:limit])
+
+
+def top_test_files(
+    files: Sequence[FileStat], limit: int = REPORT_LIMIT
+) -> tuple[tuple[str, int], ...]:
+    """Largest test files first by code LOC, capped at ``limit``."""
+    rows = [(file.rel, file.loc) for file in files if file.is_test]
+    rows.sort(key=lambda row: (-row[1], row[0]))
+    return tuple(rows[:limit])
+
+
+def build_report(
+    violations: tuple[Violation, ...],
+    files: tuple[FileStat, ...],
+    scanned_files: int,
+) -> Report:
+    """Assemble a report from the per-file scan results."""
+    total_loc = sum(file.loc for file in files)
+    test_loc = sum(file.loc for file in files if file.is_test)
+    return Report(
+        violations=violations,
+        test_loc=test_loc,
+        total_loc=total_loc,
+        scanned_files=scanned_files,
+        packages=rank_packages(files),
+        top_tests=top_test_files(files),
+    )
+
+
+def counts_by_rule(violations: Sequence[Violation]) -> dict[str, int]:
+    """Count violations per rule name."""
+    counts: dict[str, int] = {}
+    for violation in violations:
+        counts[violation.rule] = counts.get(violation.rule, 0) + 1
+    return counts
+
+
+def baseline_from_counts(counts: Mapping[str, int]) -> dict[str, int]:
+    """Build a baseline covering every known rule plus any observed rule."""
+    rules = sorted(set(KNOWN_RULES) | set(counts))
+    return {rule: counts.get(rule, 0) for rule in rules}
+
+
+def ratchet_regressions(
+    counts: Mapping[str, int], baseline: Mapping[str, int]
+) -> tuple[str, ...]:
+    """Rules whose observed count exceeded the accepted baseline."""
+    rules = sorted(set(counts) | set(baseline))
+    return tuple(rule for rule in rules if counts.get(rule, 0) > baseline.get(rule, 0))
+
+
+def serialize_baseline(baseline: Mapping[str, int]) -> str:
+    """Render a baseline as stable, newline-terminated JSON."""
+    return json.dumps(dict(sorted(baseline.items())), indent=2) + "\n"
+
+
+def parse_baseline(text: str) -> dict[str, int]:
+    """Parse baseline JSON, rejecting malformed rule counts."""
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc.msg}") from exc
+    if not isinstance(raw, dict):
+        raise TypeError("baseline must be a JSON object")
+    out: dict[str, int] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or isinstance(value, bool):
+            raise TypeError("baseline entries must map rule names to integer counts")
+        if not isinstance(value, int):
+            raise TypeError("baseline entries must map rule names to integer counts")
+        out[key] = value
+    return out
+
+
+def load_baseline(path: Path) -> dict[str, int]:
+    """Read the baseline file; a missing file means an all-zero baseline."""
+    if not path.is_file():
+        return {}
+    return parse_baseline(path.read_text(encoding="utf-8"))
+
+
+def write_baseline(path: Path, baseline: Mapping[str, int]) -> None:
+    """Persist a baseline file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(serialize_baseline(baseline), encoding="utf-8")
+
+
+def evaluate(
+    report: Report, baseline: Mapping[str, int], changed_rev: str | None
+) -> Health:
+    """Compare a report's per-rule counts against the baseline."""
+    counts = counts_by_rule(report.violations)
+    regressions = ratchet_regressions(counts, baseline)
+    passed = ratio_ok(report.test_loc, report.total_loc) and not regressions
+    return Health(
+        passed=passed,
+        regressions=regressions,
+        counts=tuple(sorted(counts.items())),
+        baseline=tuple(sorted(baseline.items())),
+        changed_rev=changed_rev,
+        baseline_updated=False,
+    )
+
+
+def _iter_functions(
+    tree: ast.Module,
+) -> Iterator[ast.FunctionDef | ast.AsyncFunctionDef]:
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             yield node
 
 
-def _iter_args(args: ast.arguments):
+def _iter_args(args: ast.arguments) -> Iterator[ast.arg]:
     yield from args.posonlyargs
     yield from args.args
     yield from args.kwonlyargs
@@ -184,6 +387,24 @@ def _is_literal(node: ast.expr) -> bool:
     )
 
 
+def _is_plain_literal(node: ast.expr) -> bool:
+    """True for values built only from constants and literal containers."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.JoinedStr):
+        return all(isinstance(value, ast.Constant) for value in node.values)
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_is_plain_literal(element) for element in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(
+            key is not None and _is_plain_literal(key) and _is_plain_literal(value)
+            for key, value in zip(node.keys, node.values)
+        )
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        return _is_plain_literal(node.operand)
+    return False
+
+
 def _is_httpx_response(target: Target, func: ast.expr) -> bool:
     if isinstance(func, ast.Attribute) and func.attr == "Response":
         base: ast.expr = func.value
@@ -195,25 +416,109 @@ def _is_httpx_response(target: Target, func: ast.expr) -> bool:
     return False
 
 
+def _respx_route_label(func: ast.expr) -> str | None:
+    if not isinstance(func, ast.Attribute) or func.attr not in RESPX_METHODS:
+        return None
+    base: ast.expr = func.value
+    while isinstance(base, ast.Attribute):
+        base = base.value
+    if isinstance(base, ast.Name) and base.id == "respx":
+        return f"respx.{func.attr}"
+    return None
+
+
+def _respx_func_label(func: ast.expr) -> str | None:
+    route = _respx_route_label(func)
+    if route is not None:
+        return route
+    if (
+        isinstance(func, ast.Attribute)
+        and func.attr == "mock"
+        and isinstance(func.value, ast.Call)
+    ):
+        inner = _respx_route_label(func.value.func)
+        if inner is not None:
+            return f"{inner}().mock"
+    return None
+
+
+def _payload_call_label(target: Target, func: ast.expr) -> str | None:
+    if _is_httpx_response(target, func):
+        return "httpx.Response"
+    return _respx_func_label(func)
+
+
+def _scope_items(scope: ast.AST) -> Iterator[ast.AST]:
+    """Walk one scope without descending into nested function bodies."""
+    stack = list(ast.iter_child_nodes(scope))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            continue
+        stack.extend(ast.iter_child_nodes(node))
+
+
+def _literal_bindings(scope: ast.AST) -> frozenset[str]:
+    """Names assigned purely literal values in one scope."""
+    names: set[str] = set()
+    for node in _scope_items(scope):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and _is_plain_literal(node.value)
+        ):
+            names.add(node.targets[0].id)
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.value is not None
+            and _is_plain_literal(node.value)
+        ):
+            names.add(node.target.id)
+    return frozenset(names)
+
+
+def _payload_kwarg_problem(kw: ast.keyword, literal_names: frozenset[str]) -> bool:
+    if kw.arg not in PAYLOAD_KWARGS:
+        return False
+    if _is_literal(kw.value):
+        return True
+    return isinstance(kw.value, ast.Name) and kw.value.id in literal_names
+
+
+def _iter_scopes(tree: ast.Module) -> Iterator[ast.AST]:
+    yield tree
+    yield from _iter_functions(tree)
+
+
 def _inline_payload_violations(target: Target) -> list[Violation]:
     out: list[Violation] = []
-    for node in ast.walk(target.tree):
-        if not isinstance(node, ast.Call):
-            continue
-        if not _is_httpx_response(target, node.func):
-            continue
-        for kw in node.keywords:
-            if kw.arg in PAYLOAD_KWARGS and _is_literal(kw.value):
-                out.append(
-                    Violation(
-                        target.rel,
-                        node.lineno,
-                        "inline-response",
-                        f"inline httpx.Response {kw.arg}= payload — "
-                        "load it from tests/fixtures/",
+    for scope in _iter_scopes(target.tree):
+        literal_names = _literal_bindings(scope)
+        for node in _scope_items(scope):
+            if not isinstance(node, ast.Call):
+                continue
+            label = _payload_call_label(target, node.func)
+            if label is None:
+                continue
+            for kw in node.keywords:
+                if not _payload_kwarg_problem(kw, literal_names):
+                    continue
+                detail = (
+                    f"inline {label} {kw.arg}= payload — load it from tests/fixtures/"
+                )
+                if isinstance(kw.value, ast.Name):
+                    detail = (
+                        f"inline {label} {kw.arg}={kw.value.id} (literal value) — "
+                        "load it from tests/fixtures/"
                     )
+                out.append(
+                    Violation(target.rel, node.lineno, "inline-response", detail)
                 )
                 break
+    out.sort(key=lambda violation: violation.line)
     return out
 
 
@@ -234,7 +539,7 @@ def _respx_violations(target: Target) -> list[Violation]:
     line = _respx_import_line(target)
     if line is None:
         return []
-    if target.has_fixture_context or "fixtures" in target.source:
+    if target.has_fixture_context:
         return []
     return [
         Violation(
@@ -257,17 +562,79 @@ def check_target(target: Target) -> list[Violation]:
     return violations
 
 
-def _fixture_context(path: Path) -> bool:
-    directory = path.parent
-    if (directory / "fixtures").is_dir():
+def _is_fixtures_literal(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    normalized = value.replace("\\", "/").rstrip("/")
+    return normalized == "fixtures" or normalized.endswith("/fixtures")
+
+
+def _references_fixtures(source: str) -> bool:
+    """True when a source file has a string literal naming a fixtures dir."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return False
+    return any(
+        isinstance(node, ast.Constant) and _is_fixtures_literal(node.value)
+        for node in ast.walk(tree)
+    )
+
+
+def _fixtures_dir_has_files(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    try:
+        return any(child.is_file() for child in directory.iterdir())
+    except OSError:
+        return False
+
+
+def _nearest_tests_dir(path: Path) -> Path | None:
+    for parent in path.parents:
+        if parent.name == "tests":
+            return parent
+    return None
+
+
+def _has_fixtures_nearby(path: Path) -> bool:
+    if _fixtures_dir_has_files(path.parent / "fixtures"):
         return True
-    for conftest in directory.glob("conftest.py"):
-        try:
-            if "fixtures" in conftest.read_text(encoding="utf-8"):
-                return True
-        except OSError:
+    tests_dir = _nearest_tests_dir(path)
+    return tests_dir is not None and _fixtures_dir_has_files(tests_dir / "fixtures")
+
+
+def _imported_conftest_modules(tree: ast.Module) -> tuple[str, ...]:
+    modules: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or node.level != 0:
             continue
-    return False
+        module = node.module or ""
+        if module == "conftest" or module.endswith(".conftest"):
+            modules.append(module)
+    return tuple(modules)
+
+
+def _conftest_has_fixture_evidence(root: Path, module: str) -> bool:
+    conftest = root / (module.replace(".", "/") + ".py")
+    if not conftest.is_file() or not _fixtures_dir_has_files(
+        conftest.parent / "fixtures"
+    ):
+        return False
+    try:
+        source = conftest.read_text(encoding="utf-8")
+    except OSError, UnicodeDecodeError:
+        return False
+    return _references_fixtures(source)
+
+
+def _fixture_context(path: Path, root: Path, tree: ast.Module) -> bool:
+    if _has_fixtures_nearby(path):
+        return True
+    return any(
+        _conftest_has_fixture_evidence(root, module)
+        for module in _imported_conftest_modules(tree)
+    )
 
 
 def _iter_python_files(root: Path) -> list[Path]:
@@ -284,16 +651,21 @@ def _iter_python_files(root: Path) -> list[Path]:
     return out
 
 
-def scan(root: Path) -> Report:
+def scan(root: Path, *, changed: frozenset[str] | None = None) -> Report:
     """Scan every Python file under the policy roots of ``root``."""
     violations: list[Violation] = []
-    test_loc = 0
-    total_loc = 0
-    for path in _iter_python_files(root):
+    files: list[FileStat] = []
+    paths = _iter_python_files(root)
+    for path in paths:
         rel = path.relative_to(root).as_posix()
         try:
             source = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
+        except OSError, UnicodeDecodeError:
+            continue
+        is_test = is_test_path(path)
+        loc = code_loc(source)
+        files.append(FileStat(rel=rel, loc=loc, is_test=is_test))
+        if changed is not None and rel not in changed:
             continue
         try:
             tree = ast.parse(source, filename=rel)
@@ -306,16 +678,16 @@ def scan(root: Path) -> Report:
             rel=rel,
             source=source,
             tree=tree,
-            is_test=is_test_path(path),
-            has_fixture_context=_fixture_context(path),
+            is_test=is_test,
+            has_fixture_context=_fixture_context(path, root, tree)
+            if is_test
+            else False,
         )
         violations.extend(check_target(target))
-        loc = code_loc(source)
-        total_loc += loc
-        if target.is_test:
-            test_loc += loc
-    violations.sort(key=lambda v: (v.rel, v.line, v.rule))
-    return Report(tuple(violations), test_loc, total_loc)
+    violations.sort(
+        key=lambda violation: (violation.rel, violation.line, violation.rule)
+    )
+    return build_report(tuple(violations), tuple(files), len(paths))
 
 
 def render_violation(violation: Violation) -> str:
@@ -323,30 +695,193 @@ def render_violation(violation: Violation) -> str:
     return f"{violation.rel}:{violation.line}: {violation.rule} — {violation.detail}"
 
 
-def summary_line(report: Report, passed: bool) -> str:
-    """Render the measured ratio plus per-rule violation counts."""
-    counts: dict[str, int] = {}
-    for violation in report.violations:
-        counts[violation.rule] = counts.get(violation.rule, 0) + 1
+def package_breakdown_line(report: Report) -> str:
+    """Render the worst per-package test-loc shares."""
+    if not report.packages:
+        return "test-loc by package (worst first): none"
+    parts = [
+        f"{stat.name} {100.0 * package_ratio(stat):.1f}% "
+        f"({stat.test_loc}/{stat.total_loc})"
+        for stat in report.packages
+    ]
+    return "test-loc by package (worst first): " + ", ".join(parts)
+
+
+def top_tests_line(report: Report) -> str:
+    """Render the largest test files by code LOC."""
+    if not report.top_tests:
+        return "top test files by code LOC: none"
+    parts = [f"{rel} ({loc})" for rel, loc in report.top_tests]
+    return "top test files by code LOC: " + ", ".join(parts)
+
+
+def _baseline_status(health: Health) -> str:
+    counts = dict(health.counts)
+    baselines = dict(health.baseline)
+    if health.baseline_updated:
+        details = [f"{rule}={count}" for rule, count in health.counts if count]
+        return "updated (" + (", ".join(details) or "all zero") + ")"
+    if health.regressions:
+        detail = ", ".join(
+            f"{rule} {counts.get(rule, 0)}/{baselines.get(rule, 0)}"
+            for rule in health.regressions
+        )
+        return f"FAIL ({detail})"
+    details = []
+    for rule in sorted(set(counts) | set(baselines)):
+        count = counts.get(rule, 0)
+        accepted = baselines.get(rule, 0)
+        if count or accepted:
+            details.append(f"{rule} {count}/{accepted}")
+    if not details:
+        return "ok (all zero)"
+    return "ok (" + ", ".join(details) + ")"
+
+
+def summary_line(report: Report, health: Health) -> str:
+    """Render the measured ratio plus violation and ratchet counts."""
+    counts = dict(health.counts)
     breakdown = ", ".join(f"{rule}={n}" for rule, n in sorted(counts.items())) or "none"
     ratio = 100.0 * report.test_loc / report.total_loc if report.total_loc else 0.0
-    status = "PASS" if passed else "FAIL"
+    status = "PASS" if health.passed else "FAIL"
+    scope = ""
+    if health.changed_rev is not None:
+        scope = f" · changed vs {health.changed_rev} (test-loc ratio is tree-wide)"
     return (
         f"policy {status} — test-loc {ratio:.1f}% "
         f"({report.test_loc}/{report.total_loc} code lines, "
         f"limit <{TEST_RATIO_LIMIT:.0%}) · violations: "
-        f"{len(report.violations)} ({breakdown})"
+        f"{len(report.violations)} ({breakdown}) · baseline: "
+        f"{_baseline_status(health)}{scope}"
     )
 
 
-def main() -> int:
-    root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path.cwd()
-    report = scan(root)
-    passed = not report.violations and ratio_ok(report.test_loc, report.total_loc)
+def empty_scan_reason(root: Path, report: Report) -> str | None:
+    """Explain why a scan is empty, or return None when it is valid."""
+    if report.scanned_files == 0:
+        roots = ", ".join(f"{name}/" for name in SCAN_ROOTS)
+        return f"empty scan: no Python files found under {roots} below {root}"
+    if not (root / "src").is_dir():
+        return f"empty scan: no src/ directory under {root} — run from the repo root"
+    return None
+
+
+def _git_output(args: Sequence[str], cwd: Path) -> str:
+    completed = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        detail = completed.stderr.strip() or f"exit {completed.returncode}"
+        raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
+    return completed.stdout
+
+
+def _repo_top(root: Path) -> Path:
+    try:
+        top = _git_output(("rev-parse", "--show-toplevel"), root).strip()
+    except RuntimeError:
+        return root
+    return Path(top) if top else root
+
+
+def changed_paths(rev: str, root: Path) -> frozenset[str]:
+    """Paths changed against ``rev``, relative to the scanned ``root``."""
+    top = _repo_top(root)
+    names = _git_output(("diff", "--name-only", rev), root).splitlines()
+    resolved_root = root.resolve()
+    out: set[str] = set()
+    for name in names:
+        if not name:
+            continue
+        try:
+            out.add((top / name).resolve().relative_to(resolved_root).as_posix())
+        except ValueError:
+            continue
+    return frozenset(out)
+
+
+def parse_args(argv: Sequence[str]) -> Options:
+    """Parse CLI flags, keeping a plain invocation root-defaulted to cwd."""
+    parser = argparse.ArgumentParser(description="Static policy gate for the repo.")
+    parser.add_argument(
+        "root", nargs="?", default=None, help="scan root (default: cwd)"
+    )
+    parser.add_argument(
+        "--changed",
+        metavar="REV",
+        default=None,
+        help="only report violations in files changed against REV",
+    )
+    parser.add_argument(
+        "--update-baseline",
+        action="store_true",
+        help="write current per-rule counts to the baseline file",
+    )
+    parser.add_argument(
+        "--report",
+        action="store_true",
+        help="print the largest test files by code LOC",
+    )
+    args = parser.parse_args(list(argv))
+    return Options(
+        root=Path(args.root) if args.root is not None else Path.cwd(),
+        changed=args.changed,
+        update_baseline=bool(args.update_baseline),
+        report=bool(args.report),
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    options = parse_args(sys.argv[1:] if argv is None else argv)
+    root = options.root.resolve()
+    if not root.is_dir():
+        print(f"policy FAIL — scan root does not exist: {root}")
+        return 1
+    if options.update_baseline and options.changed is not None:
+        print("policy FAIL — --update-baseline cannot be combined with --changed")
+        return 1
+    changed: frozenset[str] | None = None
+    if options.changed is not None:
+        try:
+            changed = changed_paths(options.changed, root)
+        except RuntimeError as exc:
+            print(f"policy FAIL — {exc}")
+            return 1
+    report = scan(root, changed=changed)
+    reason = empty_scan_reason(root, report)
+    if reason is not None:
+        print(f"policy FAIL — {reason}")
+        return 1
+    baseline_path = root / BASELINE_REL
+    updated = False
+    if options.update_baseline:
+        baseline = baseline_from_counts(counts_by_rule(report.violations))
+        try:
+            write_baseline(baseline_path, baseline)
+        except OSError as exc:
+            print(f"policy FAIL — cannot write baseline {baseline_path}: {exc}")
+            return 1
+        updated = True
+    else:
+        try:
+            baseline = load_baseline(baseline_path)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"policy FAIL — cannot read baseline {baseline_path}: {exc}")
+            return 1
+    health = evaluate(report, baseline, options.changed)
+    if updated:
+        health = replace(health, baseline_updated=True)
     for violation in report.violations:
         print(render_violation(violation))
-    print(summary_line(report, passed))
-    return 0 if passed else 1
+    print(package_breakdown_line(report))
+    if options.report:
+        print(top_tests_line(report))
+    print(summary_line(report, health))
+    return 0 if health.passed else 1
 
 
 if __name__ == "__main__":

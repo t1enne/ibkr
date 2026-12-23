@@ -143,22 +143,34 @@ uv run ibkr bt combo a.json b.json --weights "0.6,0.4"  # blend legs, one report
 
 1. **test-loc** — code LOC (non-blank, non-comment) in test files (any
    `tests/` directory, `test_*.py`, `conftest.py`) must be **< 25%** of total
-   Python code LOC scanned under `src/`, `tests/`, `scripts/`.
+   Python code LOC scanned under `src/`, `tests/`, `scripts/`. The summary
+   prints the worst per-package test-loc shares; `--report` lists the largest
+   test files by code LOC.
 2. **arity** — no function takes more than **3** parameters (4+ fails).
    `self`/`cls` are excluded; `*args` and `**kwargs` each count as one
    parameter. Positional and keyword-only parameters both count.
 3. **no-mock** — tests must not import mock-object libraries
    (`unittest.mock`, `pytest_mock`, `mock`) nor take the `mocker` or
    `monkeypatch` fixtures. The only allowed test double is **respx playback of
-   captured fixtures** loaded from a `tests/fixtures/` directory: inline
-   `httpx.Response(json=...)` payloads and respx tests with no fixtures
-   reference are violations.
+   captured fixtures** loaded from a real, non-empty `tests/fixtures/`
+   directory beside the test or under its nearest `tests/` ancestor (or via an
+   imported conftest naming an actual fixtures dir). Inline payloads passed to
+   `httpx.Response(...)` or `respx.<method>(...)` as literals, or as names
+   bound to literals in the same function scope, are violations, as are respx
+   tests with no fixtures evidence.
 
-Strategy modules are NOT exempt from the arity or mock rules. Output is one
-`path:line: rule — detail` line per violation plus a summary line with the
-measured test LOC ratio and per-rule counts; exit 1 when any rule fails. The
-gate is allowed to fail on the current tree — violations are paid down as
-follow-up work, not by loosening the gate.
+Strategy modules are NOT exempt from the arity or mock rules. The gate is a
+ratchet: per-rule counts are compared against accepted counts in
+`scripts/policy_baseline.json`; a rule whose count exceeds its baseline fails,
+while counts at or under it pass and are reported. `--update-baseline`
+rewrites that file from the current counts (it refuses `--changed`).
+`--changed <rev>` reports violations only for files changed against `<rev>`
+(`git diff --name-only`), while the test-loc ratio stays tree-wide and the
+summary says so. An empty scan (no Python files, or no `src/` under the scan
+root) fails loudly with exit 1 instead of silently passing. Output is one
+`path:line: rule — detail` line per violation, the package breakdown line,
+optional `--report` line, and one summary line; exit 1 on any failure, 0
+otherwise.
 
 ### Fills: rejected or scaled = results not solid
 
