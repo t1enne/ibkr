@@ -612,6 +612,7 @@ def trades_for_frame(payload: Payload, symbol: str, interval: str) -> pd.DataFra
         "position",
         "qty",
         "entry_time",
+        "entry_fill_time",
         "entry_price",
         "exit_time",
         "exit_price",
@@ -1050,6 +1051,15 @@ def _add_profiles(
             )
 
 
+def _entry_x(sub: pd.DataFrame) -> pd.Series:
+    """Open-glyph x: the entry FILL bar when recorded, else the signal bar."""
+    signal = pd.to_datetime(sub["entry_time"])
+    if "entry_fill_time" not in sub.columns:
+        return signal
+    fill = pd.to_datetime(sub["entry_fill_time"])
+    return fill.where(fill.notna(), signal)
+
+
 def _add_open_markers(
     fig: go.Figure, trades: pd.DataFrame, row: int | None = None
 ) -> None:
@@ -1067,7 +1077,7 @@ def _add_open_markers(
         _add_trace(
             fig,
             go.Scatter(
-                x=pd.to_datetime(sub["entry_time"]),
+                x=_entry_x(sub),
                 y=sub["entry_price"],
                 mode="text",
                 text=[glyph] * len(sub),
