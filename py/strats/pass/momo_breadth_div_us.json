@@ -5,6 +5,10 @@
 	"trading_end": "2026-12-10",
 	"initial_capital": 100000,
 	"strategy_type": "momo_breadth_div",
+	"exec_bars": [
+		"30m",
+		"1d"
+	],
 	"bars": [
 		"1h",
 		"1d"

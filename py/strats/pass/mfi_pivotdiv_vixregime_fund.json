@@ -5,6 +5,10 @@
 	"trading_end": "2026-12-08",
 	"initial_capital": 50000,
 	"strategy_type": "mfi_pivotdiv_vixregime_fund",
+	"exec_bars": [
+		"30m",
+		"1d"
+	],
 	"bars": [
 		"1d"
 	],
