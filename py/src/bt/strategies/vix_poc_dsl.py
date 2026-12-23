@@ -66,6 +66,7 @@ _VIX_MIN_PRINTS = 60  # minimum grid rows before the rank gates anything
 _VIX_HI_SPLIT = 0.75  # hi-VIX regime = rank >= split, for the bracket mults
 _CASH_CAP = 0.95  # structural cohort headroom vs signal-bar free cash
 _H1_SIZE_FLOOR = 0.25  # lowest hourly damping factor (keeps the arm consumable)
+_MIN_TICKET_FRAC = 0.01  # min ticket as a fraction of starting capital
 
 
 @dataclass(frozen=True)
@@ -414,11 +415,15 @@ def _emit_cohort(ctx: StrategyContext, pending: list[_PendingEntry]) -> None:
 
     One factor scales the whole cohort when its planned notional exceeds
     ``_CASH_CAP`` times free cash, so cohort ordering cannot decide funding.
-    Entries with zero funded size keep their arm unconsumed.
+    Entries with zero funded size keep their arm unconsumed; entries whose
+    notional is below ``_MIN_TICKET_FRAC`` of the starting capital are dropped
+    and their arm consumed.
     """
     if not pending:
         return
     states: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
+    min_ticket = _MIN_TICKET_FRAC * float(ctx.state.portfolio.initial_capital)
+    assert np.isfinite(min_ticket) and min_ticket >= 0.0
     equity = ctx.current_equity()
     if not (np.isfinite(equity) and equity > 0.0):
         return
@@ -440,10 +445,19 @@ def _emit_cohort(ctx: StrategyContext, pending: list[_PendingEntry]) -> None:
     for entry, size in plans:
         eff = size * scale
         px = float(entry.close)
+        if eff * equity < min_ticket:
+            # Junk ticket: drop it and consume the arm so it never retries.
+            states[entry.sym] = _consume_arm(entry.state)
+            continue
         if eff <= 0.0 or round(eff * equity / px, 4) <= 0.0:
             continue
         _enter(ctx, entry, eff)
         states[entry.sym] = _seed_entry_state(entry.state, px)
+
+
+def _consume_arm(state: _State) -> _State:
+    """Expire the arm without opening a position (mirrors seed's arm reset)."""
+    return replace(state, armed=0, age=0, flip_streak=0, hold_bars=0, entry_px=0.0)
 
 
 def _seed_entry_state(state: _State, close: float) -> _State:
