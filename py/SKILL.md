@@ -373,7 +373,7 @@ The `bt run` report contains:
 - **Drawdown periods** — worst 5 drawdowns with dates and duration
 - **Trade log** — every trade with entry/exit times, prices, PnL, direction, reason, SL/TP levels. **Omitted by default** (big runs can hold thousands): pass `--trades` to print/serialize the full list. Off, every format still reports the count — text keeps the `Trades` header as a one-line note, `json`/`jsonl`/`plot` carry a top-level `total_trades`.
 - **Statistics** — win rate, total trades, starting capital, total P&L, backtest duration
-- **Metrics table** — annual return, volatility, Sharpe, Calmar, Sortino, Omega, max drawdown, stability, skewness, kurtosis, alpha, beta, plus **Scaled Trades** (fills dropped for cash exhaustion). `sweep`/`split`/`optimize` reports use the shared canonical set (Sharpe, Ann, MaxDD, Kurt, Skew, Win, Trades, Scaled) and their `-F json` emits the identical per-run metric dict.
+- **Metrics table** — annual return, volatility, Sharpe, Calmar, Sortino, Omega, max drawdown, stability, skewness, kurtosis, alpha, beta, plus **Scaled Trades** and **Rejected Trades**: Scaled counts opening fills whose qty was reduced by a shared cohort cash scale, Rejected counts fills dropped for genuine cash exhaustion. `sweep`/`split`/`optimize` reports use the shared canonical set (Sharpe, Ann, MaxDD, Kurt, Skew, Win, Trades, Scaled/Rej) and their `-F json` emits the identical per-run metric dict.
 
 **Read the whole report before reporting.** A healthy Sharpe can hide fat tails
 (kurtosis/skewness), regime dependence (stability), or one symbol's bleed. Never
@@ -649,11 +649,14 @@ uv run ibkr bt sweep strat.json '{...grid...}' --sort-by sharpe_ratio --limit 5 
 
 Candle data loads once per distinct (symbol set, bar) and is window-sliced per
 combo — no per-combo reload. Every report (text and `-F json`) uses one
-canonical metric set — Sharpe, Ann, MaxDD, Kurt, Skew, Win, Trades, Scaled —
+canonical metric set — Sharpe, Ann, MaxDD, Kurt, Skew, Win, Trades, Scaled/Rej —
 so columns and JSON keys never drift; the `params` column is one `k=v` per
 line, so a wide grid grows row height rather than line width. `-F json` emits
-the same per-run metric dict (incl. `kurtosis`, `skewness`, `scaled_trades`)
-under each result's `metrics`.
+the same per-run metric dict (incl. `kurtosis`, `skewness`, `scaled_trades`,
+`rejected_trades`) under each result's `metrics`, plus an `ic` summary record. `bt sweep` and
+`bt optimize` append `IC`/`t` columns (per-bar rank IC of captured intent vs
+forward base-bar returns, horizon set by `--ic-horizon`; sweep `--sort-by`
+also accepts `ic`/`ic_t`).
 
 ### `bt split` — IS/OOS walk-forward validation
 
@@ -669,7 +672,7 @@ uv run ibkr bt split strats/<bucket>/<config>.json --is-end 2020-12-31 --format 
 ```
 
 Reports per-fold IS/OOS cells for every canonical metric (Sharpe, Ann, MaxDD,
-Kurt, Skew, Win, Trades, Scaled), plus a summary of mean/min OOS Sharpe and
+Kurt, Skew, Win, Trades, Scaled/Rej), plus a summary of mean/min OOS Sharpe and
 OOS→IS degradation. `-F json` emits the same per-run metric dict per fold's
 `is`/`oos`. Useful to check whether a strategy's edge survives out-of-sample
 rather than being curve-fit to the training window.
@@ -694,7 +697,8 @@ Honest about overfitting: per-fold tuning curve-fits the IS window, and the OOS
 result prices that cost. If mean OOS Sharpe holds up across folds the edge is
 likely real; if IS is strong but OOS collapses, the grid is fitting noise.
 Reports perf-fold chosen params + IS/OOS canonical metrics (same columns as
-`bt split`, incl. Scaled), plus mean/min OOS Sharpe.
+`bt split`, incl. Scaled/Rej) and the IC/t columns (JSON: `is_ic`/`oos_ic`), plus
+mean/min OOS Sharpe.
 
 **Neither `sweep`+`split` nor `optimize` is a clean test — both leak.**
 
@@ -722,8 +726,9 @@ shortfall SCALES a multi-open cohort (silent — entries land at `scale ×
 plan`), only a lone open rejects. Risk-sized entries then realize less $
 risk than authored. Cohort membership is order-sensitive (clock, data gaps,
 Stage 4 vs 6), so WHICH entries fill full / scaled / never depends on symbol
-list composition. Each report carries a `Scaled` metric — the count of fills
-the engine dropped for genuine cash exhaustion — so a non-zero value is
+list composition. Each report carries a `Scaled/Rej` column — the count of fills
+partially scaled (`scaled_trades`) over those rejected (`rejected_trades`) for
+genuine cash exhaustion — so a non-zero value is
 visible next to Sharpe/Kurt instead of buried in a stderr warning.
 `[bt] WARNING: N fill(s) rejected` or chronic over-subscription = metrics not
 comparable across symbol permutations or config edits. Fix sizing before

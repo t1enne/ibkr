@@ -21,12 +21,21 @@ from `sweep.py`. Mirrors the repo's `pure.py` convention.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
 from typing import Any
 
 import pandas as pd
 
+from src.bt.ic import (
+    IcSummary,
+    IntentCollector,
+    IntentScope,
+    ic_cells,
+    ic_dict,
+    ic_from_panels,
+    intent_panels,
+)
 from src.bt.report_metrics import (
     metric_cells,
     metric_cells_from_dict,
@@ -35,8 +44,9 @@ from src.bt.report_metrics import (
 )
 from src.bt.split import TestFold
 from src.bt.sweep import _flat_overrides, build_config, grid_combos
+from src.bt.table import LABEL_MAX_WIDTH, Col
 from src.bt.types import PortfolioResult, StrategyConfig
-from src.bt.window import WindowRun, run_window, window_has_data
+from src.bt.window import WindowRun, run_window, window_df, window_has_data
 from src.data.types import CandleWindow
 
 
@@ -50,6 +60,8 @@ class OptimizeResult:
     ]  # swept leaf values chosen on IS (dot-joined path -> value)
     is_metrics: dict[str, float | int]  # canonical metric_dict of the best IS combo
     oos: PortfolioResult
+    is_ic: IcSummary
+    oos_ic: IcSummary
 
     def oos_metric(self, name: str) -> float:
         return float(getattr(self.oos, name))
@@ -80,6 +92,7 @@ class OptimizeRequest:
     workers: int = 1
     max_gap: pd.Timedelta | None = None
     ports: OptimizePorts | None = None
+    ic_horizon: int = 1
 
 
 @dataclass(frozen=True)
@@ -100,37 +113,64 @@ class _SweepPlan:
     data: pd.DataFrame
     bm_df: pd.DataFrame | None
     runner: Callable[[WindowRun], PortfolioResult] = run_window
+    horizon: int = 1
+    htf_cache: dict[Any, Mapping[str, pd.DataFrame]] | None = None
 
 
 def _best_combo_on_window(
     plan: _SweepPlan,
     is_start: pd.Timestamp,
     is_end: pd.Timestamp,
-) -> tuple[dict[str, Any], PortfolioResult]:
-    """Run every patch combo on the IS window; return (best_patch, is_pf).
+) -> tuple[dict[str, Any], PortfolioResult, IcSummary]:
+    """Run every patch combo on the IS window; return (best_patch, is_pf, ic).
 
     The best combo is the one maximizing ``sort_metric`` on the IS window. All
     combos share the window-sliced feed and pre-loaded benchmark candles via
-    ``run_window`` — no per-combo data or benchmark reload.
+    ``run_window`` — no per-combo data or benchmark reload. The IS IC summary
+    of the winning combo is returned alongside it.
     """
+    from src.bt.engine.utils import cached_htf_feeds
+
     assert len(plan.merged_patches) >= 1
+    assert plan.htf_cache is not None
     best_patch: dict[str, Any] = plan.merged_patches[0]
     best_pf: PortfolioResult | None = None
+    best_ic: IcSummary | None = None
     best_val: float = float("-inf")
+    sliced = window_df(plan.data, is_end)
 
     for patch in plan.merged_patches:
         conf = build_config(plan.cfg, patch)
+        htf = cached_htf_feeds(plan.htf_cache, sliced, conf)
+        collector = IntentCollector()
         pf = plan.runner(
-            WindowRun(conf, plan.strat_mod, plan.data, plan.bm_df, is_start, is_end)
+            WindowRun(
+                conf,
+                plan.strat_mod,
+                sliced,
+                plan.bm_df,
+                is_start,
+                is_end,
+                signal_observer=collector.on_signal,
+                htf_feeds=htf,
+            )
         )
+        score, close = intent_panels(
+            sliced,
+            IntentScope(tuple(conf.symbols), is_start, is_end),
+            collector.signals(),
+        )
+        ic = ic_from_panels(score, close, plan.horizon)
         val = getattr(pf, plan.sort_metric)
         if val > best_val:
             best_val = val
             best_patch = patch
             best_pf = pf
+            best_ic = ic
 
     assert best_pf is not None  # merged_patches is non-empty
-    return best_patch, best_pf
+    assert best_ic is not None
+    return best_patch, best_pf, best_ic
 
 
 def _is_metrics(pf: PortfolioResult) -> dict[str, float | int]:
@@ -158,29 +198,47 @@ def _optimize_fold_worker(fold: TestFold) -> OptimizeResult:
         strat_mod=strat_mod,
         data=WORKER_STATE["data"],
         bm_df=WORKER_STATE.get("bm_df"),
+        horizon=WORKER_STATE["ic_horizon"],
+        htf_cache=WORKER_STATE["htf_cache"],
     )
     return _run_fold(plan, fold)
 
 
 def _run_fold(plan: _SweepPlan, fold: TestFold) -> OptimizeResult:
     """Tune on the fold's IS window, then validate the winner on its OOS window."""
-    best_patch, is_pf = _best_combo_on_window(plan, fold.is_start, fold.is_end)
+    from src.bt.engine.utils import cached_htf_feeds
+
+    best_patch, is_pf, is_ic = _best_combo_on_window(plan, fold.is_start, fold.is_end)
     best_conf = build_config(plan.cfg, best_patch)
+    assert plan.htf_cache is not None
+    oos_data = window_df(plan.data, fold.oos_end)
+    oos_htf = cached_htf_feeds(plan.htf_cache, oos_data, best_conf)
+    collector = IntentCollector()
     oos_pf = plan.runner(
         WindowRun(
             best_conf,
             plan.strat_mod,
-            plan.data,
+            oos_data,
             plan.bm_df,
             fold.oos_start,
             fold.oos_end,
+            signal_observer=collector.on_signal,
+            htf_feeds=oos_htf,
         )
     )
+    score, close = intent_panels(
+        oos_data,
+        IntentScope(tuple(best_conf.symbols), fold.oos_start, fold.oos_end),
+        collector.signals(),
+    )
+    oos_ic = ic_from_panels(score, close, plan.horizon)
     return OptimizeResult(
         fold=fold,
         best_params=_flat_overrides(plan.merge, best_patch),
         is_metrics=_is_metrics(is_pf),
         oos=oos_pf,
+        is_ic=is_ic,
+        oos_ic=oos_ic,
     )
 
 
@@ -213,6 +271,8 @@ def run_optimize(
             f"Unknown sort metric {sort_metric!r}; available: "
             f"{', '.join(sorted(_metric_names()))}"
         )
+    if request.ic_horizon < 1:
+        raise ValueError(f"ic_horizon must be >= 1, got {request.ic_horizon}")
 
     from src.bt import warmup_load_start
     from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy
@@ -282,6 +342,8 @@ def run_optimize(
             data=data,
             bm_df=bm_df,
             runner=runner,
+            horizon=request.ic_horizon,
+            htf_cache={},
         )
         results: list[OptimizeResult] = []
         for fold in folds:
@@ -302,6 +364,8 @@ def run_optimize(
                     "sort_metric": sort_metric,
                     "data": data,
                     "bm_df": bm_df,
+                    "ic_horizon": request.ic_horizon,
+                    "htf_cache": {},
                 },
                 on_complete=_stream,
             ),
@@ -334,6 +398,7 @@ def _fold_rows(r: OptimizeResult) -> tuple[tuple[str, ...], tuple[str, ...]]:
         f"{f.is_start.date()}→{f.is_end.date()}",
         params,
         *metric_cells_from_dict(r.is_metrics),
+        *ic_cells(r.is_ic),
     )
     oos_row = (
         "",
@@ -341,19 +406,21 @@ def _fold_rows(r: OptimizeResult) -> tuple[tuple[str, ...], tuple[str, ...]]:
         f"{f.oos_start.date()}→{f.oos_end.date()}",
         "",
         *metric_cells(r.oos),
+        *ic_cells(r.oos_ic),
     )
     return is_row, oos_row
 
 
-def _optimize_columns() -> tuple[tuple[str, str], ...]:
-    """Fold/phase/window/params columns plus the canonical metric columns."""
-    cols: list[tuple[str, str]] = [
-        ("Fold", "<"),
-        ("Phase", "<"),
-        ("Window", "<"),
-        ("Chosen params", "<"),
+def _optimize_columns() -> tuple[Col, ...]:
+    """Fold/phase/window/params columns plus canonical metrics and IC/t."""
+    cols: list[Col] = [
+        Col("Fold", "<"),
+        Col("Phase", "<"),
+        Col("Window", "<"),
+        Col("Chosen params", "<", max_width=LABEL_MAX_WIDTH),
     ]
-    cols.extend((label, ">") for label in metric_labels())
+    cols.extend(Col(label, ">") for label in metric_labels())
+    cols.extend((Col("IC", ">"), Col("t", ">")))
     return tuple(cols)
 
 
@@ -366,10 +433,10 @@ def render_optimize_report(results: list[OptimizeResult], agg: dict[str, float])
     scaled-fill count) carry the tail risk and sample-size story a Sharpe-only
     view hides.
     """
-    from src.bt.table import Col, Table, render
+    from src.bt.table import Table, render
 
     table = Table(
-        columns=tuple(Col(label, align) for label, align in _optimize_columns()),
+        columns=_optimize_columns(),
         rows=tuple(row for r in results for row in _fold_rows(r)),
     )
     lines = render(table)
@@ -399,6 +466,8 @@ def optimize_report_to_json(
                 "chosen_params": r.best_params,
                 "is": dict(r.is_metrics),
                 "oos": metric_dict(r.oos),
+                "is_ic": ic_dict(r.is_ic),
+                "oos_ic": ic_dict(r.oos_ic),
             }
             for r in results
         ],

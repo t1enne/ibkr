@@ -4,7 +4,7 @@ import pandas as pd
 
 from src.bt.optimize import OptimizePorts, OptimizeRequest, run_optimize
 from src.bt.split import TestFold
-from src.bt.state import PortfolioResult
+from src.bt.state import ActionType, PortfolioResult, TradeSignal
 from src.bt.types import StrategyConfig
 from src.bt.window import WindowRun
 from src.utils import parse_timestamp
@@ -59,6 +59,10 @@ def test_run_optimize_tunes_on_oos_bounded_by_scoped_windows() -> None:
     seen_oos: list[int] = []
 
     def _fake_run_window(run: WindowRun) -> PortfolioResult:
+        assert run.signal_observer is not None
+        mid = run.trading_start + (run.trading_end - run.trading_start) / 2
+        run.signal_observer(TradeSignal(ActionType.long, "A", run.trading_start, 100.0))
+        run.signal_observer(TradeSignal(ActionType.short, "A", mid, 100.0))
         x = run.cfg.strategy_params["x"]
         if run.trading_start >= pd.Timestamp("2021-01-04"):
             seen_oos.append(x)
@@ -66,7 +70,12 @@ def test_run_optimize_tunes_on_oos_bounded_by_scoped_windows() -> None:
         return _fake_pf(float(x), float(x) / 100.0)
 
     def _load(symbols, window, policy) -> pd.DataFrame:
-        return pd.DataFrame(index=pd.date_range("2020-01-02", "2023-01-01", freq="D"))
+        idx = pd.date_range("2020-01-02", "2023-01-01", freq="D")
+        frame = pd.DataFrame(
+            {("A", "close"): [100.0 + i for i in range(len(idx))]}, index=idx
+        )
+        frame.columns = pd.MultiIndex.from_tuples(frame.columns)
+        return frame
 
     results, agg = run_optimize(
         OptimizeRequest(
@@ -87,3 +96,4 @@ def test_run_optimize_tunes_on_oos_bounded_by_scoped_windows() -> None:
     assert all(abs(r.oos.sharpe_ratio - 3.0) < 1e-9 for r in results)
     assert agg["folds"] == 2
     assert abs(agg["mean_oos_sharpe"] - 3.0) < 1e-9
+    assert all(r.is_ic.n >= 1 and r.oos_ic.n >= 1 for r in results)

@@ -92,15 +92,17 @@ line like Sharpe can look healthy while kurtosis or a single symbol's bleed
 tells the real tale. Only trim the output when you are very sure the removed
 rows add no signal, and say when you cut it.
 
-Every report — `bt run|sweep|split|optimize`, text and `-F json` — draws its
-metric columns from one canonical set (Sharpe, Ann, MaxDD, Kurt, Skew, Win,
-Trades, Scaled, Rejected) defined in `src/bt/report_metrics.py`, so text
-columns and JSON keys cannot drift. `Scaled` is the count of opening fills
-whose qty was reduced by a shared cohort cash scale (`PortfolioResult.scaled_trades`,
-from `portfolio.pure.ScaleRecord`); `Rejected` is the count of fills dropped
-for genuine cash exhaustion (`PortfolioResult.rejected_trades`). Either being
-non-zero means the run is advisory across symbol permutations (see Fills
-below). The `bt run` trade list is opt-in (`--trades`): off, every format
+`bt sweep|split|optimize` reports — text and `-F json` — draw their metric
+columns from one canonical set (Sharpe, Ann, MaxDD, Kurt, Skew, Win, Trades,
+Scaled/Rej) defined in `src/bt/report_metrics.py`, so text columns and JSON
+keys cannot drift; `bt run` still renders its own metric table with the same
+Scaled/Rejected counts (see SKILL.md). The `Scaled/Rej` column pairs the count of opening
+fills whose qty was reduced by a shared cohort cash scale
+(`PortfolioResult.scaled_trades`, from `portfolio.pure.ScaleRecord`) with the
+count dropped for genuine cash exhaustion
+(`PortfolioResult.rejected_trades`); JSON keeps both as separate integer keys.
+Either being non-zero means the run is advisory across symbol permutations
+(see Fills below). The `bt run` trade list is opt-in (`--trades`): off, every format
 still reports the count (text note / top-level `total_trades`).
 
 ```bash
@@ -117,6 +119,8 @@ make test-fast                             # quick tests
 # split and optimize default to 6; sweep stays at 1 (combo defaults to
 # min(config legs, 6)):
 uv run ibkr bt sweep strats/trend.json '{...grid...}' --workers 6
+# sweep/optimize reports also append IC/t columns (per-bar rank IC of captured
+# intent vs forward returns at --ic-horizon; sweep --sort-by accepts ic|ic_t).
 uv run ibkr bt split strats/trend.json --folds 4 --workers 6
 uv run ibkr bt optimize strats/trend.json '{...grid...}' --folds 4 --workers 6
 uv run ibkr bt combo a.json b.json --weights "0.6,0.4"  # blend legs, one report (-F json = JSON)
@@ -176,8 +180,9 @@ assertion, not more test lines.
 ### Fills: rejected or scaled = results not solid
 
 A cash shortfall SCALES a multi-open cohort (entries land at `scale × plan`),
-only a lone open rejects. Both are surfaced in the FINAL metrics (`Scaled`,
-`Rejected`) — no mid-run stderr warning. Cohort grouping is order-sensitive
+only a lone open rejects. Both are surfaced in the FINAL metrics (`Scaled/Rej`
+column; `scaled_trades`/`rejected_trades` JSON keys) — no mid-run stderr
+warning. Cohort grouping is order-sensitive
 (clock, data gaps, Stage 4 vs 6), so with rejections or over-subscription
 active, results vary with `config.symbols` order — advisory, never quoted
 across permutations. See `src/bt/portfolio/pure.py` + `src/bt/engine/backtest.py`

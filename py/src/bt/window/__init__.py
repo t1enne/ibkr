@@ -16,6 +16,7 @@ and optimization orchestration in `optimize.py`.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -38,6 +39,8 @@ class WindowRun:
     bm_df: pd.DataFrame | None
     trading_start: pd.Timestamp
     trading_end: pd.Timestamp
+    signal_observer: Callable | None = None
+    htf_feeds: Mapping[str, pd.DataFrame] | None = None
 
 
 def window_df(
@@ -105,7 +108,12 @@ def run_window(request: WindowRun) -> PortfolioResult:
     results = run(
         bt,
         window_df(request.data, request.trading_end),
-        BacktestInputs(strategy_mod=request.strat_mod, benchmark_curves=bm_curves),
+        BacktestInputs(
+            strategy_mod=request.strat_mod,
+            benchmark_curves=bm_curves,
+            signal_observer=request.signal_observer,
+            htf_feeds=request.htf_feeds,
+        ),
     )
     return results.pf
 

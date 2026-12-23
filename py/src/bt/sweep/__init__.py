@@ -15,6 +15,7 @@ Pure grid/expand logic lives here (test-friendly); engine wiring is
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, fields
@@ -23,17 +24,27 @@ from typing import Any
 
 import pandas as pd
 
+from src.bt.ic import (
+    IcSummary,
+    IntentCollector,
+    IntentScope,
+    ic_cells,
+    ic_dict,
+    ic_from_panels,
+    intent_panels,
+)
 from src.bt.types import PortfolioResult, StrategyConfig
 from src.data.types import CandleWindow
 
 
 @dataclass(frozen=True)
 class SweepResult:
-    """One grid combination and its backtest result."""
+    """One grid combination, its backtest result and its signal IC summary."""
 
     overrides: dict[str, Any]
     params: dict[str, Any]  # merged strategy_params (for reporting)
     pf: PortfolioResult
+    ic: IcSummary
 
 
 @dataclass(frozen=True)
@@ -54,6 +65,7 @@ class SweepRequest:
     on_result: Callable[[SweepProgress, SweepResult], None] | None = None
     workers: int = 1
     max_gap: pd.Timedelta | None = None
+    ic_horizon: int = 1
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +162,7 @@ def _sweep_worker(task: tuple[tuple[str, ...], str, dict[str, Any]]) -> SweepRes
     initializer) so the shared feed is pickled once per worker, not per combo.
     """
     from src.bt.engine.backtest import Backtest, BacktestInputs, run
+    from src.bt.engine.utils import cached_htf_feeds
     from src.bt.parallel import WORKER_STATE
     from src.bt.strategies import init_strat
     from src.bt.window import window_df
@@ -167,13 +180,30 @@ def _sweep_worker(task: tuple[tuple[str, ...], str, dict[str, Any]]) -> SweepRes
     conf = build_config(cfg, patch)
     bt = Backtest(conf)
     data = window_df(feeds[(symbols, bar)], bt.window.test_end)
-    res = run(bt, data, BacktestInputs(strategy_mod=strat_mod))
+    htf = cached_htf_feeds(WORKER_STATE["htf_cache"], data, conf)
+    collector = IntentCollector()
+    res = run(
+        bt,
+        data,
+        BacktestInputs(
+            strategy_mod=strat_mod,
+            signal_observer=collector.on_signal,
+            htf_feeds=htf,
+        ),
+    )
+    score, close = intent_panels(
+        data,
+        IntentScope(tuple(conf.symbols), bt.window.test_start, bt.window.test_end),
+        collector.signals(),
+    )
+    ic = ic_from_panels(score, close, WORKER_STATE["ic_horizon"])
 
     overrides = _flat_overrides(merge, patch)
     return SweepResult(
         overrides=overrides,
         params=dict(conf.strategy_params),
         pf=res.pf,
+        ic=ic,
     )
 
 
@@ -203,11 +233,14 @@ def run_sweep(request: SweepRequest) -> list[SweepResult]:
     merge = request.merge
     sort_metric = request.sort_metric
     metric_names = {f.name for f in fields(PortfolioResult)}
-    if sort_metric not in metric_names:
+    sortable = metric_names | {"ic", "ic_t"}
+    if sort_metric not in sortable:
         raise ValueError(
             f"Unknown sort metric {sort_metric!r}; available: "
-            f"{', '.join(sorted(metric_names))}"
+            f"{', '.join(sorted(sortable))}"
         )
+    if request.ic_horizon < 1:
+        raise ValueError(f"ic_horizon must be >= 1, got {request.ic_horizon}")
 
     from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy, load_candles
     from src.bt.parallel import ProcessPoolOptions, run_in_processes
@@ -252,15 +285,30 @@ def run_sweep(request: SweepRequest) -> list[SweepResult]:
         tasks,
         ProcessPoolOptions(
             workers=request.workers,
-            init_data={"cfg": cfg, "merge": merge, "feeds": feed_cache},
+            init_data={
+                "cfg": cfg,
+                "merge": merge,
+                "feeds": feed_cache,
+                "ic_horizon": request.ic_horizon,
+                "htf_cache": {},
+            },
             on_complete=_stream,
         ),
     )
 
-    # Higher is better for every PortfolioResult metric we order by
-    # (max_drawdown is negative, so ascending = descending here too).
-    results.sort(key=lambda r: getattr(r.pf, sort_metric), reverse=True)
+    # Higher is better for every metric we order by (max_drawdown is negative,
+    # so ascending = descending here too). IC/t sort descending with NaN last.
+    if sort_metric in {"ic", "ic_t"}:
+        attr = "mean" if sort_metric == "ic" else "t_stat"
+        results.sort(key=lambda r: _ic_sort_key(getattr(r.ic, attr)))
+    else:
+        results.sort(key=lambda r: getattr(r.pf, sort_metric), reverse=True)
     return results
+
+
+def _ic_sort_key(value: float) -> tuple[bool, float]:
+    """Descending sort key with NaN summaries ordered last."""
+    return (True, 0.0) if not math.isfinite(value) else (False, -value)
 
 
 def render_sweep_report(
@@ -275,7 +323,7 @@ def render_sweep_report(
     blowing the line width.
     """
     from src.bt.report_metrics import metric_cells, metric_labels
-    from src.bt.table import Col, Table, render
+    from src.bt.table import LABEL_MAX_WIDTH, Col, Table, render
 
     shown = results if limit is None else results[:limit]
 
@@ -286,14 +334,17 @@ def render_sweep_report(
             if k not in all_keys:
                 all_keys.append(k)
 
-    headers: tuple[Col, ...] = (Col("params", "<"),) + tuple(
-        Col(label, ">") for label in metric_labels()
+    headers: tuple[Col, ...] = (
+        (Col("params", "<", max_width=LABEL_MAX_WIDTH),)
+        + tuple(Col(label, ">") for label in metric_labels())
+        + (Col("IC", ">"), Col("t", ">"))
     )
 
     rows: tuple[tuple[str, ...], ...] = tuple(
         (
             "\n".join(f"{k}={r.overrides[k]}" for k in all_keys),
             *metric_cells(r.pf),
+            *ic_cells(r.ic),
         )
         for r in shown
     )
@@ -319,6 +370,7 @@ def sweep_report_to_json(results: list[SweepResult]) -> dict:
             {
                 "params": r.overrides,
                 "metrics": metric_dict(r.pf),
+                "ic": ic_dict(r.ic),
             }
             for r in results
         ]

@@ -248,6 +248,19 @@ def test_candle_generator_prebuilt_feeds_equals_internal():
         )
 
 
+def test_cached_htf_feeds_keys_by_sliced_bounds() -> None:
+    from src.bt.engine.utils import HtfCache, cached_htf_feeds
+
+    df = _hourly_df(["SPY"], days=3)
+    conf = _cfg_1h_4h(["SPY"])
+    cache: HtfCache = {}
+    early = cached_htf_feeds(cache, df.iloc[:12], conf)
+    late = cached_htf_feeds(cache, df.iloc[8:], conf)
+    assert early is not late
+    assert len(cache) == 2
+    assert not early["4h"].equals(late["4h"])
+
+
 @strategy()
 def _macro_visibility_probe(ctx: StrategyContext):
     if len(ctx.macro.vix) == 0:

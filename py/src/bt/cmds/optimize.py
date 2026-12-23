@@ -34,6 +34,7 @@ class OptimizeCli:
     max_gap: str | None
     fmt: str
     fill_next_bar: bool | None
+    ic_horizon: int
 
 
 @click.command(name="optimize", cls=TypedCommand)
@@ -76,6 +77,13 @@ class OptimizeCli:
     type=str,
     default=None,
     help="Max tolerated bar gap (e.g. '7d'; default 4d/96h). 'off' disables.",
+)
+@click.option(
+    "--ic-horizon",
+    "ic_horizon",
+    type=click.IntRange(min=1),
+    default=1,
+    help="Forward-return horizon in base bars for the reported IC/t columns.",
 )
 @format_option()
 @click.option(
@@ -158,6 +166,7 @@ def optimize(args: OptimizeCli) -> None:
                 on_result=_stream_fold,
                 workers=args.workers,
                 max_gap=parse_max_gap(args.max_gap),
+                ic_horizon=args.ic_horizon,
             )
         )
     except ValueError as exc:

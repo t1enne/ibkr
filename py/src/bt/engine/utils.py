@@ -5,8 +5,14 @@ import numpy as np
 import pandas as pd
 
 from src.bt.state import BacktestState, Candle
+from src.bt.types import StrategyConfig
 from src.data.resample import ResampleOptions, resample_multiindex
 from src.intervals import NATIVE_BAR
+
+HtfKey = tuple[
+    tuple[str, ...], tuple[str, ...], pd.Timestamp | None, pd.Timestamp | None
+]
+HtfCache = dict[HtfKey, Mapping[str, pd.DataFrame]]
 
 
 def _df_to_multiindex(df: pd.DataFrame) -> pd.DataFrame:
@@ -71,6 +77,29 @@ def build_htf_feeds(
         ).dropna()
         for freq in htf_intervals
     }
+
+
+def cached_htf_feeds(
+    cache: HtfCache,
+    data: pd.DataFrame,
+    conf: StrategyConfig,
+) -> Mapping[str, pd.DataFrame]:
+    """Memoize :func:`build_htf_feeds` per (symbols, bars, window bounds).
+
+    ``data`` must be the already-sliced frame the run will consume: a
+    different span resamples into different buckets, so the slice bounds are
+    part of the cache key.
+    """
+    intervals = tuple(conf.bars[1:])
+    if not intervals:
+        return {}
+    bounds = (data.index[0], data.index[-1]) if len(data) else (None, None)
+    key: HtfKey = (tuple(conf.symbols), tuple(conf.bars), bounds[0], bounds[1])
+    feeds = cache.get(key)
+    if feeds is None:
+        feeds = build_htf_feeds(data, intervals)
+        cache[key] = feeds
+    return feeds
 
 
 def candle_generator(

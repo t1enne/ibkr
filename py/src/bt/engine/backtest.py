@@ -173,6 +173,8 @@ class BacktestInputs:
     macro: Any = None
     signal_observer: Callable | None = None
     htf_intervals: frozenset[str] | None = None
+    #: Optional pre-resampled HTF mapping to reuse across combos/windows.
+    htf_feeds: Mapping[str, pd.DataFrame] | None = None
     initial_state: BacktestState | None = None
     candle_gen: Generator[Candle] | None = None
     exchange: FillSurface | None = None
@@ -1152,7 +1154,11 @@ def run(
     # HTF indicator arrays). One resample per HTF interval, and store rows and
     # feed rows derive from one source, so they cannot diverge.
     htf_intervals = tuple(bt.config.bars[1:])
-    htf_feeds = build_htf_feeds(data, htf_intervals)
+    htf_feeds = (
+        inputs.htf_feeds
+        if inputs.htf_feeds is not None
+        else build_htf_feeds(data, htf_intervals)
+    )
 
     gen = candle_generator(data, bt.config, htf_feeds=htf_feeds)
     exchange = inputs.exchange if inputs.exchange is not None else default_exchange()

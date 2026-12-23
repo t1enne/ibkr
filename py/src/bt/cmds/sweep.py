@@ -30,6 +30,7 @@ class SweepCli:
     max_gap: str | None
     fmt: str
     fill_next_bar: bool | None
+    ic_horizon: int
 
 
 @click.command(name="sweep", cls=TypedCommand)
@@ -38,7 +39,10 @@ class SweepCli:
 @click.option(
     "--sort-by",
     default="annual_return",
-    help="PortfolioResult metric to rank combos by (e.g. sharpe_ratio).",
+    help=(
+        "PortfolioResult metric to rank combos by (e.g. sharpe_ratio), or "
+        "ic / ic_t for signal rank IC / its t-stat."
+    ),
 )
 @click.option(
     "--limit",
@@ -62,6 +66,13 @@ class SweepCli:
     type=str,
     default=None,
     help="Max tolerated bar gap (e.g. '7d'; default 4d/96h). 'off' disables.",
+)
+@click.option(
+    "--ic-horizon",
+    "ic_horizon",
+    type=click.IntRange(min=1),
+    default=1,
+    help="Forward-return horizon in base bars for the reported IC/t columns.",
 )
 @format_option()
 @click.option(
@@ -109,16 +120,20 @@ def sweep(args: SweepCli) -> None:
             f"maxdd={pf.max_drawdown:.2%}  trades={len(pf.trades)}"
         )
 
-    results = run_sweep(
-        SweepRequest(
-            cfg=cfg,
-            merge=grid,
-            sort_metric=args.sort_by,
-            on_result=None if args.fmt == "json" else _stream_result,
-            workers=args.workers,
-            max_gap=parse_max_gap(args.max_gap),
+    try:
+        results = run_sweep(
+            SweepRequest(
+                cfg=cfg,
+                merge=grid,
+                sort_metric=args.sort_by,
+                on_result=None if args.fmt == "json" else _stream_result,
+                workers=args.workers,
+                max_gap=parse_max_gap(args.max_gap),
+                ic_horizon=args.ic_horizon,
+            )
         )
-    )
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
 
     if args.fmt == "json":
         click.echo(json.dumps(sweep_report_to_json(results), indent=2))
