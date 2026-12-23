@@ -524,6 +524,25 @@ def _has_cache_guard(if_node: ast.If, names: frozenset[str]) -> bool:
     return False
 
 
+def _is_day_guard(test: ast.expr) -> bool:
+    """True when a compare tests a day/bucket/stamp name or attribute."""
+    for child in ast.walk(test):
+        if not isinstance(child, ast.Compare):
+            continue
+        for item in ast.walk(child):
+            ident = (
+                item.id
+                if isinstance(item, ast.Name)
+                else item.attr
+                if isinstance(item, ast.Attribute)
+                else ""
+            )
+            lowered = ident.lower()
+            if any(tok in lowered for tok in ("day", "bucket", "stamp")):
+                return True
+    return False
+
+
 def _test_names(test: ast.expr) -> frozenset[str]:
     """Names referenced in an expression."""
     return frozenset(
@@ -548,7 +567,9 @@ def _guard_before(
         if _has_cache_guard(child, cache_names):
             return True
         early_return = any(isinstance(stmt, ast.Return) for stmt in child.body)
-        if early_return and (_test_names(child.test) & flags):
+        if early_return and (
+            _test_names(child.test) & flags or _is_day_guard(child.test)
+        ):
             return True
     return False
 

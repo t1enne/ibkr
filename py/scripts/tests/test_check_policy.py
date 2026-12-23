@@ -218,6 +218,40 @@ def test_bar_array_exempts_unreachable_helpers() -> None:
     assert _bar_array_rules(src) == []
 
 
+def test_bar_array_exempts_day_stamp_guard() -> None:
+    src = (
+        "from src.bt.strategies.dsl import strategy\n"
+        "\n"
+        "@strategy()\n"
+        "def on_candle(ctx):\n"
+        "    day = _bar_day(ctx)\n"
+        "    if prev.day == day:\n"
+        "        return prev\n"
+        "    return _closes(ctx)\n"
+        "\n"
+        "def _closes(ctx):\n"
+        '    return ctx.ohlcv("SPY", "1d").close.to_array()\n'
+    )
+    assert _bar_array_rules(src) == []
+
+
+def test_bar_array_unguarded_early_return_still_flagged() -> None:
+    src = (
+        "from src.bt.strategies.dsl import strategy\n"
+        "\n"
+        "@strategy()\n"
+        "def on_candle(ctx):\n"
+        "    n = len(ctx.shared)\n"
+        "    if n == 0:\n"
+        "        return None\n"
+        "    return _closes(ctx)\n"
+        "\n"
+        "def _closes(ctx):\n"
+        '    return ctx.ohlcv("SPY", "1d").close.to_array()\n'
+    )
+    assert _bar_array_rules(src) == ["bar-array"]
+
+
 def test_ratchet_counts_and_baseline() -> None:
     baseline = {"arity": 0, "no-mock": 2}
     assert POLICY.ratchet_regressions({}, baseline) == ()
