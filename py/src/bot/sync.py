@@ -24,10 +24,10 @@ import fcntl
 import math
 import os
 import sqlite3
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Protocol, cast
 
 import pandas as pd
@@ -36,9 +36,9 @@ from src.bt.warmup import parse_warmup_days
 from src.data.dl import DownloadRequest, download
 from src.data.types import SyncResult
 from src.data.xcal import get_xcal, venue_open_on
+from src.db.connection import get_connection
 from src.db.path import resolve_db_path
 from src.intervals import NATIVE_BAR, bar_minutes
-from src.live.freshness import _newest_ms
 from src.live.types import LiveConfig
 
 if TYPE_CHECKING:
@@ -173,23 +173,73 @@ def expected_bar_start_ms(now: pd.Timestamp, market: str | None = None) -> int:
     )
 
 
-def _newest_or_none(symbols: tuple[str, ...]) -> int | None:
-    """Newest stored candle timestamp for *symbols*, or ``None`` when absent."""
-    if not symbols:
-        return None
-    try:
-        return _newest_ms(symbols, None)
-    except sqlite3.Error:
-        return None
+def _utc_moment(now: datetime) -> pd.Timestamp:
+    """Normalise *now* to a UTC ``pd.Timestamp``; a naive value is taken as UTC.
+
+    Accepts stdlib aware ``datetime`` and pandas ``Timestamp`` alike so the
+    pure decision API never depends on a caller's clock shape.
+    """
+    moment = cast("pd.Timestamp", pd.Timestamp(now))
+    return moment.tz_convert("UTC") if moment.tzinfo else moment.tz_localize("UTC")
 
 
-def sync_is_current(
-    cfg: LiveConfig, *, now: pd.Timestamp, market: str | None = None
+def bar_due(
+    last_dl_ms: int | None, *, now: datetime, market: str | None = None
 ) -> bool:
-    """Whether the config's stored tail already holds the newest closed bar."""
-    expected = expected_bar_start_ms(now, cfg.exchange if market is None else market)
-    newest = _newest_or_none(cfg.symbols)
-    return newest is not None and newest >= expected
+    """Whether a download is due for a symbol's newest stored candle at *now*.
+
+    Pure: no DB, clock read or network. ``None`` (no stored candle) is due;
+    otherwise due iff the stored tail predates the newest closed
+    ``NATIVE_BAR`` venue-session bar expected at *now*.
+    """
+    if last_dl_ms is None:
+        return True
+    return last_dl_ms < expected_bar_start_ms(_utc_moment(now), market)
+
+
+def symbols_due(
+    last_dl_candle: Mapping[str, int | None],
+    *,
+    now: datetime,
+    market: str | None = None,
+) -> dict[str, bool]:
+    """Per-symbol :func:`bar_due` verdicts, preserving input keys and order.
+
+    ``any(verdicts.values())`` is the sync's download decision; an empty input
+    yields ``{}`` and therefore False (nothing to fetch).
+    """
+    moment = _utc_moment(now)
+    return {
+        symbol: bar_due(ms, now=moment, market=market)
+        for symbol, ms in last_dl_candle.items()
+    }
+
+
+def _last_dl_candles(symbols: tuple[str, ...]) -> dict[str, int | None]:
+    """Newest stored candle timestamp (ms) per config symbol, one SQL query.
+
+    ``candle.ticker`` is stored UPPERCASE, so the grouped ``MAX(timestamp)``
+    rows map back onto each ORIGINAL config key (lowercase symbols included).
+    An absent ticker or a missing DB/table yields ``None`` => due => download.
+    """
+    if not symbols:
+        return {}
+    upper = tuple(dict.fromkeys(symbol.upper() for symbol in symbols))
+    placeholders = ",".join("?" * len(upper))
+    try:
+        con = get_connection()
+        try:
+            rows = con.execute(
+                "SELECT ticker, MAX(timestamp) FROM candle "
+                f"WHERE ticker IN ({placeholders}) GROUP BY ticker",
+                upper,
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        rows = []
+    newest_by_upper = {str(ticker).upper(): int(ts) for ticker, ts in rows}
+    return {symbol: newest_by_upper.get(symbol.upper()) for symbol in symbols}
 
 
 def _iso(ms: int) -> str:
@@ -198,11 +248,15 @@ def _iso(ms: int) -> str:
 
 
 def _skip_fields(
-    newest_ms: int, expected_ms: int, market: str | None
+    newest_ms: int | None, expected_ms: int, market: str | None
 ) -> dict[str, str]:
-    """The structured ``sync.skip`` field set."""
+    """The structured ``sync.skip`` field set.
+
+    ``newest`` is the max of the per-symbol stored tails; an empty universe has
+    no tail and logs the explicit sentinel ``none`` instead of a fake ISO time.
+    """
     return {
-        "newest": _iso(newest_ms),
+        "newest": _iso(newest_ms) if newest_ms is not None else "none",
         "expected": _iso(expected_ms),
         "market": market or "default",
     }
@@ -232,12 +286,15 @@ def sync_cfg(
     propagates: the loop maps it to exit 1 and never runs the cycle on the
     stale tail.
 
-    Fast path: when the newest stored bar is already the most recent closed
-    ``NATIVE_BAR`` bar for the venue's calendar, skip the lock and download
-    (journaling one ``sync.skip`` line).
+    Fast path: one grouped ``MAX(timestamp)`` query feeds the pure
+    :func:`symbols_due` decision; when every config symbol already holds the
+    most recent closed ``NATIVE_BAR`` venue-session bar, skip the lock and
+    download (journaling one ``sync.skip`` line).
     """
     now = settings.now()
-    if not sync_is_current(cfg, now=now, market=cfg.exchange):
+    last_dl_candle = _last_dl_candles(cfg.symbols)
+    verdicts = symbols_due(last_dl_candle, now=now, market=cfg.exchange)
+    if any(verdicts.values()):
         from_date = derive_from_date(cfg, today)
         request = DownloadRequest(
             tuple(cfg.symbols), from_date=from_date, bar=NATIVE_BAR
@@ -245,9 +302,8 @@ def sync_cfg(
         with _exclusive_sync_lock():
             asyncio.run(_download(request, settings.timeout_s, settings.fetch))
         return
-    newest = _newest_or_none(cfg.symbols)
-    assert newest is not None, "sync_is_current guarantees a stored tail"
-    expected = expected_bar_start_ms(now, cfg.exchange)
+    newest = max((ms for ms in last_dl_candle.values() if ms is not None), default=None)
+    expected = expected_bar_start_ms(_utc_moment(now), cfg.exchange)
     _emit_skip(settings.journal, _skip_fields(newest, expected, cfg.exchange))
     return
 
@@ -257,9 +313,10 @@ __all__ = [
     "DownloadFn",
     "SyncFn",
     "SyncSettings",
+    "bar_due",
     "derive_from_date",
     "expected_bar_start_ms",
+    "symbols_due",
     "sync_cfg",
-    "sync_is_current",
     "sync_lock_path",
 ]
