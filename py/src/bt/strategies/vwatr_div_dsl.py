@@ -117,6 +117,24 @@ class _SqueezeInputs:
 
 
 @dataclass(frozen=True)
+class _Reads:
+    """Cursor-truncated signal-feed arrays for one symbol."""
+
+    close: np.ndarray
+    vwatr: np.ndarray
+    baseline: np.ndarray
+
+
+@dataclass(frozen=True)
+class _SignalBar:
+    """Per-bar inputs threaded down the exit/entry call chain."""
+
+    ctx: StrategyContext
+    sym: str
+    reads: _Reads
+
+
+@dataclass(frozen=True)
 class Params(StrategyParams):
     # -- VWATR: the signal, the stop and their units --
     vwatr_period: int = 14  # DAILY bars
@@ -267,10 +285,28 @@ def _new_daily_bucket(ctx: StrategyContext, sym: str, n_daily: int) -> bool:
     return n_daily > last
 
 
-def _daily_reads(
-    ctx: StrategyContext, p: Params, sym: str
-) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """``(close, vwatr, baseline)`` on the signal feed, or None.
+def _signal_len(ctx: StrategyContext, p: Params, sym: str) -> int | None:
+    """Visible signal-feed length when the daily reads would be available.
+
+    Mirrors ``_daily_reads``'s availability test without materialising arrays,
+    so a base bar can skip the copies when no daily rule runs.
+    """
+    interval = _state_interval(ctx)
+    o = ctx.ohlcv(sym, interval)
+    if o is None or len(o.close) == 0:
+        return None
+    n = len(o.close)
+    vwatr = ctx.ta.vwatr(sym, p.vwatr_period, interval=interval)
+    base = ctx.ta.vwatr_baseline(
+        sym, RollingSpan(p.vwatr_period, p.vwatr_base_win), interval=interval
+    )
+    if len(vwatr) < n or len(base) < n:
+        return None
+    return n
+
+
+def _daily_reads(ctx: StrategyContext, p: Params, sym: str) -> _Reads | None:
+    """``_Reads(close, vwatr, baseline)`` on the signal feed, or None.
 
     Cursor-truncated. Every signal, stop and sizing number comes from these
     arrays, so they share one interval.
@@ -287,7 +323,7 @@ def _daily_reads(
     ).to_array()
     if close.size == 0 or vwatr.size < close.size or base.size < close.size:
         return None
-    return close, vwatr, base
+    return _Reads(close=close, vwatr=vwatr, baseline=base)
 
 
 def _squeezed(inputs: _SqueezeInputs) -> bool:
@@ -583,7 +619,7 @@ def _selection(ctx: StrategyContext, p: Params) -> frozenset[str]:
 
 
 def _exit_inputs(
-    ctx: StrategyContext, sym: str, state: _State
+    bar: _SignalBar, state: _State
 ) -> tuple[np.ndarray, int, float | None, bool]:
     """Signal-feed VWATR array, its length, the running high-water mark, and
     whether the latest signal close set a new high.
@@ -592,11 +628,8 @@ def _exit_inputs(
     base ratcheting off an hourly close runs it ahead of the daily mark the
     trail and the divergence test are written against.
     """
-    p: Params = ctx.params
-    reads = _daily_reads(ctx, p, sym)
-    if reads is None:
-        return np.empty(0), 0, None, False
-    close_d, v_d, _ = reads
+    close_d = bar.reads.close
+    v_d = bar.reads.vwatr
     nd = v_d.size
     if close_d.size == 0:
         return v_d, nd, None, False
@@ -610,21 +643,20 @@ def _exit_inputs(
     return v_d, nd, max(best, close_now), at_new_high
 
 
-def _arm_trail(ctx: StrategyContext, sym: str, best: float) -> _State:
+def _arm_trail(bar: _SignalBar, best: float) -> _State:
     """Arm the signal-derived chandelier level for the NEXT bar.
 
     ``best`` and the VWATR distance are both daily quantities, so the level is
     the source's. ``set_stops`` is tighten-only, so re-arming an unchanged level
     is idempotent -- free on every base bar, keeps a live stop between reads.
     """
+    ctx = bar.ctx
+    sym = bar.sym
     p: Params = ctx.params
     holder: dict[str, _State] = ctx.shared[_STATE_KEY]
     state = holder.get(sym) or _State()
     px = float(ctx.ohlcv(sym).close[-1])
-    reads = _daily_reads(ctx, p, sym)
-    if reads is None:
-        return dataclasses.replace(state, best=best)
-    _, v_d, _ = reads
+    v_d = bar.reads.vwatr
     nd = v_d.size
     if nd == 0:
         return dataclasses.replace(state, best=best)
@@ -646,7 +678,7 @@ def _arm_trail(ctx: StrategyContext, sym: str, best: float) -> _State:
     return dataclasses.replace(state, best=best)
 
 
-def _exit_daily(ctx: StrategyContext, sym: str, state: _State) -> _State:
+def _exit_daily(bar: _SignalBar, state: _State) -> _State:
     """Exit path on the signal read: divergence close, else the trail.
 
     Called only on bucket bars (every bar on the daily venue), so the rule is
@@ -654,8 +686,10 @@ def _exit_daily(ctx: StrategyContext, sym: str, state: _State) -> _State:
     a new high -> next-open close. The trail is a PRICE level, re-armed here
     and by ``_rearm_trail`` between reads so it still fires intrabar.
     """
+    ctx = bar.ctx
+    sym = bar.sym
     p: Params = ctx.params
-    v_d, nd, best, at_new_high = _exit_inputs(ctx, sym, state)
+    v_d, nd, best, at_new_high = _exit_inputs(bar, state)
     if best is None:
         return state
 
@@ -677,33 +711,34 @@ def _exit_daily(ctx: StrategyContext, sym: str, state: _State) -> _State:
     # 2) chandelier trail: ARM the level for the NEXT bar rather than closing at
     # the next open. ``set_stops`` does NOT clear ``best`` — the trail lives with
     # the position. ``tp`` intentionally unused: no take-profit.
-    return _arm_trail(ctx, sym, best)
+    return _arm_trail(bar, best)
 
 
-def _rearm_trail(ctx: StrategyContext, sym: str, state: _State) -> _State:
+def _rearm_trail(bar: _SignalBar, state: _State) -> _State:
     """Refresh the high-water mark + trail arm on a NON-bucket base bar.
 
     The divergence exit is deliberately absent -- it is a state rule and only
     ``_exit_daily`` (bucket bars) may fire it.
     """
-    _, nd, best, _ = _exit_inputs(ctx, sym, state)
+    _, nd, best, _ = _exit_inputs(bar, state)
     if best is None or nd == 0:
         return state
-    return _arm_trail(ctx, sym, best)
+    return _arm_trail(bar, best)
 
 
-def _entry(ctx: StrategyContext, sym: str, px: float) -> None:
+def _entry(bar: _SignalBar, px: float) -> None:
     """Evaluate and emit the entry on a bucket bar (no-op when it doesn't fire).
 
     ``px`` is the base-bar price: the fill is timed on it, the break condition
     itself is the signal feed's last close.
     """
+    ctx = bar.ctx
+    sym = bar.sym
     p: Params = ctx.params
     holder: dict[str, _State] = ctx.shared[_STATE_KEY]
-    reads = _daily_reads(ctx, p, sym)
-    if reads is None:
-        return
-    close_d, v_d, base_d = reads
+    close_d = bar.reads.close
+    v_d = bar.reads.vwatr
+    base_d = bar.reads.baseline
     nd = close_d.size
     if nd <= 2 * p.slope_bars:
         return
@@ -800,10 +835,9 @@ def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> None:
     state = holder.get(sym) or _State()
     holder[sym] = state
 
-    reads = _daily_reads(ctx, p, sym)
-    if reads is None:
+    nd = _signal_len(ctx, p, sym)
+    if nd is None:
         return
-    nd = reads[0].size
 
     # The once-per-bucket guard (see the module docstring). Consumes the signal
     # read length unconditionally, so the baseline is adopted on the first bar
@@ -819,23 +853,29 @@ def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> None:
     if not np.isfinite(px) or px <= 0:
         return
 
+    holding = ctx.quantity(sym) != 0
+    if not holding and not new_bucket:
+        return  # entry is a DAILY decision: once per completed bucket
+
+    reads = _daily_reads(ctx, p, sym)
+    if reads is None:
+        return
+    bar = _SignalBar(ctx=ctx, sym=sym, reads=reads)
+
     # ---- exit while long ----
-    if ctx.quantity(sym) != 0:
+    if holding:
         if not new_bucket:
             # Between daily reads the base bar owns one action only: keep the
             # daily-derived trail level armed. It is a PRICE stop, not a state
             # rule, so re-arming it at base cadence is idempotent
             # (``set_stops`` ratchets tighten-only) and keeps the position
             # covered until the next bucket closes.
-            holder[sym] = _rearm_trail(ctx, sym, state)
+            holder[sym] = _rearm_trail(bar, state)
             return
-        holder[sym] = _exit_daily(ctx, sym, state)
+        holder[sym] = _exit_daily(bar, state)
         return
 
-    if not new_bucket:
-        return  # entry is a DAILY decision: once per completed bucket
-
-    _entry(ctx, sym, px)
+    _entry(bar, px)
 
 
 def _shift(values: np.ndarray, bars: int) -> np.ndarray:

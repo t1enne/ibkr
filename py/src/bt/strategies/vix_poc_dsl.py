@@ -398,14 +398,13 @@ def _entry_bar(
     """
     p: Params = ctx.params
     state = _advance_arm(p, state, arm)
+    if state.armed == 0 or not arm.in_band:
+        return state, None
     aligned = _aligned(ctx, arm.sym)
+    if aligned != state.armed:
+        return state, None
     atr = float(ctx.ta.atr(arm.sym, _ATR_PERIOD, interval=_state_interval(ctx)).last())
-    if (
-        state.armed == 0
-        or not arm.in_band
-        or aligned != state.armed
-        or not (np.isfinite(atr) and atr > 0.0)
-    ):
+    if not (np.isfinite(atr) and atr > 0.0):
         return state, None
     return state, (state.armed, atr)
 
@@ -483,14 +482,14 @@ def _process(
     if ctx.phase == "warmup":
         states[sym] = state
         return None
-    vix_rank = _vix_rank(ctx)
-    in_band = vix_rank is not None and bool(p.vix_rank_min <= vix_rank < p.vix_rank_max)
     pos = ctx.position(sym)
     if pos is not None:
         # Arm only when flat: an open position suppresses arm triggers so no
         # setup is carried over the hold.
         states[sym] = _position_bar(ctx, state, pos)
         return None
+    vix_rank = _vix_rank(ctx)
+    in_band = vix_rank is not None and bool(p.vix_rank_min <= vix_rank < p.vix_rank_max)
     arm = _ArmRead(sym=sym, z=z, in_band=in_band)
     next_state, entry = _entry_bar(ctx, state, arm)
     states[sym] = next_state

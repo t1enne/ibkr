@@ -297,9 +297,15 @@ def _conviction_size(p: Params, sig: float) -> float:
 
 @dataclass(frozen=True)
 class Signals:
-    """This bar's signals, stamped with the daily grids they were read from."""
+    """This bar's signals, stamped with the daily grids they were read from.
+
+    ``day`` is the cursor date the ``stamp`` was read on: daily grids are
+    midnight-stamped, so the completed-daily counts cannot move inside one
+    calendar day, and a repeated ``day`` skips the per-symbol length scan.
+    """
 
     stamp: tuple[int, ...] = ()
+    day: str | None = None
     pair: float | None = None
     books: tuple[float | None, ...] = ()  # index-aligned with Params.books
 
@@ -375,16 +381,15 @@ def _z_tail(a: np.ndarray, b: np.ndarray) -> float | None:
     return float((ratio[-1] - float(ratio.mean())) / std)
 
 
-def _divergence(ctx: StrategyContext, p: Params) -> float | None:
+def _divergence(ctx: StrategyContext, p: Params, benched: np.ndarray) -> float | None:
     """The pair's d = z(momentum/bench) - z(bench/breadth), or None.
 
     Fail-closed: the two z tails are only comparable when all three grids carry
     the same completed-bucket count, so a mismatch trades nothing. Only the pair
-    pays this price — a book answers for its own legs.
+    pays this price — a book answers for its own legs. ``benched`` is the bench
+    closes already read once for this bucket.
     """
-    momo, benched, breadth = (
-        _closes(ctx, sym) for sym in (p.momo_sym, p.bench, p.breadth_sym)
-    )
+    momo, breadth = (_closes(ctx, sym) for sym in (p.momo_sym, p.breadth_sym))
     if not len(momo) == len(benched) == len(breadth):
         return None
     z_momo = _z_tail(momo, benched)
@@ -394,16 +399,16 @@ def _divergence(ctx: StrategyContext, p: Params) -> float | None:
     return z_momo - z_breadth
 
 
-def _book_signal(ctx: StrategyContext, book: Book, bench: str) -> float | None:
+def _book_signal(ctx: StrategyContext, book: Book, benched: np.ndarray) -> float | None:
     """One book's spread: ``zc`` = z(a/b); ``d`` = z(a/bench) - z(bench/b), or None.
 
     Same window and fail-closed posture as the pair, applied to the book's OWN
     legs: a short or non-finite read refuses this book's bar and nothing else's.
+    ``benched`` is the bench closes already read once for this bucket.
     """
     a_closes, b_closes = (_closes(ctx, sym) for sym in (book.a, book.b))
     if book.mode == "zc":
         return _z_tail(a_closes, b_closes)
-    benched = _closes(ctx, bench)
     z_a = _z_tail(a_closes, benched)
     z_b = _z_tail(benched, b_closes)
     if z_a is None or z_b is None:
@@ -427,20 +432,37 @@ def _bucket(stamp: tuple[int, ...]) -> int:
     return min(stamp[0], stamp[1], stamp[2])
 
 
+def _bar_day(ctx: StrategyContext) -> str:
+    """The cursor's calendar date, the only input the daily grids move on.
+
+    Daily grids are midnight-stamped, so the completed-daily counts are constant
+    for every base bar inside one date; the date changing at midnight is the one
+    point a stamp can move, so repeating a date skips the per-symbol scan.
+    """
+    return str(ctx.timestamp.date())
+
+
 def _resolve(ctx: StrategyContext, p: Params, prev: Signals) -> Signals:
     """This bar's signals, rebuilt only when a watched daily grid moved.
 
-    One stamp for the whole module: a z over the last 60 completed buckets cannot
-    move intraday, so hourly bars reuse the cache. A book whose own read fails
-    caches ``None`` = do not trade.
+    One stamp for the whole module: a z over the completed daily buckets cannot
+    move intraday, so hourly bars reuse the cache while the cursor's date is
+    unchanged. The bench closes are read once per rebuilt bucket and shared by
+    the pair and every book. A book whose own read fails caches ``None`` = do
+    not trade.
     """
+    day = _bar_day(ctx)
+    if prev.day == day:
+        return prev
     stamp = tuple(len(ctx.ohlcv(sym, "1d").close) for sym in _watched(p))
     if stamp == prev.stamp:
-        return prev
+        return replace(prev, day=day)
+    benched = _closes(ctx, p.bench)
     return Signals(
         stamp=stamp,
-        pair=_divergence(ctx, p),
-        books=tuple(_book_signal(ctx, book, p.bench) for book in p.books),
+        day=day,
+        pair=_divergence(ctx, p, benched),
+        books=tuple(_book_signal(ctx, book, benched) for book in p.books),
     )
 
 
