@@ -401,6 +401,39 @@ def _breakout_count(ctx: StrategyContext, p: Params) -> int:
     return count
 
 
+def _trend_views(ctx: StrategyContext, p: Params) -> list[tuple[str, np.ndarray]]:
+    """Read each tradable symbol's close series once per cache miss."""
+    views: list[tuple[str, np.ndarray]] = []
+    for sym in ctx.symbols:
+        if sym.startswith("GATE_") or sym == p.bench:
+            continue
+        o = ctx.ohlcv(sym, _state_interval(ctx))
+        if o is None or len(o.close) < 2 * _TREND_LOOK:
+            continue
+        views.append((sym, o.close.to_array()))
+    return views
+
+
+def _slope_percentiles(slopes: dict[str, float]) -> dict[str, float]:
+    """Cross-sectional slope percentiles: below-count plus half the ties over
+    ``n - 1`` (the ``_fund_amp.pct_rank`` tie rule), in O(n log n) time.
+
+    ``searchsorted`` over the sorted values reproduces the quadratic loop's
+    exact ``<`` / ``==`` counts, so ties land on the same value.
+    """
+    syms = list(slopes.keys())
+    n = len(syms)
+    if n <= 1:
+        return {sym: 0.5 for sym in syms}
+    vals = np.array([slopes[s] for s in syms], dtype=np.float64)
+    sorted_vals = np.sort(vals)
+    below = np.searchsorted(sorted_vals, vals, side="left")
+    upto = np.searchsorted(sorted_vals, vals, side="right")
+    ranks = below + 0.5 * (upto - below - 1)
+    pcts = ranks / (n - 1)
+    return {sym: float(pcts[i]) for i, sym in enumerate(syms)}
+
+
 def _trend_cross_section(
     ctx: StrategyContext, p: Params
 ) -> tuple[dict[str, float], bool]:
@@ -418,26 +451,14 @@ def _trend_cross_section(
         return cache[ts]
     slopes: dict[str, float] = {}
     above: dict[str, bool] = {}
-    for sym in ctx.symbols:
-        if sym.startswith("GATE_") or sym == p.bench:
-            continue
-        o = ctx.ohlcv(sym, _state_interval(ctx))
-        if o is None or len(o.close) < 2 * _TREND_LOOK:
-            continue
-        close = o.close.to_array()
+    for sym, close in _trend_views(ctx, p):
         now = float(np.mean(close[-_TREND_LOOK:]))
         prev = float(np.mean(close[-2 * _TREND_LOOK : -_TREND_LOOK]))
         if not (np.isfinite(now) and np.isfinite(prev)) or prev <= 0:
             continue
         slopes[sym] = (now - prev) / prev
         above[sym] = float(close[-1]) > now
-    pcts: dict[str, float] = {}
-    for sym, v in slopes.items():
-        below = sum(1 for u in slopes.values() if u < v)
-        ties = sum(1 for u in slopes.values() if u == v) - 1
-        pcts[sym] = (
-            (below + 0.5 * ties) / max(1, len(slopes) - 1) if len(slopes) > 1 else 0.5
-        )
+    pcts = _slope_percentiles(slopes)
     # Breadth is the share of the readable universe above its own SMA. No
     # minimum-size guard -- at one symbol the ratio is 0 or 1 over a denominator
     # of one, which is the rule, not a degenerate case to correct.
