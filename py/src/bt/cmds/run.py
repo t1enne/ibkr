@@ -5,16 +5,19 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
 
 import click
 
+from src.bt.cache import RenderKey
 from src.bt.cmds._shared import (
     FILL_NEXT_BAR_HELP,
     _json_default,
     format_option,
     parse_max_gap,
-    resolved_bt_config,
 )
+from src.bt.report import RunRequest, report_document
 from src.shared.cli import TypedCommand
 
 
@@ -30,6 +33,7 @@ class RunCli:
     max_gap: str | None
     no_plot_spec: bool
     fill_next_bar: bool | None
+    no_cache: bool
 
 
 @click.command(name="run", cls=TypedCommand)
@@ -84,6 +88,14 @@ class RunCli:
     default=None,
     help=FILL_NEXT_BAR_HELP,
 )
+@click.option(
+    "--no-cache",
+    "no_cache",
+    is_flag=True,
+    default=False,
+    help="Bypass the report cache: recompute and write no entry "
+    "(also disabled by IBKR_BT_CACHE=0).",
+)
 def run(args: RunCli) -> None:
     """Run a backtest from a strategy JSON config file.
 
@@ -102,6 +114,9 @@ def run(args: RunCli) -> None:
     declarative spec is included in the plot payload; ``--no-plot-spec`` (or
     IBKR_PLOT_SPEC=0) suppresses it.
 
+    The rendered report is cached per (config path, run fingerprint, render
+    flags) under the repo's data cache dir; ``--no-cache`` bypasses it.
+
     Output:
       text  — human-readable summary table.
       json  — full structured result as one JSON document (metrics, trades,
@@ -111,47 +126,34 @@ def run(args: RunCli) -> None:
       plot  — one JSON document of metrics, per-symbol candle bars, and
               trades, sized for candlestick dashboards.
     """
-    from src.bt import (
-        get_backtest_results_analysis,
-        load_strategy,
-        run_backtest_results,
-    )
-    from src.bt.dashboard import launch_dashboard
-    from src.bt.output import (
-        render_plot_json,
-        render_result_json,
-        render_result_jsonl,
-    )
-    from src.bt.types import AnalysisOptions
-
-    config = load_strategy(args.strategy_file)
-    config = resolved_bt_config(config, args.fill_next_bar)
-    results = run_backtest_results(config, max_gap=parse_max_gap(args.max_gap))
     spec = _plot_spec_enabled(args.no_plot_spec)
     if args.plot:
-        launch_dashboard(render_plot_json(results, plot=spec))
+        render = RenderKey("plot", True, spec)
+    else:
+        render = RenderKey(args.fmt, args.trades, spec if args.fmt == "plot" else False)
+    request = RunRequest(
+        config_path=Path(args.strategy_file),
+        render=render,
+        max_gap=parse_max_gap(args.max_gap),
+        fill_next_bar=args.fill_next_bar,
+    )
+    result = report_document(request, use_cache=not args.no_cache)
+    body = result.document.body
+    if args.plot:
+        from src.bt.dashboard import launch_dashboard
+
+        launch_dashboard(cast("dict[str, Any]", body))
         return
-    if args.fmt == "plot":
-        payload = render_plot_json(results, plot=spec, include_trades=args.trades)
-    elif args.fmt == "json":
-        payload = render_result_json(results, include_trades=args.trades)
-    elif args.fmt == "jsonl":
-        lines = render_result_jsonl(results, include_trades=args.trades)
-        text = "\n".join(json.dumps(line, default=_json_default) for line in lines)
+    if args.fmt == "jsonl":
+        assert isinstance(body, list)
+        text = "\n".join(json.dumps(line, default=_json_default) for line in body)
         _emit(text + "\n", args.output)
         return
-    else:
-        click.echo(
-            get_backtest_results_analysis(
-                results.pf,
-                AnalysisOptions(
-                    benchmark_curves=results.benchmark_curves,
-                    include_trades=args.trades,
-                ),
-            )
-        )
+    if args.fmt == "text":
+        assert isinstance(body, str)
+        click.echo(body)
         return
-    _emit(json.dumps(payload, indent=2, default=_json_default), args.output)
+    _emit(json.dumps(body, indent=2, default=_json_default), args.output)
 
 
 def _emit(text: str, output: str | None) -> None:

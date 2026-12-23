@@ -48,4 +48,6 @@ ibgateway-stable-standalone*.sh
 .worktrees
 # SEC EDGAR companyfacts payload cache (re-downloadable)
 data/fundamentals_cache/
+# bt report result cache (recomputable)
+data/bt_cache/
 data/sim_broker.json

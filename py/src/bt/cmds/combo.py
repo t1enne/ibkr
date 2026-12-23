@@ -26,6 +26,7 @@ class ComboCli:
     benchmark: str
     workers: int | None
     fmt: str
+    no_cache: bool
 
 
 def _iso_date(
@@ -89,6 +90,14 @@ def _iso_date(
     ),
 )
 @format_option()
+@click.option(
+    "--no-cache",
+    "no_cache",
+    is_flag=True,
+    default=False,
+    help="Bypass the report cache for config legs: recompute and write no entry "
+    "(also disabled by IBKR_BT_CACHE=0).",
+)
 def combo(args: ComboCli) -> None:
     """Blend N ``bt run -F json`` payloads / strategy configs into one report."""
     from src.bt.combo import ComboRequest, render_combo, render_combo_json
@@ -103,11 +112,11 @@ def combo(args: ComboCli) -> None:
         workers=args.workers,
     )
     if args.fmt == "json":
-        payload = render_combo_json(request)
+        payload = render_combo_json(request, use_cache=not args.no_cache)
         click.echo(json.dumps(payload, indent=2, allow_nan=False))
         return
     style = COLOR if sys.stdout.isatty() else PLAIN
-    lines = render_combo(request, style=style)
+    lines = render_combo(request, style=style, use_cache=not args.no_cache)
     click.echo("\n".join(lines))
 
 

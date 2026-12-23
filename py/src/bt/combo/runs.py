@@ -1,17 +1,15 @@
 """Input loading, config re-runs and benchmark loading for ``bt combo``.
 
 This is the I/O edge of the combiner: JSON reads, clamped config re-runs through
-the repo CLI, and the benchmark's daily closes from the candle DB. Everything
-numeric lives in ``src.bt.combo.pure``; table assembly in ``src.bt.combo.report``.
+the shared report seam (in-process, pooled), and the benchmark's daily closes
+from the candle DB. Everything numeric lives in ``src.bt.combo.pure``; table
+assembly in ``src.bt.combo.report``.
 """
 
 from __future__ import annotations
 
 import json
-import subprocess
-import tempfile
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -20,16 +18,19 @@ from typing import Any, NamedTuple, cast
 import numpy as np
 import pandas as pd
 
+from src.bt.cache import RenderKey
 from src.bt.combo.pure import to_daily
 from src.bt.combo.types import Benchmark, Clamp, ComboRequest, Leg, Window
 from src.bt.data_feed import GapPolicy, load_candles
-from src.bt.parallel import MAX_WORKERS
+from src.bt.parallel import MAX_WORKERS, ProcessPoolOptions, run_in_processes
+from src.bt.report import ReportResult, RunRequest, cached_report, report_document
 from src.data.types import CandleWindow
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+#: Config legs are re-run as the plain `-F json` payload (no trades, no plot spec).
+_CONFIG_RENDER = RenderKey("json", False, False)
 
-# (payload, failure message) from one config re-run; exactly one is set.
-RunOutcome = tuple[dict[str, Any] | None, str | None]
+# (report result, failure message) from one config re-run; exactly one is set.
+RunOutcome = tuple[ReportResult | None, str | None]
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -40,69 +41,56 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 
 class _ConfigLeg(NamedTuple):
-    """One config leg's re-run work: input index, path, parsed config, clamped window, scratch dir."""
+    """One config leg's re-run work: index, path, clamped bounds, cache flag."""
 
     index: int
     path: Path
-    cfg: dict[str, Any]
-    work: Path
     start: str
     end: str
+    use_cache: bool
+
+
+def _config_request(leg: _ConfigLeg) -> RunRequest:
+    """The report request for one config leg clamped to ``leg.start..leg.end``."""
+    return RunRequest(
+        config_path=leg.path,
+        render=_CONFIG_RENDER,
+        window=(leg.start, leg.end),
+    )
+
+
+def _config_payload(result: ReportResult) -> dict[str, Any]:
+    """The run payload carried by a config leg's report document."""
+    body = result.document.body
+    assert isinstance(body, dict)
+    assert "equity_curve" in body
+    return body
 
 
 def _run_config(leg: _ConfigLeg) -> RunOutcome:
-    """Re-run a strategy config on the CLAMPED window, patched into a temp copy.
+    """Re-run one config leg at the CLAMPED window through the report seam.
 
-    The patch happens here, per leg, before the subprocess starts — the clamp is
-    never a post-hoc trim of the loaded curve. Success is ``(payload, None)``; a
-    non-zero CLI exit is ``(None, failure)``. The failure is a VALUE, not a raise,
-    so the caller can report every failing leg once the pool has drained. Both
-    files carry the leg's input index, so legs running at the same time never
-    share a path, and stdout/stderr are captured so concurrent legs cannot
-    interleave on the terminal.
+    The clamp rides in the request's window, never a post-hoc trim of the
+    loaded curve. Success is ``(result, None)``; any failure is returned as a
+    value ``(None, failure)`` so the caller can report every failing leg once
+    the pool has drained.
     """
     assert leg.index >= 0
     assert leg.start <= leg.end
-    cfg = dict(leg.cfg)
-    cfg["trading_start"] = leg.start
-    cfg["trading_end"] = leg.end
-    cfg_path = leg.work / f"cfg-{leg.index}.json"
-    out_path = leg.work / f"run-{leg.index}.json"
-    cfg_path.write_text(json.dumps(cfg, indent=2))
-    proc = subprocess.run(
-        [
-            "uv",
-            "run",
-            "ibkr",
-            "bt",
-            "run",
-            str(cfg_path),
-            "-F",
-            "json",
-            "-o",
-            str(out_path),
-        ],
-        cwd=REPO_ROOT,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode != 0:
-        output = proc.stderr if proc.stderr.strip() else proc.stdout
-        tail = "\n".join(output.splitlines()[-20:])
-        return None, f"bt run failed for {leg.path} (exit {proc.returncode}):\n{tail}"
-    return _read_json(out_path), None
+    try:
+        result = report_document(_config_request(leg), use_cache=leg.use_cache)
+    except (Exception, SystemExit) as exc:  # noqa: BLE001  # leg failure is reported
+        return None, f"bt run failed for {leg.path}:\n{exc}"
+    return result, None
 
 
-def _run_configs(
-    legs: Sequence[_ConfigLeg], workers: int | None
-) -> list[dict[str, Any]]:
-    """Re-run every config leg, concurrently, returning payloads in INPUT ORDER.
+def _run_configs(legs: Sequence[_ConfigLeg], workers: int | None) -> list[ReportResult]:
+    """Re-run every config leg in the process pool, results in INPUT ORDER.
 
-    ``workers`` is the cap on legs in flight; ``None`` means the leg count capped
-    at ``MAX_WORKERS``, and ``1`` runs strictly sequentially on the same path.
-    ``pool.map`` slots results back by input position, which is what makes the
-    report byte-identical to a sequential run regardless of completion order.
+    ``workers`` is the cap on legs in flight; ``None`` means the leg count
+    capped at ``MAX_WORKERS``, and ``1`` runs sequentially in-process. Results
+    are slotted back by input position, so completion order never reorders the
+    report.
     """
     if not legs:
         return []
@@ -112,27 +100,23 @@ def _run_configs(
     )
     assert 1 <= effective <= MAX_WORKERS
     assert effective <= len(legs)
-    outcomes: list[RunOutcome]
-    if effective == 1:
-        outcomes = [_run_config(leg) for leg in legs]
-    else:
-        with ThreadPoolExecutor(max_workers=effective) as pool:
-            outcomes = list(pool.map(_run_config, legs))
+    raw = run_in_processes(_run_config, list(legs), ProcessPoolOptions(effective))
+    outcomes = cast(list[RunOutcome], raw)
     assert len(outcomes) == len(legs)
 
-    payloads: list[dict[str, Any]] = []
+    results: list[ReportResult] = []
     failures: list[str] = []
-    for payload, failure in outcomes:
-        assert (payload is None) != (failure is None)
+    for result, failure in outcomes:
+        assert (result is None) != (failure is None)
         if failure is not None:
             failures.append(failure)
         else:
-            assert payload is not None
-            payloads.append(payload)
+            assert result is not None
+            results.append(result)
     if failures:
         raise SystemExit("\n".join(failures))
-    assert len(payloads) == len(legs)
-    return payloads
+    assert len(results) == len(legs)
+    return results
 
 
 def _curve_from_payload(payload: dict[str, Any]) -> pd.Series:
@@ -209,15 +193,19 @@ def clamp_windows(windows: Sequence[Window], paths: Sequence[Path]) -> Clamp:
     return Clamp(start, end, any(window != (start, end) for window in windows))
 
 
-def load_runs(request: ComboRequest) -> tuple[list[Leg], Clamp]:
+def load_runs(
+    request: ComboRequest, *, use_cache: bool = True
+) -> tuple[list[Leg], Clamp]:
     """One combiner leg per input path in INPUT ORDER, plus the clamped window.
 
     The leg windows are read first and intersected, and every config leg is then
-    re-run on that clamped window, so the pool never backtests a window the blend
-    will not report. A run payload (has ``equity_curve``) is read as-is and marked
-    ``clipped`` when the clamp trims its own range; any other JSON is a strategy
-    config and is re-run in the worker pool. Each leg is slotted back at its input
-    index, so the pool's completion order can never reorder the report.
+    re-run on that clamped window through the shared report seam, so the pool
+    never backtests a window the blend will not report. A run payload (has
+    ``equity_curve``) is read as-is and marked ``clipped`` when the clamp trims
+    its own range; any other JSON is a strategy config. Cached config legs are
+    served in the parent process and skip the pool; misses are re-run in the
+    worker pool. Each leg is slotted back at its input index, so completion
+    order can never reorder the report.
     """
     paths = request.paths
     assert len(paths) >= 1
@@ -225,34 +213,32 @@ def load_runs(request: ComboRequest) -> tuple[list[Leg], Clamp]:
     windows = [_declared_window(path, raw, request) for path, raw in zip(paths, raws)]
     clamp = clamp_windows(windows, paths)
     legs: list[Leg | None] = [None] * len(paths)
-    config_legs: list[_ConfigLeg] = []
-    with tempfile.TemporaryDirectory(prefix="combo-") as tmp:
-        work = Path(tmp)
-        for index, (path, raw) in enumerate(zip(paths, raws)):
-            window = windows[index]
-            if "equity_curve" in raw:
-                trimmed = window != (clamp.start, clamp.end)
-                mode = "clipped" if trimmed else "as-reported"
-                legs[index] = _leg(raw, _LegRequest(path, mode, window))
-            else:
-                config_legs.append(
-                    _ConfigLeg(
-                        index,
-                        path,
-                        raw,
-                        work,
-                        clamp.start.isoformat(),
-                        clamp.end.isoformat(),
-                    )
-                )
-        payloads = _run_configs(config_legs, request.workers)
-        for config_leg, payload in zip(config_legs, payloads):
-            assert "equity_curve" in payload
-            assert legs[config_leg.index] is None
-            legs[config_leg.index] = _leg(
-                payload,
-                _LegRequest(config_leg.path, "re-run", windows[config_leg.index]),
-            )
+    misses: list[_ConfigLeg] = []
+    for index, (path, raw) in enumerate(zip(paths, raws)):
+        window = windows[index]
+        if "equity_curve" in raw:
+            trimmed = window != (clamp.start, clamp.end)
+            mode = "clipped" if trimmed else "as-reported"
+            legs[index] = _leg(raw, _LegRequest(path, mode, window))
+            continue
+        leg = _ConfigLeg(
+            index,
+            path,
+            clamp.start.isoformat(),
+            clamp.end.isoformat(),
+            use_cache,
+        )
+        cached = cached_report(_config_request(leg)) if use_cache else None
+        if cached is None:
+            misses.append(leg)
+            continue
+        legs[index] = _leg(_config_payload(cached), _LegRequest(path, "re-run", window))
+    for config_leg, result in zip(misses, _run_configs(misses, request.workers)):
+        assert legs[config_leg.index] is None
+        legs[config_leg.index] = _leg(
+            _config_payload(result),
+            _LegRequest(config_leg.path, "re-run", windows[config_leg.index]),
+        )
     assert all(leg is not None for leg in legs)
     return [leg for leg in legs if leg is not None], clamp
 
