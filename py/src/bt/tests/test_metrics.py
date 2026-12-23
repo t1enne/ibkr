@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from src.bt.metrics import (
+    build_period_attribution,
     capital_utilization,
     drawdown_periods,
     kurtosis,
@@ -195,6 +196,41 @@ def test_moments_edge_cases() -> None:
 def _hourly(values: list[float], start: str = "2024-03-11 09:00") -> pd.Series:
     idx = pd.date_range(start, periods=len(values), freq="h")
     return pd.Series(values, index=idx, dtype=float)
+
+
+def test_period_attribution_uses_equity_not_realized_pnl() -> None:
+    # Two-year curve: +10 in 2020, +90 in 2021; the only trade is forced
+    # closed in the final year with a tiny realized pnl.
+    curve = pd.Series(
+        [100.0, 110.0, 120.0, 200.0],
+        index=pd.to_datetime(["2020-01-02", "2020-12-31", "2021-06-01", "2021-12-31"]),
+    )
+    ts = parse_timestamp("2021-12-31")
+    forced = Trade(
+        entry_time=ts,
+        entry_price=100.0,
+        exit_time=ts,
+        exit_price=101.0,
+        last_price=101.0,
+        symbol="A",
+        position=ActionType.long,
+        qty=1.0,
+        stop_loss=0.0,
+        take_profit=0.0,
+        pnl=1.0,
+        status=TradeStatus.closed,
+    )
+    by_year = {a.period: a for a in build_period_attribution((forced,), curve)}
+    assert by_year["2020"].total_pnl == pytest.approx(10.0)
+    assert by_year["2021"].total_pnl == pytest.approx(90.0)
+    assert by_year["2021"].trade_count == 1
+    assert by_year["2021"].win_rate == pytest.approx(1.0)
+    # Degenerate inputs: empty curve yields nothing; a non-datetime index has
+    # no year buckets from equity, so realized pnl by exit year is used.
+    assert build_period_attribution((forced,), pd.Series([], dtype=float)) == ()
+    positional = pd.Series([100.0, 101.0])
+    (fallback,) = build_period_attribution((forced,), positional)
+    assert fallback.total_pnl == pytest.approx(1.0)
 
 
 def test_period_drawdowns_cases() -> None:

@@ -482,7 +482,11 @@ class SymbolAttribution:
 
 @dataclass(frozen=True)
 class PeriodAttribution:
-    """Per-period (e.g. yearly) return driver stats."""
+    """Per-period (e.g. yearly) return driver stats.
+
+    ``total_pnl`` is equity-based (mark-to-market change across the period),
+    while ``trade_count`` and ``win_rate`` describe closed trades exited in it.
+    """
 
     period: str
     total_pnl: float
@@ -491,49 +495,69 @@ class PeriodAttribution:
     avg_pnl_per_trade: float
 
 
+def _trade_year_stats(
+    trades: tuple[Trade, ...],
+) -> dict[str, tuple[int, int, float]]:
+    """Closed-trade (count, wins, realized P&L) keyed by exit year."""
+    stats: dict[str, tuple[int, int, float]] = {}
+    for t in trades:
+        if t.status.value != "closed" or t.exit_time is None:
+            continue
+        year = str(t.exit_time.year)
+        count, wins, pnl = stats.get(year, (0, 0, 0.0))
+        stats[year] = (count + 1, wins + (1 if t.pnl > 0 else 0), pnl + t.pnl)
+    return stats
+
+
+def _equity_pnl_by_year(equity_curve: pd.Series) -> dict[str, float]:
+    """Mark-to-market yearly P&L: the change in year-end equity.
+
+    The first year's delta runs from the curve's first mark to its first
+    year-end; each later year runs from the prior year-end. Requires a
+    DatetimeIndex (the caller checks).
+    """
+    index = equity_curve.index
+    assert isinstance(index, pd.DatetimeIndex)
+    year_end = equity_curve.groupby(pd.Grouper(freq="YE")).last().dropna()
+    pnl: dict[str, float] = {}
+    prev = float(equity_curve.iloc[0])
+    for stamp, value in year_end.items():
+        end = float(value)
+        pnl[str(cast(pd.Timestamp, stamp).year)] = end - prev
+        prev = end
+    return pnl
+
+
 def build_period_attribution(
-    trades: tuple[Any, ...],
+    trades: tuple[Trade, ...],
     equity_curve: pd.Series,
 ) -> tuple[PeriodAttribution, ...]:
-    """Compute yearly P&L attribution from closed trades, bucketed by exit time.
+    """Yearly return drivers: equity-based P&L plus closed-trade stats.
 
-    Returns tuple sorted chronologically.
+    Years are driven by the equity curve; trades attach where their exit year
+    matches. A non-datetime index has no calendar to bucket equity on, so P&L
+    falls back to realized trade P&L by exit year (deterministic, if skewed).
     """
-    closed = [t for t in trades if getattr(t.status, "value", None) == "closed"]
-    if not closed:
+    if equity_curve.empty:
         return ()
-
-    by_year: dict[str, dict[str, float]] = {}
-    for t in closed:
-        exit_time = getattr(t, "exit_time", None)
-        if exit_time is None:
-            continue
-        year = str(exit_time.year)
-        if year not in by_year:
-            by_year[year] = {"pnl": 0.0, "count": 0.0, "wins": 0.0, "losses": 0.0}
-        s = by_year[year]
-        s["pnl"] += t.pnl
-        s["count"] += 1
-        if t.pnl > 0:
-            s["wins"] += 1
-        elif t.pnl < 0:
-            s["losses"] += 1
+    has_calendar = isinstance(equity_curve.index, pd.DatetimeIndex)
+    stats = _trade_year_stats(trades)
+    pnl_by_year = _equity_pnl_by_year(equity_curve) if has_calendar else {}
+    years = sorted(pnl_by_year) if has_calendar else sorted(stats)
 
     results: list[PeriodAttribution] = []
-    for year in sorted(by_year.keys()):
-        s = by_year[year]
-        n = int(s["count"])
-        w = int(s["wins"])
+    for year in years:
+        count, wins, realized = stats.get(year, (0, 0, 0.0))
+        pnl = pnl_by_year[year] if has_calendar else realized
         results.append(
             PeriodAttribution(
                 period=year,
-                total_pnl=s["pnl"],
-                trade_count=n,
-                win_rate=w / n if n > 0 else 0.0,
-                avg_pnl_per_trade=s["pnl"] / n if n > 0 else 0.0,
+                total_pnl=pnl,
+                trade_count=count,
+                win_rate=wins / count if count > 0 else 0.0,
+                avg_pnl_per_trade=pnl / count if count > 0 else 0.0,
             )
         )
-
     return tuple(results)
 
 
