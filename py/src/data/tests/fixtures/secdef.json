@@ -1,0 +1,10 @@
+{
+  "AMP2": [
+    {"conid": "55764652", "symbol": "AMP2", "description": "BVME"}
+  ],
+  "ENI": [
+    {"conid": "100", "symbol": "ENI", "description": "NYSE"},
+    {"conid": "200", "symbol": "ENI", "description": "BVME"},
+    {"conid": "300", "symbol": "ENI", "description": "SBF"}
+  ]
+}

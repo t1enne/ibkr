@@ -316,6 +316,33 @@ class FundTilt:
     strength: float = 0.0
 
 
+@dataclass(frozen=True)
+class _RatioSpec:
+    """A numerator/denominator series pair for one ratio rule."""
+
+    num: SeriesName
+    den: SeriesName
+
+
+@dataclass(frozen=True)
+class FundQuery:
+    """One TTM flow read: symbol, series and optional year lag."""
+
+    sym: str
+    series: SeriesName
+    lag: int = 0
+
+
+@dataclass(frozen=True)
+class FundSeriesRequest:
+    """One filing-step series read: store, symbol, metric and bar stamps."""
+
+    store: Fundamentals
+    sym: str
+    kind: FundMetric
+    stamps: Sequence[pd.Timestamp]
+
+
 def _ratio(num: _Window | None, den: _Window | None) -> float | None:
     """``num / den`` on ONE period, or None.
 
@@ -330,11 +357,9 @@ def _ratio(num: _Window | None, den: _Window | None) -> float | None:
     return value if np.isfinite(value) else None
 
 
-def _flow_ratio(
-    c: _Curves, num: SeriesName, den: SeriesName, lag: int = 0
-) -> float | None:
-    """TTM ``num / den`` on one shared window, ``lag`` years back."""
-    return _ratio(c[num].ttm(lag), c[den].ttm(lag))
+def _flow_ratio(c: _Curves, spec: _RatioSpec, lag: int = 0) -> float | None:
+    """TTM ``spec.num / spec.den`` on one shared window, ``lag`` years back."""
+    return _ratio(c[spec.num].ttm(lag), c[spec.den].ttm(lag))
 
 
 def _flow_roc(c: _Curves, num: SeriesName, den: SeriesName) -> float | None:
@@ -343,8 +368,9 @@ def _flow_roc(c: _Curves, num: SeriesName, den: SeriesName) -> float | None:
     A DIFFERENCE of ratios (percentage points as a fraction), never a relative
     change: a cash-negative name with a shrinking loss reads positive.
     """
-    now = _flow_ratio(c, num, den)
-    ago = _flow_ratio(c, num, den, 1)
+    spec = _RatioSpec(num, den)
+    now = _flow_ratio(c, spec)
+    ago = _flow_ratio(c, spec, 1)
     if now is None or ago is None:
         return None
     return now - ago
@@ -373,22 +399,22 @@ def _flow_accel(c: _Curves, series: SeriesName) -> float | None:
     return accel if np.isfinite(accel) else None
 
 
-def _flow_over_stock(
-    c: _Curves, num: SeriesName, stock: SeriesName, lag: int = 0
-) -> float | None:
-    """TTM ``num`` over ``stock`` at that flow window's END (a stock is not a TTM)."""
-    top = c[num].ttm(lag)
+def _flow_over_stock(c: _Curves, spec: _RatioSpec, lag: int = 0) -> float | None:
+    """TTM ``spec.num`` over ``spec.den`` at that flow window's END (a stock
+    is not a TTM)."""
+    top = c[spec.num].ttm(lag)
     if top is None:
         return None
-    return _ratio(top, c[stock].at(top.end))
+    return _ratio(top, c[spec.den].at(top.end))
 
 
 def _flow_over_stock_roc(
     c: _Curves, num: SeriesName, stock: SeriesName
 ) -> float | None:
     """TTM ``num/stock`` now MINUS the same one TTM ago, in ratio units."""
-    now = _flow_over_stock(c, num, stock)
-    ago = _flow_over_stock(c, num, stock, 1)
+    spec = _RatioSpec(num, stock)
+    now = _flow_over_stock(c, spec)
+    ago = _flow_over_stock(c, spec, 1)
     if now is None or ago is None:
         return None
     return now - ago
@@ -444,13 +470,13 @@ def _fcf_yield(c: _Curves, price: float | None) -> float | None:
 #: here; the assert pins the two sets equal at import time.
 _METRIC_RULES: dict[FundMetric, _Rule] = {
     "revyoy": lambda c, _: _flow_growth(c, "revenue"),
-    "opmarg": lambda c, _: _flow_ratio(c, "operating_income", "revenue"),
-    "netmargin": lambda c, _: _flow_ratio(c, "net_income", "revenue"),
+    "opmarg": lambda c, _: _flow_ratio(c, _RatioSpec("operating_income", "revenue")),
+    "netmargin": lambda c, _: _flow_ratio(c, _RatioSpec("net_income", "revenue")),
     "revaccel": lambda c, _: _flow_accel(c, "revenue"),
     "opmargd": lambda c, _: _flow_roc(c, "operating_income", "revenue"),
-    "roa": lambda c, _: _flow_over_stock(c, "net_income", "assets"),
+    "roa": lambda c, _: _flow_over_stock(c, _RatioSpec("net_income", "assets")),
     "accruals": lambda c, _: _accruals(c),
-    "fcfmargin": lambda c, _: _flow_ratio(c, "free_cash_flow", "revenue"),
+    "fcfmargin": lambda c, _: _flow_ratio(c, _RatioSpec("free_cash_flow", "revenue")),
     "netmarg_roc": lambda c, _: _flow_roc(c, "net_income", "revenue"),
     "fcfmarg_roc": lambda c, _: _flow_roc(c, "free_cash_flow", "revenue"),
     "roa_roc": lambda c, _: _flow_over_stock_roc(c, "net_income", "assets"),
@@ -517,44 +543,38 @@ def _curves(ctx: StrategyContext, sym: str) -> _Curves:
     return _CurveView(cache, sym, _series_for(ctx, sym))
 
 
-def fund_ttm(
-    ctx: StrategyContext, sym: str, series: SeriesName, lag: int = 0
-) -> float | None:
-    """``sym``'s TTM flow value for ``series`` ``lag`` years back, or None."""
-    window = _curves(ctx, sym)[series].ttm(lag)
+def fund_ttm(ctx: StrategyContext, query: FundQuery) -> float | None:
+    """``query.sym``'s TTM flow value for ``query.series`` ``query.lag`` years back,
+    or None."""
+    window = _curves(ctx, query.sym)[query.series].ttm(query.lag)
     return None if window is None else window.value
 
 
-def fund_series_at(
-    store: Fundamentals,
-    sym: str,
-    kind: FundMetric,
-    stamps: Sequence[pd.Timestamp],
-) -> np.ndarray:
-    """``kind``'s value at each bar ``stamp`` on the filing-step axis, else NaN.
+def fund_series_at(query: FundSeriesRequest) -> np.ndarray:
+    """``query.kind``'s value at each bar stamp on the filing-step axis, else NaN.
 
     A metric can only change when a filing becomes visible, so the rule runs once
     per distinct ``filed`` stamp and a bar reads the last step at or before it.
     Raises ``ValueError`` for a price-dependent kind (``_PRICE_METRICS``): it has
     no value without a cursor close, so it never belongs on this axis.
     """
-    _require_series_metric(kind)
-    series = _series_map(store, sym)
+    _require_series_metric(query.kind)
+    series = _series_map(query.store, query.sym)
     steps = tuple(sorted({s for pit in series.values() for s in pit.filed}))
-    out = np.full(len(stamps), np.nan, dtype=np.float64)
+    out = np.full(len(query.stamps), np.nan, dtype=np.float64)
     if not steps:
         return out
     # One bind per series: the probe slot carries the step, so a step costs a
     # list write instead of rebinding every series.
     probe: list[pd.Timestamp | None] = [None]
     bound = {name: pit.bind(lambda: probe[0]) for name, pit in series.items()}
-    rule = _METRIC_RULES[kind]
+    rule = _METRIC_RULES[query.kind]
     values: list[float | None] = []
     for step in steps:
         probe[0] = step
         value = rule({name: _Curve(pit) for name, pit in bound.items()}, None)
         values.append(value if value is not None and np.isfinite(value) else None)
-    for i, stamp in enumerate(stamps):
+    for i, stamp in enumerate(query.stamps):
         idx = bisect.bisect_right(steps, stamp)
         value = values[idx - 1] if idx > 0 else None
         if value is not None:

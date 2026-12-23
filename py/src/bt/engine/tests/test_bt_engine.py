@@ -27,80 +27,34 @@ from src.bt.types import StrategyConfig
 
 @dataclass
 class _FixtureMod:
-    """Mirrors a real strategy module's engine-facing surface: ``.on_candle``
-    is the ``@strategy`` adapter (carrying ``ctx_fn``). Strat passed straight to
-    ``run``/``run_backtest`` as this holder, exactly as ``init_strat`` does for
-    production modules."""
-
     on_candle: object
 
 
-def _make_multi_idx_df(symbols: list[str], n: int = 5) -> pd.DataFrame:
-    idx = pd.date_range("2025-01-01", periods=n, freq="h")
-    data = {}
-    for sym in symbols:
-        data.update(
-            {
-                (sym, "open"): [100] * n,
-                (sym, "high"): [105] * n,
-                (sym, "low"): [95] * n,
-                (sym, "close"): [102] * n,
-                (sym, "volume"): [1000] * n,
-            }
+def _frame(symbols: list[str], index: pd.DatetimeIndex) -> pd.DataFrame:
+    n = len(index)
+    data = {
+        (sym, field): values
+        for sym in symbols
+        for field, values in (
+            ("open", [100] * n),
+            ("high", [105] * n),
+            ("low", [95] * n),
+            ("close", [102] * n),
+            ("volume", [1000] * n),
         )
-    df = pd.DataFrame(data, index=idx)
-    df.columns = pd.MultiIndex.from_tuples(df.columns)
-    return df
+    }
+    frame = pd.DataFrame(data, index=index)
+    frame.columns = pd.MultiIndex.from_tuples(frame.columns)
+    return frame
 
 
-@strategy(stateful=True)
-def _fixture_dsl_on_candle(ctx: StrategyContext):
-    """Real ``@strategy`` fixture — DSL replacement for the removed plain
-    ``_stub_strategy``. Fires one long on the 3rd on_candle dispatch using a
-    stateful ``ctx.shared`` counter. Does NOT read ``ctx.params`` (the engine
-    resolves params off ``config.strategy_type``'s registered type, not this
-    fixture's), so observer/cash tests sidestep that mismatch entirely."""
-    assert ctx.shared is not None  # stateful adapter binds a per-run holder
-    n = ctx.shared.setdefault("_n", 0)
-    ctx.shared["_n"] = n + 1
-    if n == 2:  # 3rd dispatch (0-indexed counter)
-        ctx.long(ctx.candle.symbol, OrderSpec(size=0.05, reason="test long"))
+def _daily_df(
+    symbols: list[str], n: int = 5, start: str = "2025-01-01"
+) -> pd.DataFrame:
+    return _frame(symbols, pd.date_range(start, periods=n, freq="D"))
 
 
-def _fixture_dsl():
-    """DSL strategy_mod for the engine: the ``@strategy`` adapter wrapped in the
-    module-shaped holder the engine consumes (``.on_candle`` = adapter)."""
-    return _FixtureMod(_fixture_dsl_on_candle)
-
-
-def _kit(cfg=None):
-    """A ready-to-run ``Backtest`` over a 1-daily-bar AAPL feed."""
-    cfg = cfg or _cfg(["AAPL"])
-    return Backtest(cfg), _daily_df(["AAPL"])
-
-
-def _daily_df(symbols: list[str], n: int = 5) -> pd.DataFrame:
-    """MultiIndex-column frame over ``n`` daily bars aligned to a 1d config."""
-    idx = pd.date_range("2025-01-01", periods=n, freq="D")
-    data: dict = {}
-    for sym in symbols:
-        data.update(
-            {
-                (sym, "open"): [100] * n,
-                (sym, "high"): [105] * n,
-                (sym, "low"): [95] * n,
-                (sym, "close"): [102] * n,
-                (sym, "volume"): [1000] * n,
-            }
-        )
-    df = pd.DataFrame(data, index=idx)
-    df.columns = pd.MultiIndex.from_tuples(df.columns)
-    return df
-
-
-def _cfg(symbols):
-    """1d config tied to a registered strategy type with a 2025 trading window
-    over a 5-day daily feed (an injected strategy_mod overrides the type)."""
+def _cfg(symbols, bars: list[str] | None = None, start: str = "2025-01-01"):
     return StrategyConfig(
         name="test",
         strategy_type="momentum_compression_breakout_dsl",  # registered
@@ -108,16 +62,14 @@ def _cfg(symbols):
         initial_capital=10000.0,
         commission=0.5,
         warmup="0d",
-        trading_start="2025-01-01",
+        trading_start=start,
         trading_end="2025-12-31",
-        bars=["1d"],
+        bars=bars or ["1d"],
         strategy_params={},
     )
 
 
 def test_run_backtest_rejects_plain_strategy_mod():
-    """A hand-rolled (non-@strategy) module handed to run_backtest raises;
-    None stays a legal no-strategy loop."""
     from pytest import raises
 
     cfg = _cfg(["AAPL"])
@@ -141,14 +93,10 @@ def test_run_backtest_rejects_plain_strategy_mod():
 
 @strategy()
 def _exit_when_holding(ctx: StrategyContext):
-    """A held-lot exit: ``ctx.close`` is a NO-OP on a flat book, so this emits
-    only while a lot is open — the rule a screen's short window cannot reach
-    unless the book is seeded."""
     ctx.close(ctx.candle.symbol, CloseSpec(reason="exit"))
 
 
 def _seeded_state(qty: float = 10.0) -> BacktestState:
-    """A state already holding one AAPL lot, as a live book would be."""
     state = create_initial_backtest_state(
         symbols=["AAPL"],
         initial_capital=10000.0,
@@ -207,57 +155,18 @@ def test_run_without_a_seed_never_sees_the_held_lot():
 
 
 def _hourly_df(symbols: list[str], days: int = 1) -> pd.DataFrame:
-    hours_per_day = [f"{h:02d}:00" for h in range(14, 22)]
-    stamps = []
-    for d in range(days):
-        for h in hours_per_day:
-            stamps.append(f"2025-01-{6 + d:02d} {h}")
-    idx = pd.to_datetime(stamps)
-    n = len(idx)
-    data: dict = {}
-    for sym in symbols:
-        data.update(
-            {
-                (sym, "open"): [100] * n,
-                (sym, "high"): [105] * n,
-                (sym, "low"): [95] * n,
-                (sym, "close"): [102] * n,
-                (sym, "volume"): [1000] * n,
-            }
-        )
-    df = pd.DataFrame(data, index=idx)
-    df.columns = pd.MultiIndex.from_tuples(df.columns)
-    return df
+    stamps = [
+        f"2025-01-{6 + d:02d} {h:02d}:00" for d in range(days) for h in range(14, 22)
+    ]
+    return _frame(symbols, pd.DatetimeIndex(pd.to_datetime(stamps)))
 
 
 def _cfg_1h(symbols):
-    return StrategyConfig(
-        name="test",
-        strategy_type="momentum_compression_breakout_dsl",
-        symbols=symbols,
-        initial_capital=10000.0,
-        commission=0.5,
-        warmup="0d",
-        trading_start="2025-01-06",
-        trading_end="2025-12-31",
-        bars=["1h"],
-        strategy_params={},
-    )
+    return _cfg(symbols, ["1h"], "2025-01-06")
 
 
 def _cfg_1h_4h(symbols):
-    return StrategyConfig(
-        name="test",
-        strategy_type="momentum_compression_breakout_dsl",
-        symbols=symbols,
-        initial_capital=10000.0,
-        commission=0.5,
-        warmup="0d",
-        trading_start="2025-01-06",
-        trading_end="2025-12-31",
-        bars=["1h", "4h"],
-        strategy_params={},
-    )
+    return _cfg(symbols, ["1h", "4h"], "2025-01-06")
 
 
 def test_candle_generator_1h_matches_input_row_count():
@@ -277,13 +186,6 @@ def test_candle_generator_4h_emits_two_per_full_day():
 
 
 def test_htf_offgrid_bucket_label_does_not_crash_run():
-    """REGRESSION: a session-anchored HTF bucket label off the base bar grid runs.
-
-    A 1h session starting at 14:30 gives 4h bucket labels at 14:30 and 18:30;
-    18:30 is not a base bar, so the candle stream carries HTF-only timestamps.
-    Pre-fix the bar flush indexed an empty buffer and raised ``IndexError``.
-    This drives the full ``run`` path with a base+HTF config to prove it.
-    """
     # Session anchored at 14:30, hourly base bars, 4h HTF => 18:30 HTF-only ts.
     stamps = []
     for day in range(1, 6):
@@ -323,13 +225,6 @@ def test_htf_offgrid_bucket_label_does_not_crash_run():
 
 
 def test_candle_generator_prebuilt_feeds_equals_internal():
-    """CHARACTERISATION: prebuilt HTF feeds yield the identical candle stream.
-
-    ``run`` builds the HTF feeds once and hands the same mapping to the generator
-    and the TaContext; the generator's internal fallback (``htf_feeds=None``)
-    must produce the same candles. Holds before and after the change — it guards
-    the single-resample contract.
-    """
     from src.bt.engine.utils import build_htf_feeds
 
     df = _hourly_df(["SPY"], days=3)
@@ -355,41 +250,15 @@ def test_candle_generator_prebuilt_feeds_equals_internal():
 
 @strategy()
 def _macro_visibility_probe(ctx: StrategyContext):
-    """Enter only when the macro series has NO visible print.
-
-    Intraday bars hide the same-day print, so a 1h run on the print's own day
-    fires; a completed daily bar dated that day sees it and stays flat. That
-    difference is entirely the interval ``run`` binds at attach time.
-    """
     if len(ctx.macro.vix) == 0:
         ctx.long(ctx.candle.symbol, OrderSpec(size=0.05, reason="macro hidden"))
 
 
 def _macro_fixture(tmp_path):
-    """Two-print FRED asset spanning the 2025-01-06 feed day."""
     (tmp_path / "vix.csv").write_text("2025-01-06,20.0\n2025-01-07,21.0\n", "utf-8")
     from src.bt.strategies.macro_context import Macro
 
     return Macro(source_dir=tmp_path)
-
-
-def _daily_df_from(start: str, symbols: list[str], n: int = 3) -> pd.DataFrame:
-    """Daily feed starting at ``start`` (the macro fixture's own print day)."""
-    idx = pd.date_range(start, periods=n, freq="D")
-    data: dict = {}
-    for sym in symbols:
-        data.update(
-            {
-                (sym, "open"): [100] * n,
-                (sym, "high"): [105] * n,
-                (sym, "low"): [95] * n,
-                (sym, "close"): [102] * n,
-                (sym, "volume"): [1000] * n,
-            }
-        )
-    df = pd.DataFrame(data, index=idx)
-    df.columns = pd.MultiIndex.from_tuples(df.columns)
-    return df
 
 
 def _run_macro_probe(cfg, df, macro):
@@ -402,17 +271,11 @@ def _run_macro_probe(cfg, df, macro):
 
 
 def test_run_binds_the_base_interval_into_the_macro_rule(tmp_path):
-    """REGRESSION: ``run`` must attach the base bar's interval to ctx.macro.
-
-    Dropping or mistyping the interval argument at the attach site leaves every
-    unit test of ``visible_prints`` green while every strategy silently reads
-    the wrong arm of the lookahead rule.
-    """
     macro = _macro_fixture(tmp_path)
 
     intraday = _run_macro_probe(_cfg_1h(["SPY"]), _hourly_df(["SPY"]), macro)
     daily = _run_macro_probe(
-        _cfg(["SPY"]), _daily_df_from("2025-01-06", ["SPY"]), macro
+        _cfg(["SPY"]), _daily_df(["SPY"], n=3, start="2025-01-06"), macro
     )
 
     assert len(intraday.pf.trades) >= 1

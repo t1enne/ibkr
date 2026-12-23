@@ -1,11 +1,4 @@
-"""The freshness gate matches SERIES KEYS, exactly as the candle table stores them.
-
-``candle.ticker`` holds series keys (``ENI.MI``, ``AAPL``), and a live config's
-symbols are the same strings, so the gate needs no translation: this pins that a
-suffixed key is found, that case does not matter, and that a BARE ticker does not
-silently match a suffixed series (which would let a foreign universe pass the gate
-on another listing's bars).
-"""
+"""The freshness gate matches SERIES KEYS, exactly as the candle table stores them."""
 
 from __future__ import annotations
 

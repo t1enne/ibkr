@@ -1,8 +1,4 @@
-"""Regression pins for the pure scope-book ownership model.
-
-``ownership_of`` is the ONE producer every consumer uses, and ``BookOwnership``
-is the tagged union the old boolean could not express. Both are pure: no I/O, no DB.
-"""
+"""Regression pins for the pure scope-book ownership model (no I/O, no DB)."""
 
 from __future__ import annotations
 
@@ -14,20 +10,14 @@ import pandas as pd
 from src.live.book import (
     AccountBook,
     AccountLot,
-    BookOwnership,
     LotResidual,
     ScopeOwnership,
-    closes_scoped_by_owned,
-    filters_by_owned,
     open_lots,
     ownership_of,
-    ownership_table,
-    records_results,
     residuals,
     scope_lots,
     unexplained,
 )
-from src.live.capabilities import capabilities_of
 from src.live.scope import AdapterName
 from src.live.types import ExecutionRecord
 
@@ -63,11 +53,7 @@ _LOT = AccountLot(
 
 
 def test_ownership_of_spells_out_open_lot_ids_not_closed_round_trips() -> None:
-    """The scope owns its fold's OPEN lots, with the id set spelled out literally.
-
-    A round trip on L2 folds to zero and must not appear as owned; a fold that
-    kept closed lots would include L2 and fail, and L3 pins a second open lot.
-    """
+    """The scope owns its fold's OPEN lots, with the id set spelled out literally."""
     executions = (
         replace(_FILL, execution_id="e1"),
         replace(_FILL, execution_id="e2", position_id="L2", qty=5.0, cash_delta=-500.0),
@@ -95,32 +81,6 @@ def test_ownership_of_is_empty_after_a_round_trip() -> None:
 
     assert ownership_of("sim_x", executions).lot_ids == frozenset()
     assert open_lots(executions) == ()
-
-
-def test_book_ownership_predicates_and_capability_rows() -> None:
-    """Each adapter's ownership kind maps to its predicates, one row each."""
-    expected = {
-        "ibkr": "fold",
-        "etoro": "account_filtered",
-        "sim": "account_unfiltered",
-    }
-    assert {name: ownership_table(name).kind for name in expected} == expected
-    assert {
-        name: capabilities_of(name).book_ownership.kind for name in expected
-    } == expected
-
-    assert ownership_table("ibkr") == BookOwnership(kind="fold")
-    assert ownership_table("etoro") == BookOwnership(kind="account_filtered")
-    assert ownership_table("sim") == BookOwnership(kind="account_unfiltered")
-
-    names = tuple(expected)
-    assert [n for n in names if closes_scoped_by_owned(ownership_table(n))] == ["sim"]
-    assert [n for n in names if filters_by_owned(ownership_table(n))] == ["etoro"]
-    assert [n for n in names if records_results(ownership_table(n))] == [
-        "etoro",
-        "sim",
-    ]
-    assert not records_results(ownership_table("ibkr"))
 
 
 def _book(*lots: AccountLot, adapter: AdapterName = "etoro") -> AccountBook:
@@ -157,34 +117,10 @@ def test_residuals_names_each_account_vs_booked_disagreement() -> None:
     booked = {"A": 10.0, "B": 3.0, "D": -2.0, "E": -3.0}
 
     assert residuals(account, booked) == (
-        LotResidual(
-            kind="qty_mismatch",
-            lot="B",
-            symbol="MSFT",
-            account_qty=5.0,
-            booked_qty=3.0,
-        ),
-        LotResidual(
-            kind="unbooked",
-            lot="C",
-            symbol="TSLA",
-            account_qty=4.0,
-            booked_qty=0.0,
-        ),
-        LotResidual(
-            kind="missing_account",
-            lot="D",
-            symbol="",
-            account_qty=0.0,
-            booked_qty=-2.0,
-        ),
-        LotResidual(
-            kind="qty_mismatch",
-            lot="E",
-            symbol="NVDA",
-            account_qty=-5.0,
-            booked_qty=-3.0,
-        ),
+        LotResidual("qty_mismatch", "B", "MSFT", 5.0, 3.0),
+        LotResidual("unbooked", "C", "TSLA", 4.0, 0.0),
+        LotResidual("missing_account", "D", "", 0.0, -2.0),
+        LotResidual("qty_mismatch", "E", "NVDA", -5.0, -3.0),
     )
 
 

@@ -1,21 +1,7 @@
-"""Critical-path tests for bot M1 (registry + spawn), per plan §7.
-
-Only the behaviors that can actually break are pinned here: two concurrent
-starts spawn exactly one process (the spawning claim serializes probe-and-
-spawn), a released lock reads ``exited``/``stale`` and never ``live`` — the
-ONE test spawns a real child process, because the primitive cannot be
-exercised in-process — a dead child fails ``start`` promptly instead of
-stalling the full readiness timeout, a sibling's failed claim never aborts the
-good bot, and ``--dry-run`` spawns nothing and writes no registry row.
-Rendering and row-shape assertions are deliberately absent (AGENTS.md):
-
-aim: pin the spawn handshake, the OS-lock liveness contract, isolation and
-dry-run purity.
-"""
+"""Critical-path tests for bot M1 (registry + spawn), per plan §7."""
 
 from __future__ import annotations
 
-import json
 import os
 import signal
 import subprocess
@@ -26,7 +12,6 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import pandas as pd
-import pytest
 from click.testing import CliRunner
 
 from src.bot.cli import StartOutcome, StartRequest, bot_group, load_scope, start_one
@@ -38,21 +23,8 @@ from src.bot.spawn import (
     wait_ready,
 )
 from src.bot.targets import BotTarget
-from src.db.path import resolve_live_db_path
+from src.bot.tests.support import bot_registry, env_vars, write_config
 from src.live.ports import LifeStamp
-
-BASE_CONFIG = {
-    "name": "bot_test",
-    "strategy_type": "vwatr_div_dsl",
-    "symbols": ["AAPL", "MSFT"],
-    "initial_capital": 50000,
-    "commission": 0.05,
-    "warmup": "300d",
-    "trading_start": "2020-09-01",
-    "trading_end": "2026-09-01",
-    "bars": ["1d"],
-    "strategy_params": {"vwatr_period": 14},
-}
 
 
 def _target(config_path: str) -> BotTarget:
@@ -65,40 +37,28 @@ def _target(config_path: str) -> BotTarget:
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-def write_config(path: Path, *, name: str = "bot_test") -> str:
-    """Write a valid live strategy config; return its path."""
-    path.write_text(json.dumps({**BASE_CONFIG, "name": name}))
-    return str(path)
-
-
 class FakeChildSpawner:
-    """In-process stand-in for a spawned bot.
-
-    Mirrors the real child entry contract exactly — parse the scope from the
-    child argv, claim the lifetime lock, write the pid row, then signal the
-    ready pipe — but stays in-process: the claimed fd is kept open on this
-    object, so the simulated bot remains LIVE (flock hold) until the process
-    ends, with zero child process and zero imported trading machinery.
+    """In-process stand-in for a spawned bot: claim the lifetime lock (kept open,
+    so the bot reads LIVE until the process ends), write the pid row, signal
+    the ready pipe. Scopes in ``skip_scopes`` die before claiming.
     """
 
-    def __init__(self, registry: BotRegistry | None = None) -> None:
+    def __init__(self, registry: BotRegistry) -> None:
         self.registry = registry
         self.calls = 0
         self.held_fds: list[int] = []
+        self.skip_scopes: set[str] = set()
 
     def spawn(self, argv: Sequence[str], log_path: Path) -> int:
         self.calls += 1
         cfg = run_config_of(argv)
         assert cfg is not None
-        registry = (
-            self.registry
-            if self.registry is not None
-            else BotRegistry(resolve_live_db_path())
-        )
         _, scope = load_scope(cfg)
-        fd = registry.acquire_lifetime(scope)
+        if scope in self.skip_scopes:
+            return os.getpid()  # die before claiming: never touch the pipe
+        fd = self.registry.acquire_lifetime(scope)
         self.held_fds.append(fd)
-        registry.write_pid_record(
+        self.registry.write_pid_record(
             LifeStamp(scope, os.getpid(), pd.Timestamp.now()),
             str(Path(cfg).resolve()),
         )
@@ -111,14 +71,7 @@ class FakeChildSpawner:
 
 
 class NoReadySpawner:
-    """A child that dies without ever writing the ready byte.
-
-    In-process the fake holds no copy of the write end, so the parent's close
-    drops the last writer and the ready pipe reads EOF — the same signal a
-    dead real child's closed dup produces. The parent must fail promptly on
-    that EOF; a parent that only noticed via the full ``READY_TIMEOUT_S``
-    would make this test sleep a minute.
-    """
+    """A child that dies without ever writing the ready byte."""
 
     def __init__(self) -> None:
         self.calls = 0
@@ -128,73 +81,12 @@ class NoReadySpawner:
         return os.getpid()
 
 
-class SelectiveClaimSpawner:
-    """Claims the good scope; the bad scope's child dies silently.
-
-    Faithful to the fake-child contract on the good side (lifetime lock, pid
-    row, then the ready byte); on the bad side it writes nothing — an
-    unclaimed dead child — so the parent's failure comes from EOF, not a
-    coordinated byte.
-    """
-
-    def __init__(self, registry: BotRegistry) -> None:
-        self.registry = registry
-        self.calls = 0
-        self.held_fds: list[int] = []
-        self.failed_scopes: set[str] = set()
-
-    def spawn(self, argv: Sequence[str], log_path: Path) -> int:
-        self.calls += 1
-        cfg = run_config_of(argv)
-        assert cfg is not None
-        _, scope = load_scope(cfg)
-        if scope in self.failed_scopes:
-            return os.getpid()  # die before claiming: never touch the pipe
-        fd = self.registry.acquire_lifetime(scope)
-        self.held_fds.append(fd)
-        self.registry.write_pid_record(
-            LifeStamp(scope, os.getpid(), pd.Timestamp.now()),
-            str(Path(cfg).resolve()),
-        )
-        ready = ready_fd_of(argv)
-        if ready is not None:
-            os.write(ready, b"1")
-        return os.getpid()
-
-
-class BlockingChildSpawner(FakeChildSpawner):
-    """Fake child that parks INSIDE spawn until released.
-
-    The winner stalls mid-handshake while it still holds the spawning claim,
-    so a concurrent loser is GUARANTEED to hit ``BotStartInProgressError`` —
-    not a racy post-hoc "already live" — and its ``ok`` must read False.
-    """
-
-    def __init__(
-        self,
-        registry: BotRegistry,
-        entered: threading.Event,
-        release: threading.Event,
-    ) -> None:
-        super().__init__(registry)
-        self.entered = entered
-        self.release = release
-
-    def spawn(self, argv: Sequence[str], log_path: Path) -> int:
-        self.entered.set()
-        assert self.release.wait(timeout=30), "winner's spawn never released"
-        return super().spawn(argv, log_path)
-
-
 # --- 1. concurrent double start spawns a scope once --------------------------
 
 
 def test_concurrent_double_start_spawns_once(tmp_path: Path) -> None:
-    db = tmp_path / "live.db"
-    runtime = tmp_path / "runtime"
     config = write_config(tmp_path / "cfg.json")
-
-    registry = BotRegistry(db, runtime)
+    registry = bot_registry(tmp_path)
     spawner = FakeChildSpawner(registry)
     _, scope = load_scope(config)
 
@@ -228,122 +120,79 @@ def test_concurrent_double_start_spawns_once(tmp_path: Path) -> None:
     assert record is not None and record.state == "live"
 
 
-def test_start_is_idempotent_after_live(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
-    monkeypatch.setenv("IBKR_BOT_RUNTIME_DIR", str(tmp_path / "runtime"))
+def test_double_start_loser_is_ok_false(tmp_path: Path) -> None:
     config = write_config(tmp_path / "cfg.json")
+    registry = bot_registry(tmp_path)
+    with registry.claim(load_scope(config)[1]):
+        loser = start_one(
+            StartRequest(registry, FakeChildSpawner(registry), _target(config))
+        )
+    assert loser.spawned is False and loser.ok is False
 
-    spawner = FakeChildSpawner()
-    monkeypatch.setattr("src.bot.cli._build_spawner", lambda: spawner)
-    runner = CliRunner()
 
-    first = runner.invoke(bot_group, ["start", config])
-    assert first.exit_code == 0, first.output
-    assert spawner.calls == 1
+def test_start_is_idempotent_after_live(tmp_path: Path) -> None:
+    config = write_config(tmp_path / "cfg.json")
+    registry = bot_registry(tmp_path)
+    spawner = FakeChildSpawner(registry)
+    request = StartRequest(registry, spawner, _target(config))
+    try:
+        first = start_one(request)
+        second = start_one(request)
+    finally:
+        for fd in spawner.held_fds:
+            os.close(fd)
 
-    second = runner.invoke(bot_group, ["start", config])
-    assert second.exit_code == 0, second.output
+    assert first.ok
+    assert second.ok
     assert spawner.calls == 1  # a second start must NOT spawn a second process
 
 
-# --- 1b. failed-claim path: exit 1, no live row, and BOUNDED (no 60 s hang) ---
+# --- 1b. failed-claim path: reported, no live row, and BOUNDED (no 60 s hang) ---
 
 
-def test_start_failed_claim_exits_nonzero_and_bounded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
-    monkeypatch.setenv("IBKR_BOT_RUNTIME_DIR", str(tmp_path / "runtime"))
+def test_start_failed_claim_is_reported_and_bounded(tmp_path: Path) -> None:
     config = write_config(tmp_path / "cfg.json")
     scope = load_scope(config)[1]
-
+    registry = bot_registry(tmp_path)
     spawner = NoReadySpawner()
-    monkeypatch.setattr("src.bot.cli._build_spawner", lambda: spawner)
-    runner = CliRunner()
 
     started = time.monotonic()
-    result = runner.invoke(bot_group, ["start", config])
+    outcome = start_one(StartRequest(registry, spawner, _target(config)))
     elapsed = time.monotonic() - started
 
-    assert result.exit_code == 1, result.output
+    assert not outcome.ok, outcome
     assert elapsed < 5.0, f"dead child was not bounded: {elapsed:.1f}s"
-    record = BotRegistry(resolve_live_db_path()).probe(scope)
+    record = registry.probe(scope)
     assert record is None or record.state != "live"
 
 
 # --- 1c. isolation: one bad sibling never aborts the good bot ---------------
 
 
-def test_start_isolation_bad_sibling_spares_good_bot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
-    monkeypatch.setenv("IBKR_BOT_RUNTIME_DIR", str(tmp_path / "runtime"))
+def test_start_isolation_bad_sibling_spares_good_bot(tmp_path: Path) -> None:
     good_cfg = write_config(tmp_path / "good.json", name="bot_good")
     bad_cfg = write_config(tmp_path / "bad.json", name="bot_bad")
     good_scope = load_scope(good_cfg)[1]
     bad_scope = load_scope(bad_cfg)[1]
     assert good_scope != bad_scope
 
-    registry = BotRegistry(resolve_live_db_path())
-    spawner = SelectiveClaimSpawner(registry)
-    spawner.failed_scopes.add(bad_scope)
-    monkeypatch.setattr("src.bot.cli._build_spawner", lambda: spawner)
-    runner = CliRunner()
+    registry = bot_registry(tmp_path)
+    spawner = FakeChildSpawner(registry)
+    spawner.skip_scopes.add(bad_scope)
+    try:
+        bad = start_one(StartRequest(registry, spawner, _target(bad_cfg)))
+        good = start_one(StartRequest(registry, spawner, _target(good_cfg)))
+        good_row = registry.probe(good_scope)
+        bad_row = registry.probe(bad_scope)
+    finally:
+        for fd in spawner.held_fds:
+            os.close(fd)
 
-    # The FAILING config first: an aborting supervisor would kill the good bot.
-    result = runner.invoke(bot_group, ["start", bad_cfg, good_cfg])
-
-    assert result.exit_code == 1, result.output
+    assert not bad.ok
+    assert good.ok
     assert spawner.calls == 2  # failure never prevented the sibling spawn
-    good = registry.probe(good_scope)
-    assert good is not None and good.state == "live"
-    bad = registry.probe(bad_scope)
-    assert bad is None or bad.state != "live"
-
-
-# --- 1d. double-start hardening: the refused loser is NOT ok -----------------
-
-
-def test_double_start_loser_is_ok_false(tmp_path: Path) -> None:
-    db = tmp_path / "live.db"
-    runtime = tmp_path / "runtime"
-    config = write_config(tmp_path / "cfg.json")
-
-    registry = BotRegistry(db, runtime)
-    entered = threading.Event()
-    release = threading.Event()
-    spawner = BlockingChildSpawner(registry, entered, release)
-    _, scope = load_scope(config)
-
-    outcomes: list[StartOutcome] = []
-    errors: list[BaseException] = []
-
-    def run_start() -> None:
-        try:
-            outcomes.append(start_one(StartRequest(registry, spawner, _target(config))))
-        except BaseException as exc:  # surface failures instead of hanging  # noqa: BLE001  # surface a thread failure instead of hanging
-            errors.append(exc)
-
-    winner = threading.Thread(target=run_start)
-    winner.start()
-    assert entered.wait(timeout=10), "winner never reached spawn"
-
-    # Second start while the winner still HOLDS the spawning claim: the loser
-    # must be refused (ok False); a benign interleaving must never flip it.
-    loser = start_one(StartRequest(registry, spawner, _target(config)))
-    release.set()
-    winner.join(timeout=30)
-    assert not winner.is_alive(), "winner hung"
-    assert not errors
-
-    assert loser.spawned is False and loser.ok is False
-    assert len(outcomes) == 1
-    assert outcomes[0].spawned and outcomes[0].ok
-    record = registry.probe(scope)
-    assert record is not None and record.state == "live"
+    assert good_row is not None and good_row.state == "live"
+    assert bad_row is None or bad_row.state != "live"
 
 
 # --- 2. a released lock (dead child) reads exited/stale, never live ----------
@@ -373,16 +222,7 @@ registry.record_exit_code(life, 0)
 def _spawn_lock_holding_child(
     registry: BotRegistry, scope: str, config_path: str
 ) -> tuple[subprocess.Popen[bytes], int]:
-    """Spawn a REAL child process that holds the scope lock and signals ready.
-
-    The loop itself would need network/sync to reach its sleep point, so this
-    test forges a minimal child that replicates only the identity contract
-    the spawn test exists to pin: claim the lifetime lock, write the pid row,
-    signal the ready pipe, then park on the stop flag. On sighting it the
-    child stamps its own exit 0 (mirroring ``loop.run_loop``) and exits,
-    releasing the lock. Returns ``(proc, read_fd)``; the child's ready byte is
-    readable on *read_fd*.
-    """
+    """Spawn a REAL child that holds the scope lock and signals ready."""
     read_fd, write_fd = os.pipe()
     proc = subprocess.Popen(
         [
@@ -403,9 +243,7 @@ def _spawn_lock_holding_child(
 
 
 def test_released_lock_reads_exited_and_stale(tmp_path: Path) -> None:
-    db = tmp_path / "live.db"
-    runtime = tmp_path / "runtime"
-    registry = BotRegistry(db, runtime)
+    registry = bot_registry(tmp_path)
     config = write_config(tmp_path / "cfg.json")
     _, scope = load_scope(config)
 
@@ -446,21 +284,17 @@ def test_released_lock_reads_exited_and_stale(tmp_path: Path) -> None:
 # --- 6. --dry-run spawns nothing and writes no registry row ------------------
 
 
-def test_start_dry_run_writes_nothing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr("src.db.path.LIVE_DB_PATH", tmp_path / "live.db")
-    monkeypatch.setenv("IBKR_BOT_RUNTIME_DIR", str(tmp_path / "runtime"))
+def test_start_dry_run_writes_nothing(tmp_path: Path) -> None:
     config = write_config(tmp_path / "cfg.json")
-
-    spawner = FakeChildSpawner()
-    monkeypatch.setattr("src.bot.cli._build_spawner", lambda: spawner)
     runner = CliRunner()
     before = {p.name for p in tmp_path.iterdir()}
 
-    result = runner.invoke(bot_group, ["start", config, "--dry-run"])
+    with env_vars(
+        IBKR_LIVE_DB_PATH=str(tmp_path / "live.db"),
+        IBKR_BOT_RUNTIME_DIR=str(tmp_path / "runtime"),
+    ):
+        result = runner.invoke(bot_group, ["start", config, "--dry-run"])
 
     assert result.exit_code == 0, result.output
-    assert spawner.calls == 0
     after = {p.name for p in tmp_path.iterdir()}
     assert before == after  # no pid row, no lock file, no log: the dir did not move

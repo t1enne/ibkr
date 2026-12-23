@@ -194,13 +194,7 @@ def run_screen_from_strategy(request: ScreenRequest) -> ScreenRun:
     # second warmup collapse — every loaded bar is tradable tape.
     # A screen runs on the config's execution feed when it declares one
     # (``exec_bars``), else on ``bars``; research commands keep reading ``bars``.
-    config = replace(
-        cfg,
-        warmup="0d",
-        trading_start=_iso(warm_start),
-        trading_end=_iso(data_end),
-        bars=list(cfg.exec_bars) if cfg.exec_bars else cfg.bars,
-    )
+    config = _screen_config(cfg, warm_start, data_end)
     bt = Backtest(config)
     df = _load_feed(config, max_gap=request.max_gap)
     strat_mod = init_strat(config.strategy_type)
@@ -297,6 +291,21 @@ def _load_feed(
             bar=config.bars[0],
         ),
         GapPolicy(max_gap=DEFAULT_MAX_GAP if max_gap is None else max_gap),
+    )
+
+
+def _screen_config(
+    cfg: StrategyConfig,
+    warm_start: pd.Timestamp,
+    data_end: pd.Timestamp,
+) -> StrategyConfig:
+    """The resolved screen config: zero warmup, trailing window, exec feed if declared."""
+    return replace(
+        cfg,
+        warmup="0d",
+        trading_start=_iso(warm_start),
+        trading_end=_iso(data_end),
+        bars=list(cfg.exec_bars) if cfg.exec_bars else cfg.bars,
     )
 
 

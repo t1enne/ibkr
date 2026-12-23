@@ -1,18 +1,15 @@
-"""Behaviour tests for the pure divergence oracle (no I/O, no mocks, no DB).
-
-Each test drives a REAL book pair through ``guard_divergence``/``book_from_executions``
-and asserts what the operator would see: a clean cycle, or the lot that disagrees.
-"""
+"""Behaviour tests for the pure divergence oracle (no I/O, no mocks, no DB)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import cast
 
 import pandas as pd
 import pytest
 
-from src.bt.state import ActionType, PortfolioState, Position
+from src.bt.state import ActionType
 from src.live.divergence import (
     Divergence,
     book_from_executions,
@@ -20,31 +17,19 @@ from src.live.divergence import (
     guard_divergence,
 )
 from src.live.ledger_base import LedgerReadError
+from src.live.tests.fakes import book as _fakes_book
+from src.live.tests.fakes import lot as _fakes_lot
 from src.live.types import ExecutionRecord
 
 TS = cast(pd.Timestamp, pd.Timestamp("2025-01-02T15:00:00Z"))
 
 #: One canonical lot: long 10 AAPL @100, lot id 265598 (an IBKR conid).
-_LOT = Position(
-    symbol="AAPL",
-    qty=10.0,
-    entry_price=100.0,
-    entry_time=TS,
-    stop_loss=None,
-    take_profit=None,
-    last_price=100.0,
-    type=ActionType.long,
-    position_id="265598",
-)
+_LOT = _fakes_lot("265598")
 
 
 @dataclass(frozen=True)
 class _FillSpec:
-    """One fill the IBKR execution fold is driven with: side, size, price, id.
-
-    ``conid`` and ``cash_delta`` are DERIVED from these fields by :func:`_fill`,
-    so a case cannot state a fill whose signed cash contradicts its own leg.
-    """
+    """One fill the IBKR execution fold is driven with: side, size, price, id."""
 
     side: str
     qty: float
@@ -54,17 +39,7 @@ class _FillSpec:
     position_id: str = "265598"
 
 
-def _book(*lots: Position) -> PortfolioState:
-    grouped: dict[str, list[Position]] = {}
-    for lot in lots:
-        grouped.setdefault(lot.symbol, []).append(lot)
-    return PortfolioState(
-        cash=0.0,
-        positions={sym: tuple(items) for sym, items in grouped.items()},
-        trades=(),
-        equity_curve=(),
-        initial_capital=0.0,
-    )
+_book = partial(_fakes_book, cash=0.0)
 
 
 def _fill(spec: _FillSpec) -> ExecutionRecord:
@@ -85,17 +60,10 @@ def _fill(spec: _FillSpec) -> ExecutionRecord:
     )
 
 
-def test_identical_books_have_no_divergence() -> None:
-    ours = _book(
-        _LOT, replace(_LOT, symbol="MSFT", position_id="7", type=ActionType.short)
-    )
-    account = _book(
-        _LOT, replace(_LOT, symbol="MSFT", position_id="7", type=ActionType.short)
-    )
-    assert guard_divergence(ours, account) == ()
-
-
-def test_empty_books_have_no_divergence() -> None:
+def test_agreeing_or_empty_books_have_no_divergence() -> None:
+    """Agreement is SILENT: an identical pair and an empty pair both report nothing."""
+    lots = (_LOT, replace(_LOT, symbol="MSFT", position_id="7", type=ActionType.short))
+    assert guard_divergence(_book(*lots), _book(*lots)) == ()
     assert guard_divergence(_book(), _book()) == ()
 
 

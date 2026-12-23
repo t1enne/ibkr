@@ -1,16 +1,3 @@
-"""Warmup boundary of ``MarketRegimeHMM.fit``.
-
-Goal: pin the exact price length the model needs. ``_create_features`` drops
-``max(vol_window, momentum_window)`` rows to the rolling warmup, so ``fit``
-requires ``min_train_size`` *features* — i.e. ``min_train_size +
-max(vol_window, momentum_window)`` prices, not ``min_train_size``. The regime
-detector's guard (``src/bt/regime/detectors.py``) must respect that band; this
-test is the contract it is written against.
-
-Method: fit at the boundary (must succeed) and one bar below it (must raise
-ValueError), on a deterministic synthetic walk.
-"""
-
 from __future__ import annotations
 
 import numpy as np

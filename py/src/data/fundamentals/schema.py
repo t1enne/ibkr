@@ -251,11 +251,14 @@ def _using(conn: SqliteDatabase):
     call site.
     """
     original = FundamentalSchema._meta.database
+    original_schema = FundamentalSchema._schema._database
     FundamentalSchema._meta.database = conn
+    FundamentalSchema._schema._database = conn
     try:
         yield conn
     finally:
         FundamentalSchema._meta.database = original
+        FundamentalSchema._schema._database = original_schema
 
 
 def _to_ms(ts: pd.Timestamp) -> int:

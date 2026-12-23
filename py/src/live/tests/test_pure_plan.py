@@ -1,13 +1,4 @@
-"""Pure tests for the write planner (``plan_result_writes``).
-
-No sqlite: every assertion is about the VALUES a cycle's results imply — which
-fill rows and the cash signs on them. ``src/live/tests/test_ledger.py`` keeps
-only the db-level guarantees (atomicity, idempotence, prune).
-
-Methodology: build results through the real ``OrderResult``/``OrderIntent``
-shapes (never a mock), and assert on the ``ExecutionRecord`` fields the money
-math rides on.
-"""
+"""Pure tests for the write planner: the VALUES a cycle's results imply."""
 
 from __future__ import annotations
 
@@ -15,16 +6,12 @@ from dataclasses import replace
 from typing import cast
 
 import pandas as pd
+import pytest
 
 from src.bt.state import ActionType, FillEvent
 from src.exec.types import OrderSide
 from src.live.pure import OrderResult, intent_to_signal
-from src.live.pure_plan import (
-    FillWrite,
-    _cash_delta,
-    commission_of,
-    plan_result_writes,
-)
+from src.live.pure_plan import FillWrite, _cash_delta, commission_of, plan_result_writes
 from src.live.types import OrderIntent
 
 TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03T15:00:00Z"))
@@ -95,19 +82,20 @@ def _close(
 # --- nothing-to-write paths -------------------------------------------------
 
 
-def test_failed_results_write_nothing() -> None:
-    assert plan_result_writes("S1", (_open(ok=False),), TS) == ()
-    assert plan_result_writes("S1", (_close(ok=False),), TS) == ()
-
-
-def test_a_fillless_result_writes_nothing() -> None:
-    result = OrderResult(intent=_intent(), fill=None, ok=True, position_id="L1")
+@pytest.mark.parametrize(
+    "result",
+    [
+        _open(ok=False),
+        _close(ok=False),
+        OrderResult(intent=_intent(), fill=None, ok=True, position_id="L1"),
+        _open(None),
+        _close(None),
+    ],
+    ids=["failed-open", "failed-close", "fillless", "unnamed-open", "unnamed-close"],
+)
+def test_a_result_that_cannot_be_booked_writes_nothing(result: OrderResult) -> None:
+    """A failed, fill-less or unnamed result books no row at all."""
     assert plan_result_writes("S1", (result,), TS) == ()
-
-
-def test_unnamed_results_write_nothing() -> None:
-    assert plan_result_writes("S1", (_open(None),), TS) == ()
-    assert plan_result_writes("S1", (_close(None),), TS) == ()
 
 
 # --- opens ------------------------------------------------------------------
@@ -138,26 +126,25 @@ def test_a_short_open_credits_cash() -> None:
 # --- closes -----------------------------------------------------------------
 
 
-def test_a_long_close_emits_the_mirror_exit_fill() -> None:
+@pytest.mark.parametrize(
+    ("side", "price", "expected"),
+    [
+        (ActionType.long, 110.0, ("SELL", 10.0 * 110.0 - 1.0)),
+        (ActionType.short, 90.0, ("BUY", -(10.0 * 90.0 + 1.0))),
+    ],
+    ids=["long-exit-credits", "short-cover-debits"],
+)
+def test_a_close_emits_the_mirror_exit_fill(
+    side: ActionType, price: float, expected: tuple[str, float]
+) -> None:
+    """The close's leg is the lot's MIRROR: long exits sell, short covers buy."""
     (write,) = plan_result_writes(
         "S1",
-        (_close("L1", fill=_fill(price=110.0, position_side=ActionType.long)),),
+        (_close("L1", fill=_fill(price=price, position_side=side)),),
         TS,
     )
     assert write.record.execution_id == "L1:close"
-    assert write.record.side == "SELL"
-    assert write.record.cash_delta == 10.0 * 110.0 - 1.0  # a long exit CREDITS
-
-
-def test_a_short_close_emits_the_mirror_exit_fill() -> None:
-    (write,) = plan_result_writes(
-        "S1",
-        (_close("L1", fill=_fill(price=90.0, position_side=ActionType.short)),),
-        TS,
-    )
-    assert write.record.execution_id == "L1:close"
-    assert write.record.side == "BUY"
-    assert write.record.cash_delta == -(10.0 * 90.0 + 1.0)  # cover DEBITS
+    assert (write.record.side, write.record.cash_delta) == expected
 
 
 def test_all_writes_carry_the_scope() -> None:
@@ -169,11 +156,7 @@ def test_all_writes_carry_the_scope() -> None:
 
 
 def test_commission_of_inverts_the_cash_rule_for_both_sides() -> None:
-    """The fee recovered from a stored ``cash_delta`` matches the one it encodes.
-
-    A BUY debits ``-(gross + fee)`` and a SELL credits ``gross - fee``; the
-    inverse must recover the fee exactly, including a zero-fee fill.
-    """
+    """The fee recovered from a stored ``cash_delta`` matches the one it encodes."""
     for side in ("BUY", "SELL"):
         for fee in (0.0, 1.25):
             delta = _cash_delta(

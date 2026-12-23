@@ -1,0 +1,23 @@
+{
+  "aapl_ambiguous": [
+    {"conid": "1", "symbol": "AAPL", "description": "NASDAQ"},
+    {"conid": "2", "symbol": "AAPL", "description": "NASDAQ"}
+  ],
+  "msft_only": [{"conid": "1", "symbol": "MSFT", "description": "NASDAQ"}],
+  "aapl_restricted": [
+    {"conid": "1", "symbol": "AAPL", "description": "NASDAQ", "restricted": true}
+  ],
+  "eni_listings": [
+    {"conid": "100", "symbol": "ENI", "description": "NYSE"},
+    {"conid": "200", "symbol": "ENI", "description": "BVME"},
+    {"conid": "300", "symbol": "ENI", "description": "SBF"}
+  ],
+  "shop_dupes": [
+    {"conid": "1", "symbol": "SHOP", "description": "NASDAQ"},
+    {"conid": "2", "symbol": "SHOP", "description": "NASDAQ"}
+  ],
+  "eni_bvme_dupes": [
+    {"conid": "100", "symbol": "ENI", "description": "BVME"},
+    {"conid": "200", "symbol": "ENI", "description": "BVME"}
+  ]
+}

@@ -1,6 +1,6 @@
 import asyncio
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import cast
@@ -266,11 +266,17 @@ def fetch_scope(ticker: str, window: CandleWindow) -> FetchWindow | NothingOwed:
     return FetchWindow(clamped, delisted=True)
 
 
-def _is_all_non_trading(
-    gap_start: datetime,
-    gap_end: datetime,
-    market: str | None = None,
-) -> bool:
+@dataclass(frozen=True)
+class _GapSpan:
+    """One candidate gap plus the calendar/clock context used to judge it."""
+
+    gap_start: datetime
+    gap_end: datetime
+    market: str | None
+    today: date | None
+
+
+def _is_all_non_trading(span: _GapSpan) -> bool:
     """Check if every date in [gap_start, gap_end] is a non-trading day.
 
     The boundaries are partial by construction, so neither end is judged as a
@@ -299,22 +305,22 @@ def _is_all_non_trading(
     """
     # Only days strictly in the future are exempt: today may already hold bars
     # the vendor has served, so it is judged like any past day.
-    today = _today_utc()
+    today = span.today if span.today is not None else _today_utc()
 
-    d = gap_start.date()
-    end = gap_end.date()
+    d = span.gap_start.date()
+    end = span.gap_end.date()
     while d <= end:
         dt = datetime.combine(d, datetime.min.time())
         # The gap starts mid-session at the last stored bar, so the rest of
         # that day is not owed.
-        if d == gap_start.date():
+        if d == span.gap_start.date():
             d += timedelta(days=1)
             continue
         # A future day lies beyond the requested window and owes nothing yet.
         if d > today:
             d += timedelta(days=1)
             continue
-        if not is_non_trading_day(dt, market):
+        if not is_non_trading_day(dt, span.market):
             return False
         d += timedelta(days=1)
     return True
@@ -333,11 +339,13 @@ def _today_utc() -> date:
 def calculate_gaps(
     window: CandleWindow,
     existing: tuple[int | None, int | None],
+    today: date | None = None,
 ) -> list[tuple[datetime, datetime]]:
     """Calculate gaps between requested date range and existing data.
 
     Pure function that returns a list of (start, end) tuples representing
-    missing date ranges that need to be fetched.
+    missing date ranges that need to be fetched. A test may inject *today*
+    (the forward-edge clock) instead of trusting the machine's date.
 
     Detects TWO kinds of gaps:
     1. Backward gap: before the oldest existing candle
@@ -353,6 +361,7 @@ def calculate_gaps(
     Args:
         window: Requested datetime range + venue calendar
         existing: (oldest, newest) ms timestamps, or (None, None) if empty
+        today: Forward-edge today (UTC); ``None`` reads the system clock.
 
     Returns:
         List of (start_datetime, end_datetime) tuples for gaps to fetch,
@@ -382,13 +391,13 @@ def calculate_gaps(
 
     # 1. Backward gap: strictly before the oldest existing candle
     if requested_from < existing_from and not _is_all_non_trading(
-        requested_from, existing_from, market
+        _GapSpan(requested_from, existing_from, market, today)
     ):
         gaps.append((requested_from, existing_from))
 
     # 2. Forward gap: strictly after the newest existing candle
     if existing_to < requested_to and not _is_all_non_trading(
-        existing_to, requested_to, market
+        _GapSpan(existing_to, requested_to, market, today)
     ):
         gaps.append((existing_to, requested_to))
 
@@ -533,6 +542,7 @@ def get_existing_range_sync(ticker: str) -> tuple[int | None, int | None]:
 async def _fetch_candles_iterative(
     request: CandleRequest,
     sinks: CandleSinks,
+    sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
 ) -> list[CandleDict]:
     """Iteratively fetch candles from IBKR API for a given datetime range.
 
@@ -589,7 +599,7 @@ async def _fetch_candles_iterative(
 
     while current_to > from_datetime:
         if not first_chunk:
-            await asyncio.sleep(delay)
+            await sleep(delay)
         first_chunk = False
 
         remaining_days = _days_spanning(current_to - from_datetime)

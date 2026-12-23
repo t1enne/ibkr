@@ -1,9 +1,4 @@
-"""Read side honours the ticker grammar: qualified tickers never fold to base.
-
-A strategy reading ``BTC@etoro`` must never receive the fundamentals stored for
-a bare ``BTC`` issuer. The read path resolves only the exact canonical key, so a
-qualified tape with no stored rows reads as empty ("no fundamentals").
-"""
+"""Read side honours the ticker grammar: qualified tickers never fold to base."""
 
 from __future__ import annotations
 

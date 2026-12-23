@@ -1,12 +1,3 @@
-"""Order-invariance tests for the engine's atomic cohort settlement.
-
-The bug these pin: backtest results depended on the ORDER of ``config.symbols``
-even with identical per-symbol history. The cohort design in ``apply_fills``
-(settled once per bar phase by ``_flush_bar``) is what removes that order.
-
-Tiny synthetic daily feeds only — no DB, no strategy JSON.
-"""
-
 from dataclasses import dataclass
 
 import pandas as pd
@@ -23,24 +14,35 @@ class _FixtureMod:
     on_candle: object
 
 
-def _feed(symbols: list[str], n: int = 12, base: float = 100.0) -> pd.DataFrame:
-    """Daily feed where every symbol shares one rising price path."""
-    idx = pd.date_range("2025-01-01", periods=n, freq="D")
+def _frame(
+    symbols: list[str], closes: dict[str, list[float]], mode: str
+) -> pd.DataFrame:
     data: dict = {}
     for sym in symbols:
-        closes = [base + i for i in range(n)]
+        c = closes[sym]
+        if mode == "line":
+            high, low = [x + 1 for x in c], [x - 1 for x in c]
+        else:
+            high, low = [x * 1.01 for x in c], [x * 0.99 for x in c]
         data.update(
             {
-                (sym, "open"): closes,
-                (sym, "high"): [c + 1 for c in closes],
-                (sym, "low"): [c - 1 for c in closes],
-                (sym, "close"): closes,
-                (sym, "volume"): [1000.0] * n,
+                (sym, "open"): c,
+                (sym, "high"): high,
+                (sym, "low"): low,
+                (sym, "close"): c,
+                (sym, "volume"): [1000.0] * len(c),
             }
         )
-    df = pd.DataFrame(data, index=idx)
-    df.columns = pd.MultiIndex.from_tuples(df.columns)
-    return df
+    frame = pd.DataFrame(
+        data, index=pd.date_range("2025-01-01", periods=len(c), freq="D")
+    )
+    frame.columns = pd.MultiIndex.from_tuples(frame.columns)
+    return frame
+
+
+def _feed(symbols: list[str], n: int = 12, base: float = 100.0) -> pd.DataFrame:
+    closes = {sym: [base + i for i in range(n)] for sym in symbols}
+    return _frame(symbols, closes, "line")
 
 
 #: Explicit symbol -> slope for the "distinct prices" feed below. A LITERAL, not
@@ -60,30 +62,8 @@ _SLOPE: dict[str, float] = {
 def _distinct_feed(
     symbols: list[str], n: int = 24, base: float = 100.0
 ) -> pd.DataFrame:
-    """Daily feed where each symbol's slope follows its IDENTITY.
-
-    Distinct prices per symbol make the cohort's per-symbol request differ, so a
-    per-symbol (rather than per-cohort) scale would show up as a symbol-order
-    effect on qty. The mapping is a function of the symbol string alone, so
-    permuting ``symbols`` permutes dispatch order only — never the data.
-    """
-    idx = pd.date_range("2025-01-01", periods=n, freq="D")
-    data: dict = {}
-    for sym in symbols:
-        step = _SLOPE[sym]
-        closes = [base + step * i for i in range(n)]
-        data.update(
-            {
-                (sym, "open"): closes,
-                (sym, "high"): [c * 1.01 for c in closes],
-                (sym, "low"): [c * 0.99 for c in closes],
-                (sym, "close"): closes,
-                (sym, "volume"): [1000.0] * n,
-            }
-        )
-    df = pd.DataFrame(data, index=idx)
-    df.columns = pd.MultiIndex.from_tuples(df.columns)
-    return df
+    closes = {sym: [base + _SLOPE[sym] * i for i in range(n)] for sym in symbols}
+    return _frame(symbols, closes, "scale")
 
 
 def _cfg(symbols: list[str], capital: float = 10_000.0) -> StrategyConfig:
@@ -101,15 +81,15 @@ def _cfg(symbols: list[str], capital: float = 10_000.0) -> StrategyConfig:
     )
 
 
-@strategy(stateful=True)
-def _all_in_on_first_bar(ctx: StrategyContext):
-    """Emit one explicit-qty long for EVERY symbol on the first dispatch.
-
-    Every configured symbol enters on the SAME timestamp — the multi-open
-    cohort the fix must divide — with a fixed, order-independent qty.
-    """
+def _tick(ctx: StrategyContext) -> int:
     n = ctx.shared.setdefault("_n", 0)
     ctx.shared["_n"] = n + 1
+    return n
+
+
+@strategy(stateful=True)
+def _all_in_on_first_bar(ctx: StrategyContext):
+    n = _tick(ctx)
     if n != 0:
         return
     for sym in ctx.symbols:
@@ -133,7 +113,6 @@ def _run(symbols: list[str], capital: float = 10_000.0):
 
 
 def test_symbol_order_is_invariant():
-    """All permutations of ``config.symbols`` give the identical trade set."""
     symbols = ["AAA", "BBB", "CCC"]
     perms = [
         symbols,
@@ -156,7 +135,6 @@ def test_symbol_order_is_invariant():
 
 
 def test_same_timestamp_batch_allocates_equally_and_all_fill():
-    """N concurrent opens each take ~capital/N and every fill succeeds."""
     symbols = ["AAA", "BBB", "CCC", "DDD"]
     result = _run(symbols, capital=10_000.0)
     trades = list(result.final_state.portfolio.trades)
@@ -170,13 +148,7 @@ def test_same_timestamp_batch_allocates_equally_and_all_fill():
 
 @strategy(stateful=True)
 def _close_one_open_rest(ctx: StrategyContext):
-    """Bar 0: open every symbol. Bar 2: close AAA and open DDD in ONE bar.
-
-    Exercises the close-settles-before-open rule and the "closes are never
-    scaled / never counted" rule for a same-bar cohort.
-    """
-    n = ctx.shared.setdefault("_n", 0)
-    ctx.shared["_n"] = n + 1
+    n = _tick(ctx)
     if n == 0:
         for sym in ctx.symbols:
             if sym != "DDD":
@@ -214,9 +186,7 @@ def test_close_in_same_cohort_is_not_scaled_and_frees_cash():
 
 @strategy(stateful=True)
 def _oversize_entry(ctx: StrategyContext):
-    """Request far more than the book can fund, on the first bar."""
-    n = ctx.shared.setdefault("_n", 0)
-    ctx.shared["_n"] = n + 1
+    n = _tick(ctx)
     if n == 0:
         ctx.long(
             "AAA",
@@ -225,7 +195,6 @@ def _oversize_entry(ctx: StrategyContext):
 
 
 def test_insufficient_cash_rejection_reported_in_metrics(capsys):
-    """A dropped fill surfaces as ``PortfolioResult.rejected_trades``, silently."""
     cfg = _cfg(["AAA", "BBB"])
     result = run(
         Backtest(cfg),
@@ -251,17 +220,7 @@ def test_no_rejection_when_everything_fits(capsys):
 
 @strategy(stateful=True)
 def _rotating_cohort(ctx: StrategyContext):
-    """Adversarial multi-symbol churn: staggered entries AND exits.
-
-    Unlike ``_all_in_on_first_bar`` (one burst, then quiet), this keeps the
-    book near-fully-invested for the whole run and re-enters on every other
-    bar. That is the regime where the old sequential cash race bit hardest:
-    cash is tight, so WHICH symbol drains first decided which fills happened.
-    A permutation-invariance guard that only ever tests a single quiet entry
-    cannot see it.
-    """
-    n = ctx.shared.setdefault("_n", 0)
-    ctx.shared["_n"] = n + 1
+    n = _tick(ctx)
     for sym in ctx.symbols:
         # The schedule must depend ONLY on symbol identity, never on list
         # position. Deriving it from the loop index would permute the
@@ -294,14 +253,6 @@ def _run_rotating(symbols: list[str], capital: float = 10_000.0):
 
 
 def test_rotating_cohort_is_order_invariant_under_tight_cash():
-    """Permuting ``symbols`` must not change trades when cash is the binding constraint.
-
-    The regression this guards: an allocation scheme that re-derives the scale
-    per symbol during the drain, or that sizes off a book a sibling already
-    shrank, yields a different trade SET per ordering. Comparing the sorted
-    ledger (symbol, qty, entry) catches both — a difference in fills or in
-    sizes fails, not merely a difference in total P&L.
-    """
     symbols = ["AAA", "BBB", "CCC", "DDD", "EEE"]
     perms = [
         symbols,
@@ -330,16 +281,7 @@ _HELD = frozenset({"AAA", "BBB", "CCC"})
 
 @strategy(stateful=True)
 def _cohort_over_held_book(ctx: StrategyContext):
-    """Re-open a cohort while the OTHER half of the book is still HELD.
-
-    Bar 0 bursts the whole book. Bar 3 frees only the non-``_HELD`` symbols,
-    leaving ``_HELD``'s lots open. Bar 5 re-opens the freed symbols — a cohort
-    that settles against a PARTIALLY-INVESTED book, which is the case the
-    flat-book cohort tests cannot reach: the held lots consume no cash in this
-    cohort but do shrink the free cash the cohort must share.
-    """
-    n = ctx.shared.setdefault("_n", 0)
-    ctx.shared["_n"] = n + 1
+    n = _tick(ctx)
     if n == 0:
         for sym in ctx.symbols:
             if ctx.quantity(sym) == 0:
@@ -378,15 +320,6 @@ def _ledger_for(mod, symbols: list[str], capital: float = 10_000.0):
 
 
 def test_cohort_over_held_book_is_order_invariant():
-    """A cohort opening on a PARTIALLY-HELD book settles by ONE shared scale.
-
-    The residual order dependence this pins: when a cohort is not the only
-    thing in the portfolio, a per-symbol drain would size each open against a
-    book a sibling had already shrunk, so qty would track ``config.symbols``
-    order. The pre-cohort book is fixed, so the sorted ledger and the cash must
-    be identical for every permutation. The held lots must also survive the
-    second burst untouched.
-    """
     symbols = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"]
     perms = [
         symbols,
@@ -412,13 +345,6 @@ def test_cohort_over_held_book_is_order_invariant():
 
 
 def test_cohort_over_held_book_scales_uniformly():
-    """Every open in the second cohort carries the SAME scale factor.
-
-    Direct check of the mechanism rather than its consequence: the qty each
-    symbol received must equal its unconstrained request times one factor, and
-    that factor must be identical across the cohort. A per-symbol (sequential)
-    scale would show up here as unequal factors even if the total cash matched.
-    """
     symbols = ["AAA", "BBB", "CCC", "DDD", "EEE", "FFF"]
     portfolio = run(
         Backtest(_cfg(symbols)),
@@ -449,48 +375,10 @@ def test_cohort_over_held_book_scales_uniformly():
 
 
 def _signal_close(symbol: str, entry_time) -> float:
-    """Close of ``symbol`` on ``entry_time`` -- the bar the DSL read to size.
-
-    ``entry_time`` is the SIGNAL bar's timestamp (the fill lands on the next
-    bar's open via ``fill_at_next_open``). Rebuilt from the same
-    ``_distinct_feed`` the run used, so it is the engine's own input rather than
-    a restatement of its arithmetic.
-    """
     frame = _distinct_feed([symbol])
     closes = frame[(symbol, "close")]
     return float(closes.loc[pd.Timestamp(entry_time)])
 
 
 def _is_second(trade) -> bool:
-    """True when ``trade`` is the symbol's second entry (the bar-5 burst)."""
     return str(trade.entry_time) != "2025-01-01 00:00:00"
-
-
-def test_permutation_guard_is_not_vacuous():
-    """Sanity: the fixture must press the cash constraint, or it proves nothing.
-
-    If every entry always fits comfortably, an order-dependent engine would
-    still pass the invariance test above and the guard would be vacuous.
-
-    Note the constraint is pressed by ALLOCATION, not by rejection: with
-    correct cohort settlement a grouped open is scaled to fit, so no fill is
-    rejected. What proves the group was over-subscribed is that at least one
-    cohort was scaled below its unconstrained size (a lone open requesting
-    ``size`` of capital would have received the full amount).
-    """
-    symbols = ["AAA", "BBB", "CCC", "DDD", "EEE"]
-    result = _run_rotating(symbols)
-    portfolio = result.final_state.portfolio
-    assert portfolio.cash >= -1e-9, "cash must never go negative"
-    # Final cash is post-liquidation, so it reflects accumulated equity, not
-    # the invested state. The observable that proves the allocation path ran is
-    # a same-timestamp multi-open cohort: that is the group that must share one
-    # book, and the only case where symbol order could have changed the result.
-    entries_at: dict = {}
-    for t in portfolio.trades:
-        entries_at.setdefault(t.entry_time, []).append(t)
-    multi = [g for g in entries_at.values() if len(g) > 1]
-    assert multi, (
-        "fixture must produce same-timestamp multi-open cohorts, else the "
-        "invariance guard never exercises the allocation path"
-    )

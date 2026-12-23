@@ -1,85 +1,78 @@
-"""SEC EDGAR scope: a fundamentals run submits US listings only.
-
-EDGAR has no CIK for a foreign listing, so submitting ``ENI.MI`` can only answer
-"Not found" — which reads like a broken download instead of an inapplicable
-source. The venue decides: the stored ``symbol`` row when one exists (the
-authority), else the series key's own suffix. A bare key with neither is the US
-path every legacy symbol takes.
-"""
+"""SEC EDGAR scope: a fundamentals run submits US listings only."""
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
+import peewee
 import pytest
 
 from src.data.fundamentals import dl as dl_mod
 from src.data.fundamentals.dl import is_sec_listed
-from src.data.fundamentals.types import FundamentalsDownloadRequest
+from src.data.fundamentals.types import (
+    FundamentalsDownloadRequest,
+    SecFetchConfig,
+)
+from src.data.types import SymbolSchema
 
 
-def test_a_bare_us_key_is_sec_listed():
+def test_venue_rule_for_sec_listing_scope() -> None:
     assert is_sec_listed("AAPL")
-    assert is_sec_listed("BRK.B")  # a dot is not a venue suffix
-
-
-def test_a_suffixed_key_is_not_sec_listed():
+    assert is_sec_listed("BRK.B")
     assert not is_sec_listed("ENI.MI")
     assert not is_sec_listed("AI.PA")
-
-
-def test_a_stored_us_venue_is_sec_listed_even_when_suffixed():
-    # The row is the authority: a series the DB records on a US venue is US.
     assert is_sec_listed("ENI.MI", "SMART")
     assert is_sec_listed("AAPL", "NASDAQ")
-
-
-def test_a_stored_foreign_venue_is_not_sec_listed():
     assert not is_sec_listed("ENI", "BVME")
     assert not is_sec_listed("ENI.MI", "BVME")
+    assert not is_sec_listed("BTC@etoro")
 
 
-def test_the_partition_keeps_input_order_and_names_the_skipped(monkeypatch):
-    """One call splits a mixed universe: submitted first, skipped upper-cased."""
-    monkeypatch.setattr(
-        dl_mod, "_stored_market", lambda symbol: {"ENI": "BVME"}.get(symbol)
-    )
+def test_partition_uses_stored_venue_and_keeps_order(fund_db) -> None:
+    del fund_db
+    SymbolSchema.create(ticker="ENI", market="BVME", currency="EUR")
 
     asked, skipped, qualified = dl_mod._sec_listed_symbols(
-        ["AAPL", "eni.mi", "ENI", "MSFT"]
+        ["AAPL", "eni.mi", "ENI", "MSFT", "BTC@ibkr"]
     )
 
     assert asked == ["AAPL", "MSFT"]
     assert skipped == ["ENI.MI", "ENI"]
-    assert qualified == []
+    assert qualified == ["BTC@ibkr"]
 
 
-def test_an_unreadable_symbol_table_is_no_venue(monkeypatch):
-    # A fundamentals run must not die on a candle-DB hint it can live without.
-    def _boom(_symbol: str) -> str | None:
-        raise RuntimeError("no such table: symbol")
+def test_an_unreadable_symbol_table_is_no_venue(tmp_path: Path) -> None:
+    database = peewee.SqliteDatabase(str(tmp_path / "missing.sqlite"))
+    with database.bind_ctx((SymbolSchema,)):
+        assert dl_mod._stored_market("ENI.MI") is None
+        assert not is_sec_listed("ENI.MI", dl_mod._stored_market("ENI.MI"))
 
-    monkeypatch.setattr(dl_mod, "market_for_ticker", _boom)
 
-    assert dl_mod._stored_market("ENI.MI") is None
-    assert not is_sec_listed("ENI.MI", dl_mod._stored_market("ENI.MI"))
+def _payload() -> dict[str, object]:
+    fact = {"end": "2024-03-31", "val": 5.0, "form": "10-Q", "filed": "2024-05-01"}
+    assets = {"units": {"USD": [fact]}}
+    return {"facts": {"us-gaap": {"Assets": assets}}}
 
 
 @pytest.mark.asyncio
-async def test_download_submits_only_the_us_listings(monkeypatch):
+async def test_download_submits_only_the_us_listings(
+    tmp_path: Path, fund_db, capsys
+) -> None:
     """A foreign series never reaches SEC, and the summary says so once."""
-    monkeypatch.setattr(dl_mod, "_stored_market", lambda _symbol: None)
-    submitted: list[str] = []
+    del fund_db
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "AAPL.json").write_text(json.dumps(_payload()))
 
-    async def _fetch(symbols: list[str], config: object) -> dict[str, object]:
-        submitted.extend(symbols)
-        return {}
+    recaps = await dl_mod.download(
+        FundamentalsDownloadRequest(
+            ("AAPL", "ENI.MI"),
+            fetch=SecFetchConfig(cache=cache, batch_delay_s=0.0),
+        )
+    )
 
-    monkeypatch.setattr(dl_mod, "download_fundamentals", _fetch)
-    monkeypatch.setattr(dl_mod, "bootstrap", lambda: None)
-    lines: list[str] = []
-    monkeypatch.setattr(dl_mod.click, "echo", lambda msg, err=False: lines.append(msg))
-
-    recaps = await dl_mod.download(FundamentalsDownloadRequest(("AAPL", "ENI.MI")))
-
-    assert submitted == ["AAPL"]
     assert [r.symbol for r in recaps] == ["AAPL"]
-    assert any("Skipped (not US-listed): 1" in line for line in lines)
+    captured = capsys.readouterr().err
+    assert "Skipped (not US-listed): 1" in captured
+    assert "Updated: 1" in captured

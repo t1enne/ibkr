@@ -60,6 +60,15 @@ def _metric_names() -> set[str]:
 
 
 @dataclass(frozen=True)
+class OptimizePorts:
+    """I/O edges of :func:`run_optimize`, injectable by tests (None = real)."""
+
+    load_candles: Callable[..., pd.DataFrame] | None = None
+    run_window: Callable[[WindowRun], PortfolioResult] | None = None
+    init_strat: Callable[[str], Any] | None = None
+
+
+@dataclass(frozen=True)
 class OptimizeRequest:
     """Everything one ``run_optimize`` call needs, in one frozen payload."""
 
@@ -70,6 +79,7 @@ class OptimizeRequest:
     on_result: Callable[[OptimizeResult], None] | None = None
     workers: int = 1
     max_gap: pd.Timedelta | None = None
+    ports: OptimizePorts | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +99,7 @@ class _SweepPlan:
     strat_mod: Any
     data: pd.DataFrame
     bm_df: pd.DataFrame | None
+    runner: Callable[[WindowRun], PortfolioResult] = run_window
 
 
 def _best_combo_on_window(
@@ -109,7 +120,7 @@ def _best_combo_on_window(
 
     for patch in plan.merged_patches:
         conf = build_config(plan.cfg, patch)
-        pf = run_window(
+        pf = plan.runner(
             WindowRun(conf, plan.strat_mod, plan.data, plan.bm_df, is_start, is_end)
         )
         val = getattr(pf, plan.sort_metric)
@@ -155,7 +166,7 @@ def _run_fold(plan: _SweepPlan, fold: TestFold) -> OptimizeResult:
     """Tune on the fold's IS window, then validate the winner on its OOS window."""
     best_patch, is_pf = _best_combo_on_window(plan, fold.is_start, fold.is_end)
     best_conf = build_config(plan.cfg, best_patch)
-    oos_pf = run_window(
+    oos_pf = plan.runner(
         WindowRun(
             best_conf,
             plan.strat_mod,
@@ -204,9 +215,14 @@ def run_optimize(
         )
 
     from src.bt import warmup_load_start
-    from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy, load_candles
+    from src.bt.data_feed import DEFAULT_MAX_GAP, GapPolicy
+    from src.bt.data_feed import load_candles as real_load_candles
     from src.bt.engine.backtest import Backtest
     from src.bt.parallel import ProcessPoolOptions, run_in_processes
+
+    ports = request.ports or OptimizePorts()
+    load_candles = ports.load_candles or real_load_candles
+    runner = ports.run_window or run_window
 
     effective_max_gap = DEFAULT_MAX_GAP if request.max_gap is None else request.max_gap
     if not folds:
@@ -254,8 +270,9 @@ def run_optimize(
         # Sequential path: reuse module-level names so monkeypatched
         # `run_window` / `init_strat` in tests keep working. `best_params` is
         # already flattened, matching the pooled `on_result` contract.
-        from src.bt.strategies import init_strat
+        from src.bt.strategies import init_strat as real_init_strat
 
+        init_strat = ports.init_strat or real_init_strat
         plan = _SweepPlan(
             cfg=cfg,
             merge=merge,
@@ -264,6 +281,7 @@ def run_optimize(
             strat_mod=init_strat(cfg.strategy_type),
             data=data,
             bm_df=bm_df,
+            runner=runner,
         )
         results: list[OptimizeResult] = []
         for fold in folds:
@@ -389,6 +407,7 @@ def optimize_report_to_json(
 
 
 __all__ = [
+    "OptimizePorts",
     "OptimizeRequest",
     "OptimizeResult",
     "optimize_report_to_json",

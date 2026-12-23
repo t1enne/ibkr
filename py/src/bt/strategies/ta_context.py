@@ -182,14 +182,17 @@ class TaContext:
 
     # -- internal helpers -----------------------------------------------------
 
-    def _ck(self, kind: str, sym: str, interval: str | None, *args: object) -> CacheKey:
+    def _ck(self, kind: str, sym: str, *args: object) -> CacheKey:
         """Cache key for one indicator on one ``(symbol, interval)``.
 
-        ``interval=None`` aliases to the base interval, so every existing call
-        site is unchanged. The interval is part of the key so the same indicator
-        + period on two intervals caches separately.
+        The first vararg is the ``interval`` (``None`` aliases to the base
+        interval, so every existing call site is unchanged); the rest are the
+        indicator's own args. The interval is part of the key so the same
+        indicator + period on two intervals caches separately.
         """
-        return (kind, sym, interval or self._base_interval, args)
+        interval = args[0]
+        assert interval is None or isinstance(interval, str), interval
+        return (kind, sym, interval or self._base_interval, args[1:])
 
     def _series(self, sym: str, interval: str | None) -> dict[str, np.ndarray]:
         """Per-``(symbol, interval)`` field arrays.
@@ -535,12 +538,14 @@ class TaContext:
         self, sym: str, metric: FundMetric, interval: str | None
     ) -> np.ndarray:
         """Per-bar metric: last segment filed at/before each bar, else NaN."""
-        from src.bt.strategies._fund_amp import fund_series_at
+        from src.bt.strategies._fund_amp import FundSeriesRequest, fund_series_at
 
         n = len(self._series(sym, interval)["close"])
         out = np.full(n, np.nan, dtype=np.float64)
         stamps = list(pd.DatetimeIndex(self._bar_stamps(sym, interval)))
-        values = fund_series_at(self._require_fundamentals(), sym, metric, stamps)
+        values = fund_series_at(
+            FundSeriesRequest(self._require_fundamentals(), sym, metric, stamps)
+        )
         out[: min(n, len(values))] = values[: min(n, len(values))]
         return out
 

@@ -1,10 +1,3 @@
-"""Tests for the `src.indicators.ta` indicator helpers (pure functions).
-
-Primarily regression coverage for the MFI fix (the negative-money-flow
-denominator bug that produced unbounded MFI) plus a sanity check that the
-core momentum indicators stay bounded/well-formed.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -24,8 +17,6 @@ def _bars_from_closes(closes: pd.Series, volume: float = 1e6) -> OhlcvBars:
 
 
 def test_mfi_bounded_0_100_on_mixed_data():
-    """A realistic up/down/sideways series stays within 0..100 (was the bug:
-    negative flows made MFI explode to +/- thousands)."""
     rng = np.random.default_rng(42)
     rets = rng.choice([-0.02, 0.0, 0.02], size=300)
     closes = 100.0 * np.exp(np.cumsum(rets))
@@ -55,8 +46,6 @@ def test_mfi_pure_downtrend_is_0():
 
 
 def test_mfi_rises_with_accumulation_direction():
-    """MFI should be higher when up-volume dominates than when it is balanced,
-    monotone in the balance of positive vs negative money flow."""
     up = pd.Series([100.0 * 1.01**i for i in range(40)])
     # Uptrend with heavy volume + sparse small down-moves keeps MFI high.
     down = pd.Series([100.0 * 1.01**i for i in range(40)][::-1])
@@ -66,8 +55,6 @@ def test_mfi_rises_with_accumulation_direction():
 
 
 def test_mfi_handles_flat_series_no_nan_blowup():
-    """A constant close (all flat bars) has zero flows; MFI should be nan, not
-    explode, and the dropped output must be empty (no garbage)."""
     closes = pd.Series([100.0] * 40)
     f = _bars_from_closes(closes)
     m = mfi(f, window=14)

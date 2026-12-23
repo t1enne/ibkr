@@ -1,16 +1,4 @@
-"""Behaviour tests for the migration framework's durability contract.
-
-Only behaviour a broken runner would actually break is asserted here:
-
-* applying twice applies once (bookkeeping is the idempotence guard);
-* a failing ``up`` leaves NO record and no schema change (the batch is one txn);
-* a ``down`` round trip unwinds exactly once, and an irreversible target is
-  refused rather than partially applied;
-* the live baseline builds the target schema on a fresh file, idempotently.
-
-Deliberately NOT here (delete-on-sight per AGENTS.md): file-layout assertions,
-"the runner calls up()" wiring, bookkeeping column types, and registry-order tests.
-"""
+"""Behaviour tests for the migration framework's durability contract."""
 
 from __future__ import annotations
 
@@ -58,10 +46,7 @@ def _drop_widget(db: peewee.SqliteDatabase) -> None:
 
 
 def test_run_pending_twice_applies_once(db: peewee.SqliteDatabase) -> None:
-    """A second run writes nothing: the bookkeeping row IS the guard.
-
-    Guards the exact failure that would re-run a migration on every boot.
-    """
+    """A second run writes nothing: the bookkeeping row IS the guard."""
     calls: list[int] = []
 
     def up(conn: peewee.SqliteDatabase) -> None:
@@ -87,12 +72,7 @@ def test_run_pending_twice_applies_once(db: peewee.SqliteDatabase) -> None:
 def test_a_fresh_live_baseline_creates_every_target_table(
     db: peewee.SqliteDatabase,
 ) -> None:
-    """A fresh file gets the target ``live_*`` tables, and only those.
-
-    The live file carries no legacy shape, so the baseline is a plain
-    ``create_tables(LIVE_MODELS)``. Asserted on the TABLE SET the baseline creates,
-    because a missing table would make the ledger read the book as flat.
-    """
+    """The baseline creates every target ``live_*`` table."""
     from src.db.migrations.versions.live_0001_baseline import NAME
     from src.db.migrations.versions.live_0001_baseline import up as live_up
 
@@ -106,11 +86,7 @@ def test_a_fresh_live_baseline_creates_every_target_table(
 def test_the_live_baseline_is_idempotent_on_an_already_migrated_file(
     db: peewee.SqliteDatabase,
 ) -> None:
-    """Re-running the baseline against its own schema is a no-op.
-
-    ``create_tables`` is ``IF NOT EXISTS``, so an operator whose file is already
-    current (but has no bookkeeping row) can re-run without losing rows.
-    """
+    """Re-running the baseline against its own schema loses no rows."""
     from src.db.migrations.versions.live_0001_baseline import up as live_up
     from src.live.models import LiveStrategy
 
@@ -133,11 +109,7 @@ def test_the_live_baseline_is_idempotent_on_an_already_migrated_file(
 def test_a_failing_up_leaves_no_record_and_no_schema_change(
     db: peewee.SqliteDatabase,
 ) -> None:
-    """An ``up`` that raises aborts the batch: no record, no table, no row.
-
-    A partially committed migration would leave the bookkeeping lying about which
-    schema a file actually has — the failure this transaction exists to prevent.
-    """
+    """An ``up`` that raises aborts the batch: no record, no table, no row."""
 
     def boom(_conn: peewee.SqliteDatabase) -> None:
         raise RuntimeError("migration exploded")
@@ -164,12 +136,7 @@ def test_a_failing_up_leaves_no_record_and_no_schema_change(
 
 
 def test_a_reversible_migration_round_trips(db: peewee.SqliteDatabase) -> None:
-    """``up`` then ``down`` returns to the pre-migration state, once each.
-
-    Exercised on the one genuinely reversible migration this repo has (the data
-    marker, whose ``down`` drops nothing). Guards that ``run_down`` unwinds and
-    unrecords exactly the applied set, and that a second ``down`` is a no-op.
-    """
+    """``up`` then ``down`` returns to the pre-migration state, once each."""
     assert run_pending(db, _REVERSIBLE_ONLY) == (data_0001_baseline.NAME,)
     assert introspect.table_exists(db, "candle")
     assert bookkeeping.applied_names(db) == frozenset({data_0001_baseline.NAME})
@@ -186,11 +153,7 @@ def test_a_reversible_migration_round_trips(db: peewee.SqliteDatabase) -> None:
 def test_run_down_refuses_an_irreversible_target_before_writing(
     db: peewee.SqliteDatabase,
 ) -> None:
-    """An irreversible migration is refused with NO partial unwind.
-
-    A refusal that still unwound the reversible migrations ahead of it would leave
-    the operator unable to tell where the schema stopped.
-    """
+    """An irreversible migration is refused with NO partial unwind."""
 
     def forward(conn: peewee.SqliteDatabase) -> None:
         _up_creates_table(conn)

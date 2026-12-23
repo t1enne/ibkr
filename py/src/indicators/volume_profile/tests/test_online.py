@@ -1,10 +1,3 @@
-"""Tests for the online (accumulating) Volume Profile.
-
-The core invariant: feeding candles one-by-one through ``observe`` yields the
-*exact* same POC / VAH / VAL / histogram as the batch ``volume_profile`` over
-the corresponding rolling window.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -36,7 +29,6 @@ def _bars(high: np.ndarray, low: np.ndarray, vol: np.ndarray) -> OhlcvBars:
 
 
 def _batch_over(bars: OhlcvBars, config: VolumeProfileConfig) -> VolumeProfile:
-    """Batch volume_profile over a candle bundle."""
     return volume_profile(bars, config)
 
 
@@ -59,7 +51,6 @@ def test_incremental_matches_batch_full_history(window):
 
 
 def test_incremental_matches_batch_rolling_window():
-    """With a rolling window, only the last `window` candles are profiled."""
     high, low, vol = _synthetic(300)
     window = 150
     cfg = VolumeProfileConfig(num_bins=40, value_area_pct=0.70)
@@ -77,7 +68,6 @@ def test_incremental_matches_batch_rolling_window():
 
 
 def test_rolling_window_evicts_oldest_exactly():
-    """After the window fills, each candle aligns with the batch over the tail."""
     high, low, vol = _synthetic(80)
     window = 30
     cfg = VolumeProfileConfig(num_bins=30, value_area_pct=0.75)
@@ -165,7 +155,6 @@ def test_invalid_parameters_raise():
 
 
 def test_flat_price_level_single_bin():
-    """All candles at one price -> one degenerate bin, no crash."""
     acc = OnlineVolumeProfile(window=None, warmup_bars=1)
     for _ in range(5):
         snap = acc.observe(10.0, 10.0, 100.0)

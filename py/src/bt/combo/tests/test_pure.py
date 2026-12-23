@@ -1,12 +1,3 @@
-"""Arithmetic and parsing tests for ``src.bt.combo.pure``.
-
-Goal: guard blend_returns, stats, monthly plain-sum semantics, correlation,
-equity/beta and weight parsing at their boundaries. Rendering is not covered —
-string shape is a formatting choice, not behaviour.
-Methodology: fixed synthetic series/frames, no I/O or subprocess; exact values
-or ``pytest.approx`` where floating arithmetic is involved.
-"""
-
 from __future__ import annotations
 
 import math
@@ -14,6 +5,7 @@ import math
 import pandas as pd
 import pytest
 
+from src.bt.combo.build import BuildInputs, Labels, build_combo
 from src.bt.combo.pure import (
     beta,
     blend_returns,
@@ -23,11 +15,11 @@ from src.bt.combo.pure import (
     equity,
     monthly,
     monthly_drawdowns,
-    short_label,
     stats,
     to_daily,
     weight_groups,
 )
+from src.bt.combo.types import Benchmark, Clamp
 
 _DATES = pd.to_datetime(["2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02"])
 
@@ -40,6 +32,24 @@ def _returns() -> pd.DataFrame:
         },
         index=_DATES,
     )
+
+
+def test_combo_per_year_sr_and_monthly_sums() -> None:
+    dates = pd.to_datetime(
+        ["2023-12-28", "2023-12-29", "2024-01-02", "2024-01-03", "2024-01-04"]
+    )
+    curve = pd.Series([100.0, 110.0, 121.0, 121.0, 133.1], index=dates)
+    frame = pd.DataFrame({"A": curve})
+    labels = Labels(legs=("A",), blends=(), bench="SPY")
+    bench = Benchmark("SPY", curve, curve.pct_change().dropna())
+    clamp = Clamp(dates[0].date(), dates[-1].date(), False)
+    data = build_combo(
+        BuildInputs(frame=frame, clamp=clamp, labels=labels, weights=(), bench=bench)
+    )
+    own = frame.pct_change().dropna()["A"]
+    in_2024 = own[own.index.year == 2024]
+    assert data.per_year.loc[2024, ("A", "SR")] == pytest.approx(stats(in_2024)["SR"])
+    assert data.monthly.loc["2023-12", ("A", "Ret")] == pytest.approx(own.iloc[0])
 
 
 def test_blend_returns_is_the_weighted_daily_sum() -> None:
@@ -223,23 +233,6 @@ def test_dedupe_suffixes_duplicate_labels_deterministically() -> None:
     assert dedupe(["a", "b", "a", "a"]) == ["a", "b", "a_2", "a_3"]
 
 
-def test_short_label_keeps_head_and_tail_around_the_separator() -> None:
-    assert (
-        short_label("momentum_compression_breakout_ae_gate_SPY") == "momentum..gate_SPY"
-    )
-    # 19 chars: the middle is dropped, head 8 + ".." + tail 8 survive.
-    assert short_label("abcdefghXYZ12345678") == "abcdefgh..12345678"
-
-
-def test_short_label_leaves_labels_that_already_fit_unchanged() -> None:
-    assert short_label("SPY") == "SPY"
-    assert short_label("blend 50%/50%") == "blend 50%/50%"
-    # 18 chars is exactly head + separator + tail, so it prints in full.
-    fits = "abcdefghijklmnopqr"
-    assert len(fits) == 18
-    assert short_label(fits) == fits
-
-
 def test_weight_groups_default_equal_groups_and_renormalisation() -> None:
     assert weight_groups(None, 3) == [(1.0 / 3.0,) * 3]
     assert weight_groups("0.5,0.5; 1,0", 2) == [(0.5, 0.5), (1.0, 0.0)]
@@ -248,7 +241,6 @@ def test_weight_groups_default_equal_groups_and_renormalisation() -> None:
 
 
 def test_weight_groups_yields_no_blend_for_a_single_leg() -> None:
-    """A lone leg is no blend: default or explicit vector, no group survives."""
     assert weight_groups(None, 1) == []
     assert weight_groups("1.0", 1) == []
     with pytest.raises(SystemExit, match="sums to .* not 1"):

@@ -1,28 +1,21 @@
-"""A stale signal for a vanished lot must be a no-op, never a raise.
-
-A strategy emits a reduce/close while a lot is live; the fill settles in a
-later cohort, by which time that lot may already be gone (it hit its intrabar
-stop, or was closed earlier in the same cohort). The engine used to raise
-``Position <pid> not found``, which aborted the whole backtest from a harmless
-race — a real strategy run died this way.
-"""
-
 from __future__ import annotations
 
-from typing import cast
-
-import pandas as pd
 import pytest
 
 from src.bt.portfolio.pure import apply_fill
+from src.bt.portfolio.tests.support import (
+    FillSpec,
+    LotSpec,
+    TradeSpec,
+    position,
+    trade,
+)
+from src.bt.portfolio.tests.support import fill as make_fill
+from src.bt.portfolio.tests.support import ts as _ts
 from src.bt.state import (
     ActionType,
     EquityPoint,
-    FillEvent,
     PortfolioState,
-    Position,
-    Trade,
-    TradeSignal,
     TradeStatus,
 )
 
@@ -31,45 +24,12 @@ LIVE_PID = "DXCM_live"
 STALE_PID = "DXCM_gone"
 
 
-def _ts(val: str) -> pd.Timestamp:
-    result = cast(pd.Timestamp, pd.Timestamp(val))
-    assert not pd.isna(result)
-    return result
-
-
 def _portfolio() -> PortfolioState:
-    """One open long lot, with the matching open trade record."""
-    position = Position(
-        symbol=SYMBOL,
-        qty=10.0,
-        entry_price=100.0,
-        entry_time=_ts("2021-01-04"),
-        stop_loss=95.0,
-        take_profit=120.0,
-        last_price=100.0,
-        type=ActionType.long,
-        position_id=LIVE_PID,
-    )
-    trade = Trade(
-        entry_time=_ts("2021-01-04"),
-        entry_price=100.0,
-        exit_time=None,
-        exit_price=None,
-        last_price=100.0,
-        reason="",
-        symbol=SYMBOL,
-        position=ActionType.long,
-        qty=10.0,
-        stop_loss=95.0,
-        take_profit=120.0,
-        pnl=0.0,
-        status=TradeStatus.open,
-        position_id=LIVE_PID,
-    )
+    lot = LotSpec(LIVE_PID, symbol=SYMBOL, when="2021-01-04", sl=95.0, tp=120.0)
     return PortfolioState(
         cash=99_000.0,
-        positions={SYMBOL: (position,)},
-        trades=(trade,),
+        positions={SYMBOL: (position(lot),)},
+        trades=(trade(TradeSpec(lot)),),
         equity_curve=(
             EquityPoint(
                 timestamp=_ts("2021-01-04"),
@@ -91,22 +51,17 @@ def _portfolio() -> PortfolioState:
     ],
 )
 def test_stale_position_id_is_a_noop(action: ActionType, qty: float) -> None:
-    """A signal targeting a departed lot leaves the book untouched."""
     before = _portfolio()
-    fill = FillEvent(
-        signal=TradeSignal(
+    fill = make_fill(
+        FillSpec(
             action=action,
             symbol=SYMBOL,
-            timestamp=_ts("2021-01-05"),
+            when="2021-01-05",
             price=110.0,
-            qty=qty,
-            position_id=STALE_PID,
-        ),
-        filled_qty=abs(qty),
-        executed_price=110.0,
-        commission=0.0,
-        slippage=0.0,
-        timestamp=_ts("2021-01-05"),
+            qty=abs(qty),
+            signal_qty=qty,
+            pid=STALE_PID,
+        )
     )
 
     after = apply_fill(before, fill)
@@ -115,22 +70,16 @@ def test_stale_position_id_is_a_noop(action: ActionType, qty: float) -> None:
 
 
 def test_live_position_id_still_closes() -> None:
-    """The no-op guard is narrow: a live target still settles normally."""
     before = _portfolio()
-    fill = FillEvent(
-        signal=TradeSignal(
+    fill = make_fill(
+        FillSpec(
             action=ActionType.close,
             symbol=SYMBOL,
-            timestamp=_ts("2021-01-05"),
+            when="2021-01-05",
             price=110.0,
-            qty=10.0,
-            position_id=LIVE_PID,
-        ),
-        filled_qty=10.0,
-        executed_price=110.0,
-        commission=1.0,
-        slippage=0.0,
-        timestamp=_ts("2021-01-05"),
+            pid=LIVE_PID,
+            commission=1.0,
+        )
     )
 
     after = apply_fill(before, fill)

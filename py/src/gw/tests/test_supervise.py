@@ -1,32 +1,16 @@
-"""``supervise_gateway`` retry loop, offline.
-
-Pins the failure policy: a ``GatewayStartError`` from the bring-up is logged,
-backed off and retried — it neither exits the supervisor nor consumes a
-completed cycle — and ``KeyboardInterrupt`` still propagates. ``cycles=None``
-must keep looping (verified by interrupting it after a fixed number of
-attempts, so the test terminates).
-
-Methodology: fake the two edges (``IbkrClient`` and ``ensure_gateway_session``)
-plus ``compose_restart`` and ``asyncio.sleep``; zero-length windows keep the
-cycle instant.
-"""
+"""``supervise_gateway`` retry loop, offline."""
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import replace
 
 import pytest
 
-from src.data.ibkr.login import TradingMode
 from src.data.ibkr.sync import GatewayAction, GatewayStartError
-from src.gw import supervise
-from src.gw.supervise import SuperviseConfig, supervise_gateway
+from src.gw.supervise import SuperviseConfig, SupervisePorts, supervise_gateway
 
 
 class _FakeClient:
-    """Stand-in ``IbkrClient``; the zero-length window never tickles it."""
-
     def __init__(self) -> None:
         self.closed = False
 
@@ -37,22 +21,19 @@ class _FakeClient:
         self.closed = True
 
 
-#: One instant cycle with no backoff: the fakes make every wait zero-length.
 _ONE_CYCLE = SuperviseConfig(
     cycles=1, tickle_seconds=0, restart_seconds=0, retry_seconds=0
 )
 
 
-def _patch_edges(
-    monkeypatch: pytest.MonkeyPatch, outcomes: list[str]
-) -> tuple[list[str], _FakeClient]:
-    """Wire fakes; return the bring-up attempts list and the fake client."""
+def _ports(outcomes: list[str]) -> tuple[list[str], _FakeClient, SupervisePorts]:
     attempts: list[str] = []
     client = _FakeClient()
 
     async def fake_ensure(
-        mode: TradingMode | None = None, *, env_path: object = None
+        mode: object = None, *, options: object = None
     ) -> GatewayAction:
+        del mode, options
         attempts.append("attempt")
         outcome = outcomes[len(attempts) - 1]
         if outcome == "fail":
@@ -62,50 +43,45 @@ def _patch_edges(
         return "started"
 
     async def no_sleep(seconds: float) -> None:
-        return None
+        del seconds
 
     def no_restart() -> None:
         return None
 
-    monkeypatch.setattr(supervise, "IbkrClient", lambda: client)
-    monkeypatch.setattr(supervise, "ensure_gateway_session", fake_ensure)
-    monkeypatch.setattr(supervise, "compose_restart", no_restart)
-    monkeypatch.setattr(asyncio, "sleep", no_sleep)
-    return attempts, client
+    ports = SupervisePorts(
+        make_client=lambda: client,
+        ensure=fake_ensure,
+        bounce=no_restart,
+        sleep=no_sleep,
+    )
+    return attempts, client, ports
 
 
 @pytest.mark.asyncio
-async def test_supervisor_retries_after_bring_up_failure_then_succeeds(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    attempts, _ = _patch_edges(monkeypatch, ["fail", "ok"])
+async def test_supervisor_retries_after_bring_up_failure_then_succeeds() -> None:
+    attempts, _, ports = _ports(["fail", "ok"])
 
-    await supervise_gateway(config=_ONE_CYCLE)
+    await supervise_gateway(config=_ONE_CYCLE, ports=ports)
 
-    # The failed attempt did not end the run and did not consume the one cycle.
     assert len(attempts) == 2
 
 
 @pytest.mark.asyncio
-async def test_supervisor_forever_loop_keeps_retrying_until_interrupted(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    attempts, _ = _patch_edges(monkeypatch, ["fail", "fail", "interrupt"])
+async def test_supervisor_forever_loop_keeps_retrying_until_interrupted() -> None:
+    attempts, _, ports = _ports(["fail", "fail", "interrupt"])
 
     with pytest.raises(KeyboardInterrupt):
-        await supervise_gateway(config=replace(_ONE_CYCLE, cycles=None))
+        await supervise_gateway(config=replace(_ONE_CYCLE, cycles=None), ports=ports)
 
     assert len(attempts) == 3
 
 
 @pytest.mark.asyncio
-async def test_keyboard_interrupt_propagates_and_closes_client(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    attempts, client = _patch_edges(monkeypatch, ["interrupt"])
+async def test_keyboard_interrupt_propagates_and_closes_client() -> None:
+    attempts, client, ports = _ports(["interrupt"])
 
     with pytest.raises(KeyboardInterrupt):
-        await supervise_gateway(config=_ONE_CYCLE)
+        await supervise_gateway(config=_ONE_CYCLE, ports=ports)
 
     assert len(attempts) == 1
     assert client.closed

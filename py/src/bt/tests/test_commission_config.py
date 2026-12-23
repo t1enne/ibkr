@@ -1,11 +1,3 @@
-"""Default commission resolution tests for the engine config.
-
-Goal: prove a strategy config with no commission fields resolves to the engine
-default IBKR Fixed schedule ($0.005/share, $1.00 min, 1% cap), while a declared
-legacy flat ``commission`` stays an exact flat override. Pure config/params
-tests, no engine run over data.
-"""
-
 from __future__ import annotations
 
 from src.bt.engine.backtest import Backtest
@@ -35,35 +27,6 @@ def _cfg(*, commission: float | None = None) -> StrategyConfig:
     )
 
 
-def test_config_without_commission_resolves_to_ibkr_fixed() -> None:
-    params = Backtest(_cfg()).execution_params
-    model = params.commission_model
-    assert isinstance(model, PerShareCommission)
-    assert model.per_share == 0.005
-    assert model.min_per_fill == 1.0
-    assert model.max_pct_of_value == 1.0
-    assert model == IBKR_FIXED_COMMISSION
-
-
-def test_config_with_legacy_commission_keeps_flat_override() -> None:
-    params = Backtest(_cfg(commission=0.05)).execution_params
-    assert params.commission_model == FixedCommission(0.05)
-
-
-def test_create_execution_params_default_is_ibkr_fixed() -> None:
-    assert create_execution_params().commission_model == IBKR_FIXED_COMMISSION
-
-
-def test_resolve_commission_none_is_ibkr_fixed() -> None:
-    assert resolve_commission(None) == IBKR_FIXED_COMMISSION
-
-
-def test_resolve_commission_override_is_exact_flat() -> None:
-    model = resolve_commission(0.05)
-    assert isinstance(model, FixedCommission)
-    assert model.amount == 0.05
-
-
 def _live_cfg(*, commission: float | None = None) -> LiveConfig:
     return LiveConfig(
         strategy_type="t",
@@ -76,10 +39,27 @@ def _live_cfg(*, commission: float | None = None) -> LiveConfig:
     )
 
 
-def test_live_and_backtest_defaults_agree_on_ibkr_fixed() -> None:
+def test_default_resolution_is_ibkr_fixed_everywhere() -> None:
+    model = Backtest(_cfg()).execution_params.commission_model
+    assert isinstance(model, PerShareCommission)
+    assert model.per_share == 0.005
+    assert model.min_per_fill == 1.0
+    assert model.max_pct_of_value == 1.0
+    assert model == IBKR_FIXED_COMMISSION
+    assert create_execution_params().commission_model == IBKR_FIXED_COMMISSION
+    assert resolve_commission(None) == IBKR_FIXED_COMMISSION
     live = exec_params_of(_live_cfg()).commission_model
-    backtest = Backtest(_cfg()).execution_params.commission_model
-    assert live == backtest == IBKR_FIXED_COMMISSION
+    assert live == Backtest(_cfg()).execution_params.commission_model
+    assert live == IBKR_FIXED_COMMISSION
+
+
+def test_explicit_flat_override_is_preserved() -> None:
+    assert Backtest(
+        _cfg(commission=0.05)
+    ).execution_params.commission_model == FixedCommission(0.05)
+    model = resolve_commission(0.05)
+    assert isinstance(model, FixedCommission)
+    assert model.amount == 0.05
     assert exec_params_of(
         _live_cfg(commission=0.05)
     ).commission_model == FixedCommission(0.05)

@@ -44,7 +44,7 @@ from typing import Literal, cast
 
 import numpy as np
 
-from src.bt.strategies._pair_repair import emit_repair, half_open_held
+from src.bt.strategies._pair_repair import RepairRequest, emit_repair, half_open_held
 from src.bt.strategies.dsl import StrategyContext, strategy
 from src.bt.strategies.types import (
     SURFACE_TAG_PREFIX,
@@ -156,6 +156,25 @@ class _ManageRequest:
     sig: float
     cap: int
     bucket: int
+
+
+@dataclass(frozen=True)
+class _HalfOpen:
+    """A half-open surface's heal inputs: its manage request and held leg."""
+
+    req: _ManageRequest
+    held_leg: str
+
+
+@dataclass(frozen=True)
+class _BookRequest:
+    """One book's bar inputs: book, signal, params, bucket and block flag."""
+
+    book: Book
+    sig: float
+    p: Params
+    bucket: int
+    blocked: bool
 
 
 @dataclass(frozen=True)
@@ -553,8 +572,7 @@ def _manage(
 def _heal_half_open(
     ctx: StrategyContext,
     st: SurfaceState,
-    req: _ManageRequest,
-    held_leg: str,
+    heal: _HalfOpen,
 ) -> SurfaceState:
     """One half-open surface's bar: exit if one fired, else re-emit the missing leg.
 
@@ -563,11 +581,12 @@ def _heal_half_open(
     (never heal a surface being closed); otherwise emit only the missing leg,
     unless its order is already in flight.
     """
+    req = heal.req
     if _exit_decision(st, req) is not None:
         return _manage(ctx, st, req)
-    missing = req.legs[1] if held_leg == req.legs[0] else req.legs[0]
+    missing = req.legs[1] if heal.held_leg == req.legs[0] else req.legs[0]
     if not _pending(ctx, (missing,)):
-        emit_repair(ctx, req.legs, held_leg, req.label)
+        emit_repair(ctx, RepairRequest(req.legs, heal.held_leg, req.label))
     return st
 
 
@@ -587,7 +606,7 @@ def _step_pair(ctx: StrategyContext, st: State, bucket: int) -> State:
         req = _ManageRequest(legs, _PAIR_LABEL, d, _MAX_HOLD, bucket)
         held = half_open_held(ctx, legs)
         if held is not None:
-            return replace(st, pair=_heal_half_open(ctx, st.pair, req, held))
+            return replace(st, pair=_heal_half_open(ctx, st.pair, _HalfOpen(req, held)))
         return replace(st, pair=_manage(ctx, st.pair, req))
     # Flat: a revert releases the lock; nothing else does.
     flat = replace(st.pair, lock=st.pair.lock and d >= _REVERT)
@@ -618,11 +637,7 @@ def _admit_order(p: Params, signals: Signals, flat: tuple[int, ...]) -> tuple[in
 def _resolve_book(
     ctx: StrategyContext,
     st: SurfaceState,
-    book: Book,
-    sig: float,
-    p: Params,
-    bucket: int,
-    blocked: bool,
+    bar: _BookRequest,
 ) -> tuple[SurfaceState, bool]:
     """One book's bar: manage a held surface, else gate a flat entry.
 
@@ -630,13 +645,20 @@ def _resolve_book(
     ranks those). A half-open surface heals via ``_heal_half_open`` and is
     NEVER admitted as flat.
     """
+    book, sig, p, bucket, blocked = (
+        bar.book,
+        bar.sig,
+        bar.p,
+        bar.bucket,
+        bar.blocked,
+    )
     legs = (book.a, book.b)
     label = f"book {legs[0]}/{legs[1]}"
     if _held(ctx, book):
         req = _ManageRequest(legs, label, sig, p.book_cap, bucket)
         held = half_open_held(ctx, legs)
         if held is not None:
-            return (_heal_half_open(ctx, st, req, held), False)
+            return (_heal_half_open(ctx, st, _HalfOpen(req, held)), False)
         return (_manage(ctx, st, req), False)
     if _pending(ctx, legs):  # still filling (or closing): not flat yet
         return (st, False)
@@ -670,7 +692,9 @@ def _step_books(ctx: StrategyContext, st: State, bucket: int) -> State:
         sig = st.signal.books[i]
         if sig is None:  # this book's own grids say nothing on this bar
             continue
-        states[i], ok = _resolve_book(ctx, states[i], book, sig, p, bucket, blocked)
+        states[i], ok = _resolve_book(
+            ctx, states[i], _BookRequest(book, sig, p, bucket, blocked)
+        )
         if ok:
             qualified.append(i)
     # Rank only once every surface's bar is resolved: a book closed THIS bar

@@ -1,25 +1,15 @@
-"""Migrated temp books for the live tests.
-
-``SqliteLedger`` no longer bootstraps its schema: migrations are owned by
-``src.db`` and applied by ``ibkr db migrate`` (``run_pending(LIVE_MIGRATIONS)``).
-A ledger bound to an unmigrated file is expected to FAIL LOUD (``no such
-table``), never to lazily build a half-schema — so every live test that needs a
-usable book migrates its own temp file first, exactly as an operator would.
-
-Tests that deliberately exercise an unmigrated or drifted file (a missing
-table reads as an empty book, a drifted one raises ``LedgerReadError``) must
-NOT use these helpers.
-"""
+"""Migrated temp books for the live tests; an unmigrated file must FAIL LOUD."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import peewee
 
 from src.db.migrations.runner import run_pending
 from src.db.migrations.versions import LIVE_MIGRATIONS
-from src.live.ledger import SqliteLedger
+from src.live.ledger import SqliteLedger, StrategySeed
 
 
 def migrate_live(path: str | Path) -> None:
@@ -37,4 +27,23 @@ def live_ledger(path: str | Path) -> SqliteLedger:
     return SqliteLedger(path)
 
 
-__all__ = ["live_ledger", "migrate_live"]
+@dataclass(frozen=True)
+class SeedSpec:
+    """One strategy row's audit identity: the scope it owns and its cash seed."""
+
+    scope: str
+    capital: float = 50_000.0
+    strategy_id: str = "h"
+    name: str = "n"
+
+
+def seed_strategy(ledger: SqliteLedger, spec: SeedSpec) -> None:
+    """Write *spec*'s ``live_strategy`` audit row (the first write seeds the cash)."""
+    ledger.ensure_strategy(
+        StrategySeed(
+            strategy_id=spec.strategy_id,
+            scope=spec.scope,
+            name=spec.name,
+            initial_capital=spec.capital,
+        )
+    )

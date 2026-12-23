@@ -17,7 +17,6 @@ from src.indicators.types import OhlcBars
 
 
 def _bars(closes: pd.Series, high: pd.Series, low: pd.Series) -> OhlcBars:
-    """Bundle OHLC series for the batch API."""
     return OhlcBars(high=high, low=low, close=closes)
 
 
@@ -29,8 +28,6 @@ def test_batch_empty_input():
 
 
 def test_batch_constant_series_no_nan_blowup():
-    """A flat series has zero return range -> entropy falls back to 0.5 and the
-    indicator stays well-formed (no NaN explosion, no division-by-zero)."""
     closes = pd.Series([100.0] * 60)
     high, low = closes.copy(), closes.copy()
     df = adaptive_entropy(_bars(closes, high, low), AdaptiveEntropyConfig(lookback=25))
@@ -56,8 +53,6 @@ def test_batch_constant_series_no_nan_blowup():
 
 
 def test_batch_warmup_nan_then_defined():
-    """Bars before the (lookback - 1) return observations carry NaN entropy and
-    empty/zero contributions; once the window fills they are defined."""
     rng = np.random.default_rng(7)
     closes = pd.Series(100.0 * np.exp(np.cumsum(rng.normal(0, 0.01, 120))))
     high, low = closes * 1.01, closes * 0.99
@@ -79,8 +74,6 @@ def test_batch_warmup_nan_then_defined():
 
 
 def test_batch_clear_uptrend_is_bullish():
-    """A strong monotone uptrend should resolve to trend == 1: close sits above
-    the inner-upper band once the window is warm."""
     closes = pd.Series([110.0 * 1.005**i for i in range(80)])
     high, low = closes * 1.01, closes * 0.99
     cfg = AdaptiveEntropyConfig(lookback=25)
@@ -90,7 +83,6 @@ def test_batch_clear_uptrend_is_bullish():
 
 
 def test_batch_clear_downtrend_is_bearish():
-    """A strong monotone downtrend should resolve to trend == -1."""
     closes = pd.Series([110.0 * 0.995**i for i in range(80)])
     high, low = closes * 1.01, closes * 0.99
     cfg = AdaptiveEntropyConfig(lookback=25)
@@ -100,9 +92,6 @@ def test_batch_clear_downtrend_is_bearish():
 
 
 def test_batch_entropy_warmup_starts_exactly_at_lookback():
-    """Entropy must be NaN on bars [0, lookback) and defined from bar lookback
-    onward -- matching both the batch loop and the online class's `ready` gate.
-    Pins the warmup boundary so a refactor can't silently shift it."""
     rng = np.random.default_rng(3)
     closes = pd.Series(100.0 * np.exp(np.cumsum(rng.normal(0, 0.01, 80))))
     high, low = closes * 1.01, closes * 0.99
@@ -116,8 +105,6 @@ def test_batch_entropy_warmup_starts_exactly_at_lookback():
 
 
 def test_online_matches_batch():
-    """Feed the same bars through OnlineAdaptiveEntropy and compare the final
-    snapshot to the batch function's last warm row."""
     rng = np.random.default_rng(11)
     closes = pd.Series(100.0 * np.exp(np.cumsum(rng.normal(0, 0.012, 150))))
     high = closes * 1.01
@@ -142,8 +129,6 @@ def test_online_matches_batch():
 
 
 def test_online_full_bar_for_bar_parity():
-    """Every *returned* online snapshot must equal the batch row at the same
-    bar once both are warm (beyond warmup both must agree exactly)."""
     closes = pd.Series([100.0 * 1.002**i + 0.5 * np.sin(i / 5.0) for i in range(120)])
     high = closes * 1.02
     low = closes * 0.98
@@ -168,7 +153,6 @@ def test_online_full_bar_for_bar_parity():
 
 
 def test_online_reset_replays_identically():
-    """After reset(), replaying the same bars yields the identical outcomes."""
     closes = pd.Series([100.0 * 1.003**i for i in range(90)])
     high = closes * 1.01
     low = closes * 0.99
@@ -196,13 +180,6 @@ def test_config_validation():
 
 
 def test_online_rejects_non_finite_bar():
-    """A non-finite price raises instead of poisoning the running EMA/ATR.
-
-    Regression: the model's EMA and ATR are running scalars, so one ``nan`` bar
-    made every later band comparison ``False`` and froze ``trend`` at its last
-    value -- a regime gate that silently admitted or refused everything. The
-    error must name the offending field and leave state untouched.
-    """
     model = OnlineAdaptiveEntropy(AdaptiveEntropyConfig(lookback=5))
     model.observe(100.0, 101.0, 99.0)
     before = model.n_bars
@@ -221,7 +198,6 @@ def test_online_rejects_non_finite_bar():
 
 
 def test_batch_rejects_non_finite_series():
-    """The batch path refuses the same bars the online path refuses."""
     closes = pd.Series([100.0] * 40)
     high = closes * 1.01
     low = closes * 0.99
@@ -233,7 +209,6 @@ def test_batch_rejects_non_finite_series():
 
 
 def test_online_and_batch_agree_on_rejection():
-    """Parity holds for the failure mode, not just the happy path."""
     closes = pd.Series([100.0 * 1.001**i for i in range(40)])
     high = closes * 1.01
     low = closes * 0.99

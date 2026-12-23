@@ -16,6 +16,8 @@ import pandas as pd
 import streamlit as st
 
 from src.bt.dashboard.render import (
+    ChartOptions,
+    TradeFilter,
     build_chart,
     curve_stats_frame,
     equity_chart,
@@ -109,7 +111,11 @@ def render_chart_tab(payload: dict[str, Any]) -> None:
     else:
         chart_trades = trades_for_frame(payload, symbol, interval)
         st.plotly_chart(
-            build_chart(price, chart_trades, plot=frame.get("plot"), show_volume=True),
+            build_chart(
+                price,
+                chart_trades,
+                ChartOptions(plot=frame.get("plot"), show_volume=True),
+            ),
             width="stretch",
         )
     spec = plot_spec_frame(frame)
@@ -119,7 +125,7 @@ def render_chart_tab(payload: dict[str, Any]) -> None:
         st.subheader("Plot spec")
         st.dataframe(spec, width="stretch", hide_index=True)
     frame_trades = filter_trades(
-        trades_table(payload), symbols=(symbol,), intervals=(interval,)
+        trades_table(payload), TradeFilter(symbols=(symbol,), intervals=(interval,))
     )
     st.subheader(f"{symbol} trade summary")
     show_table(metric_rows_frame(trade_summary_rows(frame_trades)))
@@ -170,10 +176,12 @@ def render_trades_tab(payload: dict[str, Any]) -> None:
         show_table(trade_group_frame(payload, by="position"), "No trades.")
     filtered = filter_trades(
         trades,
-        symbols=tuple(symbols),
-        positions=tuple(positions),
-        statuses=tuple(statuses),
-        close_reasons=tuple(reasons),
+        TradeFilter(
+            symbols=tuple(symbols),
+            positions=tuple(positions),
+            statuses=tuple(statuses),
+            close_reasons=tuple(reasons),
+        ),
     )
     st.subheader(f"Trades ({len(filtered)})")
     if filtered.empty:

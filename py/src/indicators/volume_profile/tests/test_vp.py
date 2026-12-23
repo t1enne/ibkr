@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 
 from src.indicators.types import OhlcvBars
-from src.indicators.volume_profile import VolumeProfile, volume_profile
+from src.indicators.volume_profile import volume_profile
 from src.indicators.volume_profile.types import VolumeProfileConfig
 
 
@@ -21,7 +21,6 @@ def _frame(highs: list[float], lows: list[float], volumes: list[float]) -> Ohlcv
 
 
 def test_total_volume_is_conserved():
-    """The sum of per-bin volume equals the raw total volume."""
     bars = _frame(
         [10.0, 12.0, 11.0, 13.0], [8.0, 10.0, 9.0, 11.0], [100.0, 50.0, 75.0, 25.0]
     )
@@ -44,10 +43,6 @@ def test_empty_input_raises():
 
 
 def test_nan_and_invalid_rows_are_skipped():
-    """Rows with NaN or high < low must not poison the profile or total.
-
-    The valid subset should behave like a smaller clean frame whose total
-    volume is reproduced exactly."""
     clean = OhlcvBars(
         high=pd.Series([10.0, 12.0, 11.0, 13.0], dtype=float),
         low=pd.Series([8.0, 10.0, 9.0, 11.0], dtype=float),
@@ -70,7 +65,6 @@ def test_nan_and_invalid_rows_are_skipped():
 
 
 def test_poc_points_to_dominant_level():
-    """A candle that towers in volume over a narrow level should set the POC."""
     # Most volume sits right around price 10.0-10.5.
     bars = _frame(
         [10.5, 10.5, 10.5, 20.0, 5.0],
@@ -85,7 +79,6 @@ def test_poc_points_to_dominant_level():
 
 
 def test_volume_spread_across_bins_narrows_range():
-    """A wide low-volume candle contributes little per bin; total is conserved."""
     bars = _frame([20.0, 11.0], [1.0, 10.0], [2000.0, 1000.0])
     vp = volume_profile(bars, VolumeProfileConfig(num_bins=50))
     assert vp.total_volume == pytest.approx(3000.0)
@@ -95,7 +88,6 @@ def test_volume_spread_across_bins_narrows_range():
 
 
 def test_value_area_coverage_and_bounds():
-    """Value Area should cover ~value_area_pct and be inside the price range."""
     rng = np.random.default_rng(7)
     n = 300
     mid = 100.0 + np.cumsum(rng.normal(0, 0.5, n))
@@ -157,9 +149,3 @@ def test_invalid_parameters_raise():
         volume_profile(bars, VolumeProfileConfig(value_area_pct=1.5))
     with pytest.raises(ValueError):
         volume_profile(bars, VolumeProfileConfig(num_bins=-3))
-
-
-def test_returns_frozen_dataclass_alias():
-    bars = _frame([10.0, 12.0], [8.0, 10.0], [100.0, 50.0])
-    vp = volume_profile(bars, VolumeProfileConfig(num_bins=20))
-    assert isinstance(vp, VolumeProfile)

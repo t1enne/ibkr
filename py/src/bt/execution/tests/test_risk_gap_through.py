@@ -1,11 +1,3 @@
-"""Gap-through fills for stop-loss / take-profit risk events.
-
-A rule-based single-price executor must not fill a stop that the bar gapped
-*through* at the trigger price every time — that is systematically optimistic.
-When the bar opens beyond the trigger in the adverse/favorable direction, the
-real fill is the open. These tests lock in that behavior.
-"""
-
 from src.bt.execution import create_execution_params, execute_risk_event
 from src.bt.state import (
     ActionType,
@@ -40,7 +32,6 @@ def _params(spread=5.0, slip=2.0, commission=0.5):
 
 # ── Gap through a long stop ────────────────────────────────────────────
 def test_long_stop_gaps_down_to_open():
-    """Long stop at 90, bar opens at 85 (below stop) — fill at the open (worse)."""
     event = StopLossEvent(
         symbol="AAPL",
         timestamp=get_ts("2025-01-02"),
@@ -59,7 +50,6 @@ def test_long_stop_gaps_down_to_open():
 
 
 def test_long_stop_no_gap_fills_at_trigger():
-    """Long stop at 90, bar opens at 95 but lows cross 90 — fill at the stop."""
     event = StopLossEvent(
         symbol="AAPL",
         timestamp=get_ts("2025-01-02"),
@@ -77,7 +67,6 @@ def test_long_stop_no_gap_fills_at_trigger():
 
 # ── Gap through a short stop ───────────────────────────────────────────
 def test_short_stop_gaps_up_to_open():
-    """Short stop at 110, bar opens at 115 (above stop) — fill at the open (worse)."""
     event = StopLossEvent(
         symbol="AAPL",
         timestamp=get_ts("2025-01-02"),
@@ -97,7 +86,6 @@ def test_short_stop_gaps_up_to_open():
 
 # ── Gap through take-profit (favorable) ────────────────────────────────
 def test_long_tp_gaps_up_to_open():
-    """Long TP at 120, bar opens at 125 (above target) — capture the better open."""
     event = TakeProfitEvent(
         symbol="AAPL",
         timestamp=get_ts("2025-01-02"),
@@ -115,7 +103,6 @@ def test_long_tp_gaps_up_to_open():
 
 
 def test_short_tp_gaps_down_to_open():
-    """Short TP at 80, bar opens at 75 (below target) — capture the better open."""
     event = TakeProfitEvent(
         symbol="AAPL",
         timestamp=get_ts("2025-01-02"),
@@ -134,7 +121,6 @@ def test_short_tp_gaps_down_to_open():
 
 # ── End-to-end through check_position_risk + execute_risk_event ────────
 def test_gap_stop_through_full_risk_flow():
-    """Long position stopped out on a gap-down open — fill reflects the open."""
     from src.bt.risk import check_position_risk, create_risk_config
     from src.bt.state import Position
 

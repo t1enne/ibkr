@@ -1,8 +1,4 @@
-"""Tests for the static policy gate (``scripts/check_policy.py``).
-
-Tiny synthetic source strings pin each rule's boundary: arity 3-ok/4-fail,
-the <25% test LOC ratio, mock detection, and the fixtures-only allowlist.
-"""
+"""Tests for the static policy gate (``scripts/check_policy.py``)."""
 
 from __future__ import annotations
 

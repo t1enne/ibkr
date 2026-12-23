@@ -1,24 +1,4 @@
-"""``data_0005``'s gates: the refusals that must happen before the first write.
-
-Method: build the real file's SHAPE on a temp sqlite (``data_0001``'s frozen DDL,
-then ``data_0002``–``data_0004``), put the real file's one disagreeing identity in
-it, and drive the registry. What is asserted is the contract the review found
-broken:
-
-* the identity AGREEMENT gate — ``symbol.conid`` must equal
-  ``broker_symbol(ibkr, ticker).broker_id`` — refuses by NAME and leaves the
-  schema AND the rows exactly as found (zero writes, so no 555MB of WAL);
-* once the operator corrects that one row, ``up`` applies and ``down`` restores
-  ``conid = 29816844`` exactly (the inverse was lossy on the real file because the
-  wrong id won);
-* IBKR's ``BTC`` renaming while eToro's mapping is a different id emits a NOTE, not
-  silence, and leaves that tape's plain key alone;
-* ``down`` with mixed ``BTC`` + ``BTC@ibkr`` candle rows refuses with a message,
-  never a bare ``IntegrityError`` from the uniqueness index;
-* a fresh file and an upgraded one converge on the same ``sqlite_master`` text;
-* the preflight reads identity before AND after the migration (the operator's gate
-  cannot be the thing that crashes).
-"""
+"""``data_0005``'s gates: the refusals that must happen before the first write."""
 
 from __future__ import annotations
 
@@ -62,14 +42,7 @@ def db(tmp_path) -> Iterator[peewee.SqliteDatabase]:
 
 
 def _seed_at_0004(db: peewee.SqliteDatabase, *, btc_etoro_id: str | None) -> None:
-    """Build the operator's pre-``data_0005`` shape: 0001..0004 plus real rows.
-
-    ``symbol``/``candle`` come from ``data_0001``'s frozen DDL, ``broker_symbol``
-    from ``data_0004``'s backfill, and the three listings are the real file's
-    (``ENI.MI`` 29816844, ``AAPL``, and the ``BTC`` tape collision). Rows go in
-    between the two registry slices because ``data_0004`` backfills from
-    ``symbol.conid``.
-    """
+    """Build the operator's pre-``data_0005`` shape: 0001..0004 plus real rows."""
     run_pending(db, DATA_MIGRATIONS[:1])
     for conid, ticker, market in (
         (_ENI_CONID, "ENI.MI", "BVME"),
@@ -81,17 +54,13 @@ def _seed_at_0004(db: peewee.SqliteDatabase, *, btc_etoro_id: str | None) -> Non
             "VALUES (?, ?, ?, 'USD', NULL)",
             (conid, ticker, market),
         )
-    for timestamp in range(3):
-        db.execute_sql(
-            "INSERT INTO candle (ticker, conid, timestamp, open, high, low, close, "
-            "volume) VALUES ('ENI.MI', ?, ?, 1, 2, 0.5, 1.5, 10)",
-            (_ENI_CONID, timestamp),
-        )
-        db.execute_sql(
-            "INSERT INTO candle (ticker, conid, timestamp, open, high, low, close, "
-            "volume) VALUES ('BTC', ?, ?, 1, 2, 0.5, 1.5, 10)",
-            (_BTC_IBKR_CONID, timestamp),
-        )
+    for ticker, conid in (("ENI.MI", _ENI_CONID), ("BTC", _BTC_IBKR_CONID)):
+        for timestamp in range(3):
+            db.execute_sql(
+                "INSERT INTO candle (ticker, conid, timestamp, open, high, low, "
+                "close, volume) VALUES (?, ?, ?, 1, 2, 0.5, 1.5, 10)",
+                (ticker, conid, timestamp),
+            )
     run_pending(db, _UP_TO_0004)
     if btc_etoro_id is not None:
         db.execute_sql(
@@ -145,7 +114,7 @@ def test_up_refuses_a_disagreeing_identity_and_writes_nothing(db):
     assert "ENI.MI" in message
     assert str(_ENI_CONID) in message, "the gate names the symbol row's own id"
     assert _ENI_POISON in message, "and the id that would have won"
-    # Zero writes: the destructive drop never ran, so nothing was paid for in WAL.
+    # Zero writes: the destructive drop never ran.
     assert "conid" in table_columns(db, "symbol")
     assert "conid" in table_columns(db, "candle")
     assert _rows(db, "SELECT conid, ticker, market FROM symbol ORDER BY ticker") == (
@@ -175,13 +144,7 @@ def test_up_refuses_a_symbol_row_with_no_ibkr_mapping(db):
 
 
 def test_agreement_then_up_and_down_restore_the_verified_conid_exactly(db):
-    """The B1 pin end to end: after the operator's fix the inverse is lossless.
-
-    This is the test that would have caught the review's blocker: with the poison
-    in place the refusal fires; once the mapping is corrected, ``up`` applies and
-    ``down`` brings back 29816844 on the symbol row AND on all three of its candles
-    (before the gate, the inverse returned 7).
-    """
+    """The B1 pin end to end: after the operator's fix the inverse is lossless."""
     _seed_at_0004(db, btc_etoro_id=_BTC_ETORO_ID)
     _poison_eni_mapping(db)
     with pytest.raises(MigrationRefused):
@@ -223,8 +186,7 @@ def test_the_note_names_an_etoro_btc_that_keeps_its_plain_key(db, capsys):
     assert "BTC@ibkr" in note
     assert "999" in note
     assert "keeps the plain key BTC" in note
-    # eToro's tape is only a MAPPING here (no symbol/candle rows of its own), so
-    # what must NOT happen is that its row is renamed onto a key IBKR now owns.
+    # eToro's tape is only a MAPPING here: it must not be renamed onto IBKR's key.
     assert _rows(db, "SELECT ticker FROM symbol ORDER BY ticker") == [
         ("AAPL",),
         ("BTC@ibkr",),
@@ -280,13 +242,7 @@ def _schema(db: peewee.SqliteDatabase) -> dict[str, object]:
 
 
 def test_a_fresh_file_and_an_upgraded_file_converge_on_one_schema(db, tmp_path):
-    """Minor (d): the two paths must not drift in ``sqlite_master``.
-
-    ``data_0004``/``data_0005`` both DETECT state by reading that text, so a fresh
-    file whose ``broker_symbol`` came from the peewee model and an upgraded one
-    whose came from ``data_0004``'s DDL would disagree about whether the rebuild is
-    still owed. Compared after whitespace normalisation, over both files.
-    """
+    """Minor (d): the two paths must not drift in ``sqlite_master``."""
     fresh = peewee.SqliteDatabase(str(tmp_path / "fresh.sqlite"))
     run_pending(fresh, DATA_MIGRATIONS)
     _seed_at_0004(db, btc_etoro_id=_BTC_ETORO_ID)
@@ -306,8 +262,7 @@ def test_the_preflight_answers_before_and_after_the_migration(db):
 
     after = preflight.report(db, try_series_key)
     assert after.ok
-    # A post-migration tape that no IBKR mapping covers: the reader must report it
-    # instead of inventing an id (a symbol row CAN exist without one now).
+    # A post-migration tape with no IBKR mapping: reported, never invented.
     db.execute_sql(
         "INSERT INTO symbol (ticker, name, market, currency) "
         "VALUES ('BTC@etoro', 'Bitcoin', 'CRYPTO', 'USD')"

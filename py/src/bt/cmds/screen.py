@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 import click
 
 from src.bt.cmds._shared import _json_default, format_option, parse_max_gap
-from src.bt.table import LABEL_MAX_WIDTH, render_from_dicts
+from src.bt.table import LABEL_MAX_WIDTH, DictTable, render_from_dicts
 from src.shared.cli import TypedCommand
 
 if TYPE_CHECKING:
@@ -265,7 +265,7 @@ def _trade_block(rows: list[dict[str, str]]) -> list[str]:
 
 def _table_lines(columns: list[str], rows: list[dict[str, str]]) -> list[str]:
     """The ONE aligned-table formatting path (held and executed tables share it)."""
-    return render_from_dicts(columns, rows, align="<", caps=TEXT_CAPS)
+    return render_from_dicts(DictTable(columns, rows), align="<", caps=TEXT_CAPS)
 
 
 def _ticket_row(r: ScreenRow) -> dict[str, str]:

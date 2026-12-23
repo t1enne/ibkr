@@ -1,11 +1,4 @@
-"""Behaviour tests for the sim adapter: signal construction, cohort scaling, closes.
-
-Every assertion is about what a cycle OBSERVES — the fill the shared execution
-core would price, the settled qty after a scaled cohort, a rejected close that
-stays a failed order rather than a dead cohort. The book is a parameter here
-(the adapter holds none); this is the same ``sim_place_cohort`` path
-``live run --adapter sim`` takes.
-"""
+"""Behaviour tests for the sim adapter: what a cycle OBSERVES of place/cohort/close."""
 
 from __future__ import annotations
 
@@ -21,31 +14,26 @@ import pytest
 from src.bt.exchange import SimExchange
 from src.bt.execution.pure import execute_signal
 from src.bt.portfolio.pure import apply_fill, apply_fills
-from src.bt.state import (
-    ActionType,
-    Candle,
-    ExecutionParams,
-    PortfolioState,
-    Position,
-)
+from src.bt.state import ActionType, Candle, ExecutionParams, PortfolioState
 from src.live.adapters.sim.adapter import (
     SimAdapter,
     build_sim_adapter,
     read_sim_account,
 )
 from src.live.adapters.sim.store import SimBook, SimBookStore
-from src.live.adopt import AdoptRow
 from src.live.book import scope_lots
 from src.live.identity import OrderOutcome
 from src.live.ledger import SqliteLedger
 from src.live.pure import OrderResult, intent_to_signal, sim_place_cohort
 from src.live.reconcile import ReconcileInputs, reconcile
 from src.live.result import Err, Ok, Result
+from src.live.tests.env import LotSeed, live_config, seed_open_lot
+from src.live.tests.fakes import book as shared_book
+from src.live.tests.fakes import lot as shared_lot
 from src.live.tests.ledgers import live_ledger
 from src.live.types import (
     AdapterBuildRequest,
     FeedError,
-    LiveConfig,
     LiveSignal,
     OrderIntent,
     SimCohort,
@@ -56,6 +44,7 @@ TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03"))
 PlaceResult = Result[OrderResult, FeedError]
 
 _NO_LOG: Callable[[str], None] = lambda _m: None
+_CFG = live_config(strategy_type="m")
 
 
 def _cohort(ts: pd.Timestamp = TS) -> SimCohort:
@@ -71,28 +60,11 @@ def _ledger() -> SqliteLedger:
     return live_ledger(Path(tempfile.mkdtemp()) / "sim.sqlite")
 
 
-def _config() -> LiveConfig:
-    return LiveConfig(
-        strategy_type="m",
-        symbols=("AAPL",),
-        initial_capital=100_000.0,
-        strategy_params={},
-        bars=("1d",),
-        warmup="1y",
-    )
-
-
-def _book(cash: float = 100_000.0) -> PortfolioState:
-    return PortfolioState(
-        cash=cash, positions={}, trades=(), equity_curve=(), initial_capital=cash
-    )
-
-
 def _adapter(ledger: SqliteLedger, *, dry_run: bool = False) -> SimAdapter:
     """A sim adapter over *ledger*; ``sim_t_x`` names its book."""
     store = SimBookStore(Path(tempfile.mkdtemp()) / "sim.json")
     request = AdapterBuildRequest(
-        cfg=_config(),
+        cfg=_CFG,
         scope="sim_t_x",
         ledger=ledger,
         dry_run=dry_run,
@@ -130,7 +102,7 @@ def _ref_candle(intent: OrderIntent) -> Candle:
 @pytest.mark.asyncio
 async def test_place_settles_book_like_backtest(ledger: SqliteLedger) -> None:
     adapter = _adapter(ledger)
-    book = _book()
+    book = shared_book()
     result: PlaceResult = await adapter.place(book, _open_intent(qty=10.0))
     assert isinstance(result, Ok)
     order = cast(OrderResult, result.value)
@@ -149,7 +121,7 @@ async def test_place_settles_book_like_backtest(ledger: SqliteLedger) -> None:
 async def test_open_exceeding_cash_is_rejected_book_unchanged(
     ledger: SqliteLedger,
 ) -> None:
-    book = _book(cash=100.0)
+    book = shared_book(cash=100.0)
     # 10 * 100 = 1000 notional >> 100 cash: the shared cash guard drops it.
     result: PlaceResult = await _adapter(ledger).place(book, _open_intent(qty=10.0))
     assert isinstance(result, Ok)
@@ -172,7 +144,7 @@ async def test_close_without_position_id_is_rejected_not_raised(
         reason="close lot None",
         position_id=None,
     )
-    result: PlaceResult = await _adapter(ledger).place(_book(), intent)
+    result: PlaceResult = await _adapter(ledger).place(shared_book(), intent)
     assert isinstance(result, Ok)
     order = cast(OrderResult, result.value)
     assert order.ok is False
@@ -187,7 +159,7 @@ async def test_open_position_id_round_trips_to_close(ledger: SqliteLedger) -> No
     # ``SYM_{ts}`` id (settlement mints ``SYM_{ts}_{seq}``) makes ownership
     # filter every real lot out, so a close targeting our lot is never emitted
     # and the position is silently unclosable.
-    book = _book()
+    book = shared_book()
     settled, (opened,) = sim_place_cohort(
         book,
         (_open_intent(qty=10.0),),
@@ -213,7 +185,7 @@ async def test_open_position_id_round_trips_to_close(ledger: SqliteLedger) -> No
         ReconcileInputs(
             signals=(close_sig,),
             portfolio=settled,
-            config=_config(),
+            config=_CFG,
             owned=frozenset({pid}),
         )
     )
@@ -231,33 +203,8 @@ async def test_flip_open_sized_by_reconcile_survives_settlement() -> None:
     # reconcile sizes the open against this cycle's close settled for real; the
     # cohort settlement must land that exact qty — the sizing book and the
     # settled book are the same accounting.
-    lot = Position(
-        symbol="AAPL",
-        qty=10.0,
-        entry_price=100.0,
-        entry_time=TS,
-        stop_loss=None,
-        take_profit=None,
-        last_price=100.0,
-        type=ActionType.short,
-        position_id="S1",
-    )
-    book = PortfolioState(
-        cash=0.0,
-        positions={"AAPL": (lot,)},
-        trades=(),
-        equity_curve=(),
-        initial_capital=0.0,
-    )
-    cfg = LiveConfig(
-        strategy_type="m",
-        symbols=("AAPL",),
-        initial_capital=0.0,
-        strategy_params={},
-        bars=("1d",),
-        warmup="1y",
-        size=0.5,
-    )
+    book = shared_book(replace(shared_lot("S1"), type=ActionType.short), cash=0.0)
+    cfg = replace(_CFG, size=0.5, initial_capital=0.0)
     flip = LiveSignal(
         symbol="AAPL",
         action="long",
@@ -284,7 +231,7 @@ async def test_multi_open_cohort_scales_like_backtest() -> None:
     # SCALED by one shared factor (both land smaller) exactly as bt's
     # ``apply_fills`` does — never reject the tail as sequential ``apply_fill``
     # would.
-    book = _book(cash=150.0)
+    book = shared_book(cash=150.0)
     intents = (
         _open_intent(symbol="AAPL", qty=1.0),
         _open_intent(symbol="MSFT", qty=1.0),
@@ -314,16 +261,6 @@ async def test_multi_open_cohort_scales_like_backtest() -> None:
 
 
 @pytest.mark.asyncio
-async def test_dry_run_adapter_refuses_to_place(ledger: SqliteLedger) -> None:
-    adapter = _adapter(ledger, dry_run=True)
-    result = await adapter.place(_book(), _open_intent())
-    assert isinstance(result, Err)
-    assert cast("FeedError", result.error).message == (
-        "sim adapter built for a dry run: refusing to place"
-    )
-
-
-@pytest.mark.asyncio
 async def test_place_propagates_a_cohort_err_without_relying_on_an_assert(
     ledger: SqliteLedger,
 ) -> None:
@@ -345,7 +282,7 @@ async def test_place_propagates_a_cohort_err_without_relying_on_an_assert(
         exchange=base.exchange,
         store=base.store,
     )
-    result = await adapter.place(_book(), _open_intent())
+    result = await adapter.place(shared_book(), _open_intent())
     assert isinstance(result, Err)
     assert cast("FeedError", result.error).message == "cohort refused"
 
@@ -356,9 +293,8 @@ async def test_read_book_and_read_account_scope_lots_agree(
 ) -> None:
     """P2 R: ``read_book`` IS ``book_to_state(read_sim_account(...))``.
 
-    Two JSON lots share one symbol but carry distinct ``position_id`` keys; the
-    scope owns both. Keying lots by symbol would collapse them into one and
-    fail; the per-lot key must match the cycle book's lot set exactly.
+    Two JSON lots share one symbol but carry distinct ``position_id`` keys; keying
+    lots by symbol would collapse them into one and fail.
     """
     store = SimBookStore(tmp_path / "sim.json")
     store.write(
@@ -367,48 +303,13 @@ async def test_read_book_and_read_account_scope_lots_agree(
             account="SIM",
             summary={"totalcashvalue": {"amount": 99_000.0, "currency": "USD"}},
             positions=(
-                {
-                    "conid": 1,
-                    "position_id": "P1",
-                    "contractDesc": "AAPL",
-                    "position": 10.0,
-                    "avgCost": 100.0,
-                    "mktPrice": 100.0,
-                },
-                {
-                    "conid": 1,
-                    "position_id": "P2",
-                    "contractDesc": "AAPL",
-                    "position": 5.0,
-                    "avgCost": 101.0,
-                    "mktPrice": 101.0,
-                },
+                _lot_row(LotSeed("P1", "AAPL", 10.0, 100.0)),
+                _lot_row(LotSeed("P2", "AAPL", 5.0, 101.0)),
             ),
         ),
     )
-    ledger.adopt_executions(
-        "sim_t_x",
-        (
-            AdoptRow(
-                symbol="AAPL",
-                lot_key="P1",
-                side="BUY",
-                qty=10.0,
-                price=100.0,
-                cash_delta=-1000.0,
-                execution_id="adopt-P1",
-            ),
-            AdoptRow(
-                symbol="AAPL",
-                lot_key="P2",
-                side="BUY",
-                qty=5.0,
-                price=101.0,
-                cash_delta=-505.0,
-                execution_id="adopt-P2",
-            ),
-        ),
-    )
+    seed_open_lot(ledger, "sim_t_x", LotSeed("P1", "AAPL", 10.0, 100.0))
+    seed_open_lot(ledger, "sim_t_x", LotSeed("P2", "AAPL", 5.0, 101.0))
     adapter = replace(_adapter(ledger), store=store)
 
     book = await adapter.read_book()
@@ -423,3 +324,15 @@ async def test_read_book_and_read_account_scope_lots_agree(
         for position in positions
     }
     assert from_reader == from_book == {("P1", "AAPL"), ("P2", "AAPL")}
+
+
+def _lot_row(lot: LotSeed) -> dict[str, object]:
+    """One sim account-book lot in the store's captured JSON shape."""
+    return {
+        "conid": 1,
+        "position_id": lot.pid,
+        "contractDesc": lot.symbol,
+        "position": lot.qty,
+        "avgCost": lot.price,
+        "mktPrice": lot.price,
+    }

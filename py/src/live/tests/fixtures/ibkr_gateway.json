@@ -1,0 +1,45 @@
+{
+  "accounts": ["DU1"],
+  "empty_summary": {},
+  "empty_positions": [],
+  "empty_orders": {"orders": []},
+  "empty_trades": [],
+  "summary": {
+    "netliquidation": {"amount": 50000.0},
+    "totalcashvalue": {"amount": 40000.0}
+  },
+  "cycle_positions": [
+    {
+      "acctId": "DU1",
+      "conid": 265598,
+      "contractDesc": "AAPL",
+      "position": 4,
+      "avgCost": 99.0,
+      "mktPrice": 101.0,
+      "currency": "USD"
+    },
+    {
+      "acctId": "DU1",
+      "conid": 999,
+      "contractDesc": "GOOG",
+      "position": 20,
+      "avgCost": 50.0,
+      "mktPrice": 51.0,
+      "currency": "USD"
+    }
+  ],
+  "cycle_trades": [
+    {
+      "execution_id": "e1",
+      "order_id": "o1",
+      "order_ref": "SCOPE-1a2b3c4d",
+      "conid": 265598,
+      "symbol": "AAPL",
+      "side": "B",
+      "size": 10,
+      "price": 100.0,
+      "commission": 1.0,
+      "trade_time_r": 1704191400000
+    }
+  ]
+}

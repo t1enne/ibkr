@@ -1,15 +1,7 @@
-"""Fundamentals amplifier invariants that would silently corrupt a sized run.
-
-Methodology: literal offline fixtures only -- hand-built ``FundamentalRow`` rows
-over a real ``Fundamentals`` store, read through ``fund_series_at`` (the
-filing-step path, one bar per metric) and through ``fund_score`` over a one-bar
-``StrategyContext`` for the cross-section rules. The price-cache test uses a
-two-bar ``CandleStore`` whose cursor is advanced by hand. No DB, no network.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import cast
 
 import numpy as np
@@ -20,6 +12,8 @@ from src.bt.engine.candle_store import CandleStore
 from src.bt.state import BacktestState, Candle, create_initial_portfolio
 from src.bt.strategies._fund_amp import (
     FundMetric,
+    FundQuery,
+    FundSeriesRequest,
     FundTilt,
     _metric_value,
     fund_cross_section,
@@ -35,52 +29,57 @@ from src.data.fundamentals.schema import Form, FundamentalRow, Statement
 from src.utils import parse_timestamp
 
 
-def _row(
-    statement: Statement,
-    field: str,
-    value: float,
-    end: str,
-    *,
-    filed: str | None = None,
-    span_days: int = 364,
-    form: Form = "10-K",
-    ticker: str = "AAA",
-) -> FundamentalRow:
-    """One filed fact, filed at its period end by default."""
-    end_ts = parse_timestamp(end)
-    start = (end_ts - pd.Timedelta(days=span_days)).date()
+def _row(*args: object, **kw: object) -> FundamentalRow:
+    statement, field, value, end = args
+    end_ts = parse_timestamp(cast(str, end))
+    span = pd.Timedelta(days=cast(int, kw.get("span_days", 364)))
+    filed = kw.get("filed")
     return FundamentalRow(
-        ticker=ticker,
-        statement=statement,
-        field=field,
-        value=value,
-        period_start=parse_timestamp(str(start)),
+        ticker=cast(str, kw.get("ticker", "AAA")),
+        statement=cast(Statement, statement),
+        field=cast(str, field),
+        value=float(cast(float, value)),
+        period_start=parse_timestamp(str((end_ts - span).date())),
         period_end=end_ts,
-        filed=parse_timestamp(filed if filed is not None else end),
-        form=form,
+        filed=parse_timestamp(cast(str, filed if filed is not None else end)),
+        form=cast(Form, kw.get("form", "10-K")),
     )
 
 
 def _flows(
-    fy: float, q1_now: float | None, q1_prior: float | None, field: str
+    field: str, fy: float, quarters: tuple[float | None, float | None]
 ) -> list[FundamentalRow]:
-    """FY2023 plus optional Q1-2024 / Q1-2023 rows for one income field."""
-    quarters = [("2024-03-31", q1_now), ("2023-03-31", q1_prior)]
+    q1_now, q1_prior = quarters
+    rows = [("2024-03-31", q1_now), ("2023-03-31", q1_prior)]
     return [_row("income", field, fy, "2023-12-31")] + [
         _row("income", field, v, end, span_days=90, form="10-Q")
-        for end, v in quarters
+        for end, v in rows
         if v is not None
     ]
 
 
 def _at(rows: list[FundamentalRow], kind: FundMetric) -> float:
-    """``kind``'s value for AAA on the filing-step path, at one late bar."""
     store = Fundamentals.build({"AAA": rows})
-    return float(fund_series_at(store, "AAA", kind, [parse_timestamp("2025-01-02")])[0])
+    request = FundSeriesRequest(store, "AAA", kind, [parse_timestamp("2025-01-02")])
+    return float(fund_series_at(request)[0])
+
+
+def _accrual(sym: str, ocf: float) -> list[FundamentalRow]:
+    return [
+        _row("cashflow", "operating_cash_flow", ocf, "2024-12-31", ticker=sym),
+        _row("income", "net_income", 10.0, "2024-12-31", ticker=sym),
+        _row("balance", "assets", 100.0, "2024-12-31", ticker=sym),
+    ]
+
+
+def _fcf(sym: str, fcf: float) -> list[FundamentalRow]:
+    return [
+        _row("cashflow", "free_cash_flow", fcf, "2024-12-31", ticker=sym),
+        _row("balance", "shares_outstanding", 100.0, "2024-12-31", ticker=sym),
+    ]
 
 
 def _ta_frame(closes: dict[str, list[float]], stamps: list[str]) -> pd.DataFrame:
-    """MultiIndex-column OHLCV frame with ``closes`` per symbol over ``stamps``."""
     data = pd.DataFrame(
         {
             (sym, field): values
@@ -99,13 +98,18 @@ def _ta_frame(closes: dict[str, list[float]], stamps: list[str]) -> pd.DataFrame
     return data
 
 
+@dataclass(frozen=True)
+class _CtxOpts:
+    cursor: Callable[[], pd.Timestamp | None] | None = None
+    ta: TaContext | None = None
+
+
 def _ctx(
     rows: dict[str, list[FundamentalRow]],
     closes: dict[str, float],
-    cursor: Callable[[], pd.Timestamp | None] | None = None,
-    ta: TaContext | None = None,
+    opts: _CtxOpts = _CtxOpts(),
 ) -> StrategyContext:
-    """Context over ``ta`` (built one-bar from ``closes``) and a store from ``rows``."""
+    cursor, ta = opts.cursor, opts.ta
     syms = tuple(closes)
     if ta is None:
         frame = _ta_frame({s: [p] for s, p in closes.items()}, ["2024-12-31"])
@@ -140,7 +144,6 @@ def _ctx(
 def _two_bar_ctx(
     rows: dict[str, list[FundamentalRow]],
 ) -> tuple[StrategyContext, CandleStore]:
-    """Two-bar AAA context over a cursor-advanceable ``CandleStore``."""
     stamps = ["2024-12-31", "2025-01-02"]
     closes = [10.0, 20.0]
     ta = TaContext.from_data(
@@ -161,21 +164,20 @@ def _two_bar_ctx(
     }
     store = CandleStore({("AAA", "1d"): cols})
     ta.bind(store)
-    return _ctx(rows, {"AAA": closes[0]}, ta=ta), store
+    return _ctx(rows, {"AAA": closes[0]}, _CtxOpts(ta=ta)), store
 
 
 def test_ttm_rolls_interim_and_rejects_unalignable() -> None:
-    """FY + Q1 - Q1_prior rolls; an unclosable or unaligned window is NaN."""
-    rolled = _flows(100.0, 30.0, 25.0, "revenue") + _flows(
-        10.0, 3.0, 2.0, "operating_income"
+    rolled = _flows("revenue", 100.0, (30.0, 25.0)) + _flows(
+        "operating_income", 10.0, (3.0, 2.0)
     )
     assert _at(rolled, "opmarg") == pytest.approx(11.0 / 105.0)
-    annual = _flows(100.0, None, None, "revenue") + _flows(
-        10.0, None, None, "operating_income"
+    annual = _flows("revenue", 100.0, (None, None)) + _flows(
+        "operating_income", 10.0, (None, None)
     )
     assert _at(annual, "opmarg") == pytest.approx(0.10)
-    no_prior = _flows(100.0, 30.0, None, "revenue") + _flows(
-        10.0, 3.0, None, "operating_income"
+    no_prior = _flows("revenue", 100.0, (30.0, None)) + _flows(
+        "operating_income", 10.0, (3.0, None)
     )
     assert np.isnan(_at(no_prior, "opmarg"))
     mismatched = [
@@ -191,7 +193,6 @@ def test_ttm_rolls_interim_and_rejects_unalignable() -> None:
 
 
 def test_non_positive_base_is_none_and_neutral() -> None:
-    """A non-positive base reads NaN on the series and scores exactly 1.0."""
     cases: list[tuple[list[FundamentalRow], FundMetric]] = [
         (
             [
@@ -228,16 +229,8 @@ def test_non_positive_base_is_none_and_neutral() -> None:
     # Two READABLE names beside the zero-asset one, so the neutral 1.0 is not a
     # tautology of a one-name cross-section: AAA must be absent and the other two
     # must move off 1.0.
-    store_rows = {
-        "AAA": cases[-1][0],
-        **{
-            sym: [
-                _row("cashflow", "operating_cash_flow", ocf, "2024-12-31", ticker=sym),
-                _row("income", "net_income", 10.0, "2024-12-31", ticker=sym),
-                _row("balance", "assets", 100.0, "2024-12-31", ticker=sym),
-            ]
-            for sym, ocf in (("BBB", 20.0), ("CCC", 10.0))
-        },
+    store_rows = {"AAA": cases[-1][0]} | {
+        sym: _accrual(sym, ocf) for sym, ocf in (("BBB", 20.0), ("CCC", 10.0))
     }
     ctx = _ctx(store_rows, {"AAA": 10.0, "BBB": 10.0, "CCC": 10.0})
     tilt = FundTilt("accruals", 1.0)
@@ -247,7 +240,6 @@ def test_non_positive_base_is_none_and_neutral() -> None:
 
 
 def test_conservation_and_missing_absent() -> None:
-    """Readable names average 1.0; a name with no filing is absent and neutral."""
     rows = {
         sym: [
             _row("income", "net_income", ni, "2024-12-31", ticker=sym),
@@ -264,19 +256,10 @@ def test_conservation_and_missing_absent() -> None:
 
 
 def test_inverted_metrics_rank_lower_better() -> None:
-    """AAA is the worst name in every fixture and must rank last.
-
-    ``accruals`` and ``sharesgrowth`` invert (higher is worse) while ``fcfyield``
-    does not: a lost inversion would flip AAA to the top of the first two.
-    """
     closes = {"AAA": 10.0, "BBB": 10.0, "CCC": 10.0}
     accrual = _ctx(
         {
-            sym: [
-                _row("cashflow", "operating_cash_flow", v, "2024-12-31", ticker=sym),
-                _row("income", "net_income", 10.0, "2024-12-31", ticker=sym),
-                _row("balance", "assets", 100.0, "2024-12-31", ticker=sym),
-            ]
+            sym: _accrual(sym, v)
             for sym, v in (("AAA", 30.0), ("BBB", 20.0), ("CCC", 10.0))
         },
         closes,
@@ -292,13 +275,7 @@ def test_inverted_metrics_rank_lower_better() -> None:
         closes,
     )
     fcf = _ctx(
-        {
-            sym: [
-                _row("cashflow", "free_cash_flow", v, "2024-12-31", ticker=sym),
-                _row("balance", "shares_outstanding", 100.0, "2024-12-31", ticker=sym),
-            ]
-            for sym, v in (("AAA", 20.0), ("BBB", 50.0), ("CCC", 80.0))
-        },
+        {sym: _fcf(sym, v) for sym, v in (("AAA", 20.0), ("BBB", 50.0), ("CCC", 80.0))},
         closes,
     )
     for ctx, kind in (
@@ -312,7 +289,6 @@ def test_inverted_metrics_rank_lower_better() -> None:
 
 
 def test_roc_is_a_percentage_point_difference() -> None:
-    """Margins 0.02 -> 0.03 is +0.01 (pp as a fraction), never +0.5 (relative)."""
     margin = [
         _row("income", "revenue", 100.0, "2023-12-31"),
         _row("income", "net_income", 2.0, "2023-12-31"),
@@ -328,7 +304,6 @@ def test_roc_is_a_percentage_point_difference() -> None:
 
 
 def test_weekly_filer_drift_is_still_aligned() -> None:
-    """52/53-week drift is tolerated by both period gates."""
     # A five-day period-end drift (2023-12-31 vs 2024-01-05) still aligns.
     drift = [
         _row("income", "net_income", 5.0, "2024-01-05"),
@@ -345,7 +320,6 @@ def test_weekly_filer_drift_is_still_aligned() -> None:
 
 
 def test_visibility_follows_store_cursor() -> None:
-    """A filing after the cursor is invisible: neutral before, ranked after."""
     rows = {
         sym: [
             _row(
@@ -369,16 +343,15 @@ def test_visibility_follows_store_cursor() -> None:
     }
     closes = {"AAA": 10.0, "BBB": 10.0}
     tilt = FundTilt("sharesgrowth", 1.0)
-    before = _ctx(rows, closes, cursor=lambda: parse_timestamp("2024-12-15"))
+    before = _ctx(rows, closes, _CtxOpts(cursor=lambda: parse_timestamp("2024-12-15")))
     assert fund_score(before, "AAA", tilt) == 1.0
     assert fund_score(before, "BBB", tilt) == 1.0
-    after = _ctx(rows, closes, cursor=lambda: parse_timestamp("2025-02-20"))
+    after = _ctx(rows, closes, _CtxOpts(cursor=lambda: parse_timestamp("2025-02-20")))
     assert fund_score(after, "AAA", tilt) > fund_score(after, "BBB", tilt)
     assert fund_score(after, "AAA", tilt) != pytest.approx(1.0)
 
 
 def test_curve_cache_follows_the_cursor() -> None:
-    """A cached curve must not outlive a cursor move that reveals a filing."""
     probe: list[pd.Timestamp | None] = [parse_timestamp("2024-06-01")]
     rows = {
         "AAA": [
@@ -386,25 +359,21 @@ def test_curve_cache_follows_the_cursor() -> None:
             _row("income", "revenue", 130.0, "2024-12-31", filed="2025-02-15"),
         ]
     }
-    ctx = _ctx(rows, {"AAA": 10.0}, cursor=lambda: probe[0])
-    assert fund_ttm(ctx, "AAA", "revenue") == pytest.approx(100.0)
+    ctx = _ctx(rows, {"AAA": 10.0}, _CtxOpts(cursor=lambda: probe[0]))
+    assert fund_ttm(ctx, FundQuery("AAA", "revenue")) == pytest.approx(100.0)
     # Repeat read at the same cursor is the cached curve, not a reparse.
-    assert fund_ttm(ctx, "AAA", "revenue") == pytest.approx(100.0)
+    assert fund_ttm(ctx, FundQuery("AAA", "revenue")) == pytest.approx(100.0)
     probe[0] = parse_timestamp("2025-06-01")
-    assert fund_ttm(ctx, "AAA", "revenue") == pytest.approx(130.0)
+    assert fund_ttm(ctx, FundQuery("AAA", "revenue")) == pytest.approx(130.0)
 
 
 def test_price_metric_is_rejected_on_the_series_path() -> None:
-    """``fcfyield`` needs a cursor close, so both series gates refuse it."""
-    rows = {
-        "AAA": [
-            _row("cashflow", "free_cash_flow", 50.0, "2024-12-31"),
-            _row("balance", "shares_outstanding", 100.0, "2024-12-31"),
-        ]
-    }
+    rows = {"AAA": _fcf("AAA", 50.0)}
     store = Fundamentals.build(rows)
     with pytest.raises(ValueError, match="price-dependent"):
-        fund_series_at(store, "AAA", "fcfyield", [parse_timestamp("2025-01-02")])
+        fund_series_at(
+            FundSeriesRequest(store, "AAA", "fcfyield", [parse_timestamp("2025-01-02")])
+        )
     ctx = _ctx(rows, {"AAA": 10.0})
     # The name gate refuses it up front, before any filing is even placed.
     with pytest.raises(ValueError, match="unknown or price-dependent"):
@@ -414,13 +383,7 @@ def test_price_metric_is_rejected_on_the_series_path() -> None:
 
 
 def test_price_metric_recomputes_on_close_move() -> None:
-    """A doubled close halves the yield; unaligned shares stays neutral."""
-    rows = {
-        "AAA": [
-            _row("cashflow", "free_cash_flow", 50.0, "2024-12-31"),
-            _row("balance", "shares_outstanding", 100.0, "2024-12-31"),
-        ]
-    }
+    rows = {"AAA": _fcf("AAA", 50.0)}
     ctx, store = _two_bar_ctx(rows)
     store.advance(parse_timestamp("2024-12-31"))
     assert _metric_value(ctx, "AAA", "fcfyield") == pytest.approx(0.05)
@@ -442,13 +405,7 @@ def test_price_metric_recomputes_on_close_move() -> None:
                 form="10-Q",
             ),
         ],
-        **{
-            sym: [
-                _row("cashflow", "free_cash_flow", fcf, "2024-12-31", ticker=sym),
-                _row("balance", "shares_outstanding", 100.0, "2024-12-31", ticker=sym),
-            ]
-            for sym, fcf in (("BBB", 20.0), ("CCC", 80.0))
-        },
+        **{sym: _fcf(sym, fcf) for sym, fcf in (("BBB", 20.0), ("CCC", 80.0))},
     }
     closes = {"AAA": 10.0, "BBB": 10.0, "CCC": 10.0}
     ctx = _ctx(unaligned, closes)

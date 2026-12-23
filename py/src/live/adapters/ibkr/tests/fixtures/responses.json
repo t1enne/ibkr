@@ -1,0 +1,75 @@
+{
+  "empty": {},
+  "empty_list": [],
+  "empty_orders": {"orders": []},
+  "empty_trades": {"trades": []},
+  "error_must_not_call": {"error": "must not be called"},
+  "unauth_error": {"error": "x"},
+  "confirm_ok": {"order_id": "463681097"},
+  "cancel_ok": {"orderCancelSuccess": true},
+  "cancel_nested_ok": {"order": {"orderCancelSuccess": true}},
+  "submit_accepted": [{"order_id": "979320001"}],
+  "submit_pre": [{"order_id": "979320001", "order_status": "PreSubmitted"}],
+  "submit_rejected": [{"error": "no market data"}],
+  "reply_confirm": [{"id": "r0", "message": ["confirm?"], "messageIds": ["o1"]}],
+  "reply_again": [{"id": "r0", "message": ["again?"], "messageIds": ["o1"]}],
+  "reply_next": [{"id": "r-next", "message": ["again?"], "messageIds": ["o1"]}],
+  "prompt_reject": {
+    "orderId": 979320001,
+    "text": "price band exceeded",
+    "options": ["Do not use"],
+    "prompt": true
+  },
+  "filled": {
+    "order_status": "Filled",
+    "cum_fill": "1",
+    "total_size": "1",
+    "average_price": "100.5"
+  },
+  "filled_float": {
+    "order_status": "Filled",
+    "cum_fill": "1.2345",
+    "total_size": "1.2345",
+    "average_price": "100.5"
+  },
+  "filled_no_cum": {"order_status": "Filled", "total_size": "1"},
+  "submitted_full": {
+    "order_status": "Submitted",
+    "cum_fill": "1",
+    "total_size": "1",
+    "average_price": "100.5"
+  },
+  "submitted_zero": {"order_status": "Submitted", "cum_fill": "0", "total_size": "1"},
+  "submitted_quarter": {
+    "order_status": "Submitted",
+    "cum_fill": "0.25",
+    "total_size": "1",
+    "average_price": "101.0"
+  },
+  "presubmitted_zero": {
+    "order_status": "PreSubmitted",
+    "cum_fill": "0",
+    "total_size": "1"
+  },
+  "presubmitted_quarter": {
+    "order_status": "PreSubmitted",
+    "cum_fill": "0.25",
+    "total_size": "1",
+    "average_price": "101.0"
+  },
+  "cancelled_zero": {"order_status": "Cancelled", "cum_fill": "0", "total_size": "1"},
+  "cancelled_half": {
+    "order_status": "Cancelled",
+    "cum_fill": "0.5",
+    "total_size": "1",
+    "average_price": "100.0"
+  },
+  "summary_50k": {
+    "netliquidation": {"amount": 50000.0},
+    "totalcashvalue": {"amount": 40000.0}
+  },
+  "summary_zero": {
+    "netliquidation": {"amount": 0.0},
+    "totalcashvalue": {"amount": 0.0}
+  }
+}
