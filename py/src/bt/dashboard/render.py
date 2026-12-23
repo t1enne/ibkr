@@ -493,17 +493,27 @@ def trade_summary_rows(frame: pd.DataFrame) -> tuple[MetricRow, ...]:
     return tuple(_row(spec, values[spec.key]) for spec in _TRADE_SUMMARY_SPECS)
 
 
+@dataclass(frozen=True)
+class _GroupTotals:
+    """One group's count/closed/net/wins aggregate for a formatted row."""
+
+    trades: int
+    closed: int
+    net: float
+    wins: float
+
+
 def _group_row(
-    label_col: str, label: str, trades: int, closed: int, net: float, wins: float
+    label_col: str, label: str, totals: _GroupTotals
 ) -> dict[str, str | int]:
     """One formatted group row: counts, closed win rate, net and average P&L."""
     return {
         label_col: label,
-        "Trades": trades,
-        "Closed": closed,
-        "Win rate": _fmt_pct(wins / closed if closed else None),
-        "Net P&L": _fmt_money(net),
-        "Avg P&L": _fmt_money(net / closed if closed else None),
+        "Trades": totals.trades,
+        "Closed": totals.closed,
+        "Win rate": _fmt_pct(totals.wins / totals.closed if totals.closed else None),
+        "Net P&L": _fmt_money(totals.net),
+        "Avg P&L": _fmt_money(totals.net / totals.closed if totals.closed else None),
     }
 
 
@@ -529,7 +539,7 @@ def _group_stats(frame: pd.DataFrame, by: str, label_col: str) -> pd.DataFrame:
     ]
     stats.sort(key=lambda row: abs(row[3]), reverse=True)
     rows = [
-        _group_row(label_col, label, trades, n, net, win)
+        _group_row(label_col, label, _GroupTotals(trades, n, net, win))
         for label, trades, n, net, win in stats
     ]
     return pd.DataFrame(rows, columns=cols)
@@ -548,22 +558,27 @@ def trade_group_frame(
     return _group_stats(trades_table(payload), by, label_col)
 
 
+@dataclass(frozen=True)
+class TradeFilter:
+    """The dashboard blotter's per-column allowlists (empty = leave alone)."""
+
+    symbols: tuple[str, ...] = ()
+    positions: tuple[str, ...] = ()
+    statuses: tuple[str, ...] = ()
+    close_reasons: tuple[str, ...] = ()
+    intervals: tuple[str, ...] = ()
+
+
 def filter_trades(
-    frame: pd.DataFrame,
-    *,
-    symbols: tuple[str, ...] = (),
-    positions: tuple[str, ...] = (),
-    statuses: tuple[str, ...] = (),
-    close_reasons: tuple[str, ...] = (),
-    intervals: tuple[str, ...] = (),
+    frame: pd.DataFrame, spec: TradeFilter = TradeFilter()
 ) -> pd.DataFrame:
     """Subset a trades frame; an empty tuple means "leave this column alone"."""
     masks: tuple[tuple[str, tuple[str, ...]], ...] = (
-        ("symbol", symbols),
-        ("position", positions),
-        ("status", statuses),
-        ("close_reason", close_reasons),
-        ("interval", intervals),
+        ("symbol", spec.symbols),
+        ("position", spec.positions),
+        ("status", spec.statuses),
+        ("close_reason", spec.close_reasons),
+        ("interval", spec.intervals),
     )
     out = frame
     for col, allowed in masks:
@@ -609,16 +624,25 @@ def trades_for_frame(payload: Payload, symbol: str, interval: str) -> pd.DataFra
     return pd.DataFrame(rows, columns=cols)
 
 
-def _spec_row(
-    section: str, name: str, style: str, points: int, details: str
-) -> dict[str, str | int]:
+@dataclass(frozen=True)
+class _SpecRow:
+    """One plot-spec summary row's raw fields."""
+
+    section: str
+    name: str
+    style: str
+    points: int
+    details: str
+
+
+def _spec_row(row: _SpecRow) -> dict[str, str | int]:
     """One plot-spec summary row."""
     return {
-        "Section": section,
-        "Name": name,
-        "Style": style,
-        "Points": points,
-        "Details": details,
+        "Section": row.section,
+        "Name": row.name,
+        "Style": row.style,
+        "Points": row.points,
+        "Details": row.details,
     }
 
 
@@ -630,7 +654,9 @@ def _count_rows(
     for item in items:
         kind = str(item.get("kind", section.lower()))
         counts[kind] = counts.get(kind, 0) + 1
-    return [_spec_row(section, kind, "glyph", n, "") for kind, n in counts.items()]
+    return [
+        _spec_row(_SpecRow(section, kind, "glyph", n, "")) for kind, n in counts.items()
+    ]
 
 
 def plot_spec_frame(frame: dict[str, Any]) -> pd.DataFrame:
@@ -640,11 +666,13 @@ def plot_spec_frame(frame: dict[str, Any]) -> pd.DataFrame:
     for ov in spec.get("overlays") or []:
         rows.append(
             _spec_row(
-                "Overlay",
-                str(ov.get("name", "overlay")),
-                str(ov.get("style", "line")),
-                len(ov.get("series") or []),
-                f"panel: {ov.get('panel', 'price')}",
+                _SpecRow(
+                    "Overlay",
+                    str(ov.get("name", "overlay")),
+                    str(ov.get("style", "line")),
+                    len(ov.get("series") or []),
+                    f"panel: {ov.get('panel', 'price')}",
+                )
             )
         )
     for panel in spec.get("panels") or []:
@@ -653,11 +681,13 @@ def plot_spec_frame(frame: dict[str, Any]) -> pd.DataFrame:
         )
         rows.append(
             _spec_row(
-                "Panel",
-                str(panel.get("name", "panel")),
-                "line",
-                len(panel.get("series") or []),
-                f"hlines: {hlines}",
+                _SpecRow(
+                    "Panel",
+                    str(panel.get("name", "panel")),
+                    "line",
+                    len(panel.get("series") or []),
+                    f"hlines: {hlines}",
+                )
             )
         )
     rows += _count_rows("Marker", spec.get("markers") or [])
@@ -665,11 +695,13 @@ def plot_spec_frame(frame: dict[str, Any]) -> pd.DataFrame:
     for prof in spec.get("profiles") or []:
         rows.append(
             _spec_row(
-                "Profile",
-                str(prof.get("kind", "profile")),
-                "bins",
-                len(prof.get("bins") or []),
-                f"poc: {float(prof.get('poc', 0.0)):g}",
+                _SpecRow(
+                    "Profile",
+                    str(prof.get("kind", "profile")),
+                    "bins",
+                    len(prof.get("bins") or []),
+                    f"poc: {float(prof.get('poc', 0.0)):g}",
+                )
             )
         )
     return pd.DataFrame(rows, columns=list(_PLOT_SPEC_COLS))
@@ -718,28 +750,34 @@ def _apply_theme(fig: go.Figure, *, height: int) -> go.Figure:
     return fig
 
 
+@dataclass(frozen=True)
+class ChartOptions:
+    """Optional overlays for :func:`build_chart`: plot spec and volume row."""
+
+    plot: dict[str, Any] | None = None
+    show_volume: bool = False
+
+
 def build_chart(
     price: pd.DataFrame,
     trades: pd.DataFrame,
-    plot: dict[str, Any] | None = None,
-    *,
-    show_volume: bool = False,
+    options: ChartOptions = ChartOptions(),
 ) -> go.Figure:
     """OHLC candles + open/close trade glyphs for one symbol/interval.
 
-    ``plot`` is an optional declarative spec (as serialized by
+    ``options.plot`` is an optional declarative spec (as serialized by
     ``output.render_plot_json``): overlays, markers, legs and oscillator panels.
-    ``show_volume`` adds a volume sub-row under the price pane. With neither,
-    the bare single-pane figure is reproduced exactly.
+    ``options.show_volume`` adds a volume sub-row under the price pane. With
+    neither, the bare single-pane figure is reproduced exactly.
     """
-    panels = (plot or {}).get("panels") or []
-    if panels or show_volume:
-        return _build_with_panels(price, trades, plot, show_volume=show_volume)
+    panels = (options.plot or {}).get("panels") or []
+    if panels or options.show_volume:
+        return _build_with_panels(price, trades, options)
     fig = go.Figure()
     _add_candles(fig, price)
     _add_open_markers(fig, trades)
     _add_close_markers(fig, trades)
-    _add_plot_artifacts(fig, _PricePane(price=price), plot)
+    _add_plot_artifacts(fig, _PricePane(price=price), options.plot)
     return _apply_theme(fig, height=560)
 
 
@@ -771,11 +809,11 @@ def _add_volume(fig: go.Figure, price: pd.DataFrame, row: int) -> None:
 def _build_with_panels(
     price: pd.DataFrame,
     trades: pd.DataFrame,
-    plot: dict[str, Any] | None,
-    *,
-    show_volume: bool = False,
+    options: ChartOptions,
 ) -> go.Figure:
     """Price row + optional volume row + one sub-row per oscillator panel."""
+    plot = options.plot
+    show_volume = options.show_volume
     spec = plot or {}
     panels = spec.get("panels") or []
     extra = (1 if show_volume else 0) + len(panels)

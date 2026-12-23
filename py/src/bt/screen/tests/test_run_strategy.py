@@ -1,18 +1,12 @@
-"""Tests for the strategy-as-screen posture projection ("new-computation").
+from __future__ import annotations
 
-Covers the screen driver's own logic — replaying a symbol's captured signal
-feed into an (action, score, signals) row. Signal *capture* itself (the engine
-observer firing once per fresh emission, pre-_finalize) is covered by the
-engine tests; feeding a stubbed engine is not re-tested here (no new signal).
-"""
-
-from types import SimpleNamespace
+import json
+from dataclasses import replace
+from pathlib import Path
 from typing import cast
 
 import pandas as pd
-import pytest
 
-import src.bt.screen.run_strategy as screen_mod
 from src.bt.screen.run_strategy import (
     Posture,
     ScreenRequest,
@@ -23,6 +17,7 @@ from src.bt.screen.run_strategy import (
     _held_trades,
     _project,
     _resolve_posture,
+    _screen_config,
     run_screen_from_strategy,
 )
 from src.bt.state import (
@@ -33,6 +28,7 @@ from src.bt.state import (
     TradeSignal,
 )
 from src.bt.types import StrategyConfig
+from src.data.tests.support import env_vars, write_candle_db
 
 TS: pd.Timestamp = cast(pd.Timestamp, pd.Timestamp("2025-06-10"))
 TS_PRIOR: pd.Timestamp = cast(pd.Timestamp, pd.Timestamp("2025-06-09"))
@@ -41,7 +37,6 @@ TS_NEWER: pd.Timestamp = cast(pd.Timestamp, pd.Timestamp("2025-06-12"))
 
 
 def _sig(action: ActionType, sym: str = "AAPL", ts: pd.Timestamp = TS) -> TradeSignal:
-    """A strategy signal on ``sym`` at ``ts`` (engine-sized, 100.00 signal price)."""
     return TradeSignal(
         action=action,
         symbol=sym,
@@ -52,22 +47,17 @@ def _sig(action: ActionType, sym: str = "AAPL", ts: pd.Timestamp = TS) -> TradeS
     )
 
 
-def test_fresh_open_on_newest_bar_scores_open():
-    # long fired on the newest scored bar -> fresh action, 1.0
-    rp = _resolve_posture((_sig(ActionType.long),), Posture(), TS)
-    assert rp.action == "long"
-    assert rp.score == Posture().base_score_open
-    assert rp.reasons == ("long AAPL",)
-    assert rp.sig_ts == TS  # fresh: signal on newest bar
-    assert rp.signal is not None and rp.signal.action == ActionType.long
-
-
-def test_prior_intent_is_retained_not_fresh():
-    # long fired on an earlier bar, nothing newer -> held setup, 0.8
-    rp = _resolve_posture((_sig(ActionType.long, ts=TS_PRIOR),), Posture(), TS)
-    assert rp.action == "long"
-    assert rp.score == Posture().base_score_held
-    assert rp.sig_ts == TS_PRIOR  # signal is older than newest data -> stale setup
+def test_fresh_and_prior_intent_scores():
+    fresh = _resolve_posture((_sig(ActionType.long),), Posture(), TS)
+    assert fresh.action == "long"
+    assert fresh.score == Posture().base_score_open
+    assert fresh.reasons == ("long AAPL",)
+    assert fresh.sig_ts == TS
+    assert fresh.signal is not None and fresh.signal.action == ActionType.long
+    stale = _resolve_posture((_sig(ActionType.long, ts=TS_PRIOR),), Posture(), TS)
+    assert stale.action == "long"
+    assert stale.score == Posture().base_score_held
+    assert stale.sig_ts == TS_PRIOR
 
 
 def test_per_symbol_freshness_not_shared_feed_max():
@@ -126,16 +116,11 @@ def _row(sym: str, sig_ts: pd.Timestamp | None, ts: pd.Timestamp = TS) -> Screen
     )
 
 
-def test_filter_recent_drops_stale_and_flat():
-    old = cast(pd.Timestamp, pd.Timestamp("2025-05-01"))  # 40d before TS
+def test_filter_recent_drops_stale_and_flat_but_keeps_close():
+    old = cast(pd.Timestamp, pd.Timestamp("2025-05-01"))
     rows = (_row("AAPL", TS), _row("MSFT", old), _row("NVDA", None))
     assert [r.symbol for r in _filter_recent(rows, 5)] == ["AAPL"]
     assert _filter_recent(rows, None) == rows
-
-
-def test_filter_recent_keeps_close_rows():
-    # A close is actionable intent, not an inert flat row — it must survive the
-    # staleness window and reach a live consumer.
     close_row = ScreenRow(
         symbol="AAPL", action="close", score=1.0, signals=(), ts=TS, sig_ts=TS
     )
@@ -157,18 +142,11 @@ def _config() -> StrategyConfig:
     )
 
 
-def _run(rows: tuple[ScreenRow, ...]) -> ScreenRun:
-    # render_screen_json never touches state; cast a stand-in to keep the test
-    # off the DB/engine path (the driver's engine wiring is tested elsewhere).
-    return ScreenRun(rows=rows, state=cast(BacktestState, None), config=_config())
-
-
 def _trade(
     close_reason: TradeExitReason | None,
     sym: str = "AAPL",
     entry_time: pd.Timestamp = TS,
 ) -> Trade:
-    """A closed Trade fixture; only ``close_reason`` distinguishes held lots."""
     return Trade(
         entry_time=entry_time,
         entry_price=100.0,
@@ -212,49 +190,27 @@ def test_held_trades_order_by_entry_time_desc_not_insertion():
     assert [t.symbol for t in held] == ["TSLA", "AAPL", "NVDA", "MSFT"]
 
 
-def test_screen_runs_on_exec_bars_when_declared(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A config declaring ``exec_bars`` must screen on that feed (base = 30m)
-    # while its research ``bars`` stay daily: the feed loader is asked for
-    # 30m and the resolved run config carries the full exec feed.
-    cfg = StrategyConfig(
-        name="t",
-        strategy_type="trend",
-        symbols=["AAPL"],
-        initial_capital=100_000.0,
-        warmup="300d",
-        trading_start="2025-01-01",
-        trading_end="2025-06-10",
-        bars=["1d"],
+def test_screen_config_prefers_exec_bars_when_declared() -> None:
+    cfg = replace(_config(), warmup="300d", exec_bars=["30m", "1d"])
+    resolved = _screen_config(cfg, TS_PRIOR, TS)
+    assert resolved.bars == ["30m", "1d"]
+    assert resolved.warmup == "0d"
+    assert resolved.trading_start == str(TS_PRIOR)
+    assert resolved.trading_end == str(TS)
+
+
+def test_screen_runs_on_exec_bars_when_declared(tmp_path: Path) -> None:
+    write_candle_db(tmp_path / "empty.sqlite", [])
+    cfg = replace(
+        _config(),
+        strategy_type="momentum_compression_breakout_dsl",
         exec_bars=["30m", "1d"],
-        strategy_params={},
     )
-    requested: list[StrategyConfig] = []
-
-    def _fake_load_feed(
-        config: StrategyConfig, max_gap: pd.Timedelta | None = None
-    ) -> pd.DataFrame:
-        requested.append(config)
-        idx = pd.DatetimeIndex([TS], name="timestamp")
-        return pd.DataFrame({"close": [100.0]}, index=idx)
-
-    monkeypatch.setattr(screen_mod, "load_strategy", lambda _path: cfg)
-    monkeypatch.setattr(screen_mod, "_data_end", lambda _cfg: TS)
-    monkeypatch.setattr(screen_mod, "_load_feed", _fake_load_feed)
-    monkeypatch.setattr(screen_mod, "init_strat", lambda _t: object())
-    monkeypatch.setattr(
-        screen_mod,
-        "run",
-        lambda *_args: SimpleNamespace(
-            final_state=SimpleNamespace(candles={}),
-            pf=SimpleNamespace(trades=()),
-        ),
-    )
-
-    run = run_screen_from_strategy(ScreenRequest(config_path="x.json"))
-
-    assert len(requested) == 1
-    assert requested[0].bars == ["30m", "1d"]
-    assert requested[0].bars[0] == "30m"
-    assert run.config.bars == ["30m", "1d"]
+    (tmp_path / "cfg.json").write_text(json.dumps(cfg.__dict__))
+    with env_vars(IBKR_DB_PATH=str(tmp_path / "empty.sqlite")):
+        run = run_screen_from_strategy(
+            ScreenRequest(
+                config_path=str(tmp_path / "cfg.json"), max_gap=pd.Timedelta.max
+            )
+        )
+    assert run.config.bars == ["30m", "1d"] and run.rows

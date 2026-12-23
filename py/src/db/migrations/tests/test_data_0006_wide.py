@@ -1,10 +1,4 @@
-"""``data_0006``: sparse fundamentals pivot to one wide row per filing.
-
-Built on a temp sqlite seeded with the legacy sparse shape (one row per field),
-the migration must merge the fields of one filing into a single wide row, keep a
-restatement with a different ``filed`` as its own row, be a no-op when run again
-on the wide shape, and unpivot losslessly on ``down``.
-"""
+"""``data_0006``: sparse fundamentals pivot to one wide row per filing."""
 
 from __future__ import annotations
 
@@ -60,22 +54,13 @@ def test_up_merges_sparse_fields_into_one_wide_row_per_filing(tmp_path) -> None:
         "SELECT filed, revenue, net_income FROM fundamental ORDER BY filed"
     ).fetchall()
     assert rows == [(2, 100.0, 10.0), (3, None, 99.0)]
-
-
-def test_up_is_a_no_op_on_an_already_wide_table(tmp_path) -> None:
-    db = _db(tmp_path)
-    _seed_sparse(db)
     m0006.up(db)
-    before = db.execute_sql(
-        "SELECT filed, form, revenue, net_income FROM fundamental ORDER BY filed"
-    ).fetchall()
-
-    m0006.up(db)
-
-    after = db.execute_sql(
-        "SELECT filed, form, revenue, net_income FROM fundamental ORDER BY filed"
-    ).fetchall()
-    assert after == before
+    assert (
+        db.execute_sql(
+            "SELECT filed, revenue, net_income FROM fundamental ORDER BY filed"
+        ).fetchall()
+        == rows
+    )
 
 
 def test_up_refuses_an_unknown_sparse_pair_before_any_write(tmp_path) -> None:
@@ -155,21 +140,14 @@ def test_up_down_round_trip_is_exact_including_form(tmp_path) -> None:
     assert run_down(db, _ONLY_0006) == (m0006.NAME,)
 
     assert db.execute_sql(select).fetchall() == before
-
-
-def test_down_unpivots_losslessly_back_to_sparse_rows(tmp_path) -> None:
-    db = _db(tmp_path)
-    _seed_sparse(db)
-    run_pending(db, _ONLY_0006)
-
-    assert run_down(db, _ONLY_0006) == (m0006.NAME,)
-
-    rows = db.execute_sql(
+    sparse_rows = db.execute_sql(
         "SELECT statement, field, value, period_start, period_end, filed, form "
         "FROM fundamental WHERE ticker = 'DEMO' ORDER BY filed, field"
     ).fetchall()
-    assert rows == [
+    assert sparse_rows == [
+        ("balance", "assets", 5.0, 0, 1, 2, "10-Q"),
         ("income", "net_income", 10.0, 0, 1, 2, "10-Q"),
+        ("income", "operating_income", 40.0, 0, 1, 2, "8-K"),
         ("income", "revenue", 100.0, 0, 1, 2, "10-Q"),
         ("income", "net_income", 99.0, 0, 1, 3, "10-K"),
     ]

@@ -176,8 +176,6 @@ def read_bt_config() -> BtConfig:
     fill_next_bar: object | None = raw.get("fill_next_bar")
 
     if fill_next_bar is not None and not isinstance(fill_next_bar, bool):
-        raise ValueError(
-            f"bt.fill_next_bar must be true/false, got {fill_next_bar!r}"
-        )
+        raise ValueError(f"bt.fill_next_bar must be true/false, got {fill_next_bar!r}")
 
     return BtConfig(fill_next_bar=fill_next_bar)

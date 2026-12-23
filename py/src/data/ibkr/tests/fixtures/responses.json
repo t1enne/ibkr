@@ -1,0 +1,8 @@
+{
+  "auth_status": {"authenticated": true},
+  "tickle": {"session": "abc", "iserver": {}},
+  "accounts": {"accounts": ["DU1234567"]},
+  "portfolio_summary": {"netliquidation": {"amount": 1}},
+  "positions": [{"conid": 265598}],
+  "trades": [{"execution_id": "e1"}]
+}

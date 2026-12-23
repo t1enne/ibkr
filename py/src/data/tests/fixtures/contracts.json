@@ -1,0 +1,23 @@
+{
+  "200": {
+    "conid": 200,
+    "symbol": "ENI",
+    "exchange": "BVME",
+    "currency": "EUR",
+    "company_name": "ENI SPA"
+  },
+  "300": {
+    "conid": 300,
+    "symbol": "ENI",
+    "exchange": "SBF",
+    "currency": "EUR",
+    "company_name": "ENI SPA"
+  },
+  "55764652": {
+    "conid": 55764652,
+    "symbol": "AMP2",
+    "exchange": "BVME",
+    "currency": "EUR",
+    "company_name": "AMP2 SPA"
+  }
+}

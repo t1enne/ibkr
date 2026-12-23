@@ -1,19 +1,4 @@
-"""Restore process-global peewee bindings after every test under ``src/db``.
-
-WHY THIS EXISTS: the migration baselines rebind models with
-``Database.bind_ctx`` (``data_0001_baseline.up`` binds :data:`DATA_MODELS`). The
-context rebinds through ``Model.bind``, which writes BOTH ``_meta.database`` and
-``_schema._database``, and on exit writes the *pre-entry* database back into both.
-So once any baseline has run in this process, ``SchemaManager.database`` (which
-prefers ``_schema._database`` over ``_meta.database``) is pinned to the
-process-global handle and stops following the ``_meta.database`` swap that
-:mod:`src.data.fundamentals.schema` relies on. The next test to build a temp
-fundamentals file then creates its table on the wrong file and dies with
-``no such table: fundamental`` — exactly the cross-module pollution this guards.
-
-Restoring both attributes (plus the cached ``Table`` node, which ``set_database``
-also clears) leaves the class-level state identical to how the test found it.
-"""
+"""Restore process-global peewee bindings after every test under ``src/db``."""
 
 from __future__ import annotations
 

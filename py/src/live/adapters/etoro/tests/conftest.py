@@ -1,11 +1,4 @@
-"""Shared etoro test wiring: respx over P0 fixtures + a temp data DB.
-
-The respx router serves the captured demo bodies; POST/DELETE routes are
-recorded (never served success-by-default) so "zero POSTs" is an assertion,
-not an eyeball. The moving-state requirement is P2's fake; P1's fake only
-reads. The ledger is a temp sqlite; the data DB is a temp file with the
-real ``broker_symbol`` DDL from ``data_0004``'s helpers.
-"""
+"""Shared etoro test wiring: respx over P0 fixtures + a temp data DB."""
 
 from __future__ import annotations
 
@@ -50,22 +43,15 @@ def fixture_body(name: str) -> tuple[int, object]:
     return int(doc["status"]), doc["body"]
 
 
+def payload(name: str) -> dict[str, object]:
+    """One static response body (a bare JSON fixture, no status wrapper)."""
+    return cast("dict[str, object]", json.loads((FIXTURES / name).read_text()))
+
+
 class RecordingRouter(respx.MockRouter):
     """A MockRouter recording every POST/DELETE request into ``posts``."""
 
-    def __init__(
-        self,
-        *,
-        assert_all_called: bool = True,
-        assert_all_mocked: bool = True,
-        base_url: str | None = None,
-    ) -> None:
-        super().__init__(
-            assert_all_called=assert_all_called,
-            assert_all_mocked=assert_all_mocked,
-            base_url=base_url,
-        )
-        self.posts: list[object] = []
+    posts: list[object]
 
 
 @pytest.fixture()
@@ -112,16 +98,7 @@ def _num(value: object) -> float:
 
 
 class MovingBroker:
-    """Moving-state respx fake (AGENTS rule): POSTs mutate served portfolio.
-
-    ``post_mode``: fill (position appears), queue (ordersForOpen only, the
-    captured closed-market shape), ambiguous_fill (transport error after
-    the fill landed), ambiguous_none (transport error, nothing landed),
-    reject (definitive 400 errorCode). Search/instruments serve a row
-    carrying the P1-hypothesised tradability fields — UNPROVEN field
-    names, fake-only; the captured instruments.json pin (live-shaped,
-    field-free) separately proves the resolver fails closed on real data.
-    """
+    """Moving-state respx fake (AGENTS rule): POSTs mutate served portfolio."""
 
     def __init__(self, post_mode: str = "fill", *, search_status: int = 200) -> None:
         self.post_mode = post_mode
@@ -164,7 +141,7 @@ class MovingBroker:
         status = self.next_statuses.pop(0) if self.next_statuses else 200
         if status != 200:
             self.portfolio_reads += 1
-            return Response(status, json={"errorCode": "X"})
+            return Response(status, json=payload("error_generic.json"))
         return Response(200, json=self.portfolio_body())
 
     def portfolio_body(self) -> dict[str, object]:
@@ -180,21 +157,11 @@ class MovingBroker:
             shown = [
                 {**pos, "stopLossRate": 0.0, "takeProfitRate": 0.0} for pos in shown
             ]
-        return {
-            "clientPortfolio": {
-                "positions": shown,
-                "mirrors": [],
-                "credit": 129895.04,
-                "orders": [],
-                "stockOrders": [],
-                "entryOrders": [],
-                "exitOrders": [],
-                "ordersForOpen": self.queued,
-                "ordersForClose": [],
-                "ordersForCloseMultiple": [],
-                "bonusCredit": 0.0,
-            }
-        }
+        body = cast("dict[str, object]", fixture_body("portfolio_demo.json")[1])
+        cp = cast("dict[str, object]", body["clientPortfolio"])
+        cp["positions"] = shown
+        cp["ordersForOpen"] = self.queued
+        return body
 
     def _order_row(self, body: dict[str, object]) -> dict[str, object]:
         units = _num(body.get("AmountInUnits", 0))
@@ -249,13 +216,7 @@ class MovingBroker:
     _router: RecordingRouter
 
     def install(self, router: RecordingRouter) -> None:
-        """Route portfolio/search/instruments + moving POST/DELETE handlers.
-
-        The shared router fixture's catch-all POST/DELETE (599 + record)
-        was registered first and respx matches in registration order, so
-        it is moved to the end here; these handlers record into
-        ``router.posts`` themselves (same assertion surface as P1).
-        """
+        """Route portfolio/search/instruments + moving POST/DELETE handlers."""
         self._router = router
         catchall = [
             (i, r)
@@ -281,13 +242,15 @@ class MovingBroker:
 
         def _search(request: httpx.Request) -> Response:
             if self.search_status != 200:
-                return Response(self.search_status, json={"errorCode": "X"})
+                return Response(self.search_status, json=payload("error_generic.json"))
             ticker = request.url.params.get("internalSymbolFull", "")
             body = by_ticker.get(ticker) or {"items": []}
             fields = request.url.params.get("fields", "")
             if "isBuyEnabled" in fields or "isDelisted" in fields:
                 if self.metadata_status != 200:
-                    return Response(self.metadata_status, json={"errorCode": "X"})
+                    return Response(
+                        self.metadata_status, json=payload("error_generic.json")
+                    )
                 meta = self.short_meta.get(ticker, (True, False))
                 if meta is not None:
                     body = {
@@ -305,17 +268,17 @@ class MovingBroker:
             return Response(200, json=body)
 
         router.get(f"{BASE}/market-data/search").mock(side_effect=_search)
-        router.get(f"{BASE}/market-data/instruments/rates").mock(
-            side_effect=lambda req: Response(
-                200,
-                json={
-                    "rates": [
-                        {"instrumentID": iid, "bid": bid, "ask": ask}
-                        for iid, (bid, ask) in sorted(self.rates_by_id.items())
-                    ]
-                },
-            )
-        )
+
+        def _rates(_request: httpx.Request) -> Response:
+            rates = {
+                "rates": [
+                    {"instrumentID": iid, "bid": bid, "ask": ask}
+                    for iid, (bid, ask) in sorted(self.rates_by_id.items())
+                ]
+            }
+            return Response(200, json=rates)
+
+        router.get(f"{BASE}/market-data/instruments/rates").mock(side_effect=_rates)
 
         def _instruments(request: httpx.Request) -> Response:
             wanted = request.url.params.get("instrumentIds", "")
@@ -337,7 +300,8 @@ class MovingBroker:
                 for t, i in ids.items()
                 if str(i) == wanted
             ]
-            return Response(200, json={"instrumentDisplayDatas": rows})
+            instruments = {"instrumentDisplayDatas": rows}
+            return Response(200, json=instruments)
 
         router.get(f"{BASE}/market-data/instruments").mock(side_effect=_instruments)
         router.post(f"{BASE}/trading/execution/demo/market-open-orders/by-units").mock(
@@ -359,7 +323,7 @@ class MovingBroker:
 
         body = json.loads(request.content.decode())
         if self.post_mode == "reject":
-            return Response(400, json={"errorCode": "Bad", "errorMessage": "no"})
+            return Response(400, json=payload("error_rejected.json"))
         row = (
             self._apply_open(body)
             if self.post_mode != "ambiguous_none"
@@ -367,7 +331,8 @@ class MovingBroker:
         )
         if self.post_mode.startswith("ambiguous"):
             raise httpx.ConnectError("boom", request=request)
-        return Response(200, json={"orderForOpen": row, "token": "d"})
+        reply = {"orderForOpen": row, **payload("token_response.json")}
+        return Response(200, json=reply)
 
     def _close(self, request: httpx.Request) -> Response:
         self._router.posts.append(request)
@@ -380,7 +345,7 @@ class MovingBroker:
                     self.positions.remove(pos)
                 else:
                     pos["units"] = _num(pos["units"]) - _num(deduct)
-        return Response(200, json={"token": "d"})
+        return Response(200, json=payload("token_response.json"))
 
     def _cancel(self, request: httpx.Request) -> Response:
         self._router.posts.append(request)
@@ -389,7 +354,7 @@ class MovingBroker:
             self.queued = [q for q in self.queued if q["orderID"] != oid]
         if self.delete_mode.startswith("ambiguous"):
             raise httpx.ConnectError("boom", request=request)
-        return Response(200, json={"token": "d"})
+        return Response(200, json=payload("token_response.json"))
 
 
 @pytest.fixture()
@@ -436,11 +401,7 @@ def seed_broker_row(data_db: Path, row: SeedRow) -> None:
 
 @dataclass(frozen=True)
 class EtoroEnv:
-    """The three per-test fixtures every etoro suite needs together.
-
-    Bundled so a parametrized test keeps ≤3 parameters: a case axis plus this
-    one environment, never the three fixtures AND the case axis.
-    """
+    """The three per-test fixtures every etoro suite needs together."""
 
     tmp_path: Path
     data_db: Path

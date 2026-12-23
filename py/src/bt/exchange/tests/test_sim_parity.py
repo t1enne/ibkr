@@ -1,10 +1,3 @@
-"""Parity: ``Fill.price`` means the SAME executed price on both surfaces.
-
-``SimExchange.match_bar`` (the order-port path) and ``execute_signal`` (the
-legacy signal path) must charge friction + commission identically, so one
-``Fill.price``/``FillEvent.executed_price`` meaning holds across the adapter.
-"""
-
 from __future__ import annotations
 
 from typing import cast

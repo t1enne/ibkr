@@ -155,9 +155,10 @@ class BacktestInputs:
 
     ``run`` requires ``strategy_mod`` and derives the transport fields
     (``candle_gen``, ``exchange``, ``risk_handler``, ``ta``, ``strategy_state``,
-    ``htf_intervals``) from ``data``. ``run_backtest`` requires those transport
-    fields and runs the caller's wiring verbatim. ``evaluation_clock_check`` is
-    read by ``run`` only.
+    ``htf_intervals``) from ``data``; an explicitly-passed ``exchange`` is
+    honoured as-is instead of being replaced by ``default_exchange()``.
+    ``run_backtest`` requires those transport fields and runs the caller's wiring
+    verbatim. ``evaluation_clock_check`` is read by ``run`` only.
     """
 
     # Any: module/namespace resolved at runtime; validated by _assert_dsl_strategy.
@@ -1154,7 +1155,7 @@ def run(
     htf_feeds = build_htf_feeds(data, htf_intervals)
 
     gen = candle_generator(data, bt.config, htf_feeds=htf_feeds)
-    exchange = default_exchange()
+    exchange = inputs.exchange if inputs.exchange is not None else default_exchange()
     risk_handler = default_risk_handler()
 
     # Every strategy here is a ``@strategy`` adapter, so a TaContext is always

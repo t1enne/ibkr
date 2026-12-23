@@ -12,12 +12,10 @@ from src.bt.engine.candle_store import CandleRows, CandleStore
 
 
 def _ts(s: str) -> pd.Timestamp:
-    """Parse a string timestamp, returning a typed pd.Timestamp."""
     return cast(pd.Timestamp, pd.Timestamp(s))
 
 
 def _make_rows() -> CandleRows:
-    """Build a CandleRows accumulator with one (symbol, interval) key, 3 rows."""
     n = 3
     ts = np.array(
         [
@@ -47,7 +45,6 @@ def _make_rows() -> CandleRows:
 
 
 def test_latest_and_count():
-    """Fast-path O(1) reads. Missing key returns None/0."""
     store = CandleStore(_make_rows())
     assert store.latest("SPY", "1h") == 103.0
     assert store.count("SPY", "1h") == 3
@@ -56,7 +53,6 @@ def test_latest_and_count():
 
 
 def test_latest_and_count_ignore_cursor():
-    """Cursor truncation only affects DataFrame builds, not latest()/count()."""
     store = CandleStore(_make_rows())
     store.advance(_ts("2024-01-02 10:30"))  # only first row
     assert store.latest("SPY", "1h") == 103.0  # not 101.0
@@ -64,7 +60,6 @@ def test_latest_and_count_ignore_cursor():
 
 
 def test_advance_truncation():
-    """Cursor truncates DataFrame to rows at or before timestamp."""
     store = CandleStore(_make_rows())
 
     store.advance(_ts("2024-01-02 10:30"))
@@ -82,7 +77,6 @@ def test_advance_truncation():
 
 
 def test_mapping_interface():
-    """__getitem__, get, contains, len, iter, items, keys work."""
     store = CandleStore(_make_rows())
 
     df = store[("SPY", "1h")]
@@ -101,7 +95,6 @@ def test_mapping_interface():
 
 
 def test_wraps_by_reference():
-    """Mutations to underlying rows dict are visible through the store."""
     rows = _make_rows()
     store = CandleStore(rows)
 
@@ -120,7 +113,6 @@ def test_wraps_by_reference():
 
 
 def test_is_exhausted_requires_cursor_at_final_bar():
-    """is_exhausted is False before any advance and while truncated."""
     store = CandleStore(_make_rows())
     assert store.is_exhausted is False  # no cursor yet
     store.advance(_ts("2024-01-02 11:00"))

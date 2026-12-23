@@ -1,0 +1,107 @@
+{
+  "trade_row": {
+    "execution_id": "e1",
+    "order_id": "OLD1",
+    "order_ref": "unset",
+    "conid": 265598,
+    "symbol": "AAPL",
+    "side": "BUY",
+    "size": "1",
+    "price": "100",
+    "trade_time_r": "1717439400000"
+  },
+  "positions_eni": [
+    {
+      "acctId": "DU1",
+      "conid": 200,
+      "contractDesc": "ENI",
+      "position": 10,
+      "avgCost": 15.0,
+      "mktPrice": 15.5,
+      "currency": "EUR"
+    }
+  ],
+  "trades_aapl": [
+    {
+      "execution_id": "e1",
+      "order_id": "o1",
+      "order_ref": "momentum-5fc0625c-1a2b3c4d",
+      "conid": 1,
+      "symbol": "AAPL",
+      "side": "B",
+      "size": 10,
+      "price": 100.0,
+      "commission": 1.0,
+      "trade_time_r": 1704191400000
+    }
+  ],
+  "positions_eni_goog": [
+    {
+      "acctId": "DU1",
+      "conid": 200,
+      "contractDesc": "ENI",
+      "position": 10,
+      "avgCost": 15.0,
+      "mktPrice": 15.5,
+      "currency": "EUR"
+    },
+    {
+      "acctId": "DU1",
+      "conid": 999,
+      "contractDesc": "GOOG",
+      "position": 20,
+      "avgCost": 50.0,
+      "mktPrice": 51.0,
+      "currency": "USD"
+    }
+  ],
+  "trades_eni": [
+    {
+      "execution_id": "e1",
+      "order_id": "o1",
+      "order_ref": "momentum-5fc0625c-1a2b3c4d",
+      "conid": 200,
+      "symbol": "ENI",
+      "side": "B",
+      "size": 10,
+      "price": 15.0,
+      "commission": 1.0,
+      "trade_time_r": 1704191400000
+    }
+  ],
+  "positions_ame": [
+    {
+      "acctId": "DU1",
+      "conid": 4392,
+      "contractDesc": "AME",
+      "position": 13,
+      "avgCost": 238.0,
+      "mktPrice": 237.68,
+      "currency": "USD"
+    }
+  ],
+  "working_ame": {
+    "orders": [
+      {
+        "order_ref": "tag-a",
+        "orderId": "1",
+        "conid": 4392,
+        "ticker": "AME",
+        "side": "SELL",
+        "order_status": "PreSubmitted",
+        "orderType": "Stop",
+        "stop_price": 224.87
+      },
+      {
+        "order_ref": "tag-b",
+        "orderId": "2",
+        "conid": 4392,
+        "ticker": "AME",
+        "side": "SELL",
+        "order_status": "Submitted",
+        "orderType": "Limit",
+        "price": 261.48
+      }
+    ]
+  }
+}

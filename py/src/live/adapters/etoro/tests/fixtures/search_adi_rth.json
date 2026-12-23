@@ -1,0 +1,12 @@
+{
+  "page": 1,
+  "pageSize": 20,
+  "totalItems": 1,
+  "items": [
+    {
+      "displayname": "Analog Devices Inc",
+      "internalSymbolFull": "ADI.RTH",
+      "instrumentId": 14755
+    }
+  ]
+}

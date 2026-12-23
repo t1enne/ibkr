@@ -1,14 +1,3 @@
-"""``ctx.resize`` — the target-weight primitive's contract (blockers B2, B3).
-
-Methodology: build a real ``PortfolioState`` (``create_initial_portfolio``) plus
-one open lot per case, hand the DSL a minimal ``StrategyContext`` over it, and
-assert what the method EMITS. Nothing here re-runs the engine: the engine-side
-cash invariant is pinned in ``src/bt/portfolio/tests/test_apply_fills.py``.
-
-Each test names whether it is a regression guard (it fails the pre-fix code) or
-a characterisation of documented behaviour.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -35,7 +24,6 @@ def _ts(value: str) -> pd.Timestamp:
 
 
 def _ta(price: float) -> TaContext:
-    """One-bar feed so ``ctx.price`` resolves."""
     data = pd.DataFrame(
         {
             "open": [price],
@@ -86,8 +74,6 @@ def _ctx(
 
 @dataclass(frozen=True)
 class _Lot:
-    """One open long/short lot at a known mark: the ``_lot`` builder's payload."""
-
     side: ActionType
     qty: float
     entry: float = 100.0
@@ -119,26 +105,12 @@ def _lot(spec: _Lot) -> PortfolioState:
 
 
 def test_resize_refuses_a_short_book():
-    """REGRESSION (B3): a short lot must raise, not trade the wrong direction.
-
-    ``Position.qty`` is a positive magnitude for both sides, so the pre-fix
-    ``sum(lot.qty)`` read a 100-share SHORT as +100 long: a target above 100
-    shares produced ``delta > 0`` and the emitted ``rebalance`` made the short
-    BIGGER while the caller asked for long exposure.
-    """
     ctx = _ctx(_lot(_Lot(ActionType.short, 100.0)), price=100.0)
     with pytest.raises(ValueError, match="long-only"):
         ctx.resize("AAA", ResizeSpec(0.5))
 
 
 def test_resize_values_a_short_at_the_engine_value():
-    """REGRESSION (B3): ``current_equity`` marks a short like the engine does.
-
-    Engine (``calculate_positions_value``): ``qty * (2*entry - last)``. The
-    pre-fix DSL summed ``qty * last`` for every lot, so a short that is LOSING
-    (last above entry) was marked UP and the equity base -- hence every
-    ``size_mode="equity"`` order -- was too large.
-    """
     # 100 shares short at 100, now 120: unrealized -2,000 on a 10,000 book.
     portfolio = _lot(_Lot(ActionType.short, 100.0, last=120.0))
     ctx = _ctx(portfolio, price=120.0)
@@ -149,7 +121,6 @@ def test_resize_values_a_short_at_the_engine_value():
 
 
 def test_resize_flat_book_emits_one_long_of_the_target_weight():
-    """Characterisation: flat -> a single cash-guarded ``long``, not a rebalance."""
     ctx = _ctx(
         create_initial_portfolio(
             initial_capital=10_000.0, start_timestamp=_ts("2024-01-01")
@@ -164,7 +135,6 @@ def test_resize_flat_book_emits_one_long_of_the_target_weight():
 
 
 def test_resize_held_book_emits_a_signed_delta():
-    """Characterisation: holding -> ONE ``rebalance`` delta, same lot."""
     ctx = _ctx(_lot(_Lot(ActionType.long, 10.0)), price=100.0, cash=5_000.0)
     # equity = 5,000 cash + 1,000 position = 6,000; 50% = 30 shares.
     ctx.resize("AAA", ResizeSpec(0.5))
@@ -176,7 +146,6 @@ def test_resize_held_book_emits_a_signed_delta():
 
 
 def test_resize_buy_is_capped_by_cash():
-    """Characterisation: a buy can never ask for more cash than the book holds."""
     ctx = _ctx(_lot(_Lot(ActionType.long, 10.0)), price=100.0, cash=500.0)
     # equity = 500 + 1,000 = 1,500; a 99% target wants 14.85 shares (+4.85),
     # which costs 485 <= 500 * (1 - 0.01) = 495, so the cap does not bind here.
@@ -197,17 +166,6 @@ def test_resize_buy_is_capped_by_cash():
 
 
 def test_resize_does_not_re_emit_a_dust_add_every_bar():
-    """REGRESSION (rejection flood): a sub-dollar surplus is a NO-OP.
-
-    The RBAA arm re-emits ``w = 1.0`` every bar, so once its cash stub is dust
-    ``resize`` asked for the stub's worth of shares. Pre-fix the cap
-    ``round(cash * 0.99 / price, 4)`` rounded a 0.000258-share surplus UP to
-    0.0003 shares, which costs more than the $0.0314 of cash at ANY price (the
-    fixed commission alone exceeds it) -- so the fill was rejected, cash did not
-    move, and the same order was re-emitted on the next bar: 5127 rejections on
-    one config. Post-fix the budget is ``cash - max(2% * cash, $1)`` <= 0, so
-    nothing is emitted and the loop cannot start.
-    """
     # Book: 1,000.0 cash -- wait, the stub case is the point, so: a lot worth
     # 826.9787 * 120.25 and 0.0314 of cash (the measured RBAA bar).
     ctx = _ctx(
@@ -218,12 +176,6 @@ def test_resize_does_not_re_emit_a_dust_add_every_bar():
 
 
 def test_resize_add_never_exceeds_the_cash_budget():
-    """Characterisation: the emitted qty is a whole share-tick UNDER the cap.
-
-    ``round(cap/price, 4)`` could round a sub-tick surplus UP past the budget it
-    was capped to; the emitted qty is truncated to the ``0.0001`` tick instead,
-    so ``qty * price <= cash - max(2% * cash, $1)`` always holds.
-    """
     ctx = _ctx(_lot(_Lot(ActionType.long, 10.0)), price=100.0, cash=1_000.0)
     ctx.resize("AAA", ResizeSpec(1.0))
     qty = ctx._signals[0].qty
@@ -231,28 +183,12 @@ def test_resize_add_never_exceeds_the_cash_budget():
     assert qty * 100.0 <= 1_000.0 - max(0.02 * 1_000.0, 1.0) + 1e-6
 
 
-def test_default_size_mode_is_equity():
-    """REGRESSION: omitting ``size_mode`` must size off live MTM equity.
-
-    Book: 10,000 cash + 100 shares marked 120 = 22,000 equity vs 10,000 initial
-    capital, so the two bases are unambiguous. Pre-fix the default was
-    ``"capital"`` and the emitted qty was 0.5 * 10,000 / 120 = 41.6667;
-    post-fix it is 0.5 * 22,000 / 120 = 91.6667.
-    """
+def test_size_mode_defaults_to_equity_and_keeps_capital_opt_in():
     portfolio = _lot(_Lot(ActionType.long, 100.0, last=120.0))
     for emit in ("long", "short"):
         ctx = _ctx(portfolio, price=120.0)
         getattr(ctx, emit)("AAA", OrderSpec(size=0.5))
         assert ctx._signals[0].qty == pytest.approx(0.5 * 22_000.0 / 120.0)
-
-
-def test_explicit_capital_size_mode_keeps_the_initial_capital_base():
-    """Characterisation: explicit ``size_mode="capital"`` is still opt-in.
-
-    The legacy path must keep sizing off initial capital (10,000), not the
-    current 22,000 equity.
-    """
-    portfolio = _lot(_Lot(ActionType.long, 100.0, last=120.0))
     for emit in ("long", "short"):
         ctx = _ctx(portfolio, price=120.0)
         getattr(ctx, emit)("AAA", OrderSpec(size=0.5, size_mode="capital"))

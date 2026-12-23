@@ -11,7 +11,6 @@ import numpy as np
 import pandas as pd
 
 from src.data.resample import present_bar
-from src.intervals import NATIVE_BAR
 
 # Only the BASE of a series key is folded, and the qualifier is preserved exactly
 # (``btc@ibkr`` -> ``BTC@ibkr``). ``UPPER(?)`` in the query below cannot express
@@ -23,6 +22,7 @@ from src.data.ticker import qualify, split
 # ``src.*``), so the connection helper can be imported at module level — the
 # lazy-import hop that used to dodge the ``src.data`` initializer cycle is gone.
 from src.db.connection import get_connection
+from src.intervals import NATIVE_BAR
 
 # ``to_optional_ts``/``parse_timestamp`` moved to the ``src.timestamps`` leaf so
 # ``src.data._shared`` can import them without reaching back into ``src.utils``

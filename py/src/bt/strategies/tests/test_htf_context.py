@@ -1,14 +1,3 @@
-"""HTF (higher-timeframe) reads through TaContext.
-
-Methodology: build a small hourly base feed spanning one session, resample it
-with ``build_htf_feeds``, feed both the base frame and the HTF mapping into a
-``TaContext``, and bind a ``CandleStore`` whose cursor we advance by hand. Each
-test asserts the lookahead contract: an HTF read exposes COMPLETED buckets only,
-and an HTF indicator is cached independently of the base interval's.
-
-Regression vs characterisation is stated in each test's docstring.
-"""
-
 from __future__ import annotations
 
 from typing import cast
@@ -23,12 +12,10 @@ from src.bt.strategies.types import TaInit
 
 
 def _ts(s: str) -> pd.Timestamp:
-    """Parse a string timestamp into a typed ``pd.Timestamp``."""
     return cast(pd.Timestamp, pd.Timestamp(s))
 
 
 def _hourly_df(sym: str = "SPY", n_bars: int = 8) -> pd.DataFrame:
-    """Base feed: ``n_bars`` hourly bars in one session, close == 100 + index."""
     idx = pd.date_range("2025-01-06 14:00", periods=n_bars, freq="1h")
     data = {
         (sym, "open"): [100.0 + i for i in range(n_bars)],
@@ -45,10 +32,6 @@ def _hourly_df(sym: str = "SPY", n_bars: int = 8) -> pd.DataFrame:
 def _rows_from_frames(
     base: pd.DataFrame, htf: dict[str, pd.DataFrame], sym: str
 ) -> CandleRows:
-    """Build a CandleRows accumulator from the same frames the engine would feed.
-
-    Base rows are the finite-close base bars; HTF rows are the resampled buckets.
-    """
     rows: CandleRows = {}
 
     def _add(key: tuple[str, str], frame: pd.DataFrame) -> None:
@@ -92,12 +75,6 @@ def _context(base: pd.DataFrame, htf: dict[str, pd.DataFrame], sym: str) -> TaCo
 
 
 def test_htf_series_hides_forming_bucket() -> None:
-    """REGRESSION: an HTF view mid-bucket excludes the current (forming) bucket.
-
-    Pre-fix the HTF read was blocked entirely (``_series`` raised), so this
-    exercises new behaviour; more importantly it fails any implementation that
-    exposes the forming bucket's future-inclusive OHLC at its start label.
-    """
     base = _hourly_df()
     htf = build_htf_feeds(base, ["4h"])
     ta = _context(base, htf, "SPY")
@@ -115,12 +92,6 @@ def test_htf_series_hides_forming_bucket() -> None:
 
 
 def test_htf_lengther_lags_one_bucket() -> None:
-    """REGRESSION: HTF visible count == store cursor_count - 1 (one bucket lag).
-
-    Pre-fix the count was the naive ``cursor_count`` (too many), so the forming
-    bucket was counted. Here the visible length must trail the store's raw count
-    by exactly one bucket at every cursor inside the session.
-    """
     base = _hourly_df()
     htf = build_htf_feeds(base, ["4h"])
     ta = _context(base, htf, "SPY")
@@ -142,12 +113,6 @@ def test_htf_lengther_lags_one_bucket() -> None:
 
 
 def test_cache_key_is_interval_scoped() -> None:
-    """REGRESSION: a 4h EMA and a 1h EMA of the same period are distinct arrays.
-
-    Pre-fix ``interval`` was folded into nothing (the key was ``(kind, sym,
-    args)``) and HTF was refused, so this both proves the new key shape and that
-    two intervals cost two computes.
-    """
     base = _hourly_df()
     htf = build_htf_feeds(base, ["4h"])
     ta = _context(base, htf, "SPY")
@@ -168,11 +133,6 @@ def test_cache_key_is_interval_scoped() -> None:
 
 
 def test_series_raises_on_unknown_interval() -> None:
-    """REGRESSION: an unknown interval raises and lists the available intervals.
-
-    Pre-fix any non-base interval raised a generic "only serves the signal
-    interval" error; the contract now requires the available intervals be named.
-    """
     base = _hourly_df()
     htf = build_htf_feeds(base, ["4h"])
     ta = _context(base, htf, "SPY")
@@ -187,11 +147,6 @@ def test_series_raises_on_unknown_interval() -> None:
 
 
 def test_htf_alignment_feed_rows_match_store_rows() -> None:
-    """CHARACTERISATION: HTF feed rows equal the store's HTF rows, same order.
-
-    Both derive from the one ``build_htf_feeds`` mapping, so this holds before
-    and after the cursor changes; it guards against a future divergence.
-    """
     base = _hourly_df()
     htf = build_htf_feeds(base, ["4h"])
     ta = _context(base, htf, "SPY")

@@ -55,6 +55,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 from src.bt.strategies._fund_amp import (
     FundMetric,
+    FundQuery,
     FundTilt,
     fund_cross_section,
     fund_mult,
@@ -490,7 +491,7 @@ def _turnover_pct(ctx: StrategyContext) -> dict[str, float]:
         if close.size < _TURNOVER_WIN or volume.size < _TURNOVER_WIN:
             continue
         adv = float(np.mean(close[-_TURNOVER_WIN:] * volume[-_TURNOVER_WIN:]))
-        rev = fund_ttm(ctx, sym, "revenue")
+        rev = fund_ttm(ctx, FundQuery(sym, "revenue"))
         if rev is None or rev <= 0.0 or not np.isfinite(adv):
             continue
         vals[sym] = adv / rev

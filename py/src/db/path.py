@@ -42,14 +42,21 @@ LIVE_DB_PATH = Path(
 
 
 def resolve_db_path(override: str | Path | None = None) -> Path:
-    """The candle/research sqlite path: *override*, else ``DEFAULT_DB_PATH``.
+    """The candle/research sqlite path: *override*, else ``IBKR_DB_PATH``.
 
-    ``DEFAULT_DB_PATH`` is read at import, so an env override set afterwards
-    needs a fresh process (or an explicit *override*).
+    The environment is read at CALL time so a test can point the DB at a temp
+    file in-process (the module-level constant still exists for callers that
+    import it).
     """
-    return Path(override) if override is not None else DEFAULT_DB_PATH
+    if override is not None:
+        return Path(override)
+    env = os.environ.get(_DB_PATH_ENV)
+    return Path(env) if env else DEFAULT_DB_PATH
 
 
 def resolve_live_db_path(override: str | Path | None = None) -> Path:
-    """The live book sqlite path: *override*, else ``LIVE_DB_PATH``."""
-    return Path(override) if override is not None else LIVE_DB_PATH
+    """The live book sqlite path: *override*, else ``IBKR_LIVE_DB_PATH``."""
+    if override is not None:
+        return Path(override)
+    env = os.environ.get(_LIVE_DB_PATH_ENV)
+    return Path(env) if env else LIVE_DB_PATH

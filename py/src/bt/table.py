@@ -191,9 +191,16 @@ def _sign(col: Col, text: str, styler: Styler) -> str:
     return text[:cut] + styler.signed(text[cut:])
 
 
+@dataclass(frozen=True)
+class DictTable:
+    """Headers and mapping rows for :func:`render_from_dicts`."""
+
+    headers: Sequence[str]
+    rows: Sequence[dict[str, str]]
+
+
 def render_from_dicts(
-    headers: Sequence[str],
-    rows: Sequence[dict[str, str]],
+    table: DictTable,
     *,
     align: Align = "<",
     caps: Mapping[str, int] = MappingProxyType({}),
@@ -203,6 +210,7 @@ def render_from_dicts(
     All columns share the same alignment. For mixed alignment, use Table + Col directly.
     ``caps`` maps a header to its ``Col.max_width``, for callers with free-form columns.
     """
+    headers, rows = table.headers, table.rows
     if not rows:
         return []
 

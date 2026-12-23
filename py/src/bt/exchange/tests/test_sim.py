@@ -45,7 +45,6 @@ def _bars(open_: float, high: float, low: float) -> pd.DataFrame:
 
 
 def _match(ex: SimExchange, order: OrderRequest) -> Fill | None:
-    """Match with zero spread/slippage so executed price == the base price."""
     return ex.match_bar(order, _bars(100.0, 105.0, 95.0), _MATCH_PARAMS)
 
 

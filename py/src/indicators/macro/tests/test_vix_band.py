@@ -1,10 +1,3 @@
-"""Edges of the shared VIX low-vol band rule.
-
-Methodology: the rank is asserted at the boundaries that decide an ACTIVE bar —
-thin/NaN history is neutral, the trailing window excludes the current print, and
-the exact ``VIX_BAND_LO`` rank is NOT active (the comparison is strict).
-"""
-
 from __future__ import annotations
 
 import numpy as np

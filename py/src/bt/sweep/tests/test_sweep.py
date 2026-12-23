@@ -1,29 +1,6 @@
 """Tests for the param sweep module (deep merge, grid expansion, ranking)."""
 
 from src.bt.sweep import grid_combos
-from src.bt.types import StrategyConfig
-
-
-def _cfg(**strategy_params) -> StrategyConfig:
-    return StrategyConfig(
-        name="test",
-        strategy_type="dummy",
-        symbols=["A", "B"],
-        initial_capital=100000.0,
-        commission=0.05,
-        warmup="0d",
-        trading_start="2020-01-02",
-        trading_end="2021-01-01",
-        bars=["1d"],
-        strategy_params={
-            "position_size": 0.95,
-            "stop_loss": 0.5,
-            "take_profit": 0.8,
-            "base": 1,
-            **strategy_params,
-        },
-        benchmark_symbols=["A"],
-    )
 
 
 def test_grid_combos_empty():

@@ -1,10 +1,4 @@
-"""Tests for the per-scope sqlite book ledger.
-
-Only db-level guarantees live here: atomicity, idempotence, fail-loud reads, the
-lease, and the scope merge. The pure fold/planner logic is covered in
-``test_divergence.py``/``test_pure_plan.py``; this file exercises the store that
-applies it.
-"""
+"""db-level guarantees of the per-scope sqlite book ledger: atomicity, lease, merge."""
 
 from __future__ import annotations
 
@@ -16,22 +10,19 @@ import pandas as pd
 import peewee
 import pytest
 
-from src.bt.state import ActionType, FillEvent, PortfolioState, Position
+from src.bt.state import ActionType, FillEvent
 from src.data.db import get_connection
 from src.exec.refs import scope_tag
 from src.exec.types import OrderSide
-from src.live import ledger as ledger_module
 from src.live.adapters.ibkr.trades import Execution, StrategyBook, reconcile
 from src.live.lease import CycleInProgressError
-from src.live.ledger import (
-    BookSave,
-    LedgerReadError,
-    SqliteLedger,
-    StrategySeed,
-)
+from src.live.ledger import BookSave, LedgerReadError, SqliteLedger
 from src.live.pure import OrderResult, intent_to_signal
-from src.live.tests.ledgers import live_ledger
-from src.live.types import ExecutionRecord, OrderIntent
+from src.live.tests.env import tables_of
+from src.live.tests.fakes import book as _fakes_book
+from src.live.tests.fakes import lot as _fakes_lot
+from src.live.tests.ledgers import SeedSpec, live_ledger, seed_strategy
+from src.live.types import OrderIntent
 
 pytestmark = pytest.mark.db
 
@@ -74,56 +65,53 @@ def _exec(execution_id: str, spec: _ExecSpec = _EXEC) -> Execution:
     )
 
 
-def _tables(path: Path) -> set[str]:
-    with get_connection(path) as con:
-        rows = con.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        ).fetchall()
-    return {r[0] for r in rows}
-
-
 def test_constructing_a_ledger_writes_no_ddl(tmp_path: Path) -> None:
     # A --dry-run must write nothing, including no schema.
     db = tmp_path / "fresh.sqlite"
     SqliteLedger(db)
-    assert _tables(db) == set()
+    assert tables_of(db) == set()
 
 
 def test_a_write_on_an_unmigrated_file_fails_loud_and_writes_no_ddl(
     tmp_path: Path,
 ) -> None:
-    """The schema is ``ibkr db migrate``'s job: the ledger never builds one.
-
-    A ledger that quietly created its tables on the first write would pass every
-    other test here while re-introducing the half-schema-under-a-live-order
-    failure — so an unmigrated file must raise, and must leave ``sqlite_master``
-    empty.
-    """
+    """The schema is ``ibkr db migrate``'s job: the ledger never builds one."""
     db = tmp_path / "unmigrated.sqlite"
     ledger = SqliteLedger(db)
     with pytest.raises(peewee.OperationalError, match="live_strategy"):
-        ledger.ensure_strategy(
-            StrategySeed(strategy_id="h", scope="S1", name="n", initial_capital=1000.0)
-        )
-    assert _tables(db) == set()
+        seed_strategy(ledger, SeedSpec("S1", 1000.0, "h", "n"))
+    assert tables_of(db) == set()
 
 
-def test_load_book_raises_on_a_shape_drifted_table(tmp_path: Path) -> None:
-    # A table that exists but cannot be read (missing column) must NOT read as an
-    # empty book: an empty book is "flat" downstream, i.e. re-open everything.
+@pytest.mark.parametrize(
+    ("ddl", "read"),
+    [
+        ("live_execution (scope TEXT, wrong INTEGER)", lambda led: led.load_book("S1")),
+        (
+            "live_strategy (scope TEXT, wrong INTEGER)",
+            lambda led: led.cash_of("S1", 1000.0),
+        ),
+        ("live_execution (wrong INTEGER)", lambda led: led.scopes_of_store()),
+        (
+            "live_strategy (scope TEXT, wrong INTEGER)",
+            lambda led: led.strategies_of("S1"),
+        ),
+    ],
+    ids=["load_book", "cash_of", "scopes_of_store", "strategies_of"],
+)
+def test_a_shape_drifted_table_fails_loud_never_reads_as_empty(
+    tmp_path: Path, ddl: str, read
+) -> None:
+    """Only a MISSING table is skipped; a drifted one must fail loudly.
+
+    A table that exists but cannot be read must NOT read as an empty book: an
+    empty book is "flat" downstream, i.e. re-open everything.
+    """
     db = tmp_path / "drift.sqlite"
     with get_connection(db) as con:
-        con.execute("CREATE TABLE live_execution (scope TEXT, wrong INTEGER)")
+        con.execute(f"CREATE TABLE {ddl}")
     with pytest.raises(LedgerReadError):
-        SqliteLedger(db).load_book("S1")
-
-
-def test_cash_of_raises_on_a_shape_drifted_table(tmp_path: Path) -> None:
-    db = tmp_path / "drift.sqlite"
-    with get_connection(db) as con:
-        con.execute("CREATE TABLE live_strategy (scope TEXT, wrong INTEGER)")
-    with pytest.raises(LedgerReadError):
-        SqliteLedger(db).cash_of("S1", 1000.0)
+        read(SqliteLedger(db))
 
 
 def test_cycle_lease_refuses_a_second_holder(tmp_path: Path) -> None:
@@ -176,11 +164,7 @@ def test_scopes_do_not_leak(ledger: SqliteLedger) -> None:
 
 
 def test_the_executions_book_refuses_a_non_conid_row(ledger: SqliteLedger) -> None:
-    """A sim lot in the IBKR book is a LOUD failure, never a silently-missing lot.
-
-    An account-role row read as a book row would read downstream as "flat" and
-    re-open the position, so the projection raises rather than skips it.
-    """
+    """A sim lot in the IBKR book is a LOUD failure, never a silently-missing lot."""
     ledger.record_results("S1", (_open_result("AAPL_1"),), TS)
     with pytest.raises(LedgerReadError):
         ledger.load_book("S1")
@@ -191,31 +175,10 @@ def test_two_ledgers_on_two_paths_do_not_retarget_each_other(tmp_path: Path) -> 
     # second SqliteLedger silently retarget the first's connection (writes landing
     # in the wrong file, or a half-created schema). Each instance owns its db now.
     a = live_ledger(tmp_path / "a.sqlite")
-    a.ensure_strategy(
-        StrategySeed(
-            strategy_id="h",
-            scope="S1",
-            name="n",
-            initial_capital=111.0,
-        )
-    )
+    seed_strategy(a, SeedSpec("S1", 111.0, "h", "n"))
     b = live_ledger(tmp_path / "b.sqlite")
-    b.ensure_strategy(
-        StrategySeed(
-            strategy_id="h",
-            scope="S1",
-            name="n",
-            initial_capital=222.0,
-        )
-    )
-    a.ensure_strategy(
-        StrategySeed(
-            strategy_id="h",
-            scope="S2",
-            name="n",
-            initial_capital=333.0,
-        )
-    )  # a still writes to its OWN file
+    seed_strategy(b, SeedSpec("S1", 222.0, "h", "n"))
+    seed_strategy(a, SeedSpec("S2", 333.0, "h", "n"))  # a still writes to its OWN file
 
     assert a.initial_capital_of("S1") == 111.0
     assert b.initial_capital_of("S1") == 222.0
@@ -227,22 +190,8 @@ def test_a_later_ensure_strategy_never_resets_the_cash_seed(
     ledger: SqliteLedger,
 ) -> None:
     """The FIRST write seeds ``initial_capital``; a later cycle keeps it (plan §4)."""
-    ledger.ensure_strategy(
-        StrategySeed(
-            strategy_id="h1",
-            scope="S1",
-            name="first",
-            initial_capital=1000.0,
-        )
-    )
-    ledger.ensure_strategy(
-        StrategySeed(
-            strategy_id="h2",
-            scope="S1",
-            name="second",
-            initial_capital=9999.0,
-        )
-    )  # a config edit
+    seed_strategy(ledger, SeedSpec("S1", 1000.0, "h1", "first"))
+    seed_strategy(ledger, SeedSpec("S1", 9999.0, "h2", "second"))  # a config edit
 
     assert ledger.initial_capital_of("S1") == 1000.0
     (audit,) = ledger.strategies_of("S1")
@@ -250,14 +199,7 @@ def test_a_later_ensure_strategy_never_resets_the_cash_seed(
 
 
 def test_touch_cycle_stamps_the_scope_row(ledger: SqliteLedger) -> None:
-    ledger.ensure_strategy(
-        StrategySeed(
-            strategy_id="h",
-            scope="S1",
-            name="n",
-            initial_capital=1000.0,
-        )
-    )
+    seed_strategy(ledger, SeedSpec("S1", 1000.0, "h", "n"))
     ledger.touch_cycle("S1", TS)
     (audit,) = ledger.strategies_of("S1")
     assert audit.last_cycle_at == TS
@@ -304,27 +246,7 @@ def _close_result(pid: str = "L1", *, price: float = 110.0) -> OrderResult:
     )
     # The close's leg side is the lot's MIRROR, which ``intent_to_signal`` reads
     # off the book; build the long lot the close targets so it sells, not buys.
-    book = PortfolioState(
-        cash=0.0,
-        positions={
-            "AAPL": (
-                Position(
-                    symbol="AAPL",
-                    qty=10.0,
-                    entry_price=100.0,
-                    entry_time=TS,
-                    stop_loss=None,
-                    take_profit=None,
-                    last_price=100.0,
-                    type=ActionType.long,
-                    position_id=pid,
-                ),
-            )
-        },
-        trades=(),
-        equity_curve=(),
-        initial_capital=0.0,
-    )
+    book = _fakes_book(_fakes_lot(pid), cash=0.0)
     return OrderResult(
         intent=intent,
         fill=FillEvent(
@@ -341,33 +263,29 @@ def _close_result(pid: str = "L1", *, price: float = 110.0) -> OrderResult:
 
 
 def test_record_results_applies_every_write_of_a_cycle_atomically(
-    ledger: SqliteLedger, monkeypatch: pytest.MonkeyPatch
+    ledger: SqliteLedger,
 ) -> None:
-    """One cycle's results land TOGETHER: the caller never sees a half-cycle.
-
-    The failure is forced on the LAST write of a two-lot batch — after the first
-    lot's row is already inserted — so a per-write transaction would leave that
-    row behind and this asserts the whole batch rolled back. The patch wraps the
-    real ``_insert_execution`` (the forced error is not the only write attempted),
-    so the first lot's insert really is in flight when the second one raises.
-    """
+    """One cycle's results land TOGETHER: the caller never sees a half-cycle."""
     ledger.record_results("S1", (_open_result("L1"),), TS)
-    real = ledger_module._insert_execution
-    calls = 0
-
-    def fail_last(record: ExecutionRecord) -> None:
-        nonlocal calls
-        calls += 1
-        if calls > 1:
-            raise peewee.IntegrityError("forced mid-cycle failure")
-        real(record)
-
-    monkeypatch.setattr(ledger_module, "_insert_execution", fail_last)
+    _refuse_insert(ledger, "L2:close")
     with pytest.raises(peewee.IntegrityError):
         ledger.record_results("S1", (_open_result("L2"), _close_result("L2")), TS)
-    monkeypatch.undo()
     assert ledger.ownership_of("S1").lot_ids == frozenset({"L1"})
     assert {r.execution_id for r in ledger.executions_of("S1")} == {"L1:open"}
+
+
+def _refuse_insert(ledger: SqliteLedger, execution_id: str) -> None:
+    """Make the store ABORT any insert of *execution_id* (a mid-batch failure)."""
+    con = get_connection(ledger.db_path)
+    try:
+        con.execute(
+            "CREATE TRIGGER refuse_mid_cycle BEFORE INSERT ON live_execution"
+            f" WHEN NEW.execution_id = '{execution_id}'"
+            " BEGIN SELECT RAISE(ABORT, 'forced mid-cycle failure'); END"
+        )
+        con.commit()
+    finally:
+        con.close()
 
 
 def test_re_running_the_same_results_changes_nothing(ledger: SqliteLedger) -> None:

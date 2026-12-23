@@ -8,59 +8,25 @@ from typing import cast
 import pandas as pd
 import pytest
 
-from src.bt.state import ActionType, PortfolioState, Position
-from src.live.reconcile import (
-    ReconcileInputs,
-    UnknownSignalSymbol,
-    reconcile,
-)
-from src.live.types import LiveConfig, LiveSignal, PortfolioView, SignalAction
+from src.bt.state import ActionType, Position
+from src.live.reconcile import ReconcileInputs, UnknownSignalSymbol, reconcile
+from src.live.tests.env import live_config
+from src.live.tests.fakes import book as book_of
+from src.live.tests.fakes import lot as _fakes_lot
+from src.live.types import LiveSignal, PortfolioView, SignalAction
 
 TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03"))
 
 #: The baseline resolved config: AAPL+MSFT, no target weight, 0.5 commission.
-CFG = LiveConfig(
-    strategy_type="momentum",
-    symbols=("AAPL", "MSFT"),
-    initial_capital=100_000.0,
-    strategy_params={},
-    bars=("1d",),
-    warmup="1y",
-    commission=0.5,
-)
+CFG = live_config(symbols=("AAPL", "MSFT"), commission=0.5)
 
 #: One canonical lot: long 10 AAPL at 100, lot id empty (unowned).
-_LOT = Position(
-    symbol="AAPL",
-    qty=10.0,
-    entry_price=100.0,
-    entry_time=TS,
-    stop_loss=None,
-    take_profit=None,
-    last_price=100.0,
-    type=ActionType.long,
-    position_id="",
-)
+_LOT = _fakes_lot("")
 
 
 def pf(cash: float, *lots: Position) -> PortfolioView:
-    """A real ``PortfolioState`` seen through ``PortfolioView``.
-
-    ``PortfolioState`` is a frozen dataclass whose fields are read-only, and
-    ``PortfolioView`` declares its members as ``@property``, so the two match
-    structurally with no cast.
-    """
-    grouped: dict[str, list[Position]] = {}
-    for pos in lots:
-        grouped.setdefault(pos.symbol, []).append(pos)
-    state = PortfolioState(
-        cash=cash,
-        positions={sym: tuple(v) for sym, v in grouped.items()},
-        trades=(),
-        equity_curve=(),
-        initial_capital=cash,
-    )
-    return state
+    """A real ``PortfolioState`` seen through ``PortfolioView``."""
+    return book_of(*lots, cash=cash)
 
 
 def sig(action: SignalAction, qty: float = 0.0, symbol: str = "AAPL") -> LiveSignal:
@@ -137,15 +103,7 @@ def test_unknown_symbol_refused() -> None:
 
 
 def test_a_partial_entry_is_not_topped_up() -> None:
-    """Decision (A): a partial entry stands; the sizing target is never chased.
-
-    The posture diff compares SIDES while ``size`` expresses a target weight, so a
-    book holding a fraction of the sizer's ask still matches the target side and
-    HOLDs. Topping up would re-size on every equity/price tick; instead the
-    residual is left alone and the shortfall is reported on the order result.
-    Under-filling errs toward LESS exposure than intended, which is the safe
-    direction for a risk-sized strategy.
-    """
+    """Decision (A): a partial entry stands; the sizing target is never chased."""
     book = pf(
         100_000.0,
         replace(_LOT, qty=1.0, entry_price=90.0, last_price=90.0, position_id="L1"),

@@ -1,19 +1,3 @@
-"""Engine tests for the stop_update drain — arming levels without fills.
-
-Pins two real regressions:
-
-1. Timing: a ``stop_update`` armed on bar t produces ZERO fills/trades on bar t
-   and fires as an INTRABAR risk event on bar t+1 AT THE TRIGGER (gap-adjusted)
-   — not on bar t (no intra-bar look-ahead), not at bar t+1's open. A drain
-   that applied the level before the arming bar's own risk check would stop the
-   position on bar t; an arming that never reached the book would leak the
-   whole next bar.
-2. Plumbing: the action must NEVER reach ``exchange.execute_signal`` — a missed
-   drain would silently funnel zero-qty fills into the cohort path, which the
-   trades-level assertions alone cannot see (a zero-qty fill is a silent no-op
-   at the portfolio layer).
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -31,23 +15,11 @@ from src.bt.types import StrategyConfig
 
 @dataclass
 class _FixtureMod:
-    """Module-shaped holder the engine consumes (``.on_candle`` = adapter)."""
-
     on_candle: object
 
 
 @strategy(stateful=True)
 def _arm_only_once(ctx: StrategyContext) -> None:
-    """Enter long once, then arm ONE absolute stop on the very next bar.
-
-    ``sl`` on the entry is an ABSOLUTE price (the ``ctx.long``/``set_stops``
-    convention): the entry signal is generated on bar1 at close 100 and
-    carries the 95.0 level, but fills at bar2's open (111). The arming bar
-    computes an absolute 105.0 level off its own close; the bar AFTER that
-    must be the one that stops the position, even though the arming bar's own
-    low (96) traded below the NEW level (105) but above the OLD one (95) — the
-    level must not be live on the bar that computed it.
-    """
     if ctx.phase == "warmup":
         return
     sym = ctx.candle.symbol
@@ -102,16 +74,6 @@ def _data() -> pd.DataFrame:
 
 
 def test_stop_update_armed_on_bar_t_fires_intrabar_on_bar_t_plus_1() -> None:
-    """The armed level fires on the NEXT bar at the trigger, gap-adjusted.
-
-    Timeline: bar1 opens 100.0 (sl=95.0 on entry); bar2 closes 110.0 and arms
-    105.0 — its own low (96.0) is below the new level but above the old one, so
-    a same-bar arming (look-ahead) would stop on bar2 at min(105, open 111);
-    bar3 lows to 104.0, so the risk check must fire at the worse-of trigger:
-    min(105, open 110) = 105.0 — NOT the next open (110). The run records ONE
-    round-trip trade (a close updates the open Trade record in place) whose
-    exit carries bar3's stamp.
-    """
     results = run(
         Backtest(_cfg()),
         _data(),
@@ -127,16 +89,7 @@ def test_stop_update_armed_on_bar_t_fires_intrabar_on_bar_t_plus_1() -> None:
     assert trade.exit_price == pytest.approx(105.0)  # the level, not bar3 open
 
 
-def test_stop_update_never_reaches_execute_signal(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``execute_signal`` must never see a ``stop_update`` action.
-
-    Regression: if the drain were missed, the update would be priced as a
-    zero-qty fill and silently no-op at the portfolio layer — invisible to
-    every trade-level assertion. The spy fails the test the moment the action
-    slips through, and also proves the spy itself ran (it saw the entry fill).
-    """
+def test_stop_update_never_reaches_execute_signal() -> None:
 
     class _SpyExchange(SimExchange):
         def __init__(self) -> None:
@@ -153,11 +106,10 @@ def test_stop_update_never_reaches_execute_signal(
             return super().execute_signal(signal, tick, params)
 
     spy = _SpyExchange()
-    monkeypatch.setattr("src.bt.exchange.default_exchange", lambda: spy)
     run(
         Backtest(_cfg()),
         _data(),
-        BacktestInputs(strategy_mod=_FixtureMod(_arm_only_once)),
+        BacktestInputs(strategy_mod=_FixtureMod(_arm_only_once), exchange=spy),
     )
 
     assert ActionType.stop_update not in spy.seen_actions

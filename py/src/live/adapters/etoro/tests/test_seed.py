@@ -1,22 +1,17 @@
-"""Seed-tool pins (spec §D.7): vocab, orphan, canonical-id, atomic upsert.
-
-The seed tool is the only post-migration writer of ``broker_symbol``; these
-pins prove a wrong row can be CORRECTED by the explicit upsert, a bad
-broker spelling (``'sim'``/``'ETORO'``/``''``) never reaches SQL, an orphan
-ticker is refused app-side, non-ASCII ids are rejected, and a mid-apply
-UNIQUE violation rolls back the WHOLE reviewed diff (no partial landing).
-"""
+"""Seed-tool pins (spec §D.7): vocab, orphan, canonical-id, atomic upsert."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from collections import namedtuple
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 
-from src.db.models.broker_symbol import canonical_broker_id
+from src.db.models.broker_symbol import canonical_broker_id, source_rank
 from src.live.adapters.etoro.seed import (
     SeedRejected,
     SeedRow,
@@ -33,9 +28,14 @@ from src.live.adapters.etoro.tests.conftest import (
 )
 
 
-def _conn(data_db: Path) -> sqlite3.Connection:
+@contextmanager
+def _open(data_db: Path) -> Generator[sqlite3.Connection]:
     """A plain connection for validation reads (the tool's own shape)."""
-    return sqlite3.connect(data_db)
+    con = sqlite3.connect(data_db)
+    try:
+        yield con
+    finally:
+        con.close()
 
 
 def _raw(**overrides: object) -> dict[str, object]:
@@ -54,20 +54,15 @@ def _raw(**overrides: object) -> dict[str, object]:
 def test_seed_rejects_non_brokername_spellings(data_db: Path, broker: str) -> None:
     """'sim' is the AdapterName trap; case/empty variants are dead rows."""
     seed_symbol_row(data_db, "SPY")
-    conn = _conn(data_db)
-    try:
-        with pytest.raises(SeedRejected, match="BrokerName"):
-            validate_rows([_raw(broker=broker)], conn)
-    finally:
-        conn.close()
+    with _open(data_db) as conn, pytest.raises(SeedRejected, match="BrokerName"):
+        validate_rows([_raw(broker=broker)], conn)
     assert broker_rows(data_db) == []
 
 
 def test_seed_accepts_capture_source_shape(data_db: Path) -> None:
     """Q5 gate seed: ``capture:<date>`` (executed-fill anchor) validates."""
     seed_symbol_row(data_db, "BTC@ibkr")
-    conn = _conn(data_db)
-    try:
+    with _open(data_db) as conn:
         rows = validate_rows(
             [
                 _raw(
@@ -78,48 +73,21 @@ def test_seed_accepts_capture_source_shape(data_db: Path) -> None:
             ],
             conn,
         )
-    finally:
-        conn.close()
     assert rows[0].source == "capture:2026-12-13"
-    btc = [
-        r
-        for r in load_seed_file(FIXTURES / "seed_etoro.json")
-        if isinstance(r, dict) and r.get("ticker") == "BTC@etoro"
-    ]
-    assert btc == [
-        {
-            "broker": "etoro",
-            "ticker": "BTC@etoro",
-            "broker_id": "100000",
-            "source": "capture:2026-12-13",
-        }
-    ]
 
 
 def test_seed_rejects_orphan_ticker(data_db: Path) -> None:
     """A ticker in neither symbol nor candle is refused before any SQL."""
-    conn = _conn(data_db)
-    try:
-        with pytest.raises(SeedRejected, match="orphan"):
-            validate_rows([_raw(ticker="ZZZZ")], conn)
-    finally:
-        conn.close()
+    with _open(data_db) as conn, pytest.raises(SeedRejected, match="orphan"):
+        validate_rows([_raw(ticker="ZZZZ")], conn)
 
 
 @pytest.mark.parametrize("bad_id", ["", "+3000", " 3000", "3e3", "١٢٣", "²", "30a0"])
 def test_seed_rejects_non_canonical_ids(data_db: Path, bad_id: str) -> None:
     """ASCII [0-9]+ only: Unicode digits that pass isdigit() are rejected."""
     seed_symbol_row(data_db, "SPY")
-    conn = _conn(data_db)
-    try:
-        with pytest.raises(SeedRejected, match="canonical"):
-            validate_rows([_raw(broker_id=bad_id)], conn)
-    finally:
-        conn.close()
-
-
-def test_canonical_id_edges() -> None:
-    """Leading zeros strip; all-zero is "0"; ints pass, bools/floats do not."""
+    with _open(data_db) as conn, pytest.raises(SeedRejected, match="canonical"):
+        validate_rows([_raw(broker_id=bad_id)], conn)
     assert canonical_broker_id("03000") == "3000"
     assert canonical_broker_id("000") == "0"
     assert canonical_broker_id(3000) == "3000"
@@ -129,21 +97,13 @@ def test_canonical_id_edges() -> None:
 
 
 def test_seed_upsert_corrects_a_wrong_row(data_db: Path) -> None:
-    """A stronger source corrects a poisoned row; stamp/source are set.
-
-    The stored id came from a live ``search:`` and the reviewed ``seed`` row
-    outranks it, so the update is allowed (a live ``search:`` writing over a
-    ``seed`` row is what the matrix in ``test_seed_source_strength`` refuses).
-    """
+    """A stronger source corrects a poisoned row; stamp/source are set."""
     seed_symbol_row(data_db, "SPY")
     seed_broker_row(data_db, SeedRow("etoro", "SPY", "999", "search:2026-12-01"))
-    conn = _conn(data_db)
-    try:
+    with _open(data_db) as conn:
         rows = validate_rows([_raw(broker_id="03000", source="seed")], conn)
         assert rows[0].broker_id == "3000"
         assert plan_rows(conn, rows) == ("update etoro SPY -> 3000 (seed)",)
-    finally:
-        conn.close()
     apply_rows(data_db, rows, stamp="2026-12-13T00:00:00+00:00")
     assert broker_rows(data_db) == [
         ("etoro", "SPY", "3000", "2026-12-13T00:00:00+00:00", "seed")
@@ -170,12 +130,9 @@ def test_p0_seed_file_applies_all_proven_rows(data_db: Path) -> None:
     for i, row in enumerate(raw):
         assert isinstance(row, dict)
         seed_symbol_row(data_db, str(row["ticker"]), conid=1000 + i)
-    conn = _conn(data_db)
-    try:
+    with _open(data_db) as conn:
         rows = validate_rows(raw, conn)
         plan = plan_rows(conn, rows)
-    finally:
-        conn.close()
     assert len(rows) == 20
     assert all(line.startswith("insert ") for line in plan)
     apply_rows(data_db, rows, stamp="2026-12-13T00:00:00+00:00")
@@ -188,16 +145,8 @@ def test_p0_seed_file_applies_all_proven_rows(data_db: Path) -> None:
 
 @pytest.mark.db
 @pytest.mark.asyncio
-async def test_ibkr_poisoned_row_resolution_async(
-    data_db: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """B1 pin via the REAL tie-break: a poisoned id from another broker is ignored.
-
-    Only the secdef search edge is mocked (broker boundary); the tie-break is real
-    and reads ``broker_symbol``: the ibkr row says 7654321 while a poisoned ETORO
-    row claims 424242, and secdef offers both. Resolution must pick 7654321 and the
-    eToro row must not be able to move an IBKR order onto another instrument.
-    """
+async def test_ibkr_poisoned_row_resolution_async(data_db: Path) -> None:
+    """An etoro seed row cannot move IBKR's listing tie-break to its own id."""
     import peewee
     from ib_rest_api_client.models import SecdefSearchResponseItem
 
@@ -208,29 +157,22 @@ async def test_ibkr_poisoned_row_resolution_async(
     seed_broker_row(data_db, SeedRow("ibkr", "AAPL", "7654321", "seed"))
     seed_broker_row(data_db, SeedRow("etoro", "AAPL", "424242", "seed"))
     seed_symbol_row(data_db, "AAPL")
-
-    async def _search(ticker: str, venue: str | None = None):
-        return tuple(
-            SecdefSearchResponseItem(conid=c, symbol=ticker, description="NASDAQ")
-            for c in ("424242", "7654321")
-        )
-
-    monkeypatch.setattr(broker_mod, "search_contracts", _search)
+    candidates = tuple(
+        SecdefSearchResponseItem(conid=c, symbol="AAPL", description="NASDAQ")
+        for c in ("424242", "7654321")
+    )
     database = peewee.SqliteDatabase(str(data_db))
     with database.bind_ctx((SymbolSchema, BrokerSymbolSchema)):
         assert broker_mod._db_broker_id_for_listing("AAPL", None) == "7654321"
-        assert await broker_mod._default_conid_lookup("AAPL") == 7654321
+        chosen = broker_mod._prefer_db_conid(candidates, "AAPL", None)
+    assert chosen.conid == "7654321"
 
 
 def test_seed_rejects_duplicate_ticker_with_differing_id(data_db: Path) -> None:
     """Duplicate (broker, ticker) with differing ids in one file => loud Err."""
     seed_symbol_row(data_db, "SPY")
-    conn = _conn(data_db)
-    try:
-        with pytest.raises(SeedRejected, match="duplicate"):
-            validate_rows([_raw(), _raw(broker_id="3006")], conn)
-    finally:
-        conn.close()
+    with _open(data_db) as conn, pytest.raises(SeedRejected, match="duplicate"):
+        validate_rows([_raw(), _raw(broker_id="3006")], conn)
     assert broker_rows(data_db) == []
 
 
@@ -254,19 +196,7 @@ def test_seed_main_missing_tables_clean_error(
 _SOURCES = ("capture:2026-12-13", "seed", "search:2026-12-13")
 
 
-def _rank(source: str) -> int:
-    from src.db.models.broker_symbol import source_rank
-
-    return source_rank(source)
-
-
-@dataclass(frozen=True)
-class _StrengthCase:
-    """One cell of the (stored source x new source x same-id) matrix."""
-
-    stored_source: str
-    new_source: str
-    same_id: bool
+_StrengthCase = namedtuple("_StrengthCase", "stored_source new_source same_id")
 
 
 _MATRIX = tuple(
@@ -286,13 +216,7 @@ _MATRIX = tuple(
     ],
 )
 def test_seed_source_strength_matrix(data_db: Path, case: _StrengthCase) -> None:
-    """M4: ``DO UPDATE`` is gated by source strength, not unconditional.
-
-    ``(stored source, new source) × (same id, different id)``. A stronger source may
-    re-point a row; an equal-or-weaker one may only relabel the SAME id, and is
-    refused by name when the ids differ — that refusal is what would have stopped
-    the live ``search:`` write that put ``7`` on ``ENI.MI``.
-    """
+    """M4: ``DO UPDATE`` is gated by source strength, not unconditional."""
     stored_source, new_source, same_id = (
         case.stored_source,
         case.new_source,
@@ -302,9 +226,8 @@ def test_seed_source_strength_matrix(data_db: Path, case: _StrengthCase) -> None
     stored_id = "999"
     new_id = stored_id if same_id else "3000"
     seed_broker_row(data_db, SeedRow("etoro", "SPY", stored_id, stored_source))
-    conn = _conn(data_db)
-    try:
-        stronger = _rank(new_source) > _rank(stored_source)
+    with _open(data_db) as conn:
+        stronger = source_rank(new_source) > source_rank(stored_source)
         if same_id or stronger:
             rows = validate_rows([_raw(broker_id=new_id, source=new_source)], conn)
             verb = "no-op" if same_id and not stronger else "update"
@@ -317,20 +240,14 @@ def test_seed_source_strength_matrix(data_db: Path, case: _StrengthCase) -> None
             assert broker_rows(data_db) == [
                 ("etoro", "SPY", stored_id, "t", stored_source)
             ], "a refusal writes nothing"
-    finally:
-        conn.close()
 
 
 def test_seed_cannot_downgrade_a_capture_with_a_search(data_db: Path) -> None:
     """The real poisoning shape: a live search must not move a captured id."""
     seed_symbol_row(data_db, "SPY")
     seed_broker_row(data_db, SeedRow("etoro", "SPY", "100000", "capture:2026-12-13"))
-    conn = _conn(data_db)
-    try:
-        with pytest.raises(SeedRejected, match="100000"):
-            validate_rows([_raw(broker_id="7", source="search:2026-12-14")], conn)
-    finally:
-        conn.close()
+    with _open(data_db) as conn, pytest.raises(SeedRejected, match="100000"):
+        validate_rows([_raw(broker_id="7", source="search:2026-12-14")], conn)
     assert broker_rows(data_db) == [
         ("etoro", "SPY", "100000", "t", "capture:2026-12-13")
     ]

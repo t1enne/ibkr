@@ -14,6 +14,7 @@ process is interrupted; ``ibkr gw stop`` tears the stack down.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,7 +22,10 @@ from src.data.ibkr.client import IbkrClient
 from src.data.ibkr.login import TradingMode
 from src.data.ibkr.sync import (
     ENV_PATH,
+    GatewayAction,
+    GatewaySessionOptions,
     GatewayStartError,
+    SessionClient,
     compose_restart,
     ensure_gateway_session,
     log,
@@ -52,7 +56,17 @@ class SuperviseConfig:
     retry_seconds: int = RETRY_SECONDS
 
 
-async def _tickle_window(client: IbkrClient, config: SuperviseConfig) -> bool:
+@dataclass(frozen=True)
+class SupervisePorts:
+    """The supervisor's injected ports: client, bring-up, bounce and sleep."""
+
+    make_client: Callable[[], SessionClient] = IbkrClient
+    ensure: Callable[..., Awaitable[GatewayAction]] = ensure_gateway_session
+    bounce: Callable[[], None] = compose_restart
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+
+
+async def _tickle_window(client: SessionClient, config: SuperviseConfig) -> bool:
     """Tickle every *tickle_seconds* until *restart_seconds* elapses.
 
     Returns True when the whole window elapsed (time for the daily bounce),
@@ -74,6 +88,7 @@ async def _tickle_window(client: IbkrClient, config: SuperviseConfig) -> bool:
 async def supervise_gateway(
     mode: TradingMode | None = None,
     config: SuperviseConfig = SuperviseConfig(),
+    ports: SupervisePorts = SupervisePorts(),
 ) -> None:
     """Supervise the gateway: bring up + login, then tickle / bounce to stay fresh.
 
@@ -87,22 +102,23 @@ async def supervise_gateway(
     ``config.cycles`` caps the loop (tests); ``None`` runs forever.
     ``KeyboardInterrupt`` and ``CancelledError`` still propagate.
     """
-    client = IbkrClient()
+    client = ports.make_client()
+    options = GatewaySessionOptions(env_path=config.env_path)
     done = 0
     try:
         while config.cycles is None or done < config.cycles:
             try:
-                await ensure_gateway_session(mode, env_path=config.env_path)
+                await ports.ensure(mode, options=options)
             except GatewayStartError as exc:
                 log(
                     f"gateway bring-up failed: {exc} — "
                     f"retrying in {config.retry_seconds}s."
                 )
-                await asyncio.sleep(config.retry_seconds)
+                await ports.sleep(config.retry_seconds)
                 continue
             if await _tickle_window(client, config):
                 log("24h window elapsed — bouncing the gateway for a fresh session.")
-                compose_restart()
+                ports.bounce()
             done += 1
     finally:
         await client.aclose()

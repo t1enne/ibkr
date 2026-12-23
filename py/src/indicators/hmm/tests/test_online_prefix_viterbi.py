@@ -1,27 +1,3 @@
-"""Online HMM label must be the prefix-Viterbi state, not a single-row argmax.
-
-Goal: ``MarketRegimeHMMOnline.update`` labels bar t with the MAP state of the
-**accumulated prefix** — the reference article's
-``predict(returns_from_the_start_through_t)[-1]``. Before the fix it called
-``predict()`` on a single feature row, which degenerates to
-``argmax(log emission + log startprob)``: the transition matrix and the whole
-state history are discarded, so the label carries no regime persistence and can
-disagree with the reference on the same bar.
-
-Method: a synthetic two-regime price path (calm, then turbulent) is fed one bar
-at a time with ``fit_once=True``, so the model is fitted exactly once — at the
-bar where the window first fills — and frozen. The oracle is hmmlearn's own
-batch ``predict()`` over the feature rows from that fit bar through bar t,
-remapped through ``rank_states_by_vol`` so both sides speak the same labels. The
-pre-fix answer (single-row argmax) is recomputed inline, and the test asserts the
-two genuinely disagree on this path — otherwise the equality assertion would be
-vacuous.
-
-The second test pins ``fit_once``: one fit, then no more, and the pre-existing
-trap (a huge ``retrain_interval`` never firing, so the model is never fitted) is
-unchanged for the default path.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -45,7 +21,6 @@ BARS_PER_YEAR = 252
 
 
 def _prices(n_calm: int, n_turbulent: int, seed: int) -> np.ndarray:
-    """Two well-separated return regimes: calm bars, then turbulent bars."""
     rng = np.random.default_rng(seed)
     rets = np.concatenate(
         [rng.normal(0.0, 0.004, n_calm), rng.normal(0.0, 0.04, n_turbulent)]
@@ -54,7 +29,6 @@ def _prices(n_calm: int, n_turbulent: int, seed: int) -> np.ndarray:
 
 
 def _features(prices: np.ndarray) -> np.ndarray:
-    """Feature matrix exactly as the class builds it (returns, vol, momentum)."""
     closes = pd.Series(prices)
     returns = np.log(closes / closes.shift(1))
     vol = returns.rolling(VOL_WINDOW).std() * np.sqrt(BARS_PER_YEAR)

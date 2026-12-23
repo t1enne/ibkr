@@ -1,22 +1,3 @@
-"""``ctx.close`` must tell the fill layer which way friction leans.
-
-The same holds for the legacy ``utils.close`` helper: every close emitter has
-to stamp the LOT side, so neither of them can bill a short cover as a sell.
-
-Methodology: build a real ``PortfolioState`` with one open lot, hand the DSL a
-minimal ``StrategyContext`` over it, call ``ctx.close``, then price the emitted
-signal through the engine's own fill path (``SimExchange.execute_signal``) — the
-same call ``_execute_cohort``/``_finalize`` make. No engine re-run and no
-re-derived metric: the assertion is on the executed price the book would book.
-
-Both tests are REGRESSION guards. Pre-fix ``ctx.close`` emitted no
-``position_side``, so ``is_buy_fill`` fell back to "sell" for every close and a
-short cover (a BUY) paid SELL-side friction — a favorable lean worth the whole
-bid/ask + slippage on each cover. The ``_pre_fix`` case re-creates the old
-signal shape (``position_side=None``) and pins the wrong price, so the
-fail-before claim is checked in-file rather than asserted in prose.
-"""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -108,7 +89,6 @@ def _ctx(side: ActionType, price: float) -> StrategyContext:
 
 
 def _executed(signal, price: float) -> float:
-    """Price the signal on the next open, through the real fill path."""
     fill = default_exchange().execute_signal(
         signal,
         Candle(
@@ -127,7 +107,6 @@ def _executed(signal, price: float) -> float:
 
 
 def test_short_cover_pays_buy_side_friction() -> None:
-    """REGRESSION: a DSL rule-close of a SHORT is a BUY, so it pays above mid."""
     ctx = _ctx(ActionType.short, PRICE)
     ctx.close("AAA", CloseSpec(reason="rule"))
     signal = ctx._signals[0]
@@ -141,7 +120,6 @@ def test_short_cover_pays_buy_side_friction() -> None:
 
 
 def test_long_close_pays_sell_side_friction() -> None:
-    """REGRESSION: a DSL rule-close of a LONG is a SELL, so it pays below mid."""
     ctx = _ctx(ActionType.long, PRICE)
     ctx.close("AAA", CloseSpec(reason="rule"))
     signal = ctx._signals[0]
@@ -178,7 +156,6 @@ def _candle() -> Candle:
 
 
 def test_legacy_close_helper_stamps_lot_side() -> None:
-    """REGRESSION: ``utils.close`` carried no side, so a cover paid sell-side."""
     cover = legacy_close(_candle(), _position(ActionType.short), reason="rule")[0]
     assert cover.position_side is ActionType.short
     assert _executed(cover, PRICE) == pytest.approx(PRICE * (1.0 + ONE_SIDE))

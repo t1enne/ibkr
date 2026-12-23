@@ -1,14 +1,3 @@
-"""CandleStore HTF completion lag — the forming bucket must never leak.
-
-Methodology: build a ``CandleRows`` accumulator holding one base interval and one
-HTF interval whose rows are labelled by bucket START but carry the whole bucket
-(exactly what ``resample_ohlcv`` + ``candle_generator`` produce). Construct the
-store with the HTF interval set, advance the cursor to a timestamp INSIDE the
-last bucket, and assert every read path hides that bucket. The pre-fix store had
-no notion of bucket widths, so it exposed the forming bucket's future-inclusive
-OHLC at its start label — these tests fail there.
-"""
-
 from __future__ import annotations
 
 from typing import cast
@@ -20,18 +9,10 @@ from src.bt.engine.candle_store import CandleRows, CandleStore
 
 
 def _ts(s: str) -> pd.Timestamp:
-    """Parse a string timestamp into a typed ``pd.Timestamp``."""
     return cast(pd.Timestamp, pd.Timestamp(s))
 
 
 def _rows() -> CandleRows:
-    """Two HTF buckets (4h) labelled by start, plus their base bars.
-
-    HTF bucket 14:00 spans 14:00..18:00 and aggregates base bars 14:00..17:00
-    (close 103). HTF bucket 18:00 spans 18:00..22:00 and aggregates 18:00..21:00
-    (close 107) — its future-inclusive close is 107 while the cursor sits at
-    18:00.
-    """
     rows: CandleRows = {}
     htf_ts = np.array(
         [np.datetime64("2025-01-06 14:00"), np.datetime64("2025-01-06 18:00")],
@@ -90,13 +71,6 @@ def _store() -> CandleStore:
 
 
 def test_candle_store_htf_hides_forming_bucket() -> None:
-    """REGRESSION: every read path hides the forming HTF bucket.
-
-    Pre-fix the store truncated by timestamp only, so the 18:00 bucket (carrying
-    18:00..21:00's aggregate, close 107) was visible at the 18:00 cursor. Covers
-    ``cursor_count``, ``__getitem__``/``get``, ``latest``, ``count``, and
-    iteration (``items``/``values``).
-    """
     store = _store()
 
     # cursor_count: 2 rows match <= 18:00, but only 1 bucket has completed.
@@ -120,11 +94,6 @@ def test_candle_store_htf_hides_forming_bucket() -> None:
 
 
 def test_candle_store_base_interval_unlagged() -> None:
-    """CHARACTERISATION: the base interval keeps its exact prior behaviour.
-
-    With the same cursor, the base key returns every row up to the cursor with no
-    completion lag — proving the HTF change did not touch the base path.
-    """
     store = _store()
 
     assert store.cursor_count("SPY", "1h") == 5

@@ -1,30 +1,3 @@
-"""Validation battery for the score-driven (GAS) two-state HMM.
-
-No library ships this estimator and no oracle exists for it, so these tests ARE
-the validation:
-
-1. :func:`test_exact_score_matches_numeric_gradient` -- the single-pass score
-   (Lystig & Hughes) must equal a finite-difference gradient of the likelihood.
-   A wrong forward-derivative recursion is caught here and nowhere else.
-2. :func:`test_synthetic_oracle_recovers_parameters_and_regimes` -- on a
-   5000-bar series generated with KNOWN mu/sigma/Gamma the estimator must
-   recover the generating parameters and flip its filtered state at the known
-   switch dates.
-3. :func:`test_prefix_reproduces_filtered_state` -- causality: a prefix run
-   reproduces every filtered alpha exactly (no smoothing, no full-sample fit).
-4. :func:`test_no_constant_label_stretch_exceeds_true_spells` -- the pinning
-   pathology (one label held for hundreds of bars) must not occur.
-5. :func:`test_synthetic_run_does_not_saturate_the_parameter_box` -- no lean on
-   a structural bound.
-
-Marked ``slow`` (not module-wide): the shared oracle pass plus the GAS-gain
-series are ~40s, while the exact-score/gradient and weight tests are
-milliseconds and pin the estimator's arithmetic -- they stay in ``make check``.
-
-The synthetic run is deterministic (fixed PCG64 seed), so the numbers below are
-reproducible; thresholds carry margin over the measured values.
-"""
-
 from __future__ import annotations
 
 import numpy as np
@@ -54,7 +27,6 @@ _MU_SANITY = 0.05
 
 
 def _simulate(n: int = N_BARS, seed: int = 20240217) -> tuple[np.ndarray, np.ndarray]:
-    """Draw a 2-state regime-switching log-return series with known parameters."""
     rng = np.random.default_rng(seed)
     state = 0
     states = np.empty(n, dtype=int)
@@ -68,7 +40,6 @@ def _simulate(n: int = N_BARS, seed: int = 20240217) -> tuple[np.ndarray, np.nda
 
 
 def _run(series: np.ndarray) -> tuple[ScoreDrivenHMM, np.ndarray, int]:
-    """Feed the series one bar at a time; return the model and the alphas."""
     model = ScoreDrivenHMM(neff=260.0, em_obs=EM_OBS)
     alphas = np.full((series.size, 2), np.nan)
     ready_at = -1
@@ -83,13 +54,6 @@ def _run(series: np.ndarray) -> tuple[ScoreDrivenHMM, np.ndarray, int]:
 
 @pytest.fixture(scope="session")
 def _oracle_run() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """One pass over the oracle fixture, shared by every consumer.
-
-    WHY: the recursion re-derives a ``neff``-bar window of scores on every bar,
-    so a full pass is seconds, not milliseconds. Four tests read the same pass
-    (oracle labels, parameter path, prefix reference, no-pinning, no-saturation);
-    running it once per test was the entire suite's cost.
-    """
     series, states = _simulate()
     model = ScoreDrivenHMM(neff=260.0, em_obs=EM_OBS)
     alphas = np.full((series.size, 2), np.nan)
@@ -106,7 +70,6 @@ def _oracle_run() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
 
 
 def _spells(labels: np.ndarray) -> list[int]:
-    """Run lengths of consecutive identical labels."""
     if labels.size == 0:
         return []
     runs = [1]
@@ -119,7 +82,6 @@ def _spells(labels: np.ndarray) -> list[int]:
 
 
 def _predictive_loglik(theta: np.ndarray, series: np.ndarray) -> float:
-    """Constant-parameter HMM log-likelihood (the finite-difference reference)."""
     alpha = np.array([0.5, 0.5])
     total = 0.0
     for value in series:
@@ -135,7 +97,6 @@ def _predictive_loglik(theta: np.ndarray, series: np.ndarray) -> float:
 
 
 def test_exact_score_matches_numeric_gradient() -> None:
-    """The single-pass score is the exact gradient of the predictive likelihood."""
     rng = np.random.default_rng(7)
     series = rng.normal(0.0, 0.01, 40)
     series[10] = 0.04  # a large bar exercises the far-tail branch
@@ -163,7 +124,6 @@ def test_exact_score_matches_numeric_gradient() -> None:
 
 @pytest.mark.slow
 def test_synthetic_oracle_recovers_parameters_and_regimes(_oracle_run) -> None:
-    """Known-parameter recovery + filtered flips at the true switch dates."""
     _series, states, alphas, thetas = _oracle_run
 
     # (i) parameter recovery, averaged over the post-initialisation period.
@@ -210,7 +170,6 @@ def test_synthetic_oracle_recovers_parameters_and_regimes(_oracle_run) -> None:
 
 @pytest.mark.slow
 def test_prefix_reproduces_filtered_state(_oracle_run) -> None:
-    """Causality: feeding a prefix must reproduce alpha_t exactly."""
     series, _states, alphas_full, _thetas = _oracle_run
     prefix = 2000
     _model_prefix, alphas_prefix, _ = _run(series[:prefix])
@@ -224,7 +183,6 @@ def test_prefix_reproduces_filtered_state(_oracle_run) -> None:
 
 @pytest.mark.slow
 def test_no_constant_label_stretch_exceeds_true_spells(_oracle_run) -> None:
-    """No pinned label: the filtered argmax must not hold longer than the data."""
     _series, states, alphas, _thetas = _oracle_run
     ready_at = EM_OBS - 1
     predicted = np.argmax(alphas[ready_at + 1 :], axis=1)
@@ -243,15 +201,6 @@ def test_no_constant_label_stretch_exceeds_true_spells(_oracle_run) -> None:
 
 @pytest.mark.slow
 def test_synthetic_run_does_not_saturate_the_parameter_box(_oracle_run) -> None:
-    """The corrected recursion must not lean on a parameter bound.
-
-    METHODOLOGY. Feed the oracle fixture and compare every coordinate of every
-    decision bar to its own structural bound: ``|mu| <= 5%/day`` (``mu`` has no
-    structural bound -- this checks the recursion does not run away), ``sigma``
-    in the module's fixed log band, ``gamma_ij`` in ``[1e-4, 0.5]``. A recursion
-    with no restoring force walks to these bounds and stays. Thresholds are a
-    wide multiple of the values the current build is measured at.
-    """
     _series, _states, _alphas, thetas = _oracle_run
     mus: list[np.ndarray] = []
     sigmas: list[np.ndarray] = []
@@ -285,13 +234,6 @@ def test_synthetic_run_does_not_saturate_the_parameter_box(_oracle_run) -> None:
 
 
 def test_banded_weight_is_a_no_trade_band() -> None:
-    """(21)-(23)/(25): ``rho`` opens a no-trade zone around the optimum.
-
-    With ``M = sum mu_k = 0.03``, ``S = sum sigma_k^2 = 0.01``, ``gamma = 2``,
-    the unpenalised optimum is ``w_hat = M/(2 gamma S) = 0.75`` and the band is
-    ``rho/(2 gamma S) = 0.5``. Every assertion below fails on a wrong branch,
-    a missing ``rho`` term, or a band applied to the wrong side.
-    """
     means = np.full(100, 3e-4)
     variances = np.full(100, 1e-4)
     gamma, rho = 2.0, 0.02
@@ -322,7 +264,6 @@ def test_banded_weight_is_a_no_trade_band() -> None:
 
 
 def test_optimal_weight_is_the_constrained_mean_variance_solution() -> None:
-    """1-D solve reproduces the closed form, clipped to the long-only box."""
     policy = AllocationPolicy(risk_aversion=2.0)
     # Interior optimum: w* = mu / (2 * gamma * variance).
     weight = optimal_weight(mean=1e-4, variance=1e-4, policy=policy)
@@ -367,7 +308,6 @@ GAIN_BARS = 50
 
 
 def _gain_series() -> tuple[np.ndarray, np.ndarray]:
-    """Two-phase block series with a known crisis mean/variance."""
     rng = np.random.default_rng(20240218)
     states = np.concatenate([np.full(n, s) for n, s in GAIN_PLAN])
     return rng.normal(GAIN_MU[states], GAIN_SIGMA[states]), states
@@ -375,20 +315,6 @@ def _gain_series() -> tuple[np.ndarray, np.ndarray]:
 
 @pytest.mark.slow
 def test_gas_gain_reaches_a_known_crisis_mean():
-    """The recursion's step size is the paper's, measured by how far it travels.
-
-    METHODOLOGY. Parameters, not ratios: the series is generated with a known
-    ``mu_hi = -40 bp/day`` and ``sd_hi = 300 bp``, and the first 260 (calm) bars
-    initialise the fit, so ``mu_hi`` must TRAVEL to the truth once a crisis
-    regime starts. The window measured is the SECOND crisis block, because the
-    first is an identification transient rather than a gain measurement (see
-    ``GAIN_CRISIS_INDEX``). The assertion is one-sided on purpose -- an
-    under-scaled step cannot arrive at all (measured on the est3 MAP build:
-    ``mu_hi`` sits at +24.7 bp/day through crisis #2 and ``sd_hi`` never leaves
-    80 bp), while the shipped gain travels from +27 to -156 bp/day inside the
-    50-bar budget. Nothing here pins the *stability* of the recursion; that is
-    what the oracle and parameter-box tests measure.
-    """
     series, states = _gain_series()
     model = ScoreDrivenHMM(neff=260.0, em_obs=EM_OBS)
     mu_hi = np.full(series.size, np.nan)

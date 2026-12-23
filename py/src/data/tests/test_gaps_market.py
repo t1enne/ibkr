@@ -1,9 +1,4 @@
-"""Market-aware gap detection: the venue's holidays are not missing data.
-
-Two bars straddling the Easter break. Borsa Italiana was shut on Good Friday and
-Easter Monday; New York traded the Monday — so the same frame is complete for the
-Milan listing and a real gap for the US one.
-"""
+"""Market-aware gap detection: the venue's holidays are not missing data."""
 
 from __future__ import annotations
 

@@ -1,18 +1,4 @@
-"""Critical-path tests for the host-wide bot candle-sync lock (``src/bot/sync``).
-
-What can silently regress, and nothing else:
-
-* Two concurrent ``sync_cfg`` calls (two bots on the same candle DB) never
-  overlap inside ``download`` — without the lock both hit the gateway at once.
-* The lock path is keyed on the CANDLE DB: the second bot must resolve the same
-  file, so a drift to the live DB, a per-scope tag or a temp dir breaks it.
-* A failed download still releases the lock — one bot's error must not wedge
-  its siblings behind a held ``flock``.
-
-File existence is deliberately NOT asserted: the lock is the open fd.
-
-aim: pin mutual exclusion, lock-path keying and release on failure.
-"""
+"""Critical-path tests for the host-wide bot candle-sync lock (``src/bot/sync``)."""
 
 from __future__ import annotations
 
@@ -24,7 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from src.bot.sync import sync_cfg, sync_lock_path
+from src.bot.sync import SyncSettings, sync_cfg, sync_lock_path
+from src.bot.tests.support import env_vars
 from src.data.dl import DownloadRequest
 from src.live.types import LiveConfig
 
@@ -38,7 +25,6 @@ WAIT_S = 5.0
 
 
 def _cfg() -> LiveConfig:
-    """A minimal config: only ``symbols``/``bars``/``warmup`` reach the sync."""
     return LiveConfig(
         strategy_type="vwatr_div_dsl",
         symbols=("AAPL",),
@@ -50,23 +36,15 @@ def _cfg() -> LiveConfig:
 
 
 @pytest.fixture
-def candle_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Point the resolved candle DB — and hence the sync lock — at a temp file.
-
-    ``DEFAULT_DB_PATH`` is read at import, so the env override is paired with a
-    patched default (the way the rest of the suite isolates the DB).
-    """
+def candle_db(tmp_path: Path):
+    """Point the resolved candle DB — and hence the sync lock — at a temp file."""
     db = tmp_path / "candles.db"
-    monkeypatch.setenv("IBKR_DB_PATH", str(db))
-    monkeypatch.setattr("src.db.path.DEFAULT_DB_PATH", db)
-    return db
+    with env_vars(IBKR_DB_PATH=str(db)):
+        yield db
 
 
-def test_concurrent_syncs_never_overlap(
-    candle_db: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Two bots syncing at once serialize: the second never enters ``download``
-    while the first is inside it."""
+def test_concurrent_syncs_never_overlap(candle_db: Path) -> None:
+    """Two bots syncing at once serialize inside ``download``."""
     del candle_db  # fixture only isolates the lock file
     guard = threading.Lock()
     state = {"active": 0, "peak": 0}
@@ -83,15 +61,14 @@ def test_concurrent_syncs_never_overlap(
             state["active"] -= 1
             spans.append((start, time.monotonic()))
 
-    monkeypatch.setattr("src.bot.sync.download", fake_download)
-
+    settings = SyncSettings(fetch=fake_download)
     go = threading.Barrier(2)
     failures: list[BaseException] = []
 
     def run() -> None:
         try:
             go.wait(WAIT_S)
-            sync_cfg(_cfg(), today=date(2025, 1, 2))
+            sync_cfg(_cfg(), today=date(2025, 1, 2), settings=settings)
         except BaseException as exc:  # surface thread failures instead of hanging  # noqa: BLE001
             failures.append(exc)
 
@@ -110,14 +87,11 @@ def test_concurrent_syncs_never_overlap(
 
 
 def test_sync_lock_path_sits_beside_the_candle_db(candle_db: Path) -> None:
-    """The lock is keyed on the candle DB, so every bot process on the host
-    resolves the same path."""
+    """The lock is keyed on the candle DB, so every bot resolves one path."""
     assert sync_lock_path() == f"{candle_db}.sync.lock"
 
 
-def test_failed_download_still_releases_the_lock(
-    candle_db: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_failed_download_still_releases_the_lock(candle_db: Path) -> None:
     """An exception propagates AND drops the lock, so a sibling bot proceeds."""
     del candle_db
     delivered = False
@@ -129,15 +103,20 @@ def test_failed_download_still_releases_the_lock(
     async def noop_download(request: DownloadRequest) -> None:
         del request
 
-    monkeypatch.setattr("src.bot.sync.download", failing_download)
     with pytest.raises(RuntimeError, match="gateway down"):
-        sync_cfg(_cfg(), today=date(2025, 1, 2))
-
-    monkeypatch.setattr("src.bot.sync.download", noop_download)
+        sync_cfg(
+            _cfg(),
+            today=date(2025, 1, 2),
+            settings=SyncSettings(fetch=failing_download),
+        )
 
     def sibling() -> None:
         nonlocal delivered
-        sync_cfg(_cfg(), today=date(2025, 1, 2))
+        sync_cfg(
+            _cfg(),
+            today=date(2025, 1, 2),
+            settings=SyncSettings(fetch=noop_download),
+        )
         delivered = True
 
     # Daemon so a leaked lock (this test failing) cannot wedge the pytest exit.

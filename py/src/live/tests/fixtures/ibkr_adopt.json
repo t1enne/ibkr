@@ -1,0 +1,22 @@
+{
+  "positions": [
+    {
+      "acctId": "DU1",
+      "conid": 11,
+      "contractDesc": "MU",
+      "position": 2,
+      "avgCost": 100.0,
+      "mktPrice": 100.0,
+      "currency": "USD"
+    },
+    {
+      "acctId": "DU1",
+      "conid": 12,
+      "contractDesc": "SNAP",
+      "position": -606,
+      "avgCost": 20.0,
+      "mktPrice": 20.0,
+      "currency": "USD"
+    }
+  ]
+}

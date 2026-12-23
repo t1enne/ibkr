@@ -1,16 +1,7 @@
-"""Warmup-phase engine tests.
-
-Covers the warmup contract end to end: warmup bars fill strategy state but
-produce no trades, a short trading window still trades immediately with warm
-state, fold windows each get their own warmup, and warmup bars never reach
-metrics/equity/benchmarks. Also pins the throwing contract for signal emission
-during warmup.
-"""
-
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pandas as pd
@@ -29,8 +20,6 @@ _MISSING = object()
 
 @dataclass
 class _FixtureMod:
-    """Module-shaped holder the engine consumes (``.on_candle`` = adapter)."""
-
     on_candle: object
 
 
@@ -77,7 +66,6 @@ def _cfg(
 
 @strategy(stateful=True)
 def _count_phases(ctx: StrategyContext):
-    """Record every dispatch's phase and close, then always try to go long."""
     seen = ctx.shared.setdefault("seen", [])
     seen.append((ctx.phase, ctx.candle.timestamp))
     ctx.shared["n"] = ctx.shared.get("n", 0) + 1
@@ -86,13 +74,6 @@ def _count_phases(ctx: StrategyContext):
 
 @strategy(stateful=True)
 def _warm_then_trade(ctx: StrategyContext):
-    """Accumulate during warmup (no emission), enter ONCE when trading starts.
-
-    Deliberately does NOT emit during warmup — the strategy guards on phase, so
-    it accumulates state and only enters once trading starts. This is the
-    pattern every strategy in the repo now follows. Enters a single lot so
-    ``_finalize``'s end-of-run close is the only exit.
-    """
     ctx.shared.setdefault("bars", 0)
     ctx.shared["bars"] += 1
     if ctx.phase == "warmup":
@@ -107,7 +88,6 @@ def _warm_then_trade(ctx: StrategyContext):
 
 
 def test_warmup_bars_feed_state_but_produce_no_trades() -> None:
-    """Warmup dispatches accumulate state; no trade may appear before trading_start."""
     cfg = _cfg(warmup="30d", trading_start="2024-02-15")
     bt = Backtest(cfg)
     # 60 daily bars from Jan 1; trading starts Feb 15 (bar ~46).
@@ -125,8 +105,6 @@ def test_warmup_bars_feed_state_but_produce_no_trades() -> None:
 
 
 def test_warmup_zero_is_a_pure_noop() -> None:
-    """A zero warmup must behave exactly like the pre-warmup engine: the first
-    bar is already a trading bar."""
     cfg = _cfg(warmup="0d", trading_start="2024-01-01")
     bt = Backtest(cfg)
     assert bt.window.warmup_bars == 0
@@ -142,8 +120,6 @@ def test_warmup_zero_is_a_pure_noop() -> None:
 
 
 def test_state_persists_from_warmup_into_trading_window() -> None:
-    """The counter accumulated during warmup must survive into the trading window
-    (same run, same ctx.shared holder) — that is what 'warm' means."""
     cfg = _cfg(warmup="20d", trading_start="2024-01-21")
     bt = Backtest(cfg)
     data = _daily_df(["AAPL"], 40)
@@ -159,7 +135,6 @@ def test_state_persists_from_warmup_into_trading_window() -> None:
 
 
 def test_equity_curve_excludes_warmup_bars() -> None:
-    """Metrics/equity must cover the trading window only."""
     cfg = _cfg(warmup="30d", trading_start="2024-02-15")
     bt = Backtest(cfg)
     data = _daily_df(["AAPL"], 60)
@@ -176,7 +151,6 @@ def test_equity_curve_excludes_warmup_bars() -> None:
 
 
 def test_emitting_during_warmup_raises() -> None:
-    """A strategy that emits on a warmup bar must fail loudly, naming symbol+bar."""
     cfg = _cfg(warmup="30d", trading_start="2024-02-15")
     bt = Backtest(cfg)
     data = _daily_df(["AAPL"], 40)
@@ -193,11 +167,6 @@ def test_emitting_during_warmup_raises() -> None:
 
 
 def test_wide_warmup_report_records_every_phase() -> None:
-    """Sanity: the phase flag is present and correct on every dispatch.
-
-    Uses a docile strategy (accumulate only) so no emission can throw; asserts
-    the engine marked warmup bars as 'warmup' and trading bars as 'trade'.
-    """
     cfg = _cfg(warmup="10d", trading_start="2024-01-11", trading_end="2024-01-20")
     bt = Backtest(cfg)
     data = _daily_df(["AAPL"], 20)
@@ -216,30 +185,15 @@ def test_wide_warmup_report_records_every_phase() -> None:
 
 
 def test_warmup_bars_derived_from_calendar_span() -> None:
-    """The engine's warmup_bars is the calendar span at the base interval."""
     cfg = _cfg(warmup="1y")
     bt_d = Backtest(cfg)
-    hourly = _cfg(warmup="1y")
-    hourly = StrategyConfig(
-        name="t",
-        strategy_type=hourly.strategy_type,
-        symbols=hourly.symbols,
-        initial_capital=hourly.initial_capital,
-        commission=hourly.commission,
-        warmup=hourly.warmup,
-        trading_start=hourly.trading_start,
-        trading_end=hourly.trading_end,
-        bars=["1h"],
-        strategy_params={},
-        benchmark_symbols=[],
-    )
+    hourly = replace(_cfg(warmup="1y"), bars=["1h"])
     bt_h = Backtest(hourly)
     assert bt_d.window.warmup_bars == 261
     assert bt_h.window.warmup_bars > bt_d.window.warmup_bars
 
 
 def test_missing_warmup_fails_loudly(tmp_path: Path) -> None:
-    """A config without ``warmup`` is a hard error, not a silent default."""
     cfg_path = tmp_path / "no_warmup.json"
     cfg_path.write_text(
         json.dumps(
@@ -269,14 +223,6 @@ def test_warmup_load_start_subtracts_calendar_span() -> None:
 
 
 def test_each_fold_window_gets_its_own_warmup() -> None:
-    """OVERRIDE 4: a fold's window is fed ``[window_start - warmup, window_end]``,
-    so an OOS fold that starts mid-feed still warms on prior bars.
-
-    Runs the same strategy through ``run_window`` twice with different
-    ``trading_start`` values and asserts each recorded warmup dispatches that
-    are strictly before its own trading_start — i.e. the warmup is re-derived
-    per window, not shared from the first.
-    """
     from src.bt.window import WindowRun, run_window
 
     warmups: dict[pd.Timestamp, int] = {}

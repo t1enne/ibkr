@@ -1,11 +1,4 @@
-"""The preflight's refusals, on rows alone.
-
-``symbol`` data is not guaranteed clean, so the checks are pure functions over
-rows with the venue vocabulary INJECTED: the migration passes its own frozen
-copy while the operator-facing report passes the live map
-(:func:`src.data.venue.try_series_key`). Both run through this one algorithm, and
-each refusal is asserted with the exact row it must name.
-"""
+"""The preflight's refusals, on rows alone."""
 
 from __future__ import annotations
 

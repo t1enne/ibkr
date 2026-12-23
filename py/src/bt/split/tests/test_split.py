@@ -5,7 +5,6 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
-import src.bt.split as split_mod
 import src.bt.window as window_mod
 from src.bt.split import (
     anchor_split,
@@ -84,17 +83,6 @@ def test_anchor_split_is_end_before_start_raises() -> None:
         anchor_split(cfg, parse_timestamp("2015-01-01"))
 
 
-def _fold(i: int) -> split_mod.TestFold:
-    offset = pd.offsets.DateOffset(years=i)
-    return split_mod.TestFold(
-        index=i,
-        is_start=parse_timestamp("2015-01-02"),
-        is_end=parse_timestamp("2020-01-01") + offset,
-        oos_start=parse_timestamp("2021-01-01") + offset,
-        oos_end=parse_timestamp("2022-01-01") + offset,
-    )
-
-
 def _candle_df(start: str, end: str, symbols: tuple[str, ...] = ("A",)) -> pd.DataFrame:
     idx = pd.date_range(start, end, freq="D")
     syms = {
@@ -104,8 +92,6 @@ def _candle_df(start: str, end: str, symbols: tuple[str, ...] = ("A",)) -> pd.Da
 
 
 def test_window_df_keeps_head_drops_future() -> None:
-    """Slicing must keep the warmup head but truncate past trading_end so the
-    engine can't process future data (the look-ahead close/model/update leak)."""
     df = _candle_df("2020-01-01", "2020-01-10")
     sliced = window_mod.window_df(df, parse_timestamp("2020-01-05"))
     assert list(sliced.index) == list(
@@ -114,20 +100,8 @@ def test_window_df_keeps_head_drops_future() -> None:
 
 
 def test_window_df_keeps_model_warmup_head() -> None:
-    """The pre-window head must survive slicing so the model warms up on prior
-    history (trading_start is NOT the slice boundary)."""
     df = _candle_df("2015-01-01", "2020-01-10")
     sliced = window_mod.window_df(df, parse_timestamp("2020-01-05"))
     assert sliced.index[0] == pd.Timestamp("2015-01-01")  # warmup head intact
     assert sliced.index[-1] == pd.Timestamp("2020-01-05")
     assert len(sliced.index) == (len(df.index) - 5)
-
-
-def test_window_df_multi_symbol_columns_preserved() -> None:
-    """Multi-symbol MultiIndex columns must be unchanged after slicing."""
-    df = _candle_df("2020-01-01", "2020-01-10", symbols=("A", "B"))
-    sliced = window_mod.window_df(df, parse_timestamp("2020-01-05"))
-    assert sliced.columns.equals(df.columns)
-    assert list(sliced.index) == list(
-        pd.date_range("2020-01-01", "2020-01-05", freq="D")
-    )

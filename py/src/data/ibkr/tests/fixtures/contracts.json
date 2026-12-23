@@ -1,0 +1,16 @@
+{
+  "268995": {
+    "conid": 268995,
+    "symbol": "EA",
+    "exchange": "MEXI",
+    "currency": "MXN",
+    "company_name": "ELECTRONIC ARTS INC"
+  },
+  "7": {
+    "conid": 7,
+    "symbol": "EA",
+    "exchange": "SMART",
+    "currency": "EUR",
+    "company_name": "ELECTRONIC ARTS INC"
+  }
+}

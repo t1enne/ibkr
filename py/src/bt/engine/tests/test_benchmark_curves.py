@@ -1,17 +1,3 @@
-"""Regression test for ``build_benchmark_curves`` NaN poisoning.
-
-Goal: a benchmark symbol that is missing a bar gets a NaN row in the union
-index built by ``load_candles`` over ALL benchmark symbols. Before the fix,
-nothing dropped those NaNs, so a single missing bar — especially one at the
-final row — made ``bm_eq.iloc[-1]`` NaN and every return metric render ``nan``.
-
-Method: feed a 2-symbol wide frame indexed by a union timestamp index where
-symbol ``B`` is NaN both mid-window and on the final row. Assert the resulting
-curve has no NaN, that its total return equals ``last_real/first_real - 1``
-(normalisation anchored on the symbol's first REAL bar), and that the 50/50
-composite is still produced from both symbols.
-"""
-
 import math
 
 import numpy as np
@@ -24,8 +10,6 @@ from src.bt.types import EngineWindow, StrategyConfig
 def _wide_frame(
     a_close: list[float], b_close: list[float], idx: pd.DatetimeIndex
 ) -> pd.DataFrame:
-    """Two symbols, ``close`` only, in the ``(symbol, field)`` column layout
-    that ``load_candles`` returns."""
     return pd.DataFrame(
         {
             ("A", "close"): a_close,

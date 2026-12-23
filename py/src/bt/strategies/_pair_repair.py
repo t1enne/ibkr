@@ -16,9 +16,19 @@ emission — never a blind order.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 
 from src.bt.strategies.dsl import StrategyContext
 from src.bt.strategies.types import REPAIR_TAG_PREFIX, OrderSpec
+
+
+@dataclass(frozen=True)
+class RepairRequest:
+    """One half-open surface heal: its legs, held symbol and label."""
+
+    legs: tuple[str, ...]
+    held_sym: str
+    label: str
 
 
 def half_open_held(ctx: StrategyContext, legs: tuple[str, ...]) -> str | None:
@@ -56,18 +66,15 @@ def repair_fraction(ctx: StrategyContext, held_sym: str) -> float | None:
     return min(frac, 1.0)
 
 
-def emit_repair(
-    ctx: StrategyContext,
-    legs: tuple[str, ...],
-    held_sym: str,
-    label: str,
-) -> bool:
+def emit_repair(ctx: StrategyContext, request: RepairRequest) -> bool:
     """Emit ONLY the missing leg of a half-open surface; ``True`` when emitted.
 
-    ``legs`` is the surface's (long, short) order, so the missing leg's side
-    needs no flag: ``legs[0]`` is long, ``legs[1]`` is short. The order carries
-    ``repair:<held>`` as its tag and names the half-open book in its reason.
+    ``request.legs`` is the surface's (long, short) order, so the missing leg's
+    side needs no flag: ``legs[0]`` is long, ``legs[1]`` is short. The order
+    carries ``repair:<held>`` as its tag and names the half-open book in its reason.
     """
+    legs = request.legs
+    held_sym = request.held_sym
     assert len(legs) == 2, f"a surface trades exactly two legs, got {legs!r}"
     assert held_sym in legs, f"held leg {held_sym!r} is not one of {legs!r}"
     missing = legs[1] if held_sym == legs[0] else legs[0]
@@ -79,7 +86,7 @@ def emit_repair(
         size=frac,
         size_mode="equity",
         tag=f"{REPAIR_TAG_PREFIX}{held_sym}",
-        reason=f"{label} repair {missing} (half-open book)",
+        reason=f"{request.label} repair {missing} (half-open book)",
     )
     if missing == legs[0]:
         ctx.long(missing, spec)
@@ -88,4 +95,4 @@ def emit_repair(
     return True
 
 
-__all__ = ["emit_repair", "half_open_held", "repair_fraction"]
+__all__ = ["RepairRequest", "emit_repair", "half_open_held", "repair_fraction"]

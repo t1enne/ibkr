@@ -15,10 +15,10 @@ from src.live.scope import AdapterName, parse_scope
 from src.live.tests.ledgers import live_ledger
 from src.live.types import AdapterBuildRequest
 
+_NO_LOG = lambda _m: None
 
-def test_dispatch_scope_and_unknown_adapter_fail_closed(
-    tmp_path: Path, data_db: Path
-) -> None:
+
+def test_dispatch_scope_and_unknown_adapter_fail_closed(tmp_path: Path) -> None:
     """scope parses etoro; resolve_adapter builds etoro; unknown refuses."""
     parts = parse_scope("etoro_momo_breadth_div_us")
     assert parts is not None and parts.adapter == "etoro"
@@ -28,26 +28,14 @@ def test_dispatch_scope_and_unknown_adapter_fail_closed(
     ledger = live_ledger(tmp_path / "ledger.sqlite")
     built = resolve_adapter(
         "etoro",
-        AdapterBuildRequest(
-            cfg=CFG,
-            scope="etoro_momo_breadth_div_us",
-            ledger=ledger,
-            dry_run=True,
-            log=lambda _m: None,
-        ),
+        AdapterBuildRequest(CFG, "etoro_momo_breadth_div_us", ledger, True, _NO_LOG),
         EtoroClient(public_key="P", user_key="U"),
     )
     assert isinstance(built, EtoroAdapter)
     with pytest.raises(ValueError, match="refusing to fall through"):
         resolve_adapter(
             cast("AdapterName", "bogus"),
-            AdapterBuildRequest(
-                cfg=CFG,
-                scope="x",
-                ledger=ledger,
-                dry_run=True,
-                log=lambda _m: None,
-            ),
+            AdapterBuildRequest(CFG, "x", ledger, True, _NO_LOG),
         )
 
 
@@ -59,13 +47,7 @@ def test_etoro_code_never_touches_ibkr_exposure_fold() -> None:
 
 
 def test_exactly_one_brokername_literal_in_src() -> None:
-    """§D.4 grep gate: one live BrokerName literal; bt's vocab is distinct.
-
-    The literal lives in ``src/shared/brokers.py`` — the leaf both the LIVE and the
-    DATA layer may import (a qualified ``symbol.ticker`` validates the same
-    vocabulary), with ``src.live.scope`` re-exporting it. Still exactly one hit:
-    the guard's teeth are the count, not the file name.
-    """
+    """§D.4 grep gate: one live BrokerName literal; bt's vocab is distinct."""
     needle = 'Literal["ibkr", ' + '"etoro"]'  # split so this test is not a hit
     src = Path(__file__).resolve().parents[4]
     hits = [
@@ -74,9 +56,7 @@ def test_exactly_one_brokername_literal_in_src() -> None:
         if needle in path.read_text(errors="ignore")
     ]
     assert hits == [str(src / "shared" / "brokers.py")]
-    assert "BrokerName" in (src / "live" / "scope.py").read_text(), (
-        "scope re-exports it"
-    )
+    assert "BrokerName" in (src / "live" / "scope.py").read_text()
     bt = (src / "bt" / "types.py").read_text()
     assert needle not in bt, "bt's same-named vocabulary must stay a different literal"
 

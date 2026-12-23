@@ -84,6 +84,16 @@ _NO_SINKS = CandleSinks()
 
 
 @dataclass(frozen=True)
+class _CandleFetch:
+    """The per-conid batch seam plus its sinks for one candle fetch."""
+
+    batch: Callable[
+        ..., Awaitable[dict[int, list[tuple[datetime, datetime]] | None]]
+    ] = candles_batch
+    sinks: CandleSinks = _NO_SINKS
+
+
+@dataclass(frozen=True)
 class DownloadRequest:
     """One candle download: tickers, date range, bar size and optional sinks."""
 
@@ -215,7 +225,7 @@ async def run_phase[T](body: PhaseFn[T], *, label: str) -> T:
 async def _get_candles(
     symbols: list[ISymbol],
     window: CandleWindow,
-    sinks: CandleSinks = _NO_SINKS,
+    fetch: _CandleFetch = _CandleFetch(),
 ) -> dict[str, list[tuple[datetime, datetime]] | None]:
     """Fetch missing candle data for resolved symbols.
 
@@ -228,7 +238,7 @@ async def _get_candles(
     requests = [
         CandleRequest(symbol.conid, symbol.ticker, window) for symbol in symbols
     ]
-    by_conid = await candles_batch(requests, sinks)
+    by_conid = await fetch.batch(requests, fetch.sinks)
     key_of = {symbol.conid: symbol.ticker for symbol in symbols}
     return {key_of[conid]: gaps for conid, gaps in by_conid.items()}
 
@@ -421,7 +431,9 @@ async def download(request: DownloadRequest) -> SyncResult:
     fetched = await _get_candles(
         symbols,
         window,
-        CandleSinks(on_chunk=request.on_chunk, on_rows=rows),
+        _CandleFetch(
+            sinks=CandleSinks(on_chunk=request.on_chunk, on_rows=rows),
+        ),
     )
 
     return _result(symbols, fetched, unresolved)

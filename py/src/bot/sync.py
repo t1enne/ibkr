@@ -23,13 +23,15 @@ import asyncio
 import fcntl
 import math
 import os
-from collections.abc import Generator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Protocol
 
 from src.bt.warmup import parse_warmup_days
 from src.data.dl import DownloadRequest, download
+from src.data.types import SyncResult
 from src.db.path import resolve_db_path
 from src.intervals import NATIVE_BAR
 from src.live.types import LiveConfig
@@ -37,6 +39,17 @@ from src.live.types import LiveConfig
 #: How long one sync may take before the bot gives up and retries. Deliberately
 #: generous: a full-history backfill of a large universe is slow but finite.
 SYNC_TIMEOUT_S = 900.0
+
+#: The async download seam (the real ``download`` in production).
+type DownloadFn = Callable[[DownloadRequest], Awaitable[SyncResult | None]]
+
+
+@dataclass(frozen=True)
+class SyncSettings:
+    """Timeout plus the injected download seam for one sync call."""
+
+    timeout_s: float = SYNC_TIMEOUT_S
+    fetch: DownloadFn = download
 
 
 class SyncFn(Protocol):
@@ -84,15 +97,20 @@ def _exclusive_sync_lock() -> Generator[None]:
         os.close(fd)
 
 
-async def _download(request: DownloadRequest, timeout_s: float) -> None:
+async def _download(
+    request: DownloadRequest, timeout_s: float, fetch: DownloadFn
+) -> None:
     """Fetch the request's candles under a bot-owned deadline (no timeout in dl)."""
-    await asyncio.wait_for(download(request), timeout=timeout_s)
+    await asyncio.wait_for(fetch(request), timeout=timeout_s)
 
 
 def sync_cfg(
-    cfg: LiveConfig, *, today: date, timeout_s: float = SYNC_TIMEOUT_S
+    cfg: LiveConfig,
+    *,
+    today: date,
+    settings: SyncSettings = SyncSettings(),
 ) -> None:
-    """Sync the candles the config needs, bounded by *timeout_s*.
+    """Sync the candles the config needs, bounded by *settings.timeout_s*.
 
     The download always asks for the STORED granularity (``NATIVE_BAR``): the
     candle series holds one cadence, so ``bars[0]`` — an OUTPUT request, "1d"
@@ -103,12 +121,14 @@ def sync_cfg(
     from_date = derive_from_date(cfg, today)
     request = DownloadRequest(tuple(cfg.symbols), from_date=from_date, bar=NATIVE_BAR)
     with _exclusive_sync_lock():
-        asyncio.run(_download(request, timeout_s))
+        asyncio.run(_download(request, settings.timeout_s, settings.fetch))
 
 
 __all__ = [
     "SYNC_TIMEOUT_S",
+    "DownloadFn",
     "SyncFn",
+    "SyncSettings",
     "derive_from_date",
     "sync_cfg",
     "sync_lock_path",

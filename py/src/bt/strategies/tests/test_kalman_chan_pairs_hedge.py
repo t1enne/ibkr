@@ -1,20 +1,3 @@
-"""Item 11 of the Chan Ex. 3.3 reproduction: the hedge is a SHARE count.
-
-Methodology: no engine, no filter. Build a real ``StrategyContext`` over a
-two-symbol ``TaContext`` at a known price pair, call the strategy's own
-``_open_spread`` with a known ``beta``, and read the emitted signals'
-``qty`` -- the absolute share counts the engine will fill.
-
-Why a unit test when strategies are normally validated by running: this is an
-IDENTITY (``x_shares == floor(beta * y_shares)``), not an edge. Running the six
-configs cannot pin it -- a notional hedge changes the P&L by a few percent and
-looks like noise, while the identity either holds or does not.
-
-The test is a REGRESSION guard: on the pre-fix code (``hedge = size*|beta|``,
-a capital fraction, so ``x_shares = |beta|*size*capital/price_x``) it fails by
-the ``price_y/price_x`` factor.
-"""
-
 from __future__ import annotations
 
 import math
@@ -51,7 +34,6 @@ def _ts(value: str) -> pd.Timestamp:
 
 
 def _ctx(px: float, py: float) -> StrategyContext:
-    """A flat book at a known two-leg price pair (one bar, both legs quoted)."""
     index = pd.DatetimeIndex([_ts("2024-01-02")])
     data = pd.concat(
         {
@@ -107,13 +89,6 @@ def _ctx(px: float, py: float) -> StrategyContext:
 
 
 def test_hedge_qty_is_floor_beta_times_y_shares():
-    """REGRESSION: x shares == floor(beta * N) -- a SHARE ratio, not notional.
-
-    N = size*capital/price_y = 0.3*100_000/20 = 1500 y shares.
-    floor(0.75*1500) = 1125 x shares, i.e. 1125*32 = $36,000 of x against
-    $30,000 of y (gearing beta*price_x/price_y = 1.2).
-    The pre-fix notional hedge emitted 0.3*0.75*100_000/32 = 703.125 shares.
-    """
     ctx = _ctx(PX, PY)
     _open_spread(ctx, _SpreadLegs(X, Y, PX, PY, BETA), 1.0)
     signals = {signal.symbol: signal for signal in ctx._signals}
@@ -131,7 +106,6 @@ def test_hedge_qty_is_floor_beta_times_y_shares():
 
 
 def test_hedge_side_follows_the_spread_side_with_the_same_share_count():
-    """Both legs mirror with the same share counts (item 9's short spread)."""
     long_ctx = _ctx(PX, PY)
     short_ctx = _ctx(PX, PY)
     _open_spread(long_ctx, _SpreadLegs(X, Y, PX, PY, BETA), 1.0)
@@ -148,7 +122,6 @@ def test_hedge_side_follows_the_spread_side_with_the_same_share_count():
 
 
 def test_leg_sizes_floors_off_the_y_count_that_actually_fills():
-    """The floor is on the ABSOLUTE count, applied to the rounded y qty."""
     # beta*y_shares = 0.9996 -> 0 hedge shares, which must raise, not go naked.
     with pytest.raises(AssertionError, match="floors to zero"):
         _leg_sizes(_SpreadLegs(X, Y, PX, PY, 0.0006664), CAPITAL, 0.3)

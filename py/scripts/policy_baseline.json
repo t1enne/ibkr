@@ -1,0 +1,7 @@
+{
+  "arity": 0,
+  "inline-response": 0,
+  "no-mock": 0,
+  "parse": 0,
+  "respx-no-fixture": 0
+}

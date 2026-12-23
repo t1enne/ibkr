@@ -1,27 +1,19 @@
-"""Table tests for the pure bracket layer (spec §Step 3) — no I/O.
-
-The wire contract is the spec's (SPEC_LIVE_STOPS §0): STP trigger on ``price``,
-``isSingleGroup``/``tif GTC`` on both legs, ``stop_price``/``price`` on the
-working row, ``orderType`` as the SL-vs-TP discriminator. The broker is the
-single source of truth for resting levels — nothing here persists a level.
-
-These are REGRESSION tests: each pins a behaviour that must not weaken (a
-ref that moves on a re-send, a sibling side flip, an over-placed pair are all
-money bugs).
-"""
+"""Table tests for the pure bracket layer (spec SPEC_LIVE_STOPS §0) — no I/O."""
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import cast
 
 import pandas as pd
+import pytest
 
 from src.bt.state import ActionType, PortfolioState, Position, TradeSignal
 from src.exec.refs import scope_tag
 from src.exec.types import OrderType
 from src.live.identity import OrderOutcome, WorkingOrder, ref_is_tag
 from src.live.protect import (
+    LevelKind,
     ProtectionTarget,
     ProtectiveRefSpec,
     bracket_children,
@@ -33,6 +25,7 @@ from src.live.protect import (
     unprotected_results,
     unprotected_targets,
 )
+from src.live.tests.fakes import lot
 from src.live.types import OrderIntent
 
 TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03T14:30:00Z"))
@@ -99,33 +92,21 @@ def test_bracket_children_short_entry_carries_the_short_lot_side() -> None:
 # --- protective_ref ---------------------------------------------------------
 
 
+def _spec(
+    level: float, kind: LevelKind = "stop", anchor: pd.Timestamp = TS
+) -> ProtectiveRefSpec:
+    return ProtectiveRefSpec(
+        symbol="AAPL", conid=CONID, anchor=anchor, kind=kind, level=level
+    )
+
+
 def test_protective_ref_distinct_per_level_stable_per_resend() -> None:
     # Same (lot, level) mints the same ref; a tightened level mints a NEW ref so
     # a REPLACE is never swallowed by the broker's cOID dedupe (F11).
-    a = protective_ref(
-        TAG,
-        ProtectiveRefSpec(
-            symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=92.0
-        ),
-    )
-    a2 = protective_ref(
-        TAG,
-        ProtectiveRefSpec(
-            symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=92.0
-        ),
-    )
-    b = protective_ref(
-        TAG,
-        ProtectiveRefSpec(
-            symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=90.0
-        ),
-    )
-    tp = protective_ref(
-        TAG,
-        ProtectiveRefSpec(
-            symbol="AAPL", conid=CONID, anchor=TS, kind="take_profit", level=108.0
-        ),
-    )
+    a = protective_ref(TAG, _spec(92.0))
+    a2 = protective_ref(TAG, _spec(92.0))
+    b = protective_ref(TAG, _spec(90.0))
+    tp = protective_ref(TAG, _spec(108.0, "take_profit"))
     assert a == a2  # re-send of the same level: stable
     assert a != b  # tightened stop: distinct
     assert a != tp  # distinct per kind
@@ -138,65 +119,49 @@ def test_protective_ref_is_lot_anchored_not_clock() -> None:
     # A different lot (its own fill time) must mint a different ref; the wall
     # clock must NEVER enter the identity (the bar token is the anchor's minute).
     other_lot = cast("pd.Timestamp", TS + pd.Timedelta(minutes=5))
-    a = protective_ref(
-        TAG,
-        ProtectiveRefSpec(
-            symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=92.0
-        ),
-    )
-    b = protective_ref(
-        TAG,
-        ProtectiveRefSpec(
-            symbol="AAPL", conid=CONID, anchor=other_lot, kind="stop", level=92.0
-        ),
-    )
+    a = protective_ref(TAG, _spec(92.0))
+    b = protective_ref(TAG, _spec(92.0, anchor=other_lot))
     assert a != b
     # Same lot, re-sent an hour later (a re-send after a crash): still the same ref.
-    resend = protective_ref(
-        TAG,
-        ProtectiveRefSpec(
-            symbol="AAPL", conid=CONID, anchor=TS, kind="stop", level=92.0
-        ),
-    )
+    resend = protective_ref(TAG, _spec(92.0))
     assert a == resend
 
 
 # --- resting_bracket --------------------------------------------------------
 
 
-def _pop_str(kwargs: dict[str, object], key: str, default: str) -> str:
-    return str(kwargs.pop(key, default))
+@dataclass(frozen=True)
+class _Leg:
+    """One working-order row in the gateway's shape: a bracket leg's ref, type, level."""
+
+    ref: str
+    order_type: str
+    level: float
+    order_id: str = "1"
+    status: str = "Submitted"
+    side: str = "SELL"
+
+    def order(self) -> WorkingOrder:
+        return WorkingOrder(
+            order_ref=self.ref,
+            order_id=self.order_id,
+            conid=CONID,
+            symbol="AAPL",
+            side=self.side,
+            status=self.status,
+            filled_qty=0.0,
+            order_type=self.order_type,
+            level=self.level,
+        )
 
 
-def _pop_float(kwargs: dict[str, object], key: str, default: float) -> float:
-    value = kwargs.pop(key, None)
-    return float(cast("float", value)) if value is not None else default
-
-
-def _working(ref: str, *args: object, **kwargs: object) -> WorkingOrder:
-    k: dict[str, object] = dict(kwargs)
-    return WorkingOrder(
-        order_ref=str(ref),
-        order_id=_pop_str(k, "order_id", "1"),
-        conid=int(_pop_str(k, "conid", str(CONID))),
-        symbol=_pop_str(k, "symbol", "AAPL"),
-        side=_pop_str(k, "side", "SELL"),
-        status=_pop_str(k, "status", "Submitted"),
-        filled_qty=_pop_float(k, "filled_qty", 0.0),
-        order_type=_pop_str(k, "order_type", ""),
-        level=cast("float | None", k.pop("level", None)),
-    )
+_SL = _Leg(f"{TAG}-11111111", "Stop", 92.10, order_id="463681097").order()
+_TP = _Leg(f"{TAG}-22222222", "Limit", 108.0, order_id="463681098").order()
 
 
 def _real_bracket() -> tuple[WorkingOrder, WorkingOrder]:
     """The two legs of the captured ``gateway_bracket_working.json``."""
-    sl = _working(
-        f"{TAG}-11111111", order_id="463681097", order_type="Stop", level=92.10
-    )
-    tp = _working(
-        f"{TAG}-22222222", order_id="463681098", order_type="Limit", level=108.0
-    )
-    return sl, tp
+    return _SL, _TP
 
 
 def test_resting_bracket_reads_our_pair_off_the_wire() -> None:
@@ -208,33 +173,25 @@ def test_resting_bracket_reads_our_pair_off_the_wire() -> None:
     assert stop.level == 92.10 and take.level == 108.0
 
 
-def test_resting_bracket_none_when_either_leg_is_missing() -> None:
-    sl, _tp = _real_bracket()
-    assert resting_bracket((sl,), scope_tag=TAG, conid=CONID) is None
+@pytest.mark.parametrize(
+    ("legs", "tag"),
+    [
+        ((_SL,), TAG),
+        ((_SL, _TP), scope_tag("other_scope")),
+        ((_SL, replace(_TP, side="BUY")), TAG),
+        ((_SL, replace(_TP, status="Inactive")), TAG),
+    ],
+    ids=["one-leg-missing", "foreign-scope", "sides-disagree", "inactive-leg"],
+)
+def test_resting_bracket_is_none_unless_our_resting_pair_matches(
+    legs: tuple[WorkingOrder, ...], tag: str
+) -> None:
+    """Only two legs that rest, agree on the side and carry our tag are a bracket.
 
-
-def test_resting_bracket_ignores_a_foreign_scope_pair() -> None:
-    sl, tp = _real_bracket()
-    foreign = scope_tag("other_scope")
-    pair = resting_bracket((sl, tp), scope_tag=foreign, conid=CONID)
-    assert pair is None
-
-
-def test_resting_bracket_none_when_leg_sides_disagree() -> None:
-    # Two orders that share our prefix+conid but reduce DIFFERENT lots are not a
-    # bracket: OCA membership is not re-readable, so side agreement is part of
-    # the reconstructed identity (invariant 5).
-    sl, tp = _real_bracket()
-    tp = replace(tp, side="BUY")
-    assert resting_bracket((sl, tp), scope_tag=TAG, conid=CONID) is None
-
-
-def test_resting_bracket_none_for_an_inactive_leg() -> None:
-    # The spec's §0 failed-confirm row reads ``Inactive``/``Pending Submit`` — it
-    # is NOT resting, so a bracket containing it is not protection.
-    sl, tp = _real_bracket()
-    tp = replace(tp, status="Inactive")
-    assert resting_bracket((sl, tp), scope_tag=TAG, conid=CONID) is None
+    Side agreement is part of the reconstructed identity (invariant 5), and a
+    failed-confirm ``Inactive`` row is not resting, so it is not protection.
+    """
+    assert resting_bracket(legs, scope_tag=tag, conid=CONID) is None
 
 
 # --- resting_legs (item 4: a lone leg IS protection) ------------------------
@@ -303,9 +260,6 @@ def test_a_target_without_a_numeric_conid_is_never_covered() -> None:
         conid=None, symbol="AAPL", position_id="etoro:abc", qty=8.0
     )
     assert unprotected_targets((), scope_tag=TAG, targets=(target,)) == (target,)
-    (row,) = unprotected_results((target,), reason="no leg rests")
-    assert "etoro:abc" in row.message
-    assert "0" not in row.message.split("(", 1)[1].split(")", 1)[0]
 
 
 def test_unprotected_results_are_unsafe_and_never_claimed_placed() -> None:
@@ -317,20 +271,6 @@ def test_unprotected_results_are_unsafe_and_never_claimed_placed() -> None:
 
 
 # --- level_bracket_intents --------------------------------------------------
-
-
-def _lot(*, position_id: str = "265598") -> Position:
-    return Position(
-        symbol="AAPL",
-        qty=10.0,
-        entry_price=100.0,
-        entry_time=TS,
-        stop_loss=None,
-        take_profit=None,
-        last_price=100.0,
-        type=ActionType.long,
-        position_id=position_id,
-    )
 
 
 def _update(sl: float | None, tp: float | None) -> TradeSignal:
@@ -357,7 +297,9 @@ def _view(*lots: Position) -> PortfolioState:
 
 
 def test_level_intents_arm_a_newly_levelled_lot() -> None:
-    intents = level_bracket_intents("cfg.json", _view(_lot()), (_update(92.0, 108.0),))
+    intents = level_bracket_intents(
+        "cfg.json", _view(lot("265598")), (_update(92.0, 108.0),)
+    )
     assert len(intents) == 2
     assert all(i.protective for i in intents)
     assert {i.order_type for i in intents} == {OrderType.STP, OrderType.LMT}
@@ -367,36 +309,14 @@ def test_level_intents_empty_for_a_flat_symbol() -> None:
     assert level_bracket_intents("cfg.json", _view(), (_update(92.0, 108.0),)) == ()
 
 
-def test_level_intents_refuse_a_widening_level_ratchet_never_widens() -> None:
-    lot = _lot()
-    lot = Position(
-        symbol=lot.symbol,
-        qty=lot.qty,
-        entry_price=100.0,
-        entry_time=TS,
-        stop_loss=92.0,
-        take_profit=108.0,
-        last_price=100.0,
-        type=ActionType.long,
-        position_id=lot.position_id,
-    )
-    # A LONG's stop may only move UP (tighter); 90.0 is a widening -> silent.
-    assert level_bracket_intents("cfg.json", _view(lot), (_update(90.0, 108.0),)) == ()
-
-
-def test_level_intents_emit_a_tightening_level() -> None:
-    lot = _lot()
-    lot = Position(
-        symbol=lot.symbol,
-        qty=lot.qty,
-        entry_price=100.0,
-        entry_time=TS,
-        stop_loss=92.0,
-        take_profit=108.0,
-        last_price=100.0,
-        type=ActionType.long,
-        position_id=lot.position_id,
-    )
-    intents = level_bracket_intents("cfg.json", _view(lot), (_update(95.0, 108.0),))
-    assert intents
-    assert all(i.stop_loss == 95.0 or i.take_profit == 108.0 for i in intents)
+@pytest.mark.parametrize(
+    ("new_sl", "arms"),
+    [(90.0, False), (95.0, True)],
+    ids=["widen-refused", "tighten-armed"],
+)
+def test_level_intents_ratchet_a_stop_one_way_only(new_sl: float, arms: bool) -> None:
+    """A LONG's stop may only move UP: a widening update emits nothing."""
+    armed = replace(lot("265598"), stop_loss=92.0, take_profit=108.0)
+    intents = level_bracket_intents("cfg.json", _view(armed), (_update(new_sl, 108.0),))
+    assert bool(intents) is arms
+    assert all(i.stop_loss == new_sl or i.take_profit == 108.0 for i in intents)

@@ -38,13 +38,11 @@ def test_parse_warmup_days_spellings_and_whitespace() -> None:
     ["", "  ", "abc", "-1y", "90"],
 )
 def test_parse_warmup_days_rejects_garbage(bad: str) -> None:
-    """A garbage/unknown duration must raise a clear error, never default."""
     with pytest.raises(WarmupParseError, match="expected a calendar duration"):
         parse_warmup_days(bad)
 
 
 def test_parse_warmup_days_zero_is_legal() -> None:
-    """Zero is a legal no-op warmup; a sign is not accepted at all."""
     assert parse_warmup_days("0d") == 0.0
     assert parse_warmup_bars("0d", "1d") == 0
     with pytest.raises(WarmupParseError, match="expected a calendar duration"):
@@ -64,7 +62,6 @@ def test_bars_per_trading_day_interval_aware() -> None:
 
 
 def test_parse_warmup_bars_reference_values() -> None:
-    """The three documented reference conversions."""
     assert parse_warmup_bars("1y", "1d") == 261
     assert parse_warmup_bars("90d", "1d") == 65
     assert parse_warmup_bars("1y", "1h") == 1695
@@ -75,7 +72,6 @@ def test_parse_warmup_bars_reference_values() -> None:
 
 
 def test_parse_warmup_bars_counts_trading_days_not_calendar_days() -> None:
-    """The assumption under test: bars scale by 5/7 of calendar days for 1d."""
     for days, expect in ((7, 5), (14, 10), (70, 50), (365, 261)):
         assert parse_warmup_bars(f"{days}d", "1d") == expect
     # An intraday warmup is strictly longer in bars than the daily one.
@@ -83,11 +79,6 @@ def test_parse_warmup_bars_counts_trading_days_not_calendar_days() -> None:
 
 
 def test_parse_warmup_bars_never_under_counts_calendar_span() -> None:
-    """Guard the direction of the rounding: a warmup must cover its span.
-
-    For a 1d bar the bar count must be at least the number of trading days in
-    the span (never fewer) — under-counting reintroduces the cold-warmup bug.
-    """
     for days in (1, 3, 30, 90, 186, 365):
         trading_days = days * TRADING_DAYS_PER_WEEK
         assert parse_warmup_bars(f"{days}d", "1d") >= int(trading_days)

@@ -1,18 +1,3 @@
-"""Tests for the Chan (2013) Example 3.3 pairs-filter reproduction.
-
-Every test here is about the RECURSION — its convergence, its standardisation, its
-first-bar special case and its causality.  None of them is about P&L.
-
-Generator convention: a synthetic pair is drawn EXACTLY from the reference's model
-(items 3-4 of ``reference.md`` §2) — both states random-walk with ``Vw = delta/(1-delta)``
-and the observation carries ``N(0, ve)`` noise — so the filter's assumed model and the
-data-generating process are the same object.  Regressors are iid uniform rather than a
-random walk: a random walk drifts out of price scale over the sample and gives the
-intercept-regressor pair far worse conditioning, which muddies every measurement below.
-
-Measured numbers quoted in docstrings are the values asserted on this exact design.
-"""
-
 from __future__ import annotations
 
 import math
@@ -34,8 +19,6 @@ from src.indicators.kalman.chan_pairs import (
 
 @dataclass(frozen=True)
 class _SeriesConfig:
-    """Synthetic pair-series generator settings for the Chan recursion tests."""
-
     n: int = 5000
     delta: float = DELTA
     seed: int = 0
@@ -48,7 +31,6 @@ class _SeriesConfig:
 
 
 def _ols_slope(xs: list[float], ys: list[float]) -> float:
-    """Full-sample OLS slope of y on x, computed from the normal equations."""
     n = len(xs)
     mx = sum(xs) / n
     my = sum(ys) / n
@@ -60,11 +42,6 @@ def _ols_slope(xs: list[float], ys: list[float]) -> float:
 def _model_series(
     cfg: _SeriesConfig,
 ) -> tuple[list[float], list[float], list[float]]:
-    """Draw ``(x, y, beta_path)`` exactly from the reference's model (items 3-4).
-
-    ``drift=False`` freezes the states on purpose: that is the ``Vw = 0`` instance of
-    the same model, the one place where a *single* generating beta exists to converge to.
-    """
     rng = random.Random(cfg.seed)
     sd = math.sqrt(cfg.delta / (1.0 - cfg.delta)) if cfg.drift else 0.0
     beta_t, alpha_t = cfg.beta, cfg.alpha
@@ -84,16 +61,6 @@ def _model_series(
 
 @pytest.mark.slow
 def test_beta_converges_to_generating_beta() -> None:
-    """The filter's beta must track the beta that generated the series.
-
-    Model and filter share ``delta = 1e-4`` (items 3-4), so the only error left is
-    estimation error.  Two targets: the *path* (the states drift, so the last true beta
-    is the honest target) and the frozen ``Vw = 0`` instance, where beta is one number.
-
-    Measured over 10 seeds x 5000 bars: mean relative tracking error 1.31e-3
-    (max 2.04e-3) against the path, and 2.23e-4 (max 4.24e-4) against a frozen
-    beta of 1.7.
-    """
     path_err = []
     frozen_err = []
     for seed in range(10):
@@ -128,18 +95,6 @@ def _ols_limit_rel_err(n: int, config: ChanPairsConfig, seed: int = 7) -> float:
 
 
 def test_vw_to_zero_reduces_to_ols() -> None:
-    """``delta = 1e-12`` must reproduce the OLS slope, i.e. recursive least squares.
-
-    This is the assertion that fails on a reversed predict/update order or a
-    transposed F: either one destroys the least-squares correspondence completely.
-
-    The bar count is not free.  Item 5's ``P0 = 0`` is an infinitely strong prior at
-    ``theta = 0``, so the filter only becomes OLS once the data have out-voted it —
-    which takes ``~ t^2 * Vw * var(x) / Ve >> 1`` bars.  Measured at the reference's
-    ``Ve = 1e-3``: |beta - OLS|/OLS = 1.4e-2 at both 2,000 and 200,000 bars, 2.4e-5
-    only at 2,000,000.  A precise observation (``Ve = 1e-9``) releases the prior at
-    once, so the limit is reached inside a testable sample: 5.9e-15 at 20,000 bars.
-    """
     assert _ols_limit_rel_err(20_000, ChanPairsConfig(delta=1e-12, ve=1e-9)) < 1e-6
     # Same recursion at the reference's Ve after 2,000 bars is NOT OLS yet: the
     # zero prior still holds beta ~1.5% high.  Pinned so neither direction can drift.
@@ -153,16 +108,6 @@ def test_vw_to_zero_reduces_to_ols() -> None:
 
 @pytest.mark.slow
 def test_z_is_standard_normal_on_white_noise() -> None:
-    """``z = e/S`` must have the normal tail rates when the model is right.
-
-    Data are drawn from the model with the filter's own ``delta``, so the standardised
-    innovations are exactly standard normal by construction — any error in ``S``
-    (wrong F R F' term, missing Ve, R instead of R+Vw) breaks the rates.
-
-    Measured over 10 seeds x 5000 bars (first 1000 bars of each discarded: the
-    ``P0 = 0`` start is not yet consistent): |z| > 1 for 0.3219 of bars and
-    |z| > 2 for 0.0456, with sd(z) = 1.007.
-    """
     zs: list[float] = []
     for seed in range(10):
         xs, ys, _ = _model_series(_SeriesConfig(seed=seed))
@@ -187,19 +132,6 @@ def test_z_is_standard_normal_on_white_noise() -> None:
 
 
 def test_first_bar_zero_prior_and_second_bar_R() -> None:
-    """Item 5: bar 1 has ``R = 0`` (not ``Vw``), and every later bar has ``R = P + Vw``.
-
-    Bar 1: ``R = 0`` makes ``K = 0``, so theta stays exactly ``(0, 0)`` and ``P`` stays
-    exactly zero; the innovation is therefore ``y1 - 0`` and ``S1 = sqrt(Ve)``
-    (measured 0.031623).  A filter that used ``Vw`` on bar 1 instead would move beta
-    off zero on the very first bar (beta1 = 1.0007, S1 = 1.00505 on this input, a 32x
-    wider band): the exact zeros below are what rules that out.
-
-    Bar 3 pins the *recurring* rule, ``R = P + Vw``.  ``P`` after bar 2 is non-zero
-    (beta 9.08e-8, alpha 1.0000e-4), so ``S3 = sqrt(F3 P2 F3' + F3 Vw F3' + Ve)`` =
-    0.105792, against 0.105361 for a filter that re-added ``Vw`` alone: a small but
-    exact-to-2e-11 discriminator (P has already collapsed in the beta direction).
-    """
     vw = DELTA / (1.0 - DELTA)
     x1, y1 = 100.0, 101.0
     x2, y2 = 110.0, 112.0
@@ -237,11 +169,6 @@ def test_first_bar_zero_prior_and_second_bar_R() -> None:
 
 
 def test_prefix_filtering_matches_full_series() -> None:
-    """Filtering a prefix must give the same ``theta_t`` as filtering the full series.
-
-    No future bar may reach an earlier state: the recursion is one-way, so a filter
-    fed bars 1..t sees exactly the state the full run had at t.
-    """
     xs, ys, _ = _model_series(_SeriesConfig(n=200, seed=3))
     full = ChanPairsFilter()
     states: list[ChanPairsState] = []

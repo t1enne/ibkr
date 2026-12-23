@@ -1,0 +1,13 @@
+{
+  "long_aapl": [{"conid": 265598, "contractDesc": "AAPL", "position": 1}],
+  "short_aapl_1": [{"conid": 265598, "contractDesc": "AAPL", "position": -1}],
+  "long_aapl_6": [{"conid": 265598, "contractDesc": "AAPL", "position": 6}],
+  "long_aapl_5": [{"conid": 265598, "contractDesc": "AAPL", "position": 5}],
+  "long_aapl_60": [{"conid": 265598, "contractDesc": "AAPL", "position": 60}],
+  "long_aapl_half": [{"conid": 265598, "contractDesc": "AAPL", "position": 0.5}],
+  "short_aapl_5": [{"conid": 265598, "contractDesc": "AAPL", "position": -5}],
+  "aapl_60_short_40": [
+    {"conid": 265598, "contractDesc": "AAPL", "position": 60},
+    {"conid": 265598, "contractDesc": "AAPL", "position": -40}
+  ]
+}

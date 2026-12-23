@@ -31,7 +31,7 @@ import math
 import os
 import sqlite3
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -104,14 +104,14 @@ _FLAT_QTY_EPS = 1e-9
 #: more, so a genuinely different level still fails closed.
 _BROKER_RATE_TOL = 0.01
 #: Bounded GET-only settle poll (spec §B.8): reads at 0, 0.5, 1.5, 3.5, 6.5,
-#: 9.5, 12s — capture lag evidence ~6-10s. Tests monkeypatch this tuple.
+#: 9.5, 12s — capture lag evidence ~6-10s. Tests inject a no-op ``_sleep_fn``.
 _SETTLE_DELAYS_S = (0.5, 1.0, 2.0, 3.0, 3.0, 2.5)
 #: Batched open reconcile: exactly FIVE GET-only reads — one immediate, then
 #: one per backoff delay (1, 2, 4, 8s => reads at 0, 1, 3, 7, 15s). eToro
 #: attaches inline SL/TP seconds AFTER the lot appears (2026-12-21 demo
 #: AUDC/IONS shorts), so a single read raced to a false UNPROTECTED; bounded
-#: to ~15s so genuinely absent levels still fail closed. Tests monkeypatch
-#: this tuple or ``_sleep`` — never sleep real time.
+#: to ~15s so genuinely absent levels still fail closed. Tests inject a
+#: no-op ``_sleep_fn`` on the adapter — never sleep real time.
 _RECONCILE_BACKOFF_S = (1.0, 2.0, 4.0, 8.0)
 #: Pre-POST price-sanity tolerance (docs/etoro-btc-tape-diagnosis.md §5c):
 #: the DB close the engine sized off must sit within this relative distance
@@ -128,8 +128,18 @@ _CRYPTO_TYPE_IDS = frozenset({10})
 
 
 async def _sleep(seconds: float) -> None:
-    """Sleep seam for the settle poll (tests monkeypatch; no fake-time pattern)."""
+    """Sleep seam for the settle poll: the adapter's default ``_sleep_fn``."""
     await asyncio.sleep(seconds)
+
+
+@dataclass(frozen=True)
+class _PollPlan[T]:
+    """One bounded settle poll: the fold, its two transitions and delays."""
+
+    state: T
+    step: Callable[[T, Result[AccountBook, FeedError]], T]
+    done: Callable[[T], bool]
+    delays: tuple[float, ...]
 
 
 @dataclass(frozen=True)
@@ -1475,6 +1485,8 @@ class EtoroAdapter:
     #: instrumentID -> instrumentTypeID memo, filled by the resolver. Survives
     #: the whole adapter (built per cycle), not just one placement call.
     _types: dict[str, int | None] = field(default_factory=dict)
+    #: Settle-poll sleep seam; production awaits asyncio, tests inject a no-op.
+    _sleep_fn: Callable[[float], Awaitable[None]] = _sleep
 
     @property
     def ownership(self) -> BookOwnership:
@@ -1808,24 +1820,19 @@ class EtoroAdapter:
         order_id, costs = _parse_open_response(body)
         return replace(request, order_id=order_id, costs=costs)
 
-    async def _poll_reads[T](
-        self,
-        state: T,
-        step: Callable[[T, Result[AccountBook, FeedError]], T],
-        done: Callable[[T], bool],
-        delays: tuple[float, ...],
-    ) -> T:
+    async def _poll_reads[T](self, plan: _PollPlan[T]) -> T:
         """Bounded GET-only settle poll (§B.8): immediate read then one per
         backoff delay (``len(delays) + 1`` attempts), applying ``step`` to
         every read's result until ``done`` or exhaustion. NEVER re-POSTs; a
         failed read is surfaced to ``step`` and polling continues."""
-        attempts = len(delays) + 1
+        attempts = len(plan.delays) + 1
+        state = plan.state
         for attempt in range(attempts):
             fetched = await self._read_account(marks=False)
-            state = step(state, fetched)
-            if done(state) or attempt == attempts - 1:
+            state = plan.step(state, fetched)
+            if plan.done(state) or attempt == attempts - 1:
                 break
-            await _sleep(delays[attempt])
+            await self._sleep_fn(plan.delays[attempt])
         return state
 
     def _batch_row(
@@ -1909,10 +1916,12 @@ class EtoroAdapter:
             return tuple(still), latest
 
         active, account = await self._poll_reads(
-            state=initial,
-            step=_step,
-            done=lambda state: not state[0],
-            delays=_RECONCILE_BACKOFF_S,
+            _PollPlan(
+                state=initial,
+                step=_step,
+                done=lambda state: not state[0],
+                delays=_RECONCILE_BACKOFF_S,
+            )
         )
         for idx in active:
             settled[idx] = self._unsettled_open_row(pending[idx], account)
@@ -1971,10 +1980,12 @@ class EtoroAdapter:
 
         state: Result[AccountBook, FeedError] | None = None
         fetched = await self._poll_reads(
-            state=state,
-            step=lambda _previous, result: result,
-            done=lambda current: isinstance(current, Ok) and _done(current.value),
-            delays=_SETTLE_DELAYS_S,
+            _PollPlan(
+                state=state,
+                step=lambda _previous, result: result,
+                done=lambda current: isinstance(current, Ok) and _done(current.value),
+                delays=_SETTLE_DELAYS_S,
+            )
         )
         assert fetched is not None
         if isinstance(fetched, Err):

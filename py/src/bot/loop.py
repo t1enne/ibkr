@@ -338,7 +338,7 @@ def _loop_body(registry: BotRegistry, life: _Life) -> int:
         # An unaligned bot starts its first cycle immediately; every other wait
         # (including an aligned bot's first) goes through ``_wait``.
         if (not initial or aligns_to_grid(life.cfg, life.options)) and _wait(
-            registry, life, wake_at, announce=initial
+            _WaitSpec(registry, life, wake_at, initial)
         ):
             life.journal.emit("INFO", "stop.observed", {})
             return 0
@@ -408,13 +408,17 @@ def _poll_sleep(registry: BotRegistry, life: _Life, seconds: float) -> bool:
     return False
 
 
-def _wait(
-    registry: BotRegistry,
-    life: _Life,
-    wake_at: pd.Timestamp | None = None,
-    *,
-    announce: bool = False,
-) -> bool:
+@dataclass(frozen=True)
+class _WaitSpec:
+    """Everything one wait needs: registry, life, deferred wake and announce."""
+
+    registry: BotRegistry
+    life: _Life
+    wake_at: pd.Timestamp | None = None
+    announce: bool = False
+
+
+def _wait(spec: _WaitSpec) -> bool:
     """Wait for the next cycle in stop-poll chunks; True on a stop flag.
 
     A grid-aligned intraday cadence waits until the next session-grid boundary
@@ -425,19 +429,20 @@ def _wait(
     spin. The flag is read ONLY between chunks, never inside a cycle: no live
     cycle is interrupted between placement and ``_persist``.
     """
+    life = spec.life
     now = life.now()
     if aligns_to_grid(life.cfg, life.options):
         target = next_aligned_wake(now, life.cadence.interval_s, life.cfg.exchange)
-        if announce:
+        if spec.announce:
             life.journal.emit("INFO", "align.wait", {"at": target.isoformat()})
         seconds = max(0.0, (target - now).total_seconds())
     else:
         seconds = float(life.cadence.interval_s)
-    if wake_at is not None:
-        remaining = (wake_at - now).total_seconds()
+    if spec.wake_at is not None:
+        remaining = (spec.wake_at - now).total_seconds()
         if remaining > 0.0:
             seconds = min(seconds, max(_MIN_DEFERRED_SLEEP_SECONDS, remaining))
-    return _poll_sleep(registry, life, seconds)
+    return _poll_sleep(spec.registry, life, seconds)
 
 
 type _Transition = Literal["continue", "exhausted", "terminal"]

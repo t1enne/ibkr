@@ -23,8 +23,6 @@ from src.bt.regime.types import (
 
 @dataclass(frozen=True)
 class _SeriesSpec:
-    """Synthetic price-series shape: bar count, total drift, vol and RNG seed."""
-
     n_bars: int
     drift: float = 0.0
     vol: float = 0.01
@@ -166,13 +164,6 @@ def test_hmm_too_short():
 
 
 def test_hmm_warmup_boundary_accounts_for_feature_warmup():
-    """The guard must cover the feature warmup, not just ``min_train_size``.
-
-    ``_create_features`` drops ``max(vol_window, momentum_window)`` rows, so the
-    band ``[min_train_size, min_train_size + feature_warmup)`` used to pass the
-    guard and then raise ValueError inside ``fit``. One bar below the boundary
-    must return -1; at and above it the fit must run.
-    """
     feature_warmup = 20  # max(vol_window=20, momentum_window=10)
     boundary = 252 + feature_warmup
 

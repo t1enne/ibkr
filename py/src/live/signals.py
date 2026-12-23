@@ -34,7 +34,7 @@ over the live missing-leg price; any missing input drops the row (fail closed).
 from __future__ import annotations
 
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import pandas as pd
 
@@ -48,6 +48,21 @@ from src.utils import parse_timestamp
 
 #: Actions that carry an order decision (never emitted as ``flat``).
 ACTIONABLE: frozenset[SignalAction] = frozenset({"long", "short", "close"})
+
+
+@dataclass(frozen=True)
+class ScreenProjection:
+    """One screen run's rows plus the feed and book they must be read against.
+
+    The feed (``state`` + ``base_iv``) is the one the screen ACTUALLY ran on, so
+    a ref price can never come from the raw config's research base interval.
+    """
+
+    rows: tuple[ScreenRow, ...]
+    state: BacktestState
+    base_iv: str
+    book: PortfolioState | None = None
+    max_age_days: int | None = None
 
 
 def live_signals(
@@ -80,36 +95,46 @@ def live_signals(
             initial_state=None if book is None else _seed_state(book, config),
         )
     )
-    rows, state = screen.rows, screen.state
-    # The ref price must come from the feed the screen ACTUALLY ran on (its
-    # resolved bars, i.e. ``exec_bars`` when declared), never the raw config's
-    # research base interval.
-    base_iv = screen.config.bars[0]
+    return project_signals(
+        ScreenProjection(
+            rows=screen.rows,
+            state=screen.state,
+            # The ref price must come from the feed the screen ACTUALLY ran on
+            # (its resolved bars, i.e. ``exec_bars`` when declared), never the
+            # raw config's research base interval.
+            base_iv=screen.config.bars[0],
+            book=book,
+            max_age_days=max_age_days,
+        )
+    )
+
+
+def project_signals(projection: ScreenProjection) -> tuple[LiveSignal, ...]:
+    """Project one screen run's rows into actionable ``LiveSignal``s (pure).
+
+    Repair rows are decided from the CURRENT live book (see module docstring);
+    every other row passes the local age filter and is priced off the feed.
+    """
     out: list[LiveSignal] = []
-    for row in rows:
+    for row in projection.rows:
         if row.tag.startswith(REPAIR_TAG_PREFIX):
-            repair = _repair_signal(row, state, base_iv, book)
+            repair = _repair_signal(row, projection)
             if repair is not None:
                 out.append(repair)
             continue
-        if not _is_fresh(row, max_age_days):
+        if not _is_fresh(row, projection.max_age_days):
             continue
         action = _action_of(row)
         if action is None or action not in ACTIONABLE:
             continue
-        price = _ref_price(state, row.symbol, base_iv)
+        price = _ref_price(projection.state, row.symbol, projection.base_iv)
         if price is None:
             continue
         out.append(_to_live_signal(row, action, price))
     return tuple(out)
 
 
-def _repair_signal(
-    row: ScreenRow,
-    state: BacktestState,
-    base_iv: str,
-    book: PortfolioState | None,
-) -> LiveSignal | None:
+def _repair_signal(row: ScreenRow, projection: ScreenProjection) -> LiveSignal | None:
     """A half-open repair row -> ``LiveSignal``; ``None`` drops it (fail closed).
 
     The repair is decided from the CURRENT live book, so it skips the age filter
@@ -121,10 +146,11 @@ def _repair_signal(
     action = _action_of(row)
     if action is None:
         return None
+    book = projection.book
     if book is None or not book.positions.get(held_sym):
         return None
-    missing_price = _ref_price(state, row.symbol, base_iv)
-    held_price = _ref_price(state, held_sym, base_iv)
+    missing_price = _ref_price(projection.state, row.symbol, projection.base_iv)
+    held_price = _ref_price(projection.state, held_sym, projection.base_iv)
     if missing_price is None or held_price is None:
         return None
     held_qty = sum(abs(lot.qty) for lot in book.positions[held_sym])

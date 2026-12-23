@@ -1,11 +1,6 @@
 """Shared wiring for the ``IbkrBroker`` critical-path tests.
 
-Every test drives the REAL client through ``respx`` against the captured
-gateway fixtures; no live call is made and no session is touched. The helpers
-here are the ones the removed monolithic module used to carry inline: the broker
-construction (no durable ``intents=`` store — the broker is the source of
-truth), the empty executions/positions defaults a bare ``place`` reads, and the
-intent/book builders.
+Real client + respx over JSON fixtures; no live call, no inline payload.
 """
 
 from __future__ import annotations
@@ -36,8 +31,7 @@ ACCOUNT = "DU452563"
 SCOPE = "momentum"
 CYCLE_TS = cast("pd.Timestamp", pd.Timestamp("2024-06-03T14:30:00Z"))
 ORDER_ID = "979320001"
-#: The conid the injected ``_conid`` resolves every ticker to. It is the book's
-#: lot handle, so a filled open reports it (not the IBKR order id).
+#: The conid the injected ``_conid`` resolves every ticker to (the lot handle).
 CONID = 265598
 
 SUBMIT = f"{BASE}iserver/account/{ACCOUNT}/orders"
@@ -49,79 +43,109 @@ TRADES = f"{BASE}iserver/account/trades"
 
 _FIXTURES = Path(__file__).parent / "fixtures"
 
-#: Zero friction/commission: the cohort-scale tests reduce to the raw arithmetic.
+#: Zero friction/commission: the cohort-scale tests reduce to raw arithmetic.
 FLAT_PARAMS = ExecutionParams(
     spread_bps=0.0, slippage_bps=0.0, commission_model=FixedCommission(0.0)
 )
 
 
-def captured_working_order(ref: str, order_id: str = ORDER_ID) -> dict[str, object]:
-    """A REAL captured working-order row (gateway build 10.50.1a) for our key.
+def fixture(name: str, key: str | None = None) -> object:
+    body = json.loads((_FIXTURES / name).read_text())
+    return body if key is None else cast("dict[str, object]", body)[key]
 
-    Row 0 of the captured fixture is OURS (it carries ``order_ref``); its field
-    SET is the gateway's, so a test can no longer invent a ``cOID`` key — the
-    hand-built mocks that injected ``cOID`` are exactly what hid the parser
-    reading the wrong field.
-    """
-    rows = json.loads((_FIXTURES / "gateway_working_orders.json").read_text())["orders"]
+
+def json_response(body: object, status: int = 200) -> httpx.Response:
+    return httpx.Response(status, json=body)
+
+
+def response(name: str, key: str | None = None, status: int = 200) -> httpx.Response:
+    return json_response(fixture(name, key), status)
+
+
+def orders_response(*rows: object, status: int = 200) -> httpx.Response:
+    body: dict[str, object] = {"orders": list(rows)}
+    return json_response(body, status)
+
+
+def trades_response(*trades: object) -> httpx.Response:
+    body: dict[str, object] = {"trades": list(trades)}
+    return json_response(body)
+
+
+def captured_working_order(ref: str, order_id: str = ORDER_ID) -> dict[str, object]:
+    rows = cast(
+        "list[dict[str, object]]", fixture("gateway_working_orders.json", "orders")
+    )
     ours = dict(rows[0])
     ours["order_ref"] = ref
     ours["orderId"] = int(order_id)
     return ours
 
 
+def captured_trade(ref: str) -> dict[str, object]:
+    row = dict(cast("dict[str, object]", fixture("account.json", "trade_row")))
+    row["order_ref"] = ref
+    return row
+
+
 @pytest.fixture(autouse=True)
 def _default_empty_executions():
-    """Defaults for the two reads a bare ``place`` makes.
-
-    The executions window is empty: ``place`` sweeps it before minting whenever
-    no working order carries the key's prefix, so an empty read means no lost
-    predecessor and most tests proceed to submit. The account is FLAT: the OPEN
-    exposure cross-check sees no unexplained net. A test that needs a position
-    re-mocks the same ``POSITIONS`` route (respx overrides it in place).
-    """
-    respx.get(TRADES).mock(return_value=httpx.Response(200, json={"trades": []}))
-    respx.get(POSITIONS).mock(return_value=httpx.Response(200, json=[]))
+    respx.get(TRADES).mock(return_value=response("responses.json", "empty_trades"))
+    respx.get(POSITIONS).mock(return_value=response("responses.json", "empty_list"))
     yield
 
 
-def mock_no_working_orders() -> None:
-    """Pre-flight sees no working order carrying our ref (a fresh submit)."""
-    respx.get(OPEN_ORDERS).mock(return_value=httpx.Response(200, json={"orders": []}))
+def working_order_appears(ref: str) -> None:
+    """Working-orders read: empty BEFORE the POST, then OURS lands (filled)."""
+    respx.get(OPEN_ORDERS).mock(
+        side_effect=[
+            response("responses.json", "empty_orders"),
+            orders_response(captured_working_order(ref)),
+        ]
+    )
+    respx.get(STATUS).mock(return_value=json_response(filled_status()))
 
 
-def mock_long_position() -> None:
-    """A non-flat account position so the close safety guard lets a close through."""
-    respx.get(POSITIONS).mock(
-        return_value=httpx.Response(
-            200,
-            json=[{"conid": CONID, "contractDesc": "AAPL", "position": 1}],
-        )
+def mock_portfolio_reads(
+    summary: str = "summary_zero",
+    positions: tuple[str, str] = ("responses.json", "empty_list"),
+) -> None:
+    """The gateway's account read over captured fixtures (either body overridable)."""
+    respx.get(f"{BASE}portfolio/DU1/summary").mock(
+        return_value=response("responses.json", summary)
+    )
+    respx.post(f"{BASE}portfolio/DU1/positions/invalidate").mock(
+        return_value=response("responses.json", "empty")
+    )
+    respx.get(f"{BASE}portfolio/DU1/positions/0").mock(
+        return_value=response(*positions)
     )
 
 
-def mock_flip_positions() -> None:
-    """The account FLIPS flat once our close fills: long 1, then nothing.
+def mock_no_working_orders() -> None:
+    respx.get(OPEN_ORDERS).mock(return_value=response("responses.json", "empty_orders"))
 
-    A close->open flip places and awaits the close to terminal BEFORE the open's
-    guard runs, so the account has already applied our close (flat) while the
-    book still shows the pre-close lot. Serving the post-close account to the
-    open's guard is what a real flip looks like.
-    """
+
+def submit_ok() -> respx.Route:
+    return respx.post(SUBMIT).mock(
+        return_value=response("responses.json", "submit_accepted")
+    )
+
+
+def status_filled() -> respx.Route:
+    return respx.get(STATUS).mock(return_value=response("responses.json", "filled"))
+
+
+def mock_flip_positions() -> None:
     respx.get(POSITIONS).mock(
         side_effect=[
-            httpx.Response(
-                200,
-                json=[{"conid": CONID, "contractDesc": "AAPL", "position": 1}],
-            ),
-            httpx.Response(200, json=[]),
+            response("positions.json", "long_aapl"),
+            response("responses.json", "empty_list"),
         ]
     )
 
 
 class FakeExposure:
-    """A ``BookExposure`` with a fixed net on every conid (default: flat)."""
-
     def __init__(self, net: float = 0.0) -> None:
         self._net = net
 
@@ -130,7 +154,6 @@ class FakeExposure:
 
 
 async def _conid(_ticker: str, _venue: str | None = None) -> int:
-    """A fixed conid for every (bare symbol, venue) a test routes."""
     return CONID
 
 
@@ -140,12 +163,7 @@ async def _no_sleep(_seconds: float) -> None:
 
 @dataclass(frozen=True)
 class BrokerCase:
-    """The per-test overrides one ``IbkrBroker`` fixture is built from.
-
-    Every field defaults to the captured-fixture wiring (US path, flat account,
-    no friction, simulated deadline, fixed clock, no-op log); a test replaces
-    only the knob it is exercising.
-    """
+    """Per-test overrides over the captured-fixture broker wiring."""
 
     dry_run: bool = False
     allow_oth: bool = False
@@ -164,13 +182,6 @@ DEFAULT_BROKER = BrokerCase()
 
 
 def broker(case: BrokerCase = DEFAULT_BROKER) -> IbkrBroker:
-    """An ``IbkrBroker`` wired to the captured-fixture respx routes.
-
-    There is no durable open-order store to inject: the broker itself decides an
-    order's existence from its reads (working orders, then the executions
-    sweep). ``conid_lookup``, ``exchange`` and ``symbols`` are the venue seam: a
-    default broker is the US path (fixed conid, no venue, no translation).
-    """
     return IbkrBroker(
         IbkrBrokerConfig(
             client=IbkrClient(IbkrClientConfig(base_url=BASE, account=ACCOUNT)),
@@ -206,7 +217,6 @@ def open_intent(decision_ts: pd.Timestamp | None = None) -> OrderIntent:
 
 
 def sized_open(symbol: str, qty: float, bound: float) -> OrderIntent:
-    """An OPEN intent sized against ``bound`` (the shared ``view.cash``)."""
     return OrderIntent(
         symbol=symbol,
         action=ActionType.long,
@@ -230,19 +240,10 @@ def close_intent(
     )
 
 
-def book(positions: dict[str, tuple[Position, ...]]) -> PortfolioState:
+def long_lot(position_id: str = "555000111", qty: float = 1.0) -> PortfolioState:
     return PortfolioState(
         cash=1000.0,
-        positions=positions,
-        trades=(),
-        equity_curve=(),
-        initial_capital=1000.0,
-    )
-
-
-def long_lot(position_id: str = "555000111", qty: float = 1.0) -> PortfolioState:
-    return book(
-        {
+        positions={
             "AAPL": (
                 Position(
                     symbol="AAPL",
@@ -256,7 +257,10 @@ def long_lot(position_id: str = "555000111", qty: float = 1.0) -> PortfolioState
                     position_id=position_id,
                 ),
             )
-        }
+        },
+        trades=(),
+        equity_curve=(),
+        initial_capital=1000.0,
     )
 
 
@@ -272,13 +276,11 @@ def filled_status(qty: str = "1", price: str = "100.5") -> dict[str, object]:
 
 
 def failure(error: object) -> FeedError:
-    """The ``FeedError`` inside an ``Err`` result (asserted, never guessed)."""
     assert isinstance(error, Err)
     return cast("FeedError", error.error)
 
 
 def ok_result(result: Result[OrderResult, FeedError]) -> OrderResult:
-    """The ``OrderResult`` inside an ``Ok`` result (asserted, never guessed)."""
     assert isinstance(result, Ok)
     return cast("OrderResult", result.value)
 
@@ -286,6 +288,5 @@ def ok_result(result: Result[OrderResult, FeedError]) -> OrderResult:
 def cohort_ok(
     result: Result[tuple[OrderResult, ...], FeedError],
 ) -> tuple[OrderResult, ...]:
-    """The ``OrderResult`` tuple inside an ``Ok`` cohort result (asserted)."""
     assert isinstance(result, Ok)
     return cast("tuple[OrderResult, ...]", result.value)

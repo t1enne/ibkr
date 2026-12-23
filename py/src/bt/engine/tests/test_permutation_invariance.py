@@ -1,21 +1,3 @@
-"""Repo-level guard: a real strategy's results must not depend on symbol order.
-
-The engine bug this pins existed for the life of the repo and was invisible
-because nobody permuted a symbol list. Allocating a bar's concurrent entries
-sequentially meant whichever symbol appeared first in ``config.symbols`` won
-the cash race, so the same strategy on the same data returned anything from
-32% to 79% annual depending only on list order.
-
-Scope of this file: END-TO-END, through the real strategy-module registry and
-the real engine, on a synthetic multi-symbol feed. The lower-level unit tests
-live in ``test_cohort_settlement.py``; this suite exists so that a regression
-in ANY layer between signal emission and fill settlement (DSL sizing, cohort
-grouping, allocation, execution) shows up as a failed permutation assertion
-rather than as a silently different backtest number.
-
-Fast by construction: synthetic daily frames, no DB, no strategy JSON files.
-"""
-
 from dataclasses import dataclass
 
 import pandas as pd
@@ -62,12 +44,6 @@ class _Mod:
 
 
 def _feed(symbols: list[str], n: int = 30) -> pd.DataFrame:
-    """Daily feed; price path varies per symbol so sizing differs across names.
-
-    The slope is a function of the SYMBOL IDENTITY alone, so calling this with a
-    permutation of ``symbols`` returns the same columns: permuting
-    ``config.symbols`` permutes dispatch order only, never the data.
-    """
     idx = pd.date_range("2025-01-01", periods=n, freq="D")
     data: dict = {}
     for sym in symbols:
@@ -89,14 +65,6 @@ def _feed(symbols: list[str], n: int = 30) -> pd.DataFrame:
 
 @strategy(stateful=True)
 def _burst(ctx: StrategyContext):
-    """Enter the WHOLE book on two separate bars, then exit everything.
-
-    Two bursts (not one) so the second cohort is sized off a book already
-    changed by the first — the compounding path the old cash race corrupted.
-    The schedule reads only the bar counter, never the symbol list, so the
-    strategy is identical under permutation; only the engine's handling of
-    order is under test.
-    """
     n = ctx.shared.setdefault("_n", 0)
     ctx.shared["_n"] = n + 1
     if n in (0, 5):
@@ -144,12 +112,6 @@ def _ledger(symbols: list[str]):
 
 
 def test_permutation_exercises_multi_open_cohorts():
-    """The guard is only meaningful if concurrent opens actually compete.
-
-    Every burst enters the whole book on one bar, so each burst is a
-    multi-open cohort sharing a single book — precisely the group whose
-    settlement was order-dependent before the fix.
-    """
     pf = _run(SYMBOLS).final_state.portfolio
     by_bar: dict = {}
     for t in pf.trades:

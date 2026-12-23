@@ -20,9 +20,11 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from src.data.ibkr.client import IbkrClient, IbkrError, is_authenticated
 from src.data.ibkr.login import TradingMode, login_from_env
@@ -53,7 +55,19 @@ def run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, check=True, text=True)
 
 
-async def tickle_auth(client: IbkrClient) -> bool:
+class SessionClient(Protocol):
+    """The slice of ``IbkrClient`` the session bring-up needs (fakeable)."""
+
+    async def tickle(self) -> dict[str, object]:
+        """Probe the session; the body is the gateway's auth payload."""
+        ...
+
+    async def aclose(self) -> None:
+        """Release the client's connection pool."""
+        ...
+
+
+async def tickle_auth(client: SessionClient) -> bool:
     """True if the gateway is up AND reports an authenticated session.
 
     ``is_authenticated`` accepts both gateway shapes (the flat ``authenticated``
@@ -67,7 +81,7 @@ async def tickle_auth(client: IbkrClient) -> bool:
     return is_authenticated(body)
 
 
-async def gw_responding(client: IbkrClient) -> bool:
+async def gw_responding(client: SessionClient) -> bool:
     """True if the endpoint answers at all (unauthenticated gateway returns 401)."""
     try:
         await client.tickle()
@@ -235,21 +249,35 @@ def _bounce_stale() -> None:
         raise GatewayStartError(f"podman compose restart failed: {exc}") from exc
 
 
-async def _wait_until_reachable(client: IbkrClient, timeout: int) -> None:
+async def _wait_until_reachable(
+    client: SessionClient,
+    timeout: int,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> None:
     """Poll until the gateway answers (401 counts) or fail after *timeout*s."""
     waited = 0
     while waited < timeout and not await gw_responding(client):
-        await asyncio.sleep(2)
+        await sleep(2)
         waited += 2
     if not await gw_responding(client):
         raise GatewayStartError(f"Gateway did not become reachable within {timeout}s.")
 
 
+@dataclass(frozen=True)
+class GatewaySessionOptions:
+    """Timeout, env path and injected session ports for one bring-up."""
+
+    timeout: int = GATEWAY_TIMEOUT
+    env_path: Path | str = ENV_PATH
+    make_client: Callable[[], SessionClient] = IbkrClient
+    login: Callable[..., Awaitable[None]] = login_from_env
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+
+
 async def ensure_gateway_session(
     mode: TradingMode | None = None,
     *,
-    timeout: int = GATEWAY_TIMEOUT,
-    env_path: Path | str = ENV_PATH,
+    options: GatewaySessionOptions = GatewaySessionOptions(),
 ) -> GatewayAction:
     """Bring the gateway up and log the session in when it is unauthenticated.
 
@@ -268,7 +296,7 @@ async def ensure_gateway_session(
     Raises ``GatewayStartError`` instead of ``sys.exit``: the caller owns the exit
     code. Account-side state is never touched.
     """
-    client = IbkrClient()
+    client = options.make_client()
     try:
         try:
             up = _container_up()
@@ -295,7 +323,7 @@ async def ensure_gateway_session(
 
         # ``asyncio.sleep`` (not ``time.sleep``) so the coroutine yields instead of
         # blocking the loop it runs on.
-        await _wait_until_reachable(client, timeout)
+        await _wait_until_reachable(client, options.timeout, options.sleep)
 
         if await tickle_auth(client):
             log("Gateway authenticated after start — skipping login.")
@@ -304,10 +332,10 @@ async def ensure_gateway_session(
         log("No authenticated session — running the Playwright login.")
         # ``login_from_env`` is a coroutine: AWAIT it. Calling ``asyncio.run`` here
         # would nest event loops inside this running loop and raise RuntimeError.
-        await login_from_env(mode=mode, env_path=env_path)
-        await asyncio.sleep(5)
+        await options.login(mode=mode, env_path=options.env_path)
+        await options.sleep(5)
         if not await tickle_auth(client):
-            await asyncio.sleep(5)
+            await options.sleep(5)
             raise GatewayStartError(
                 "Login ran but /tickle still reports unauthenticated."
             )

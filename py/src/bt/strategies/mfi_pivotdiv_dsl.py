@@ -167,7 +167,6 @@ from src.bt.strategies.divergence_geometry import (
     DivergenceInputs,
     DivergenceParams,
     FractalSpec,
-    Pivot,
     PivotPair,
     PivotScanner,
     Side,
@@ -231,6 +230,16 @@ class _Bar:
     mfi: np.ndarray  # MFI series, same length as ``prices``
     volumes: np.ndarray  # volume series, same length
     spread_pct: float  # Corwin-Schultz percentile (0.5 = never read)
+
+
+@dataclass(frozen=True)
+class _SideContext:
+    """Per-symbol entry context shared by both sides of one divergence check."""
+
+    p: Params
+    state: _State
+    bar: _Bar
+    geo: DivergenceParams
 
 
 @dataclass(frozen=True)
@@ -822,10 +831,9 @@ def _process_symbol(ctx: StrategyContext, p: Params, sym: str) -> _Entry | None:
     bar = _prepare(ctx, p, sym)
     if bar is None:
         return None
-    state = holder[sym]
     qty = ctx.quantity(sym)
     if qty != 0:
-        _save(holder, sym, state, was_in_position=True)
+        _save(holder, sym, was_in_position=True)
         _trail(ctx, bar)
         return None
     if _exit_blocked(ctx, bar):
@@ -875,9 +883,9 @@ def _prepare(ctx: StrategyContext, p: Params, sym: str) -> _Bar | None:
     return bar
 
 
-def _save(holder: dict[str, _State], sym: str, state: _State, **kw: object) -> None:
+def _save(holder: dict[str, _State], sym: str, **kw: object) -> None:
     """Write a derived ``_State`` back to the per-run book."""
-    holder[sym] = dataclasses.replace(state, **kw)
+    holder[sym] = dataclasses.replace(holder[sym], **kw)
 
 
 def _exit_blocked(ctx: StrategyContext, bar: _Bar) -> bool:
@@ -897,7 +905,6 @@ def _exit_blocked(ctx: StrategyContext, bar: _Bar) -> bool:
         _save(
             holder,
             bar.sym,
-            state,
             was_in_position=False,
             last_exit_bar=bar.n,
             **lock,
@@ -911,32 +918,30 @@ def _divergence_entry(p: Params, state: _State, bar: _Bar) -> _Entry | None:
     """Pivot-pair MFI divergence entry for whichever sides are admitted."""
     assert state.lows is not None and state.highs is not None
     lows, highs = state.lows.pivots, state.highs.pivots
-    geo = _geometry(p)
+    context = _SideContext(p, state, bar, _geometry(p))
     if p.allow_longs:
-        entry = _side_entry(p, state, bar, lows, highs, "long", geo)
+        entry = _side_entry(
+            context, PivotPair(pivots=lows, opposite=highs, side="long")
+        )
         if entry is not None:
             return entry
     if p.allow_shorts:
-        return _side_entry(p, state, bar, highs, lows, "short", geo)
+        return _side_entry(
+            context, PivotPair(pivots=highs, opposite=lows, side="short")
+        )
     return None
 
 
-def _side_entry(
-    p: Params,
-    state: _State,
-    bar: _Bar,
-    own: list[Pivot],
-    opposite: list[Pivot],
-    side: Side,
-    geo: DivergenceParams,
-) -> _Entry | None:
+def _side_entry(context: _SideContext, pair: PivotPair) -> _Entry | None:
     """One side's candidate: accepted pair -> lock -> veto -> entry.
 
-    ``own`` are the side's own fractals (lows long / highs short), so its last
-    element is the pair's LATER swing -- the key the re-entry lock compares.
+    ``pair.pivots`` are the side's own fractals (lows long / highs short), so its
+    last element is the pair's LATER swing -- the key the re-entry lock compares.
     """
+    p, state, bar, geo = context.p, context.state, context.bar, context.geo
+    own, side = pair.pivots, pair.side
     new = evaluate_from_pivots(
-        PivotPair(pivots=own, opposite=opposite, side=side),
+        pair,
         DivergenceInputs(prices=bar.prices, osc=bar.mfi, atr=bar.atr),
         geo,
     )
@@ -987,13 +992,7 @@ def _scanners(state: _State, p: Params, bar: _Bar) -> _State:
     return state
 
 
-def _trail_donchian(
-    ctx: StrategyContext,
-    holder: dict[str, _State],
-    bar: _Bar,
-    side: Side,
-    long: bool,
-) -> None:
+def _trail_donchian(ctx: StrategyContext, bar: _Bar, side: Side) -> None:
     """Donchian + ATR-buffer stop for an open lot; hold while data is short.
 
     The channel is the PRIOR ``trail_len`` bars, the current bar excluded, so a
@@ -1002,6 +1001,8 @@ def _trail_donchian(
     (``SeriesView.tail`` clamps to visible bars): no lookahead.
     """
     p: Params = ctx.params
+    holder: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
+    long = side == "long"
     o = ctx.ohlcv(bar.sym)
     if o is None or len(o.high) < p.trail_len + 1 or not (bar.atr > 0):
         return
@@ -1015,9 +1016,8 @@ def _trail_donchian(
         return
     # Save onto the LIVE state: a copy snapshotted before ``was_in_position``
     # was stamped would write the flag back stale (see :func:`_trail`).
-    state = holder[bar.sym]
     key = "best_long" if long else "best_short"
-    _save(holder, bar.sym, state, **{key: None})
+    _save(holder, bar.sym, **{key: None})
     ctx.close(
         bar.sym,
         CloseSpec(
@@ -1045,16 +1045,16 @@ def _trail(ctx: StrategyContext, bar: _Bar) -> None:
     side: Side = "long" if ctx.quantity(bar.sym) > 0 else "short"
     long = side == "long"
     if p.trail_mode == "donchian_atr":
-        _trail_donchian(ctx, holder, bar, side, long)
+        _trail_donchian(ctx, bar, side)
         return
     best = state.best_long if long else state.best_short
     key = "best_long" if long else "best_short"
     if best is None or not (best > 0):
-        _save(holder, bar.sym, state, **{key: bar.close})
+        _save(holder, bar.sym, **{key: bar.close})
         return
     improved = (bar.close > best + 1e-9) if long else (bar.close < best - 1e-9)
     if improved:
-        _save(holder, bar.sym, state, **{key: bar.close})
+        _save(holder, bar.sym, **{key: bar.close})
         return
     if bar.atr <= 0:
         return
@@ -1065,7 +1065,7 @@ def _trail(ctx: StrategyContext, bar: _Bar) -> None:
     )
     if not hit:
         return
-    _save(holder, bar.sym, state, **{key: None})
+    _save(holder, bar.sym, **{key: None})
     ctx.close(
         bar.sym,
         CloseSpec(
@@ -1086,7 +1086,7 @@ def _enter(ctx: StrategyContext, entry: _Entry, size: float) -> None:
     if p.pivot_lock:
         # Remember which swing this lot was built on: the exit arms the lock.
         holder: dict[str, _State] = ctx.shared.setdefault(_STATE_KEY, {})
-        _save(holder, entry.sym, holder[entry.sym], entry_pivot_idx=entry.pivot_idx)
+        _save(holder, entry.sym, entry_pivot_idx=entry.pivot_idx)
     stop_dist = p.entry_stop_atr * atr
     reason = (
         f"[pivotdiv] {entry.side} {entry.sym}: MFI swing div at "
