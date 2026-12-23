@@ -1,6 +1,6 @@
 """Static policy gate for the repo, wired into ``make check`` as ``make policy``.
 
-Stdlib only (``ast``, ``pathlib``, ``subprocess``). Three rule families:
+Stdlib only (``ast``, ``pathlib``, ``subprocess``). Four rule families:
 
 1. ``test-loc`` — code LOC in test files (any ``tests/`` directory,
    ``test_*.py``, ``conftest.py``) must stay **< 25%** of total Python code
@@ -15,6 +15,10 @@ Stdlib only (``ast``, ``pathlib``, ``subprocess``). Three rule families:
    ``tests/fixtures/`` directory: inline ``httpx.Response`` or ``respx``
    route payloads, payloads bound to literals in the same function scope, and
    respx tests with no fixtures evidence are violations.
+4. ``bar-array`` — strategy modules under ``src/bt/strategies/`` must not
+   materialise full history with ``.to_array()`` per bar on a path reachable
+   from the ``@strategy`` entry point, unless a per-timestamp cache or daily
+   bucket/quantity guard dominates the call.
 
 Violations are compared against a per-rule baseline
 (``scripts/policy_baseline.json``): a rule whose count exceeds its accepted
@@ -48,7 +52,17 @@ BANNED_MODULES = ("unittest.mock", "pytest_mock", "mock")
 BANNED_FIXTURES = ("monkeypatch", "mocker")
 PAYLOAD_KWARGS = ("json", "content", "data", "text")
 RESPX_METHODS = ("get", "post", "put", "patch", "delete", "options", "head", "route")
-KNOWN_RULES = ("arity", "inline-response", "no-mock", "parse", "respx-no-fixture")
+BAR_ARRAY_RULE = "bar-array"
+KNOWN_RULES = (
+    "arity",
+    "bar-array",
+    "inline-response",
+    "no-mock",
+    "parse",
+    "respx-no-fixture",
+)
+STRATEGY_DIR = ("src", "bt", "strategies")
+STRATEGY_DECORATOR = "strategy"
 BASELINE_REL = "scripts/policy_baseline.json"
 PACKAGE_LIMIT = 5
 REPORT_LIMIT = 10
@@ -346,6 +360,267 @@ def _arity_violations(target: Target) -> list[Violation]:
     return out
 
 
+def _is_strategy_decorator(decorator: ast.expr) -> bool:
+    """True for ``@strategy`` and ``@strategy(...)`` decorators."""
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    if isinstance(target, ast.Name):
+        return target.id == STRATEGY_DECORATOR
+    return isinstance(target, ast.Attribute) and target.attr == STRATEGY_DECORATOR
+
+
+def _bar_array_applies(target: Target) -> bool:
+    """True for ``src/bt/strategies/*.py`` declaring a ``@strategy`` function."""
+    parts = target.rel.split("/")
+    if tuple(parts[:3]) != STRATEGY_DIR or len(parts) != 4:
+        return False
+    return any(
+        _is_strategy_decorator(decorator)
+        for node in _iter_functions(target.tree)
+        for decorator in node.decorator_list
+    )
+
+
+def _function_map(
+    tree: ast.Module,
+) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    """Map each function name to its definition in the module."""
+    return {node.name: node for node in _iter_functions(tree)}
+
+
+def _strategy_roots(
+    tree: ast.Module,
+) -> tuple[ast.FunctionDef | ast.AsyncFunctionDef, ...]:
+    """Functions decorated ``@strategy``; ``plot`` is post-run and excluded."""
+    return tuple(
+        node
+        for node in _iter_functions(tree)
+        if node.name != "plot"
+        and any(_is_strategy_decorator(d) for d in node.decorator_list)
+    )
+
+
+def _bare_calls(node: ast.AST) -> Iterator[tuple[str, int]]:
+    """Yield ``(callee_name, line)`` for bare-name calls inside ``node``."""
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+            yield child.func.id, child.lineno
+
+
+def _closure(
+    root_names: Sequence[str],
+    funcs: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef],
+) -> frozenset[str]:
+    """Transitive callee closure of ``root_names`` within the module."""
+    reach = set(root_names)
+    stack = list(root_names)
+    while stack:
+        node = funcs.get(stack.pop())
+        if node is None:
+            continue
+        for callee, _ in _bare_calls(node):
+            if callee in funcs and callee != "plot" and callee not in reach:
+                reach.add(callee)
+                stack.append(callee)
+    return frozenset(reach)
+
+
+@dataclass(frozen=True)
+class _Graph:
+    """Same-file function map plus the structurally reachable set."""
+
+    funcs: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef]
+    reach: frozenset[str]
+
+
+def _bound_names(target: ast.AST) -> tuple[str, ...]:
+    """Names bound by an assignment target, unpacking tuples/lists."""
+    if isinstance(target, ast.Name):
+        return (target.id,)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return tuple(n for elt in target.elts for n in _bound_names(elt))
+    return ()
+
+
+def _is_shared_setdefault(value: ast.AST | None) -> bool:
+    """True for a ``ctx.shared.setdefault(...)`` call."""
+    if not isinstance(value, ast.Call):
+        return False
+    func = value.func
+    return (
+        isinstance(func, ast.Attribute)
+        and func.attr == "setdefault"
+        and isinstance(func.value, ast.Attribute)
+        and func.value.attr == "shared"
+        and isinstance(func.value.value, ast.Name)
+        and func.value.value.id == "ctx"
+    )
+
+
+def _setdefault_names(node: ast.AST) -> frozenset[str]:
+    """Names in ``node`` bound to a ``ctx.shared.setdefault(...)`` call."""
+    names: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Assign) and _is_shared_setdefault(child.value):
+            for target in child.targets:
+                names.update(_bound_names(target))
+        elif isinstance(child, ast.AnnAssign) and _is_shared_setdefault(child.value):
+            names.update(_bound_names(child.target))
+    return frozenset(names)
+
+
+def _is_bar_gate(node: ast.AST) -> bool:
+    """True when a helper tests held quantity or a daily bucket/count."""
+    for child in ast.walk(node):
+        if (
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Attribute)
+            and child.func.attr == "quantity"
+        ):
+            return True
+        if isinstance(child, ast.Name) and (
+            "daily" in child.id.lower() or "bucket" in child.id.lower()
+        ):
+            return True
+        if isinstance(child, ast.Attribute) and (
+            "daily" in child.attr.lower() or "bucket" in child.attr.lower()
+        ):
+            return True
+    return False
+
+
+def _gate_flags(node: ast.AST, graph: _Graph) -> frozenset[str]:
+    """Names assigned from calls in R whose callee is a bar gate."""
+    flags: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Assign):
+            value, targets = child.value, child.targets
+        elif isinstance(child, ast.AnnAssign):
+            value, targets = child.value, [child.target]
+        else:
+            continue
+        if not isinstance(value, ast.Call) or not isinstance(value.func, ast.Name):
+            continue
+        callee_name = value.func.id
+        if callee_name not in graph.reach:
+            continue
+        callee = graph.funcs.get(callee_name)
+        if callee is None or not _is_bar_gate(callee):
+            continue
+        for target in targets:
+            flags.update(_bound_names(target))
+    return frozenset(flags)
+
+
+def _has_cache_guard(if_node: ast.If, names: frozenset[str]) -> bool:
+    """True when the test is an ``in`` compare over a cached name."""
+    for child in ast.walk(if_node.test):
+        if not isinstance(child, ast.Compare):
+            continue
+        if not any(isinstance(op, ast.In) for op in child.ops):
+            continue
+        operands = (child.left, *child.comparators)
+        if any(isinstance(item, ast.Name) and item.id in names for item in operands):
+            return True
+    return False
+
+
+def _test_names(test: ast.expr) -> frozenset[str]:
+    """Names referenced in an expression."""
+    return frozenset(
+        child.id for child in ast.walk(test) if isinstance(child, ast.Name)
+    )
+
+
+def _guard_before(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    line: int,
+    graph: _Graph,
+) -> bool:
+    """True when a cache or bar-gate guard dominates ``line`` in ``node``."""
+    cache_names = _setdefault_names(node)
+    flags = _gate_flags(node, graph)
+    for child in ast.walk(node):
+        if not isinstance(child, ast.If):
+            continue
+        end = child.end_lineno if child.end_lineno is not None else child.lineno
+        if end >= line:
+            continue
+        if _has_cache_guard(child, cache_names):
+            return True
+        early_return = any(isinstance(stmt, ast.Return) for stmt in child.body)
+        if early_return and (_test_names(child.test) & flags):
+            return True
+    return False
+
+
+def _guarded_states(
+    roots: Sequence[ast.FunctionDef | ast.AsyncFunctionDef],
+    graph: _Graph,
+) -> dict[str, set[bool]]:
+    """Guard state (True = guarded) each function is reached under."""
+    states: dict[str, set[bool]] = {}
+    seen: set[tuple[str, bool]] = set()
+    stack = [(root.name, False) for root in roots]
+    while stack:
+        name, guarded = stack.pop()
+        if (name, guarded) in seen:
+            continue
+        seen.add((name, guarded))
+        states.setdefault(name, set()).add(guarded)
+        node = graph.funcs.get(name)
+        if node is None:
+            continue
+        for callee, line in _bare_calls(node):
+            if callee in graph.funcs and callee != "plot":
+                edge = guarded or _guard_before(node, line, graph)
+                stack.append((callee, edge))
+    return states
+
+
+def _to_array_calls(node: ast.AST) -> Iterator[ast.Call]:
+    """Yield ``.to_array()`` calls inside ``node``."""
+    for child in ast.walk(node):
+        if (
+            isinstance(child, ast.Call)
+            and isinstance(child.func, ast.Attribute)
+            and child.func.attr == "to_array"
+        ):
+            yield child
+
+
+def _bar_array_violations(target: Target) -> list[Violation]:
+    """Flag per-bar full-history ``.to_array()`` materialisation."""
+    if not _bar_array_applies(target):
+        return []
+    funcs = _function_map(target.tree)
+    roots = _strategy_roots(target.tree)
+    closures = {root.name: _closure((root.name,), funcs) for root in roots}
+    reach = frozenset().union(*closures.values())
+    graph = _Graph(funcs, reach)
+    states = _guarded_states(roots, graph)
+    out: list[Violation] = []
+    for name in sorted(states):
+        node = funcs.get(name)
+        if node is None:
+            continue
+        paths = sorted(root for root, names in closures.items() if name in names)
+        path_exempt = name not in closures and states[name] == {True}
+        for call in _to_array_calls(node):
+            if path_exempt or _guard_before(node, call.lineno, graph):
+                continue
+            out.append(
+                Violation(
+                    target.rel,
+                    call.lineno,
+                    BAR_ARRAY_RULE,
+                    f"{name} calls .to_array() on full history "
+                    f"(reachable from {', '.join(paths)})",
+                )
+            )
+    out.sort(key=lambda violation: violation.line)
+    return out
+
+
 def _banned_import(node: ast.AST) -> str | None:
     if isinstance(node, ast.Import):
         for alias in node.names:
@@ -570,6 +845,7 @@ def _respx_violations(target: Target) -> list[Violation]:
 def check_target(target: Target) -> list[Violation]:
     """Run every rule over one parsed file."""
     violations = _arity_violations(target)
+    violations.extend(_bar_array_violations(target))
     if target.is_test:
         violations.extend(_mock_import_violations(target))
         violations.extend(_fixture_param_violations(target))

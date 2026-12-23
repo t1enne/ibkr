@@ -39,6 +39,17 @@ def _rules(source: str, **kwargs: bool) -> list[str]:
     return [v.rule for v in POLICY.check_target(_target(source, **kwargs))]
 
 
+def _bar_array_rules(source: str) -> list[str]:
+    target = POLICY.Target(
+        rel="src/bt/strategies/s.py",
+        source=source,
+        tree=ast.parse(source),
+        is_test=False,
+        has_fixture_context=False,
+    )
+    return [v.rule for v in POLICY._bar_array_violations(target)]
+
+
 def _write_tree(root: Path, files: dict[str, str]) -> None:
     for rel, content in files.items():
         path = root / rel
@@ -137,6 +148,74 @@ def test_respx_literal_payload_flagged() -> None:
     assert _rules(loaded, fixtures=True) == []
     chained = 'import respx\nrespx.get("http://x").mock(json={"ok": True})\n'
     assert _rules(chained, fixtures=True) == ["inline-response"]
+
+
+def test_bar_array_flags_unguarded_per_bar_read() -> None:
+    src = (
+        "from src.bt.strategies.dsl import strategy\n"
+        "\n"
+        "@strategy()\n"
+        "def on_candle(ctx):\n"
+        '    return ctx.ohlcv("SPY").close.to_array()\n'
+    )
+    assert _bar_array_rules(src) == ["bar-array"]
+
+
+def test_bar_array_exempts_cached_reads() -> None:
+    direct = (
+        "from src.bt.strategies.dsl import strategy\n"
+        "\n"
+        "@strategy()\n"
+        "def on_candle(ctx):\n"
+        '    cache = ctx.shared.setdefault("k", {})\n'
+        "    ts = ctx.timestamp\n"
+        "    if ts in cache:\n"
+        "        return cache[ts]\n"
+        '    return ctx.ohlcv("SPY").close.to_array()\n'
+    )
+    caller = (
+        "from src.bt.strategies.dsl import strategy\n"
+        "\n"
+        "@strategy()\n"
+        "def on_candle(ctx):\n"
+        '    cache = ctx.shared.setdefault("k", {})\n'
+        "    if ctx.timestamp in cache:\n"
+        "        return cache[ctx.timestamp]\n"
+        "    return _reads(ctx)\n"
+        "\n"
+        "def _reads(ctx):\n"
+        '    return ctx.ohlcv("SPY").close.to_array()\n'
+    )
+    assert _bar_array_rules(direct) == []
+    assert _bar_array_rules(caller) == []
+
+
+def test_bar_array_exempts_plot() -> None:
+    src = (
+        "from src.bt.strategies.dsl import strategy\n"
+        "\n"
+        "@strategy()\n"
+        "def on_candle(ctx):\n"
+        "    return plot(ctx)\n"
+        "\n"
+        "def plot(ctx):\n"
+        '    return ctx.ohlcv("SPY").close.to_array()\n'
+    )
+    assert _bar_array_rules(src) == []
+
+
+def test_bar_array_exempts_unreachable_helpers() -> None:
+    src = (
+        "from src.bt.strategies.dsl import strategy\n"
+        "\n"
+        "@strategy()\n"
+        "def on_candle(ctx):\n"
+        "    return None\n"
+        "\n"
+        "def _unused(ctx):\n"
+        '    return ctx.ohlcv("SPY").close.to_array()\n'
+    )
+    assert _bar_array_rules(src) == []
 
 
 def test_ratchet_counts_and_baseline() -> None:

@@ -173,6 +173,7 @@ from src.bt.strategies.divergence_geometry import (
     evaluate_from_pivots,
 )
 from src.bt.strategies.dsl import StrategyContext, strategy
+from src.bt.strategies.series import SeriesView
 from src.bt.strategies.ta_context import OhlcvView
 from src.bt.strategies.types import CloseSpec, OrderSpec, StrategyParams
 from src.indicators.macro._shared import load_daily
@@ -528,6 +529,24 @@ def _vix_band_score(ctx: StrategyContext) -> float:
     return 1.0
 
 
+def _pullback_ends(closes: SeriesView) -> tuple[float | None, float | None]:
+    """The last and ``_PULLBACK_BARS``-earlier finite close, or ``None``s."""
+    need = _PULLBACK_BARS + 1
+    if len(closes) < need:
+        return None, None
+    tail = closes.tail(need)
+    if bool(np.isfinite(tail).all()):
+        return float(tail[0]), float(tail[-1])
+    seen: list[float] = []
+    for i in range(len(closes) - 1, -1, -1):
+        value = closes[i]
+        if np.isfinite(value):
+            seen.append(float(value))
+            if len(seen) == need:
+                return seen[-1], seen[0]
+    return None, None
+
+
 def _universe_pullback(ctx: StrategyContext) -> float | None:
     """Cross-sectional median ``_PULLBACK_BARS``-day universe return, or ``None``.
 
@@ -539,16 +558,13 @@ def _universe_pullback(ctx: StrategyContext) -> float | None:
     rets: list[float] = []
     for sym in ctx.symbols:
         try:
-            closes = ctx.ta.close(sym, ctx.interval).to_array()
+            closes = ctx.ta.close(sym, ctx.interval)
         except KeyError:
             continue  # Unknown symbol never contributes to the median.
-        finite = closes[np.isfinite(closes)]
-        if finite.size < _PULLBACK_BARS + 1:
+        prev, last = _pullback_ends(closes)
+        if prev is None or last is None or prev <= 0.0:
             continue
-        prev = float(finite[-_PULLBACK_BARS - 1])
-        if prev <= 0.0:
-            continue
-        rets.append(float(finite[-1]) / prev - 1.0)
+        rets.append(last / prev - 1.0)
     if len(rets) < _PULLBACK_MIN_SYMBOLS:
         return None
     return float(np.median(np.asarray(rets)))
