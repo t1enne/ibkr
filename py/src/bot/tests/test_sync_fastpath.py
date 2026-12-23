@@ -98,6 +98,7 @@ class CaptureJournal:
         ("2026-11-27 18:30", None, "2026-11-27 17:30"),  # after early close
         ("2026-07-15 15:30", "BVME", "2026-07-15 15:00"),  # Milan summer DST close
         ("2035-06-04 15:07", None, "2035-06-04 14:30"),  # out of calendar range
+        ("2035-06-02 15:07", None, "2035-06-01 23:30"),  # out of range, no close bound
     ],
 )
 def test_expected_bar_uses_venue_calendar(

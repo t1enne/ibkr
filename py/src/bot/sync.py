@@ -128,13 +128,13 @@ def _session_close_ms(start: pd.Timestamp, market: str | None) -> int | None:
     """Session close (ms epoch) for *start*'s session, or ``None`` if unknown.
 
     Out-of-range dates (or a venue with no calendar) return ``None`` so the
-    caller can fall back to the weekday rule instead of raising.
+    caller can match on the open-session check alone instead of raising.
     """
     try:
         calendar = get_xcal(market)
         label = calendar.minute_to_session(start)
         return int(calendar.session_close(label).value // 1_000_000)
-    except Exception:  # noqa: BLE001  # out-of-range date -> weekday fallback
+    except Exception:  # noqa: BLE001  # out-of-range date -> no close bound
         return None
 
 
@@ -145,7 +145,7 @@ def _closed_bar(start_ms: int, end_ms: int, market: str | None) -> bool:
         return False
     close_ms = _session_close_ms(start, market)
     if close_ms is None:
-        return start.weekday() < 5
+        return True
     return end_ms <= close_ms
 
 
@@ -236,15 +236,20 @@ def sync_cfg(
     ``NATIVE_BAR`` bar for the venue's calendar, skip the lock and download
     (journaling one ``sync.skip`` line).
     """
-    expected = expected_bar_start_ms(settings.now(), cfg.exchange)
-    newest = _newest_or_none(cfg.symbols)
-    if newest is not None and newest >= expected:
-        _emit_skip(settings.journal, _skip_fields(newest, expected, cfg.exchange))
+    now = settings.now()
+    if not sync_is_current(cfg, now=now, market=cfg.exchange):
+        from_date = derive_from_date(cfg, today)
+        request = DownloadRequest(
+            tuple(cfg.symbols), from_date=from_date, bar=NATIVE_BAR
+        )
+        with _exclusive_sync_lock():
+            asyncio.run(_download(request, settings.timeout_s, settings.fetch))
         return
-    from_date = derive_from_date(cfg, today)
-    request = DownloadRequest(tuple(cfg.symbols), from_date=from_date, bar=NATIVE_BAR)
-    with _exclusive_sync_lock():
-        asyncio.run(_download(request, settings.timeout_s, settings.fetch))
+    newest = _newest_or_none(cfg.symbols)
+    assert newest is not None, "sync_is_current guarantees a stored tail"
+    expected = expected_bar_start_ms(now, cfg.exchange)
+    _emit_skip(settings.journal, _skip_fields(newest, expected, cfg.exchange))
+    return
 
 
 __all__ = [
