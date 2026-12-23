@@ -102,6 +102,13 @@ class SeriesPIT:
     _filed_sorted: tuple[pd.Timestamp, ...] = field(
         default=(), repr=False, compare=False
     )
+    #: Per-run visibility memo shared by every bind of one series, keyed by the
+    #: count of rows published at/before the cursor (the filing-boundary bucket).
+    #: Owned by the ``Fundamentals`` store, never a module global, so parallel
+    #: sweep/split workers stay isolated.
+    _memo: dict[int, tuple[int, ...]] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         # Derive ``filed`` from the window when not supplied, so a hand-built
@@ -110,17 +117,23 @@ class SeriesPIT:
             object.__setattr__(self, "filed", tuple(r.filed for r in self.window))
         object.__setattr__(self, "_filed_sorted", tuple(sorted(self.filed)))
 
-    def bind(self, cursor: Callable[[], Cursor]) -> SeriesPIT:
+    def bind(
+        self,
+        cursor: Callable[[], Cursor],
+        memo: dict[int, tuple[int, ...]] | None = None,
+    ) -> SeriesPIT:
         """Return a copy reading visibility from ``cursor`` (engine wiring).
 
         A copy, not a mutation: the cursor-free series built at load time stays
-        valid as the template for other symbols/runs.
+        valid as the template for other symbols/runs. ``memo`` is the per-run
+        visibility cache owned by the store (shared across binds of the series).
         """
         return SeriesPIT(
             period=self.period,
             window=self.window,
             filed=self.filed,
             _cursor=cursor,
+            _memo=memo,
         )
 
     @property
@@ -166,16 +179,30 @@ class SeriesPIT:
 
         The common case (``filed`` already ascending with ``period_end``) is
         short-circuited to a prefix, keeping the hot path allocation-free.
+
+        Both paths memoise on the count of rows at/before the cursor: that count
+        pins the boundary timestamp to the interval between two consecutive
+        ``filed`` values, so the visible row SET is a pure function of it and a
+        cursor move that crosses no filing reuses the positions.
         """
         if self._cursor is None:
             return tuple(range(len(self.window)))
         ts = self._cursor_timestamp()
         if ts is None:
             return ()
+        count = bisect.bisect_right(self._filed_sorted, ts)
+        memo = self._memo
+        hit = memo.get(count) if memo is not None else None
+        if hit is not None:
+            return hit
         if self.filed == self._filed_sorted:
             # Monotonic: the boundary is a count, so a single bisect suffices.
-            return tuple(range(bisect.bisect_right(self._filed_sorted, ts)))
-        return tuple(i for i, r in enumerate(self.window) if r.filed <= ts)
+            out = tuple(range(count))
+        else:
+            out = tuple(i for i, r in enumerate(self.window) if r.filed <= ts)
+        if memo is not None:
+            memo[count] = out
+        return out
 
     def __len__(self) -> int:
         return len(self._visible_positions())
@@ -345,7 +372,15 @@ class Fundamentals:
     no stored fundamentals simply reads as empty.
     """
 
-    __slots__ = ("_bar_view", "_cache", "_cursor", "_loader", "_names", "_rows")
+    __slots__ = (
+        "_bar_view",
+        "_cache",
+        "_cursor",
+        "_loader",
+        "_names",
+        "_rows",
+        "_vis",
+    )
 
     def __init__(
         self,
@@ -366,6 +401,9 @@ class Fundamentals:
         self._names: tuple[str, ...] = tuple(normalise(s) for s in resolved.names)
         self._loader = resolved.loader
         self._bar_view: MetricReader | None = None
+        #: Per-series visibility memo (filing-boundary count -> positions). On
+        #: the store, so it dies with the run and never leaks across workers.
+        self._vis: dict[tuple[Statement, str, str], dict[int, tuple[int, ...]]] = {}
 
     @classmethod
     def build(
@@ -408,6 +446,25 @@ class Fundamentals:
             )
             self._rows[sym] = rows
         return rows
+
+    def filed_visible(self, filed: Sequence[pd.Timestamp]) -> int:
+        """Count of ``filed`` stamps at/before the cursor, ``filed`` ascending.
+
+        One bisect over a symbol's readable filing dates: the count steps
+        exactly when a filing becomes visible, so it is the per-run cache token
+        a caller compares instead of resolving visibility per series. Without a
+        cursor reader it returns ``len(filed) + 1`` -- a value no bound cursor
+        can produce, so a later ``bind_cursor`` always invalidates the token.
+        """
+        if self._cursor is None:
+            return len(filed) + 1
+        stamp = self._cursor()
+        if stamp is None:
+            return 0
+        ts = stamp if isinstance(stamp, pd.Timestamp) else pd.Timestamp(stamp)
+        if ts is pd.NaT:
+            return 0
+        return bisect.bisect_right(filed, ts)
 
     def bind_cursor(self, cursor: Callable[[], Cursor]) -> None:
         """Bind the engine cursor reader (set once by the engine at run start).
@@ -559,8 +616,12 @@ class Fundamentals:
             self._cache[key] = cached
         # Always (re)bind the live cursor: the cached entry holds the series data,
         # but which periods are visible must be read from the current engine
-        # cursor on every access — never snapshotted into the cache.
-        return cached if self._cursor is None else cached.bind(self._cursor)
+        # cursor on every access — never snapshotted into the cache. The memo is
+        # shared per series so every bind reuses the positions at each filing
+        # boundary.
+        if self._cursor is None:
+            return cached
+        return cached.bind(self._cursor, self._vis.setdefault(key, {}))
 
 
 def _field_names(statement: Statement) -> tuple[str, ...]:

@@ -60,6 +60,7 @@ _FUND_SERIES_KEY = "_fund_amp_series"
 _FUND_CURVE_KEY = "_fund_amp_curve"
 _FUND_READ_KEY = "_fund_amp_read"
 _FUND_XS_KEY = "_fund_amp_xs"
+_FUND_FILED_KEY = "_fund_amp_filed"
 
 #: The fundamentals a strategy can select. ``"off"`` never reaches a read; every
 #: other member is read by exactly one entry of ``_METRIC_RULES``.
@@ -594,6 +595,25 @@ def _latest_close(ctx: StrategyContext, sym: str) -> float | None:
     return price if np.isfinite(price) and price > 0.0 else None
 
 
+def _visibility_count(ctx: StrategyContext, sym: str) -> int:
+    """Cache token for ``sym``: readable filing dates at/before the cursor.
+
+    The union of the symbol's per-series ``filed`` stamps, so the count steps at
+    exactly the boundaries the per-series visible-count sum does -- resolved
+    once per symbol per read, not once per metric series.
+    """
+    cache: dict[str, tuple[pd.Timestamp, ...]] = ctx.shared.setdefault(
+        _FUND_FILED_KEY, {}
+    )
+    filed = cache.get(sym)
+    if filed is None:
+        filed = tuple(
+            sorted({d for pit in _series_for(ctx, sym).values() for d in pit.filed})
+        )
+        cache[sym] = filed
+    return ctx.fundamentals.filed_visible(filed)
+
+
 def _metric_value(ctx: StrategyContext, sym: str, kind: FundMetric) -> float | None:
     """``sym``'s chosen fundamental, cached on (metric, symbol, rows, price).
 
@@ -604,10 +624,7 @@ def _metric_value(ctx: StrategyContext, sym: str, kind: FundMetric) -> float | N
     """
     cache: dict[tuple[str, str], _FundRead] = ctx.shared.setdefault(_FUND_READ_KEY, {})
     key = (kind, sym)
-    series = _series_for(ctx, sym)
-    # One monotone counter over ALL the series this enum can read: it steps
-    # exactly when any statement gains a filing, i.e. when the number must change.
-    count = sum(pit.visible for pit in series.values())
+    count = _visibility_count(ctx, sym)
     price = _latest_close(ctx, sym) if kind in _PRICE_METRICS else None
     hit = cache.get(key)
     if hit is not None and hit.count == count and hit.price == price:
