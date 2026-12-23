@@ -65,7 +65,7 @@ append_candle → execute_pending → generate_signals
      → execute_pending (same-bar) → check_risk → mark_to_market
 ```
 
-- Signals fill at next bar's open (fill_at_next_open) or same bar (immediate).
+- Signals fill on their own bar at the signal price by default (fill_at_next_open=False), or at the next bar's open when enabled.
 - Risk checks (stop-loss / take-profit) run after same-bar fills, so they always see the post-rebalance position.
 - Higher-timeframe candles accumulate alongside base candles; HTF-only candles skip the pipeline.
 

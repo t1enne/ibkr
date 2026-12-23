@@ -81,14 +81,14 @@ def test_reader_rejects_a_non_bool(tmp_path: Path, value: str) -> None:
 
 def test_default_wins_when_every_layer_is_unset() -> None:
     merged = merge_bt_options(BtOptionOverrides(), src.config.BtConfig(), _DEFAULT)
-    assert merged == BtOptions(fill_next_bar=True)
+    assert merged == BtOptions(fill_next_bar=False)
 
 
 def test_config_toml_beats_the_code_default() -> None:
     merged = merge_bt_options(
-        BtOptionOverrides(), src.config.BtConfig(fill_next_bar=False), _DEFAULT
+        BtOptionOverrides(), src.config.BtConfig(fill_next_bar=True), _DEFAULT
     )
-    assert merged.fill_next_bar is False
+    assert merged.fill_next_bar is True
 
 
 @pytest.mark.parametrize("strategy_field", [True, False])
@@ -115,8 +115,8 @@ def test_flag_beats_every_layer(flag: bool) -> None:
 
 
 def test_backtest_resolves_from_config_toml_or_falls_back(tmp_path: Path) -> None:
-    with _config_toml(tmp_path, "[bt]\nfill_next_bar = false\n"):
-        assert Backtest(_cfg()).fill_next_bar is False
-        assert Backtest(_cfg(fill_next_bar=True)).fill_next_bar is True
-    with _config_toml(tmp_path, None):
+    with _config_toml(tmp_path, "[bt]\nfill_next_bar = true\n"):
         assert Backtest(_cfg()).fill_next_bar is True
+        assert Backtest(_cfg(fill_next_bar=False)).fill_next_bar is False
+    with _config_toml(tmp_path, None):
+        assert Backtest(_cfg()).fill_next_bar is False

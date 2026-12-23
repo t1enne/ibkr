@@ -45,7 +45,7 @@ max_age = 5
 
 [bt]
 # Backtest fill timing. true = a signal fills at the NEXT bar's open;
-# false = it fills on its own signal bar at the signal price. Default: true.
+# false = it fills on its own signal bar at the signal price. Default: false.
 # An explicit `--fill-next-bar` / `--no-fill-next-bar` flag, or the strategy
 # JSON's own `fill_next_bar` field, wins over this file.
-fill_next_bar = true
+fill_next_bar = false

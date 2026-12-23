@@ -332,7 +332,7 @@ classification bucket they earn — see `strats/README.md`):
 - `fill_next_bar` — optional fill-timing override for this strategy: `true`
   fills each signal at the NEXT bar's open, `false` fills it on its own signal
   bar at the signal price. Leave it out and the run reads
-  `config.toml [bt] fill_next_bar` (then the code default, next bar's open),
+  `config.toml [bt] fill_next_bar` (then the code default, same-bar fill),
   so an existing JSON keeps its behavior. `--fill-next-bar` /
   `--no-fill-next-bar` on `bt run`/`split`/`sweep`/`optimize` overrides both.
 

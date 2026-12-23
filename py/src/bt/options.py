@@ -30,7 +30,7 @@ class BtOptions:
     own price.
     """
 
-    fill_next_bar: bool = True
+    fill_next_bar: bool = False
 
 
 @dataclass(frozen=True)
