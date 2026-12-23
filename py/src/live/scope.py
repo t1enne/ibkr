@@ -15,8 +15,6 @@ the first post-change cycle on an exposed book trips the guard once until
 
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -25,6 +23,7 @@ from typing import Literal, cast, get_args
 
 from src.live.types import LiveConfig
 from src.shared.brokers import BrokerName
+from src.shared.digest import canonical_digest
 
 # ``BrokerName`` is THE broker enum (spec §D.4) and is re-exported from
 # :mod:`src.shared.brokers`, where the one literal lives: the DATA layer validates
@@ -138,13 +137,10 @@ def strategy_intent_payload(cfg: LiveConfig) -> dict[str, object]:
 def config_hash(cfg: LiveConfig) -> str:
     """A short, stable digest of ``strategy_intent_payload(cfg)``.
 
-    Canonical JSON (sorted keys, no spaces) so field order never changes the hash,
-    with ``default=str`` so an exotic param value degrades instead of raising.
+    Delegates to the shared canonical-JSON digest primitive; the intent payload
+    is the whole input, so friction and bookkeeping edits never move it.
     """
-    payload = json.dumps(
-        strategy_intent_payload(cfg), sort_keys=True, separators=(",", ":"), default=str
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+    return canonical_digest(strategy_intent_payload(cfg))
 
 
 @dataclass(frozen=True)

@@ -85,13 +85,13 @@ def _source(weights_spec: str | None, groups: int) -> str:
 
 
 def _build_combo_data(
-    request: ComboRequest,
+    request: ComboRequest, use_cache: bool = True
 ) -> tuple[ComboData, list[WeightVector]]:
     """Load the legs, build every table once, and return them with the weights."""
     assert len(request.paths) >= 1
     assert request.benchmark
     weights = weight_groups(request.weights_spec, len(request.paths))
-    legs, clamp = load_runs(request)
+    legs, clamp = load_runs(request, use_cache=use_cache)
     labels = resolve_labels(legs, weights, request.benchmark)
     frame = leg_frame(legs, labels.legs, clamp)
     bench = load_benchmark(request.benchmark, frame)
@@ -109,16 +109,18 @@ def _build_combo_data(
     return data, weights
 
 
-def render_combo(request: ComboRequest, style: Styler = PLAIN) -> list[str]:
+def render_combo(
+    request: ComboRequest, style: Styler = PLAIN, use_cache: bool = True
+) -> list[str]:
     """Full ``bt combo`` report as lines, in the original section order.
 
-    Only orchestration lives here: load the legs, build the tables, hand each
-    one to its dumb viewer. ``style`` is applied to table cells only (post-pad);
-    PLAIN writes no escape byte. Errors abort with ``SystemExit``. The
-    arguments are bundled into one ``ComboRequest`` for the build, which
-    validates them.
+    Only orchestration lives here: load the legs (through the report cache
+    unless ``use_cache`` is False), build the tables, hand each one to its dumb
+    viewer. ``style`` is applied to table cells only (post-pad); PLAIN writes no
+    escape byte. Errors abort with ``SystemExit``. The arguments are bundled
+    into one ``ComboRequest`` for the build, which validates them.
     """
-    data, weights = _build_combo_data(request)
+    data, weights = _build_combo_data(request, use_cache)
     lines = [
         *render_inputs(data.inputs, style),
         *render_performance(data.performance, style),
@@ -142,9 +144,9 @@ def render_combo(request: ComboRequest, style: Styler = PLAIN) -> list[str]:
     return lines
 
 
-def render_combo_json(request: ComboRequest) -> ComboPayload:
+def render_combo_json(request: ComboRequest, use_cache: bool = True) -> ComboPayload:
     """JSON-ready ``bt combo`` report over the SAME tables as the text report."""
-    data, weights = _build_combo_data(request)
+    data, weights = _build_combo_data(request, use_cache)
     return combo_payload(data, weights)
 
 
