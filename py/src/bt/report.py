@@ -142,10 +142,9 @@ def cached_report(request: RunRequest) -> ReportResult | None:
         return None
     resolved = _resolve(request)
     key = run_key(_identity(request, resolved))
-    document = load_document(resolve_cache_dir(), key)
+    document = load_document(resolve_cache_dir(), key, request.render.fmt)
     if document is None:
         return None
-    assert document.fmt == request.render.fmt
     return ReportResult(document=document, key=key)
 
 
@@ -164,9 +163,8 @@ def report_document(
     key = run_key(_identity(request, resolved))
     enabled = use_cache and cache_enabled()
     if enabled:
-        cached = load_document(resolve_cache_dir(), key)
+        cached = load_document(resolve_cache_dir(), key, request.render.fmt)
         if cached is not None:
-            assert cached.fmt == request.render.fmt
             return ReportResult(document=cached, key=key)
     document = compute(resolved, request.render)
     assert document.fmt == request.render.fmt

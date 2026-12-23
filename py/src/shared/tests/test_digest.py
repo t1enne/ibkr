@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from src.live.scope import config_hash, strategy_intent_payload
+from src.live.scope import config_hash
 from src.live.types import LiveConfig
 from src.shared.digest import canonical_digest
 
@@ -23,7 +23,10 @@ def test_canonical_digest_degrades_exotic_values_instead_of_raising() -> None:
     assert len(canonical_digest({"x": object()})) == 8
 
 
-def test_live_config_hash_matches_the_shared_digest_primitive() -> None:
+def test_live_config_hash_is_the_pinned_pre_refactor_digest() -> None:
+    # Pinned sha256[:8] of the pre-refactor canonical JSON formula (09b109f)
+    # over strategy_intent_payload for this config; canonicalization drift or
+    # pre-refactor incompatibility must fail here, not silently re-key books.
     cfg = LiveConfig(
         strategy_type="probe",
         symbols=("AAPL",),
@@ -32,4 +35,4 @@ def test_live_config_hash_matches_the_shared_digest_primitive() -> None:
         bars=("1d",),
         warmup="1y",
     )
-    assert config_hash(cfg) == canonical_digest(strategy_intent_payload(cfg))
+    assert config_hash(cfg) == "0eb4f4da"

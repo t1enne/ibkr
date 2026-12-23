@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from src.bt.cmds._shared import _json_default
 from src.bt.data_feed import DEFAULT_MAX_GAP
 from src.bt.types import StrategyConfig
 from src.shared.digest import canonical_digest
@@ -106,26 +107,36 @@ def _config_payload(config: StrategyConfig) -> dict[str, object]:
     }
 
 
+def _stat_or_none(path: Path) -> os.stat_result | None:
+    """``path.stat()`` or ``None`` when the file is missing or unreadable."""
+    try:
+        return path.stat()
+    except OSError:
+        return None
+
+
 def db_fingerprint(db_path: Path) -> dict[str, object]:
     """Identity stamp of the candle DB file and its SQLite sidecars.
 
     Any write to the DB changes mtime or size and therefore the key. A missing
-    DB stamps ``{"missing": true}`` so the key stays deterministic.
+    or unreadable DB (or a sidecar that disappears mid-call) stamps
+    ``{"missing": true}`` so a path error is a miss, never a raised OSError.
     """
     resolved = Path(db_path).resolve()
+    base = _stat_or_none(resolved)
+    if base is None:
+        return {"missing": True}
     sidecars = [
         resolved.with_name(resolved.name + suffix) for suffix in ("-wal", "-shm")
     ]
-    base = resolved.stat() if resolved.exists() else None
-    stats = ([base] if base is not None else []) + [
-        sidecar.stat() for sidecar in sidecars if sidecar.exists()
+    sidecar_stats = [
+        stat for sidecar in sidecars if (stat := _stat_or_none(sidecar)) is not None
     ]
-    if not stats:
-        return {"missing": True}
+    stats = [base, *sidecar_stats]
     return {
         "db": str(resolved),
         "mtime_ns": max(st.st_mtime_ns for st in stats),
-        "size": base.st_size if base is not None else 0,
+        "size": base.st_size,
     }
 
 
@@ -183,11 +194,14 @@ def _valid_body(fmt: str, body: object) -> bool:
     return False
 
 
-def load_document(cache_dir: Path, key: CacheKey) -> ReportDocument | None:
-    """The stored document for ``key``, or ``None`` on any miss or bad entry.
+def load_document(
+    cache_dir: Path, key: CacheKey, expected_fmt: str
+) -> ReportDocument | None:
+    """The stored document for ``key`` rendered as ``expected_fmt``, else ``None``.
 
-    Never raises: missing/unreadable file, bad JSON, wrong schema or key and an
-    invalid body type all read as a miss so the caller recomputes.
+    Never raises: missing/unreadable file, bad JSON, wrong schema or key, a
+    tampered ``fmt`` mismatch or an invalid body type all read as a miss so the
+    caller recomputes.
     """
     path = _entry_path(cache_dir, key)
     try:
@@ -200,9 +214,9 @@ def load_document(cache_dir: Path, key: CacheKey) -> ReportDocument | None:
         return None
     fmt = raw.get("fmt")
     body = raw.get("body")
-    if not isinstance(fmt, str) or not _valid_body(fmt, body):
+    if fmt != expected_fmt or not _valid_body(expected_fmt, body):
         return None
-    return ReportDocument(fmt=fmt, body=body)
+    return ReportDocument(fmt=expected_fmt, body=body)
 
 
 def store_document(cache_dir: Path, key: CacheKey, document: ReportDocument) -> None:
@@ -224,7 +238,7 @@ def store_document(cache_dir: Path, key: CacheKey, document: ReportDocument) -> 
     tmp = path.with_name(f".{key.digest}.{os.getpid()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(json.dumps(payload, default=str), encoding="utf-8")
+        tmp.write_text(json.dumps(payload, default=_json_default), encoding="utf-8")
         os.replace(tmp, path)
     except OSError, TypeError, ValueError:
         logger.warning("bt cache: could not store %s", key.digest, exc_info=True)

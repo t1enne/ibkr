@@ -6,6 +6,7 @@ import json
 import os
 from collections.abc import Callable
 from dataclasses import replace
+from enum import Enum
 from pathlib import Path
 
 import pandas as pd
@@ -27,6 +28,7 @@ from src.bt.report import (
     ReportResult,
     ResolvedRun,
     RunRequest,
+    cached_report,
     report_document,
     report_key,
 )
@@ -147,8 +149,15 @@ def test_db_fingerprint_tracks_mtime_size_and_sidecars(tmp_path: Path) -> None:
     assert db_fingerprint(db)["mtime_ns"] == 3_000_000_000
 
 
+def test_db_fingerprint_degrades_a_path_error_to_missing(tmp_path: Path) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory")
+    assert db_fingerprint(blocker / "db.sqlite") == {"missing": True}
+
+
 def test_load_document_reads_a_missing_file_as_none(tmp_path: Path) -> None:
-    assert load_document(tmp_path / "none", CacheKey("0123456789abcdef")) is None
+    key = CacheKey("0123456789abcdef")
+    assert load_document(tmp_path / "none", key, "json") is None
 
 
 @pytest.mark.parametrize(
@@ -170,7 +179,17 @@ def test_load_document_rejects_corrupt_or_mismatched_entries(
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir()
     (cache_dir / f"{key.digest}.json").write_text(text.replace("{key}", key.digest))
-    assert load_document(cache_dir, key) is None
+    assert load_document(cache_dir, key, "text") is None
+
+
+def test_load_document_treats_a_fmt_mismatch_as_a_miss(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cache"
+    key = CacheKey("0123456789abcdef")
+    store_document(cache_dir, key, ReportDocument(fmt="text", body="hello"))
+    assert load_document(cache_dir, key, "json") is None
+    assert load_document(cache_dir, key, "text") == ReportDocument(
+        fmt="text", body="hello"
+    )
 
 
 def test_store_document_round_trips_overwrites_without_tmp_residue(
@@ -180,11 +199,23 @@ def test_store_document_round_trips_overwrites_without_tmp_residue(
     key = CacheKey("0123456789abcdef")
     first = ReportDocument(fmt="json", body={"metrics": {}, "total_trades": 0})
     store_document(cache_dir, key, first)
-    assert load_document(cache_dir, key) == first
+    assert load_document(cache_dir, key, "json") == first
     second = ReportDocument(fmt="text", body="hello")
     store_document(cache_dir, key, second)
-    assert load_document(cache_dir, key) == second
+    assert load_document(cache_dir, key, "text") == second
     assert [p.name for p in cache_dir.iterdir()] == [f"{key.digest}.json"]
+
+
+def test_store_document_serializes_enums_by_value(tmp_path: Path) -> None:
+    class _Color(Enum):
+        RED = "red"
+
+    cache_dir = tmp_path / "cache"
+    key = CacheKey("0123456789abcdef")
+    store_document(cache_dir, key, ReportDocument(fmt="json", body={"c": _Color.RED}))
+    assert load_document(cache_dir, key, "json") == ReportDocument(
+        fmt="json", body={"c": "red"}
+    )
 
 
 def test_store_document_swallows_failures_and_refuses_bad_bodies(
@@ -241,6 +272,23 @@ def _boom(resolved: ResolvedRun, render: RenderKey) -> ReportDocument:
     raise AssertionError("compute must not run on a cache hit")
 
 
+def test_report_document_recomputes_when_the_stored_fmt_differs(
+    tmp_path: Path,
+) -> None:
+    cfg = tmp_path / "cfg.json"
+    _write_config(cfg)
+    cache_dir = tmp_path / "cache"
+    request = _request(cfg)
+    expect = ReportDocument(fmt="json", body={"metrics": {}, "total_trades": 0})
+    with env_vars(IBKR_BT_CACHE_DIR=str(cache_dir), IBKR_DB_PATH=str(tmp_path / "db")):
+        store_document(
+            cache_dir, report_key(request), ReportDocument("text", "tampered")
+        )
+        assert cached_report(request) is None
+        result = report_document(request, compute=lambda resolved, render: expect)
+    assert result.document == expect
+
+
 def test_report_document_serves_a_stored_hit_without_compute(tmp_path: Path) -> None:
     cfg = tmp_path / "cfg.json"
     _write_config(cfg)
@@ -269,7 +317,7 @@ def test_report_document_computes_stores_and_recomputes(tmp_path: Path) -> None:
     with env_vars(IBKR_BT_CACHE_DIR=str(cache_dir), IBKR_DB_PATH=str(tmp_path / "db")):
         first = report_document(request, compute=compute)
         assert first.document.body == body
-        assert load_document(cache_dir, first.key) == first.document
+        assert load_document(cache_dir, first.key, "json") == first.document
         assert report_document(request, compute=_boom) == first
         assert report_document(request, use_cache=False, compute=compute) == first
         assert len(calls) == 2

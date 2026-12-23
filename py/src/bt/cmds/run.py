@@ -71,7 +71,7 @@ class RunCli:
     "max_gap",
     type=str,
     default=None,
-    help="Max tolerated gap between consecutive bars (e.g. '7d', '168h' "
+    help="Max tolerated gap between consecutive bars (e.g. '7d', '168h', "
     "'1w'; default 4d/96h). 'off' disables the data-integrity gap check.",
 )
 @click.option(
